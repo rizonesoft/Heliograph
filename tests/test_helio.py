@@ -8275,16 +8275,13 @@ class DocsMatchProgram(Base):
         """A real bash: on Windows the Git Bash of the git on PATH (never the WSL launcher), the bash on PATH elsewhere."""
         if not ON_WINDOWS:
             return shutil.which("bash")
-        # Git says where it is installed, so nothing outside that install is started: `git --exec-path` is
-        # <Git>\mingw64\libexec\git-core (or <Git>\libexec\git-core), and Git Bash is <Git>\bin\bash.exe.
+        # The git on PATH is a file inside its install (<Git>\cmd\git.exe, or <Git>\bin or mingw64\bin): walk up from
+        # that file to the folder holding cmd\git.exe and bin\bash.exe. Nothing is run to find it and no environment
+        # override (GIT_EXEC_PATH) can point elsewhere.
         git = shutil.which("git")
         if not git:
             return None
-        try:
-            exec_path = subprocess.run([git, "--exec-path"], capture_output=True, text=True, timeout=30).stdout.strip()
-        except (OSError, subprocess.TimeoutExpired):
-            return None
-        for root in Path(exec_path).parents:
+        for root in Path(git).resolve().parents:
             bash = root / "bin" / "bash.exe"
             if (root / "cmd" / "git.exe").is_file() and bash.is_file():
                 return str(bash)
