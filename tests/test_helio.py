@@ -8304,9 +8304,12 @@ class DocsMatchProgram(Base):
             return re.sub(when, "<time>", re.sub(ident, "<id>", text)).strip()
 
         with tempfile.TemporaryDirectory() as temp:
-            # The home carries an apostrophe and a space, so a path quoted into a script instead of passed as an argument
-            # breaks here on every run (an O'Brien profile on Windows).
-            home, bin_dir, neutral = (Path(temp).resolve() / name for name in ("o'brien home", "bin", "cwd"))
+            # The home carries a space, and on Linux an apostrophe too, so a path quoted into a script instead of passed as an
+            # argument breaks on every run. On Windows Git Bash itself drops an apostrophe when it hands a path in the
+            # environment to a Windows program (it converts /d/x/o'brien to D:/x/obrien), so no walkthrough can run under
+            # such a home there; the apostrophe is checked on Windows through cygpath directly below.
+            home_name = "home o-brien" if ON_WINDOWS else "o'brien home"
+            home, bin_dir, neutral = (Path(temp).resolve() / name for name in (home_name, "bin", "cwd"))
             for folder in (home, bin_dir, neutral):
                 folder.mkdir()
             if ON_WINDOWS:
@@ -8326,6 +8329,14 @@ class DocsMatchProgram(Base):
                 converted = subprocess.run([bash_program, "-c", 'cygpath -w -- "$1"', "cygpath", path], capture_output=True,
                                            timeout=120, cwd=neutral, env=env)
                 return converted.stdout.decode().strip()
+
+            if ON_WINDOWS:  # the conversion this test owns keeps every character of a path, an apostrophe included
+                odd = home / "o'brien"
+                odd.mkdir()
+                posix = subprocess.run([bash_program, "-c", 'cygpath -u -- "$1"', "cygpath", str(odd)], capture_output=True,
+                                       timeout=120, cwd=neutral, env=env).stdout.decode().strip()
+                self.assertTrue(posix.endswith("o'brien"), posix)
+                self.assertEqual(Path(native(posix)).resolve(), odd.resolve())
 
             def inside(value):
                 resolved = Path(native(value)).resolve()
