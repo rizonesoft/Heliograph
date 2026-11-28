@@ -8338,13 +8338,13 @@ class DocsMatchProgram(Base):
             self.assertIn("Use the same store as the claim: its `--store`, or the `HELIO_STORE` it had", text)
             self.assertIn("else the `lane:` of the checkout's `helio.conf`", text)
             self.assertIn("no open job of that kind is one this caller may take", text)
-            self.assertIn("the caller is `--as` or `HELIO_AS`", text)
-            found = re.search(r"`(helio log --json --as <the identity the call used> --store <the store the claim used>)`", text)
+            self.assertIn("the caller is `--as` or `HELIO_AS`, else the `lane:` of the checkout's `helio.conf`", text)
+            found = re.search(r"`(helio log --json --as <the identity the call used> --store \"<the store the claim used>\")`", text)
             self.assertTrue(found, f"{where}: the recovery command is not written with the identity and the store")
             docs[where] = found.group(1)
 
         def store_with_jobs(name):
-            folder = Path(tempfile.mkdtemp(dir=self.store))
+            folder = Path(tempfile.mkdtemp(dir=self.store, prefix="a store with spaces "))
             self.assertEqual(run(folder, "init", me=None).returncode, 0, name)
             return folder, [run(folder, "ask", "os/all", f"{name} {n}", me="os/main", body="b").stdout.decode().strip() for n in range(3)]
 
@@ -8380,7 +8380,7 @@ class DocsMatchProgram(Base):
                     other_claim = {json.loads(ok.stdout)["id"]}
                     for where, written in docs.items():
                         for folder, jobs, expected in ((lost_store, lost_jobs, claimed), (other_store, other_jobs, other_claim)):
-                            words = written.replace("<the identity the call used>", identity).replace("<the store the claim used>", str(folder)).split()[1:]
+                            words = shlex.split(written.replace("<the identity the call used>", identity).replace("<the store the claim used>", str(folder)))[1:]
                             listed = run_group([str(PROGRAM), *words], env=env, cwd=bare)  # the printed command, as written
                             self.assertEqual(listed.returncode, 0, (where, listed.stderr))
                             held = {m["id"] for m in json.loads(listed.stdout)["messages"] if m["taker"] == identity}
@@ -8394,6 +8394,12 @@ class DocsMatchProgram(Base):
                 steps.append((line[2:], []))
             else:
                 steps[-1][1].append(line)
+        # the documented sequence holds the first take (done, exit 0) and a competing take with its refusal line (exit 2)
+        takes = [(c, shown) for c, shown in steps if re.match(r"helio take \S+ --as \S+$", c)]
+        self.assertGreaterEqual(len(takes), 2, "the walkthrough has no competing take")
+        self.assertEqual((self.expected_exit(takes[0][1]), takes[0][1]), (0, []))
+        self.assertEqual((self.expected_exit(takes[1][1]), takes[1][1]), (2, ["helio: it is already taken"]))
+        self.assertNotEqual(re.search(r"--as (\S+)", takes[0][0]).group(1), re.search(r"--as (\S+)", takes[1][0]).group(1))
         return steps
 
     IDENT, WHEN = r"\d{16}-[0-9a-f]{6}", r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ"
