@@ -8318,25 +8318,24 @@ class DocsMatchProgram(Base):
                     os.killpg(proc.pid, signal.SIGKILL)
                     proc.communicate()
                     raise
-                finally:
-                    if proc.poll() is None:
+                finally:  # the whole group, always: a helper bash left running in the background goes too
+                    try:
                         os.killpg(proc.pid, signal.SIGKILL)
-                        proc.wait()
+                    except ProcessLookupError:
+                        pass
+                    proc.wait()
                 return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
 
             def inside(value):
                 resolved = Path(value).resolve()
                 return resolved == home or home in resolved.parents
 
-            # Before anything runs, the same script in its written order with each helio command replaced by a probe of the
-            # store it would use: $HELIO_STORE as bash has it at that point, and the word after --store, expanded by bash.
-            probes = []
-            for command, _ in steps:
-                if command.startswith("export "):
-                    probes.append(command)
-                else:
-                    store_word = re.search(r"--store (\S+)", command)
-                    probes.append("printf '%s\\n' \"$HELIO_STORE\"" + (f" {store_word.group(1)}" if store_word else ""))
+            # Before anything runs, the same script in its written order with helio defined as a shell function that only
+            # prints the store it would use: bash itself applies every export, command-local assignment, expansion and
+            # argument of each documented line, so the probe sees exactly what the real run will.
+            probes = ['helio() { printf "%s\\n" "$HELIO_STORE"; while [ $# -gt 0 ]; do'
+                      ' if [ "$1" = --store ]; then printf "%s\\n" "$2"; fi; shift; done; }']
+            probes += [command for command, _ in steps]
             probed = bash("\n".join(probes))
             self.assertEqual(probed.returncode, 0, probed.stderr)
             values = probed.stdout.decode().splitlines()
