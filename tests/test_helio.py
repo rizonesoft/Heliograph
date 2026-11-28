@@ -8304,7 +8304,9 @@ class DocsMatchProgram(Base):
             return re.sub(when, "<time>", re.sub(ident, "<id>", text)).strip()
 
         with tempfile.TemporaryDirectory() as temp:
-            home, bin_dir, neutral = (Path(temp).resolve() / name for name in ("home", "bin", "cwd"))
+            # The home carries an apostrophe and a space, so a path quoted into a script instead of passed as an argument
+            # breaks here on every run (an O'Brien profile on Windows).
+            home, bin_dir, neutral = (Path(temp).resolve() / name for name in ("o'brien home", "bin", "cwd"))
             for folder in (home, bin_dir, neutral):
                 folder.mkdir()
             if ON_WINDOWS:
