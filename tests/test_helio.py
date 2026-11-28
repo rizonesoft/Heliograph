@@ -8320,7 +8320,10 @@ class DocsMatchProgram(Base):
             def native(path):  # a path as bash prints it, as this system reads it
                 if not ON_WINDOWS:
                     return path
-                return bash("cygpath -w '" + path.replace("'", "") + "'").stdout.decode().strip()
+                # The path goes to cygpath as an argument, never inside the script text, so no character of it is quoted away.
+                converted = subprocess.run([bash_program, "-c", 'cygpath -w -- "$1"', "cygpath", path], capture_output=True,
+                                           timeout=120, cwd=neutral, env=env)
+                return converted.stdout.decode().strip()
 
             def inside(value):
                 resolved = Path(native(value)).resolve()
