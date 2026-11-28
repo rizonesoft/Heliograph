@@ -8272,22 +8272,16 @@ class DocsMatchProgram(Base):
 
     @staticmethod
     def find_bash():
-        """A real bash: on Windows the Git Bash of the git on PATH (never the WSL launcher), the bash on PATH elsewhere."""
-        if not ON_WINDOWS:
-            return shutil.which("bash")
-        # The git on PATH is a file inside its install (<Git>\cmd\git.exe, or <Git>\bin or mingw64\bin): walk up from
-        # that file to the folder holding cmd\git.exe and bin\bash.exe. Nothing is run to find it and no environment
-        # override (GIT_EXEC_PATH) can point elsewhere.
-        git = shutil.which("git")
-        if not git:
-            return None
-        for root in Path(git).resolve().parents:
-            bash = root / "bin" / "bash.exe"
-            if (root / "cmd" / "git.exe").is_file() and bash.is_file():
-                return str(bash)
-        return None
+        """The shell the README walkthrough is written for: a bash on Linux or WSL (the Quick start is "In WSL")."""
+        return None if ON_WINDOWS else shutil.which("bash")
 
     def test_the_readme_walkthrough_is_a_real_run(self):
+        if ON_WINDOWS:
+            # The walkthrough is a WSL shell session (README, Quick start). Git Bash is another shell: it rewrites the paths
+            # it hands to a Windows program in the environment (measured: o'brien becomes obrien, and a path with a space
+            # and an apostrophe is not converted), so running the walkthrough there tests Git Bash. On Windows the program's
+            # commands are proven by the signature run and the queue example, which start the Windows program directly.
+            self.skipTest("the README walkthrough is a WSL shell session; Windows runs every documented signature natively")
         bash_program = self.find_bash()
         if not bash_program:
             self.skipTest("the walkthrough runs in a real bash, and none is installed here")
@@ -8304,42 +8298,20 @@ class DocsMatchProgram(Base):
             return re.sub(when, "<time>", re.sub(ident, "<id>", text)).strip()
 
         with tempfile.TemporaryDirectory() as temp:
-            # The home carries a space, and on Linux an apostrophe too, so a path quoted into a script instead of passed as an
-            # argument breaks on every run. On Windows Git Bash itself drops an apostrophe when it hands a path in the
-            # environment to a Windows program (it converts /d/x/o'brien to D:/x/obrien), so no walkthrough can run under
-            # such a home there; the apostrophe is checked on Windows through cygpath directly below.
-            home_name = "home o-brien" if ON_WINDOWS else "o'brien home"
-            home, bin_dir, neutral = (Path(temp).resolve() / name for name in (home_name, "bin", "cwd"))
+            # The home carries an apostrophe and a space, so a path quoted into a script instead of passed as an argument
+            # breaks on every run.
+            home, bin_dir, neutral = (Path(temp).resolve() / name for name in ("o'brien home", "bin", "cwd"))
             for folder in (home, bin_dir, neutral):
                 folder.mkdir()
-            if ON_WINDOWS:
-                shutil.copy(PROGRAM, bin_dir / "helio.exe")
-            else:
-                (bin_dir / "helio").symlink_to(PROGRAM)
+            (bin_dir / "helio").symlink_to(PROGRAM)
             env = {k: v for k, v in os.environ.items() if k not in ("HELIO_AS", "HELIO_STORE", "HELIO_SESSION", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID")}
             env.update(HOME=str(home), PATH=f"{bin_dir}{os.pathsep}{env.get('PATH', '')}")
 
             def bash(script):
                 return subprocess.run([bash_program, "-c", script], capture_output=True, timeout=120, cwd=neutral, env=env)
 
-            def native(path):  # a path as bash prints it, as this system reads it
-                if not ON_WINDOWS:
-                    return path
-                # The path goes to cygpath as an argument, never inside the script text, so no character of it is quoted away.
-                converted = subprocess.run([bash_program, "-c", 'cygpath -w -- "$1"', "cygpath", path], capture_output=True,
-                                           timeout=120, cwd=neutral, env=env)
-                return converted.stdout.decode().strip()
-
-            if ON_WINDOWS:  # the conversion this test owns keeps every character of a path, an apostrophe included
-                odd = home / "o'brien"
-                odd.mkdir()
-                posix = subprocess.run([bash_program, "-c", 'cygpath -u -- "$1"', "cygpath", str(odd)], capture_output=True,
-                                       timeout=120, cwd=neutral, env=env).stdout.decode().strip()
-                self.assertTrue(posix.endswith("o'brien"), posix)
-                self.assertEqual(Path(native(posix)).resolve(), odd.resolve())
-
             def inside(value):
-                resolved = Path(native(value)).resolve()
+                resolved = Path(value).resolve()
                 return resolved == home or home in resolved.parents
 
             # Before anything runs, the same script in its written order with each helio command replaced by a probe of the
