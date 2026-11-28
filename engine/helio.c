@@ -23,7 +23,7 @@ static const command_spec commands[] = {
     {"done", 2, 3, {"helio done <id> [note]"}, {"finish a job"}},
     {"refuse", 2, 3, {"helio refuse <id> [note]"}, {"refuse a job"}},
     {"hook", 2, 2, {"helio hook claude"}, {"the Claude Code hook: new messages as session context"}},
-    {"answer", 3, 3, {"helio answer <id> <subject> < body"}, {"a reply to its sender"}},
+    {"answer", 3, 3, {"helio answer <id> <subject> [options] < body"}, {"a reply to its sender"}},
     {"working", 2, 2, {"helio working <paths>"}, {"what I touch, for the overlap warning"}},
     {"ask", 3, 3, {"helio ask <to> <subject> [options] < body"}, {"a job for someone"}},
     {"hand", 3, 3, {"helio hand <to> <subject> [options] < body"}, {"work I pass on"}},

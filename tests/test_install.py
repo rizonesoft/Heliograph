@@ -281,6 +281,27 @@ class TestQuickInstaller(unittest.TestCase):
             self.assertEqual(still_there.returncode, 0)
             self.assertIn("default-subject", still_there.stdout)
 
+    def test_an_install_beside_a_differently_named_parent_writes_and_reads_back_in_its_default_store(self) -> None:
+        """D01 T01 §13: the default store is `Heliograph-signals` beside the checkout, whatever the parent is called."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "my home"
+            home.mkdir()
+            checkout = root / "an odd parent name" / "Heliograph"
+            init_git_repo(checkout)
+            with mock.patch.dict(os.environ, {"HOME": str(home)}):
+                to_dir, store, wrapper = self.mod.default_paths(checkout)
+            self.assertEqual(store, checkout.parent / "Heliograph-signals")
+            self.mod.install(repo=checkout, to_dir=to_dir, store_dir=store, wrapper_path=wrapper, prebuilt=(self.helio_bin, self.helio_exe))
+            env = {"HOME": str(home), "PATH": f"{wrapper.parent}:/usr/bin:/bin"}
+            sent = subprocess.run(["/bin/sh", "-c", 'helio tell proj/a "Where it went" --as proj/b'], input="body\n", env=env, capture_output=True, text=True)
+            self.assertEqual(sent.returncode, 0, sent.stderr)
+            message = sent.stdout.strip()
+            self.assertTrue((store / "messages" / f"{message}.post").is_file())
+            shown = subprocess.run(["/bin/sh", "-c", f"helio show {message} --as proj/a"], env=env, capture_output=True, text=True)
+            self.assertEqual(shown.returncode, 0, shown.stderr)
+            self.assertIn("Where it went", shown.stdout)
+
     def test_status_dirty_back_wrapper_repair_refusal_and_idempotent_remove(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

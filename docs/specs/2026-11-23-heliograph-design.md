@@ -29,13 +29,13 @@ Agent sessions on this machine (Claude, Codex, Antigravity, on Windows and in WS
 
 ## How is nothing lost or done twice?
 
-- The store is a folder named `Heliograph-signals` beside the checkout, in WSL and outside every repository: `~/impossible/Heliograph-signals` for a checkout at `~/impossible/Heliograph`. Windows reaches it through `\\wsl.localhost`. `tools/install.py --store <folder>` puts it elsewhere, and the installed `helio` wrapper sets `HELIO_STORE` to it unless that is already set. A call chooses a store with `HELIO_STORE` or `--store <folder>`, and the flag wins. **Corrected 2026-11-28:** this put the store under `~/ImpossibleOS` and promised to import the old `mail` folder. The installer's default is beside the checkout, and the `mail` import was dropped: no `mail` folder is read.
+- The store is a folder named `Heliograph-signals` beside the checkout, in WSL and outside every repository: `~/impossible/Heliograph-signals` for a checkout at `~/impossible/Heliograph`. Windows reaches it through `\\wsl.localhost`. `tools/install.py --store <folder>` puts it elsewhere, and the installed `helio` wrapper on WSL sets `HELIO_STORE` to it unless that is already set, and the Windows launcher gives `HELIO_DEFAULT_STORE` instead. A call chooses a store with `HELIO_STORE` or `--store <folder>`: `--store` wins over `HELIO_STORE`, and `HELIO_STORE` wins over `HELIO_DEFAULT_STORE`. **Corrected 2026-11-28:** this put the store under `~/ImpossibleOS` and promised to import the old `mail` folder. The installer's default is beside the checkout, and the `mail` import was dropped: no `mail` folder is read.
 - A message is one file, made once. A job also has one numbered chain of steps: taken, released, done, refused. Each step is a file that can be made only once, and it is decided from the steps before it. When another session made that step first, it is decided again. So every change has one place in one order, on either side. (The first build had a file per kind of change, and a review found that two of them could be valid at once.)
 - A file is written under a temporary name, flushed, then given its name, and the folder is flushed too. A step or message that is cut short or out of order is reported as damaged and never guessed.
 - A lane may have several sessions after each other. When the taker named its session, only that session may finish the job.
 - Sending with a key can be repeated safely: the key stands for one message.
 - A taker that has shown no sign of life for a set time is reported. The job is never handed to someone else by itself: `helio release` does that.
-- Sizes and counts are limited, and closed messages are archived by month. A job done or refused moves 30 days after it closed. A heads-up, finding or answer moves 30 days after it was sent, once everyone it is for has seen it; one nobody has seen stays. A message goes to `archive/<YYYY-MM>`, the month of its own id. `helio archive` moves what is due, and the first inbox of the day moves at most 200 messages. An archived message still opens with `helio show <id>`. **Corrected 2026-11-28:** the rules are as shipped (the former line said only "done messages").
+- Sizes and counts are limited, and closed messages are archived by month. A job done or refused moves 30 days after it closed. A heads-up, finding or answer moves 30 days after it was sent, once everyone it is for has seen it; one nobody has seen stays. A message goes to `archive/<YYYY-MM>`, the month of its own id. `helio archive` moves what is due, and the first inbox of the UTC day moves at most 200 messages. An archived message still opens with `helio show <id>`. **Corrected 2026-11-28:** the rules are as shipped (the former line said only "done messages"); only the inbox moves them by itself, not a call that sends or takes.
 
 ## How does it find the reader?
 
@@ -67,7 +67,7 @@ helio ask <to> <subject> [options] < body               a job for someone
 helio hand <to> <subject> [options] < body              work I pass on
 helio tell <to> <subject> [options] < body              a heads-up
 helio find <to> <subject> [options] < body              something I found
-helio answer <id> <subject> < body                      a reply to its sender
+helio answer <id> <subject> [options] < body             a reply to its sender
 helio show <id>                                         one message, marked seen
 helio take <id>                                         take a job
 helio take --kind <request|handoff> [--lane <lane>]     take the next open job of that kind
@@ -95,8 +95,8 @@ Options:
 --now, --whenever        the urgency of a sent message (the default is next)
 --due <minutes>          an overdue job goes back to its sender and the owner
 --key <text>             sending the same key again sends nothing new
---session <name>         which session is calling
---for-session <name>     limits a sent message to one session
+--session <my-session>   which session is calling
+--for-session <target-session> limits a sent message to one session
 --all                    everything, not only what is new
 --kind <request|handoff> --lane <lane>   for take without an id only: the next job, as that lane
 --json                   one JSON value
@@ -104,7 +104,7 @@ Options:
 
 `<to>` is `project/lane`, `project/all` or `path:<file>`. `--json` on every command. Exit codes: 0 done, 1 nothing, 2 refused, 3 a damaged store or a failure. **Corrected 2026-11-28:** the list named a `send` command (the program has `ask`, `hand`, `tell` and `find`) and gave `hook` an agent and an event (the program accepts `hook claude` alone, and any further word is refused with exit 2). It gave `log|summary|check` as one line with no signature for `summary`, and left out `landed`, `hand`, `find`, `answer`, `hello`, `archive`, `init` and `help`.
 
-Exit 3 can follow a change that is already stored: a job step is written, then a later read or flush fails. A caller that gets 3 inspects with `helio show <id>` before it retries. A send with `--key <text>` repeats safely, because the key stands for one message. A queue call (`helio take --kind`) is not retried blind: it may already have taken a job. When its receipt could not be written (exit 3, "the output cannot be written") no job is named, but the job is held: your own inbox (`helio --as <project/lane>`, or `helio log --json --as <project/lane>`) lists the jobs your lane holds, so look there before you take more. The project is the one in `helio.conf`, and the lane is the `--lane` you gave.
+Exit 3 can follow a change that is already stored: a job step is written, then a later read or flush fails. A caller that gets 3 inspects with `helio show <id>` before it retries. A send with `--key <text>` repeats safely, because the key stands for one message. A queue call (`helio take --kind`) is not retried blind: it may already have taken a job. When its receipt could not be written (exit 3, "the output cannot be written") no job is named, but the job is held: `helio log --json --as <the identity the call used>` lists it, for both forms of the queue call, so look there before you take more. The identity is the `--as` or `HELIO_AS` of the call, or with `--lane` the project of `helio.conf` and that lane. **Corrected 2026-11-28:** recovery was said to be the inbox with a lane, which needs the project and the identity the call used; the log with that identity finds the job for both forms.
 
 The queue example runs in a repository with a `helio.conf`, where `--lane` names a lane of its project (only the `--lane` form needs it; without `--lane` the caller is `--as` or `HELIO_AS`). A claim exits 0 and prints the job (`{"id": ..., "state": "taken", ...}` with `--json`). An empty queue exits 1 and prints `null`: no open job of that kind is one this caller may take, though other jobs may be open. A refused call exits 2: no `helio.conf` for `--lane`, `--kind` other than `request` or `handoff`, or a job id beside `--kind`.
 

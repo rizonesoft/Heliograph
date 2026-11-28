@@ -97,7 +97,7 @@ python3 Heliograph/tools/install.py --windows --remove
 
 After `--windows`, open a new Windows terminal and run `helio check` to confirm it reaches the shared WSL store.
 
-The store is a folder named `Heliograph-signals` beside the checkout (`~/impossible/Heliograph-signals` for `~/impossible/Heliograph`), and `--store` chooses another. The installed wrapper sets `HELIO_STORE` to it unless that is already set, and a call can say `HELIO_STORE` or `--store <folder>` itself (the flag wins).
+The store is a folder named `Heliograph-signals` beside the checkout (`~/impossible/Heliograph-signals` for `~/impossible/Heliograph`), and `--store` chooses another. On WSL the installed wrapper sets `HELIO_STORE` to it unless that is already set. On Windows the launcher gives `HELIO_DEFAULT_STORE` instead. A call can say `HELIO_STORE` or `--store <folder>` itself: `--store` wins over `HELIO_STORE`, and `HELIO_STORE` wins over `HELIO_DEFAULT_STORE`.
 
 To build and test without installing, run `python SDK/tools/app_build.py Heliograph` (or `python3` in WSL). It installs the pinned toolchain once per machine, builds with the SDK commit in [`sdk.json`](sdk.json), also when the SDK has moved on, and runs the tests. From WSL it makes `helio.exe` for Windows and `linux/helio` for WSL in `build/linux`; on Windows it makes `helio.exe` in `build/windows`.
 
@@ -126,7 +126,7 @@ helio: it is already taken
 | `helio hand <to> <subject> [options] < body` | Sends work I pass on |
 | `helio tell <to> <subject> [options] < body` | Sends a heads-up |
 | `helio find <to> <subject> [options] < body` | Sends something I found |
-| `helio answer <id> <subject> < body` | Sends a reply to a message's sender |
+| `helio answer <id> <subject> [options] < body` | Sends a reply to a message's sender |
 | `helio show <id>` | Shows one message and marks it seen |
 | `helio take <id>` | Takes a job |
 | `helio take --kind <request\|handoff> [--lane <lane>]` | Takes the next open job of that kind |
@@ -152,8 +152,8 @@ helio: it is already taken
 | `--now`, `--whenever` | The urgency of a sent message (the default is next) |
 | `--due <minutes>` | An overdue job goes back to its sender and the owner |
 | `--key <text>` | Sending the same key again sends nothing new |
-| `--session <name>` | Which session is calling |
-| `--for-session <name>` | Limits a sent message to one session |
+| `--session <my-session>` | Which session is calling |
+| `--for-session <target-session>` | Limits a sent message to one session |
 | `--all` | Shows everything, not only what is new |
 | `--kind <request\|handoff>`, `--lane <lane>` | For `take` without an id only: the next job, as that lane |
 | `--json` | Gives one JSON value |
@@ -162,13 +162,13 @@ helio: it is already taken
 
 A taker is silent when it has shown no sign of life for `silent: <minutes>` (a line of `helio.conf`, 120 by default). The inbox shows a silent job to its sender and the owner as SILENT, and only `helio release` frees it.
 
-A closed job (done or refused) is archived 30 days after it closed. A heads-up, finding or answer is archived 30 days after it was sent, once everyone it is for has seen it; one nobody has seen stays. A message moves to `archive/<YYYY-MM>`, the month of its own id. `helio archive` moves what is due, and the first inbox of the day moves at most 200 messages. An archived message still opens with `helio show <id>`.
+A closed job (done or refused) is archived 30 days after it closed. A heads-up, finding or answer is archived 30 days after it was sent, once everyone it is for has seen it; one nobody has seen stays. A message moves to `archive/<YYYY-MM>`, the month of its own id. `helio archive` moves what is due, and the first inbox of the UTC day moves at most 200 messages. An archived message still opens with `helio show <id>`.
 
 `helio summary` is the operator's: it runs with no `--as`, no `HELIO_AS` and no lane from a `helio.conf`, because the snapshot holds every project, and any lane is refused with exit 2. The first call of the UTC day saves `summary/<day>.md` before its own change, and `summary` reads that file, never a recount. `--json` gives `{"day", "at", "format", "overdue", "silent", "open", "taken", "done", "refused", "held_unseen", "overlaps", "damaged"}`; `overlaps` is the number of pairs of lanes of one project sharing a path at that moment, and `null` for a file of the earlier writer. Exit 1 with `{"day", "deferred": true}` means a read the snapshot needs failed and no file was kept, so a later call of the day writes it.
 
 Exit codes: 0 done, 1 nothing, 2 refused, 3 something failed or is damaged.
 
-Exit 3 can follow a change that is already stored: a job step is written, then a later read or flush fails. Run `helio show <id>` to see where the job stands before you retry. A send with `--key <text>` repeats safely, because the key stands for one message. A queue call (`helio take --kind`) is not retried blind: it may already have taken a job. When its receipt could not be written (exit 3, "the output cannot be written") no job is named, but the job is held: your own inbox (`helio --as <project/lane>`, or `helio log --json --as <project/lane>`) lists the jobs your lane holds, so look there before you take more. The project is the one in `helio.conf`, and the lane is the `--lane` you gave.
+Exit 3 can follow a change that is already stored: a job step is written, then a later read or flush fails. Run `helio show <id>` to see where the job stands before you retry. A send with `--key <text>` repeats safely, because the key stands for one message. A queue call (`helio take --kind`) is not retried blind: it may already have taken a job. When its receipt could not be written (exit 3, "the output cannot be written") no job is named, but the job is held: `helio log --json --as <the identity the call used>` lists it, for both forms of the queue call, so look there before you take more. The identity is the `--as` or `HELIO_AS` of the call, or with `--lane` the project of `helio.conf` and that lane.
 
 The `--lane` form needs a repository with a `helio.conf`, because `--lane` names a lane of its project (without `--lane`, the caller is `--as` or `HELIO_AS`). `helio take --kind request --lane neon-a --json` exits 0 with the job it took, exits 1 with `null` when no open job of that kind is one this caller may take (other jobs may be open), and exits 2 when the call is refused (for example, `--lane` with no `helio.conf`).
 

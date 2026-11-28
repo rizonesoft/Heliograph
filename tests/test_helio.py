@@ -61,6 +61,23 @@ def run_at(folder, now_us, *arguments, me=None, body=b"", cwd=None, racer=(), ex
     return subprocess.run(command, input=body, capture_output=True, timeout=60, cwd=cwd or folder, env=clean)
 
 
+def run_group(command, input=None, stdout=None, cwd=None, env=None, timeout=60):
+    """Runs a command in its own process group and, on a timeout, kills the whole group (a process tree on Windows)."""
+    kwargs = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if ON_WINDOWS else {"start_new_session": True}
+    proc = subprocess.Popen(command, stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL, stdout=stdout or subprocess.PIPE,
+                            stderr=subprocess.PIPE, cwd=cwd, env=env, **kwargs)
+    try:
+        out, err = proc.communicate(input, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if ON_WINDOWS:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
+        else:
+            os.killpg(proc.pid, 9)
+        proc.communicate()
+        raise
+    return subprocess.CompletedProcess(command, proc.returncode, out, err)
+
+
 SNAPSHOT_TITLES = ("Overdue", "Silent", "Open", "Taken", "Done in the last day", "Refused in the last day", "Held unseen", "Overlaps")
 
 
@@ -8210,16 +8227,54 @@ class DocsMatchProgram(Base):
         self.assertEqual(queue_only, {"--kind", "--lane"})
         readme, design = self.readme(), self.design()
         references = {"help": self.helio("help", me=None).stdout.decode(),
-                      "README": readme[readme.index("| Command | What it does |"):readme.index("## How does a job get only one taker?")],
+                      "README": readme[readme.index("| Command | What it does |"):readme.index("## How does a job get only one taker?")].replace("\\|", "|"),
                       "design": design[design.index("## Commands"):design.index("## Limits")]}
         signatures = {"help": self.help_signatures(), "README": self.readme_signatures(), "design": self.design_signatures()}
+        # which options take a value, from the parser's own chain of `same(args[i], "--x") ? &o->field`
+        valued = set(re.findall(r'same\(args\[i\], "(--[\w-]+)"\) \? &o->', parse))
+        self.assertTrue({"--as", "--store", "--for-session", "--kind", "--lane", "--due", "--key"} <= valued < options, valued)
+        placeholders = {}
         for where, text in references.items():
             for option in sorted(options):
                 self.assertRegex(text, re.escape(option) + r"(?![\w-])", (where, option))
+                with_value = re.search(re.escape(option) + r" (<[^>]+>)", text)
+                if option in valued:
+                    self.assertTrue(with_value, (where, option, "has no value placeholder"))
+                    placeholders.setdefault(option, set()).add(with_value.group(1))
+                else:
+                    self.assertTrue(re.search(re.escape(option) + r"(?! <)(?![\w-])", text), (where, option, "is written as taking a value"))
             queue = [sig for sig in signatures[where] if self.word_of(sig) == "take" and "<id>" not in sig]
             self.assertEqual(len(queue), 1, (where, queue))
             for option in sorted(queue_only):
                 self.assertIn(option, queue[0], (where, option))
+        self.assertEqual({o: p for o, p in placeholders.items() if len(p) != 1}, {})  # the same placeholder in all three
+
+    def test_every_command_that_posts_shows_options_and_a_targeted_answer_is_read_back(self):
+        source = (ROOT / "engine/helio.c").read_text(encoding="utf-8")
+        names = list(self.usage_table())
+        switch = source[source.index("    switch (which) {"):]
+        labels = list(re.finditer(r"^    case (\d+):", switch, re.M))
+        posting, group = set(), []
+        for k, label in enumerate(labels):
+            group.append(int(label.group(1)))
+            body = switch[label.end():labels[k + 1].start() if k + 1 < len(labels) else len(switch)]
+            if body.strip():
+                if "post(" in body:
+                    posting |= {names[i] for i in group}
+                group = []
+        self.assertEqual(posting, {"answer", "ask", "hand", "tell", "find"})
+        for name in posting:
+            for usage in self.usage_table()[name][2]:
+                self.assertIn("[options]", usage)
+        # a targeted answer, as the documented usage writes it, is read back with its session
+        job = self.send(to="os/userland", subject="Question")
+        answered = self.helio("answer", job, "Reply", "--for-session", "main-1", me="os/userland", body="the reply")
+        self.assertEqual(answered.returncode, 0, answered.stderr)
+        reply = answered.stdout.decode().strip()
+        listed = lambda session: reply.encode() in self.helio("--session", session, me="os/main").stdout  # noqa: E731
+        self.assertEqual((listed("other"), listed("main-1")), (False, True))  # before it is read
+        shown = json.loads(self.helio("show", reply, "--json", "--session", "main-1", me="os/main").stdout)
+        self.assertEqual((shown["for_session"], shown["to"]), ("main-1", "os/main"))
 
     def test_every_signature_they_show_runs(self):
         for where, signatures in (("help", self.help_signatures()), ("design", self.design_signatures()), ("README", self.readme_signatures())):
@@ -8250,42 +8305,47 @@ class DocsMatchProgram(Base):
             self.assertEqual(refused.returncode, 2, refused.stdout)
 
     @unittest.skipIf(ON_WINDOWS, "needs /dev/full")
-    def test_a_claim_whose_receipt_cannot_be_written_is_found_in_the_workers_inbox(self):
-        job = self.send(to="os/all", subject="Receipt")
+    @unittest.skipIf(ON_WINDOWS, "needs /dev/full")
+    def test_a_claim_whose_receipt_cannot_be_written_is_found_by_the_log_of_the_identity_it_used(self):
+        jobs = [self.send(to="os/all", subject=f"Receipt {n}") for n in range(4)]
         env = {k: v for k, v in os.environ.items() if k not in ("HELIO_AS", "HELIO_STORE", "HELIO_SESSION", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID")}
-        with open("/dev/full", "wb") as full:
-            r = subprocess.run([str(PROGRAM), "take", "--kind", "request", "--lane", "a", "--json", "--store", str(self.store)],
-                               stdout=full, stderr=subprocess.PIPE, timeout=60, cwd=self.store, env=env)
-        self.assertEqual(r.returncode, 3, r.stderr)
-        self.assertNotIn(job.encode(), r.stderr)  # no job is named
-        for text in (self.readme(), self.design()):
+        docs = {}
+        for where, text in (("README", self.readme()), ("design", self.design())):
             self.assertIn("When its receipt could not be written", text)
-            # the documented forms, run literally with the placeholder filled in: project of helio.conf, lane given
-            found = re.search(r"your own inbox \(`(helio --as <project/lane>)`, or `(helio log --json --as <project/lane>)`\)", text)
-            self.assertTrue(found, "the recovery forms are not written with <project/lane>")
-            inbox, log = (self.helio(*sig.replace("<project/lane>", "os/a").split()[1:], me=None) for sig in found.groups())
-            self.assertEqual(inbox.returncode, 0, inbox.stderr)
-            self.assertIn(f"{job}  ".encode(), inbox.stdout)
-            held = [m for m in json.loads(log.stdout)["messages"] if m["id"] == job]
-            self.assertEqual([(m["state"], m["taker"]) for m in held], [("taken", "os/a")])
+            self.assertIn("for both forms of the queue call", text)
             self.assertIn("no open job of that kind is one this caller may take", text)
             self.assertIn("the caller is `--as` or `HELIO_AS`", text)
+            found = re.search(r"`(helio log --json --as <the identity the call used>)`", text)
+            self.assertTrue(found, f"{where}: the recovery is not `helio log --json --as <the identity the call used>`")
+            docs[where] = found.group(1)
+        with tempfile.TemporaryDirectory() as bare:
+            forms = (("--lane form", "os/a", ["take", "--kind", "request", "--lane", "a", "--json", "--store", str(self.store)], {}, str(self.store)),
+                     ("HELIO_AS form", "os/b", ["take", "--kind", "request", "--json", "--store", str(self.store)], {"HELIO_AS": "os/b"}, bare))
+            for form, identity, args, more, cwd in forms:
+                with self.subTest(form=form):
+                    def states():
+                        rows = json.loads(self.helio("log", "--json", me="os/main").stdout)["messages"]
+                        return {m["id"]: (m["state"], m["taker"]) for m in rows if m["id"] in jobs}
+                    before = states()
+                    with open("/dev/full", "wb") as full:
+                        r = run_group([str(PROGRAM), *args], stdout=full, cwd=cwd, env={**env, **more})
+                    self.assertEqual(r.returncode, 3, r.stderr)
+                    for job in jobs:
+                        self.assertNotIn(job.encode(), r.stderr)  # no job is named
+                    for where, written in docs.items():
+                        words = written.replace("<the identity the call used>", identity).split()[1:]
+                        listed = self.helio(*words, me=None)
+                        self.assertEqual(listed.returncode, 0, (where, listed.stderr))
+                        mine = {m["id"] for m in json.loads(listed.stdout)["messages"] if m["taker"] == identity}
+                        self.assertEqual(len(mine), 1, (where, mine))
+                    after = states()
+                    claimed = {i for i in jobs if after[i][1] == identity}
+                    self.assertEqual(len(claimed), 1, after)
+                    still_open = {i for i in jobs if before[i][0] == "open" and i not in claimed}
+                    self.assertTrue(still_open and all(after[i][0] == "open" for i in still_open), after)  # the others stay open
+                    self.assertEqual(sum(1 for i in jobs if after[i][0] == "open"), sum(1 for i in jobs if before[i][0] == "open") - 1)
 
-    @staticmethod
-    def find_bash():
-        """The shell the README walkthrough is written for: a bash on Linux or WSL (the Quick start is "In WSL")."""
-        return None if ON_WINDOWS else shutil.which("bash")
-
-    def test_the_readme_walkthrough_is_a_real_run(self):
-        if ON_WINDOWS:
-            # The walkthrough is a WSL shell session (README, Quick start). Git Bash is another shell: it rewrites the paths
-            # it hands to a Windows program in the environment (measured: o'brien becomes obrien, and a path with a space
-            # and an apostrophe is not converted), so running the walkthrough there tests Git Bash. On Windows the program's
-            # commands are proven by the signature run and the queue example, which start the Windows program directly.
-            self.skipTest("the README walkthrough is a WSL shell session; Windows runs every documented signature natively")
-        bash_program = self.find_bash()
-        if not bash_program:
-            self.skipTest("the walkthrough runs in a real bash, and none is installed here")
+    def walkthrough_steps(self):
         block = re.search(r"```\n(\$ export HELIO_STORE=.*?)```", self.readme(), re.S).group(1)
         steps = []
         for line in block.splitlines():
@@ -8293,74 +8353,133 @@ class DocsMatchProgram(Base):
                 steps.append((line[2:], []))
             else:
                 steps[-1][1].append(line)
-        ident, when = r"\d{16}-[0-9a-f]{6}", r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ"
+        return steps
 
-        def normal(text):
-            return re.sub(when, "<time>", re.sub(ident, "<id>", text)).strip()
+    IDENT, WHEN = r"\d{16}-[0-9a-f]{6}", r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ"
 
+    def normal(self, text):
+        return re.sub(self.WHEN, "<time>", re.sub(self.IDENT, "<id>", text)).strip()
+
+    @staticmethod
+    def expected_exit(shown):
+        return 2 if shown and shown[0].startswith("helio: ") else 0  # an error line is a refusal, anything else is done
+
+    def check_taker(self, store, job, steps):
+        """The persisted taker is the lane of the walkthrough's first take that succeeds."""
+        lane = next(re.search(r"--as (\S+)", c).group(1) for c, shown in steps if c.startswith("helio take") and self.expected_exit(shown) == 0)
+        shown = json.loads(run_group([str(PROGRAM), "show", job, "--json", "--as", lane, "--store", str(store)]).stdout)
+        self.assertEqual((shown["state"], shown["taker"]), ("taken", lane))
+
+    def make_probe(self, bin_dir, home, log):
+        """An executable named helio, first on PATH: it records the store the call would use and refuses one outside the home
+        before the real program runs (--store beats HELIO_STORE beats HELIO_DEFAULT_STORE, as in the program)."""
+        probe = bin_dir / "helio"
+        probe.write_text(f"""#!/bin/sh
+store="${{HELIO_STORE:-${{HELIO_DEFAULT_STORE:-}}}}"
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--store" ]; then store="$arg"; fi
+  prev="$arg"
+done
+printf '%s\\n' "$store" >> {shlex.quote(str(log))}
+if [ -z "$store" ]; then echo "probe: no store" >&2; exit 97; fi
+resolved=$(realpath -m -- "$store")
+case "$resolved" in {shlex.quote(str(home))}|{shlex.quote(str(home))}/*) ;; *) echo "probe: $resolved lies outside the test home" >&2; exit 97;; esac
+exec {shlex.quote(str(PROGRAM))} "$@"
+""", encoding="utf-8")
+        probe.chmod(0o755)
+
+    def shell_world(self, temp):
+        home, bin_dir, neutral, outside = (Path(temp).resolve() / name for name in ("home", "bin", "cwd", "outside"))
+        for folder in (home, bin_dir, neutral, outside):
+            folder.mkdir()
+        (outside / "sentinel.keep").write_bytes(b"keep")
+        log = Path(temp).resolve() / "stores.log"
+        self.make_probe(bin_dir, home, log)
+        env = {k: v for k, v in os.environ.items() if k not in ("HELIO_AS", "HELIO_STORE", "HELIO_DEFAULT_STORE", "HELIO_SESSION", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID")}
+        env.update(HOME=str(home), PATH=f"{bin_dir}{os.pathsep}{env.get('PATH', '')}")
+        return home, neutral, outside, log, env
+
+    @unittest.skipIf(ON_WINDOWS or not shutil.which("bash"), "the documented shell is bash in WSL; Windows runs the same sequence natively")
+    def test_the_probe_refuses_every_way_to_start_helio_on_a_store_outside_the_home(self):
         with tempfile.TemporaryDirectory() as temp:
-            # The home carries an apostrophe and a space, so a path quoted into a script instead of passed as an argument
-            # breaks on every run.
-            home, bin_dir, neutral = (Path(temp).resolve() / name for name in ("o'brien home", "bin", "cwd"))
-            for folder in (home, bin_dir, neutral):
-                folder.mkdir()
-            (bin_dir / "helio").symlink_to(PROGRAM)
-            env = {k: v for k, v in os.environ.items() if k not in ("HELIO_AS", "HELIO_STORE", "HELIO_SESSION", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID")}
-            env.update(HOME=str(home), PATH=f"{bin_dir}{os.pathsep}{env.get('PATH', '')}")
+            home, neutral, outside, log, env = self.shell_world(temp)
+            target = outside / "store"
+            before = sorted(p.name for p in outside.iterdir())
+            for script in (f"helio init --store {target}", f"env HELIO_STORE={target} helio init", f"command helio init --store {target}",
+                           f"HELIO_STORE={target} helio init", f"HELIO_DEFAULT_STORE={target} helio init", f"env HELIO_STORE={home}/ok helio init --store {target}",
+                           "helio init"):
+                r = run_group(["bash", "-c", script], cwd=neutral, env=env)
+                self.assertEqual(r.returncode, 97, (script, r.stdout, r.stderr))
+                self.assertEqual((sorted(p.name for p in outside.iterdir()), (outside / "sentinel.keep").read_bytes()), (before, b"keep"), script)
+            self.assertFalse(target.exists())
+            good = run_group(["bash", "-c", "env HELIO_STORE=~/ok helio init"], cwd=neutral, env=env)
+            self.assertEqual(good.returncode, 0, good.stderr)
+            self.assertTrue((home / "ok").is_dir())
 
-            def bash(script):
-                # Its own process group, killed whole on a timeout: a stalled helio under bash never outlives the test.
-                proc = subprocess.Popen([bash_program, "-c", script], stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=neutral,
-                                        env=env, start_new_session=True)
-                try:
-                    out, err = proc.communicate(timeout=120)
-                except subprocess.TimeoutExpired:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                    proc.communicate()
-                    raise
-                finally:  # the whole group, always: a helper bash left running in the background goes too
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    proc.wait()
-                return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
-
-            def inside(value):
-                resolved = Path(value).resolve()
-                return resolved == home or home in resolved.parents
-
-            # Before anything runs, the same script in its written order with helio defined as a shell function that only
-            # prints the store it would use: bash itself applies every export, command-local assignment, expansion and
-            # argument of each documented line, so the probe sees exactly what the real run will.
-            probes = ['helio() { printf "%s\\n" "$HELIO_STORE"; while [ $# -gt 0 ]; do'
-                      ' if [ "$1" = --store ]; then printf "%s\\n" "$2"; fi; shift; done; }']
-            probes += [command for command, _ in steps]
-            probed = bash("\n".join(probes))
-            self.assertEqual(probed.returncode, 0, probed.stderr)
-            values = probed.stdout.decode().splitlines()
-            self.assertTrue(values, "the walkthrough names no store")
-            for value in values:
-                self.assertTrue(value and inside(value), f"a store of {value!r} lies outside the test's home")
-            # The walkthrough as written, as one script in its order; each helio command prints a marker line before its output.
+    @unittest.skipIf(ON_WINDOWS or not shutil.which("bash"), "the documented shell is bash in WSL; Windows runs the same sequence natively")
+    def test_the_readme_walkthrough_is_a_real_run_in_bash(self):
+        steps = self.walkthrough_steps()
+        with tempfile.TemporaryDirectory() as temp:
+            home, neutral, outside, log, env = self.shell_world(temp)
             lines, last_id = [], None
             for index, (command, shown) in enumerate(steps):
-                if not command.startswith("export "):
-                    if last_id:
-                        command = command.replace(last_id, "$__id")
-                    lines.append(f"printf '%s\\n' '@@step-{index}@@'")
-                    lines.append(f'__out=$( {{ {command}; }} 2>&1 ); printf \'%s\\n\' "$__out"')
-                    if len(shown) == 1 and re.fullmatch(ident, shown[0]):
-                        last_id = shown[0]
-                        lines.append('__id=$__out')
-                else:
+                if command.startswith("export "):
                     lines.append(command)
-            ran = bash("\n".join(lines))
-            chunks = re.split(r"^@@step-(\d+)@@\n", ran.stdout.decode().replace("\r\n", "\n"), flags=re.M)
-            output = {int(chunks[i]): chunks[i + 1] for i in range(1, len(chunks) - 1, 2)}
+                    continue
+                if last_id:
+                    command = command.replace(last_id, "$__id")
+                lines.append(f'__out=$( {{ {command}; }} 2>&1 ); __rc=$?; printf \'@@step-{index} rc=%s@@\\n%s\\n\' "$__rc" "$__out"')
+                if len(shown) == 1 and re.fullmatch(self.IDENT, shown[0]):
+                    last_id = shown[0]
+                    lines.append("__id=$__out")
+            ran = run_group(["bash", "-c", "\n".join(lines)], cwd=neutral, env=env)
+            chunks = re.split(r"^@@step-(\d+) rc=(\d+)@@\n", ran.stdout.decode(), flags=re.M)
+            output = {int(chunks[i]): (int(chunks[i + 1]), chunks[i + 2]) for i in range(1, len(chunks) - 2, 3)}
+            job = None
             for index, (command, shown) in enumerate(steps):
-                if not command.startswith("export "):
-                    self.assertEqual(normal(output.get(index, "")), normal("\n".join(shown)), command)
+                if command.startswith("export "):
+                    continue
+                code, actual = output.get(index, (None, ""))
+                self.assertEqual((self.normal(actual), code), (self.normal("\n".join(shown)), self.expected_exit(shown)), command)
+                if len(shown) == 1 and re.fullmatch(self.IDENT, shown[0]):
+                    job = actual.strip()
+            stores = log.read_text().splitlines()
+            self.assertEqual(len(stores), sum(1 for c, _ in steps if not c.startswith("export ")))  # every call went through the probe
+            self.assertTrue(all(Path(s).resolve() == home / "signals" for s in stores), stores)
+            self.check_taker(home / "signals", job, steps)
+
+    def test_the_readme_walkthrough_runs_natively_against_the_program(self):
+        """No shell: the same commands run directly against the program with the returned id, as on Windows."""
+        steps = self.walkthrough_steps()
+        with tempfile.TemporaryDirectory() as temp:
+            home, neutral = Path(temp).resolve() / "home", Path(temp).resolve() / "cwd"
+            home.mkdir(), neutral.mkdir()
+            env = {k: v for k, v in os.environ.items() if k not in ("HELIO_AS", "HELIO_STORE", "HELIO_DEFAULT_STORE", "HELIO_SESSION", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID")}
+            ids, job = {}, None
+            for command, shown in steps:
+                body, text = "", command
+                piped = re.match(r'echo "(.*)" \| (helio .*)$', command)
+                if piped:
+                    body, text = piped.group(1) + "\n", piped.group(2)
+                words = shlex.split(text, comments=True)
+                if words[0] == "export":
+                    for word in words[1:]:
+                        name, _, value = word.partition("=")
+                        if re.search(r"(^|\s)" + re.escape(name) + r"=~(/|\s|$)", command):  # an unquoted leading ~ is the home
+                            value = str(home) + value[1:]
+                        resolved = Path(value).resolve()
+                        self.assertTrue(value and (resolved == home or home in resolved.parents), f"{name}={value!r} lies outside the test home")
+                        env[name] = value
+                    continue
+                self.assertEqual(words[0], "helio", command)
+                args = [ids.get(a, a) for a in words[1:]]
+                r = run_group([str(PROGRAM), *args], input=body.encode(), cwd=neutral, env=env)
+                actual = r.stdout.decode().replace("\r\n", "\n") + r.stderr.decode().replace("\r\n", "\n")
+                self.assertEqual((self.normal(actual), r.returncode), (self.normal("\n".join(shown)), self.expected_exit(shown)), command)
+                if len(shown) == 1 and re.fullmatch(self.IDENT, shown[0]):
+                    ids[shown[0]] = job = actual.strip()
+            self.check_taker(Path(env["HELIO_STORE"]), job, steps)
 
     STATUS_SECTIONS = {"Messages and jobs": (1, 3), "One taker for each job": (1,), "Routing by path": (14,), "Claude Code hook": (9,),
                        "Codex and Antigravity": (4,), "Due times, overlap warnings": (5,), "Daily summary": (23,),
@@ -8394,9 +8513,45 @@ class DocsMatchProgram(Base):
                 self.assertIn("archive/<YYYY-MM>", text)
                 self.assertIn("month of its own id", text)
                 self.assertIn("200 messages", text)
+                self.assertIn("first inbox of the UTC day", text)
+                self.assertNotRegex(text, r"first call[^.]*(moves|archive)")  # only the inbox moves them by itself
                 self.assertIn("helio show <id>", text)
         self.assertIn(f"`silent: <minutes>` (a line of `helio.conf`, {silent} by default)", self.readme())
         self.assertIn(f"`silent: <minutes>` (a line of `helio.conf`, {silent} by default)", self.design())
+
+    def test_only_the_first_inbox_of_the_day_archives_by_itself(self):
+        start = 1_800_000_000_000_000
+        job = run_at(self.store, start, "ask", "os/all", "Old", me="os/main", body=b"b").stdout.decode().strip()
+        self.assertEqual(run_at(self.store, start + 1, "take", job, me="os/a").returncode, 0)
+        self.assertEqual(run_at(self.store, start + 2, "done", job, me="os/a").returncode, 0)
+        later = start + 31 * 86_400_000_000
+        self.assertEqual(run_at(self.store, later, "tell", "os/all", "Hi", me="os/main", body=b"b").returncode, 0)  # the first call of the day
+        self.assertTrue((self.store / "messages" / f"{job}.post").exists(), "a send archived by itself")
+        self.assertEqual(run_at(self.store, later + 1, "take", "--kind", "request", "--lane", "a", me=None).returncode, 1)
+        self.assertTrue((self.store / "messages" / f"{job}.post").exists(), "a queue take archived by itself")
+        self.assertIn(run_at(self.store, later + 2, me="os/main").returncode, (0, 1))  # the inbox
+        self.assertFalse((self.store / "messages" / f"{job}.post").exists())
+        self.assertEqual(len(list((self.store / "archive").glob(f"*/{job}.post"))), 1)
+
+    def test_the_store_precedence_is_the_flag_then_helio_store_then_the_launchers_default(self):
+        folders = {name: Path(tempfile.mkdtemp(dir=self.store)) for name in ("flag", "env", "default")}
+        for folder in folders.values():
+            self.assertEqual(run(folder, "init", me=None).returncode, 0)
+        env = {k: v for k, v in os.environ.items() if k not in ("HELIO_AS", "HELIO_STORE", "HELIO_DEFAULT_STORE", "HELIO_SESSION", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID")}
+
+        def send(extra_env, *flag):
+            r = subprocess.run([str(PROGRAM), "tell", "os/all", "Where", *flag, "--as", "os/main"], input=b"b", capture_output=True, cwd=self.store, env={**env, **extra_env}, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout.decode().strip()
+
+        only_default = send({"HELIO_DEFAULT_STORE": str(folders["default"])})
+        with_env = send({"HELIO_DEFAULT_STORE": str(folders["default"]), "HELIO_STORE": str(folders["env"])})
+        with_flag = send({"HELIO_DEFAULT_STORE": str(folders["default"]), "HELIO_STORE": str(folders["env"])}, "--store", str(folders["flag"]))
+        for name, message in (("default", only_default), ("env", with_env), ("flag", with_flag)):
+            self.assertEqual([p.name for p in (folders[name] / "messages").glob("*.post")], [f"{message}.post"], name)
+        for text in (self.readme(), self.design()):
+            self.assertIn("`--store` wins over `HELIO_STORE`, and `HELIO_STORE` wins over `HELIO_DEFAULT_STORE`", text)
+            self.assertIn("the launcher gives `HELIO_DEFAULT_STORE`" if text is self.readme() else "launcher gives `HELIO_DEFAULT_STORE`", text)
 
     def test_exit_3_can_follow_a_change_already_stored(self):
         for where, text in (("README", self.readme()), ("design", self.design())):
