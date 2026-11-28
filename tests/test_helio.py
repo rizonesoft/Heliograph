@@ -7,6 +7,7 @@ import platform
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -8308,7 +8309,20 @@ class DocsMatchProgram(Base):
             env.update(HOME=str(home), PATH=f"{bin_dir}{os.pathsep}{env.get('PATH', '')}")
 
             def bash(script):
-                return subprocess.run([bash_program, "-c", script], capture_output=True, timeout=120, cwd=neutral, env=env)
+                # Its own process group, killed whole on a timeout: a stalled helio under bash never outlives the test.
+                proc = subprocess.Popen([bash_program, "-c", script], stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=neutral,
+                                        env=env, start_new_session=True)
+                try:
+                    out, err = proc.communicate(timeout=120)
+                except subprocess.TimeoutExpired:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.communicate()
+                    raise
+                finally:
+                    if proc.poll() is None:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                        proc.wait()
+                return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
 
             def inside(value):
                 resolved = Path(value).resolve()
