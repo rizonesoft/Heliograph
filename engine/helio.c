@@ -45,7 +45,7 @@ static const command_spec *command_named(const char *name) {
 }
 
 static const char help_tail[] =
-    "Options: --as <project/lane>, --about <paths>, --now or --whenever, --store <folder>,\n--key <text> (sending the same key again sends nothing new), --session <my-session> (who is calling),\n--for-session <target-session> (limit a sent message to one session; show <id> opens visible ids), --all,\n--due <minutes> (an overdue job goes back to its sender and the owner),\n--kind <request|handoff> and --lane <lane> (take only: the next job, as the lane of this project).\n"
+    "Options: --as <project/lane>, --about <paths>, --now or --whenever, --store <folder>,\n--key <text> (sending the same key again sends nothing new), --session <my-session> (who is calling),\n--for-session <target-session> (limit a sent message to one session; show <id> opens visible ids), --all,\n--due <minutes> (an overdue job goes back to its sender and the owner),\n--json (any command gives one JSON value),\n--kind <request|handoff> and --lane <lane> (take only: the next job, as the lane of this project).\n"
     "HELIO_AS and HELIO_STORE give two of them. <to> is project/lane, project/all or path:<file>.\n"
     "helio summary [--json] is the operator's: it holds every project, so it runs with no lane and any lane is refused. --json gives\n{\"day\", \"at\", \"format\", \"overdue\", \"silent\", \"open\", \"taken\", \"done\", \"refused\", \"held_unseen\", \"overlaps\", \"damaged\"}.\n"
     "A session sees only its own project's messages (and those addressed to it); helio log --all outside a configured repository with no lane shows every project.\n"

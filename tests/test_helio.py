@@ -62,19 +62,22 @@ def run_at(folder, now_us, *arguments, me=None, body=b"", cwd=None, racer=(), ex
 
 
 def run_group(command, input=None, stdout=None, cwd=None, env=None, timeout=60):
-    """Runs a command in its own process group and, on a timeout, kills the whole group (a process tree on Windows)."""
+    """Runs a command in its own process group and, however the call ends (a timeout, an interrupt, a normal exit),
+    kills the whole group (a process tree on Windows) before it returns or raises."""
     kwargs = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if ON_WINDOWS else {"start_new_session": True}
     proc = subprocess.Popen(command, stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL, stdout=stdout or subprocess.PIPE,
                             stderr=subprocess.PIPE, cwd=cwd, env=env, **kwargs)
     try:
         out, err = proc.communicate(input, timeout=timeout)
-    except subprocess.TimeoutExpired:
+    finally:
         if ON_WINDOWS:
             subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
         else:
-            os.killpg(proc.pid, 9)
-        proc.communicate()
-        raise
+            try:
+                os.killpg(proc.pid, 9)
+            except ProcessLookupError:
+                pass  # nothing of the group is left
+        proc.wait()
     return subprocess.CompletedProcess(command, proc.returncode, out, err)
 
 
@@ -8216,6 +8219,26 @@ class DocsMatchProgram(Base):
                 r = self.helio(name, *["extra"] * (most - least + 1), me=None if name == "summary" else "os/a")
                 self.assertEqual(r.returncode, 2, (name, r.stdout, r.stderr))
 
+    OPTION = r"(--[\w-]+)(?: (<[^>]+>))?"
+
+    def option_entries(self):
+        """Each reference's own entry for each option: {where: {option: placeholder or None}}."""
+        readme, design = self.readme(), self.design()
+        helped = self.helio("help", me=None).stdout.decode()
+        paragraph = helped[helped.index("Options:"):helped.index("HELIO_AS and HELIO_STORE")]
+        table = readme[readme.index("| Option | What it does |"):].split("\n\n")[0]
+        block = re.search(r"Options:\n\n```\n(.*?)```", design, re.S).group(1)
+        found = {"help": re.findall(self.OPTION, paragraph),
+                 "README": [m for row in table.splitlines()[2:] for span in re.findall(r"`([^`]*)`", row.split(" | ")[0]) for m in re.findall(self.OPTION, span.replace("\\|", "|"))],
+                 "design": [m for line in block.splitlines() for m in re.findall(self.OPTION, re.split(r"\s{3,}", line)[0])]}
+        return {where: {option: placeholder or None for option, placeholder in pairs} for where, pairs in found.items()}
+
+    def valued_options(self):
+        """The options that take a value, from the parser's own chain of `same(args[i], "--x") ? &o->field`."""
+        source = (ROOT / "engine/helio.c").read_text(encoding="utf-8")
+        parse = source[source.index("static bool parse(options"):source.index("if (!o->session_flag) {")]
+        return set(re.findall(r'same\(args\[i\], "(--[\w-]+)"\) \? &o->', parse))
+
     def test_every_option_the_program_parses_is_documented_where_it_belongs(self):
         source = (ROOT / "engine/helio.c").read_text(encoding="utf-8")
         parse = source[source.index("static bool parse(options"):source.index("if (!o->session_flag) {")]
@@ -8233,21 +8256,22 @@ class DocsMatchProgram(Base):
         # which options take a value, from the parser's own chain of `same(args[i], "--x") ? &o->field`
         valued = set(re.findall(r'same\(args\[i\], "(--[\w-]+)"\) \? &o->', parse))
         self.assertTrue({"--as", "--store", "--for-session", "--kind", "--lane", "--due", "--key"} <= valued < options, valued)
-        placeholders = {}
+        entries = self.option_entries()
         for where, text in references.items():
             for option in sorted(options):
-                self.assertRegex(text, re.escape(option) + r"(?![\w-])", (where, option))
-                with_value = re.search(re.escape(option) + r" (<[^>]+>)", text)
+                self.assertIn(option, entries[where], (where, option, "has no entry in its option table"))
+                placeholder = entries[where][option]
                 if option in valued:
-                    self.assertTrue(with_value, (where, option, "has no value placeholder"))
-                    placeholders.setdefault(option, set()).add(with_value.group(1))
+                    self.assertTrue(placeholder, (where, option, "has no value placeholder in its entry"))
                 else:
-                    self.assertTrue(re.search(re.escape(option) + r"(?! <)(?![\w-])", text), (where, option, "is written as taking a value"))
+                    self.assertIsNone(placeholder, (where, option, "is written as taking a value"))
+            self.assertEqual(sorted(set(entries[where]) - options), [], where)  # and it names no option the parser lacks
             queue = [sig for sig in signatures[where] if self.word_of(sig) == "take" and "<id>" not in sig]
             self.assertEqual(len(queue), 1, (where, queue))
             for option in sorted(queue_only):
                 self.assertIn(option, queue[0], (where, option))
-        self.assertEqual({o: p for o, p in placeholders.items() if len(p) != 1}, {})  # the same placeholder in all three
+        for option in valued:
+            self.assertEqual(len({entries[where][option] for where in entries}), 1, (option, {w: entries[w][option] for w in entries}))  # one placeholder
 
     def test_every_command_that_posts_shows_options_and_a_targeted_answer_is_read_back(self):
         source = (ROOT / "engine/helio.c").read_text(encoding="utf-8")
@@ -8305,45 +8329,62 @@ class DocsMatchProgram(Base):
             self.assertEqual(refused.returncode, 2, refused.stdout)
 
     @unittest.skipIf(ON_WINDOWS, "needs /dev/full")
-    @unittest.skipIf(ON_WINDOWS, "needs /dev/full")
-    def test_a_claim_whose_receipt_cannot_be_written_is_found_by_the_log_of_the_identity_it_used(self):
-        jobs = [self.send(to="os/all", subject=f"Receipt {n}") for n in range(4)]
-        env = {k: v for k, v in os.environ.items() if k not in ("HELIO_AS", "HELIO_STORE", "HELIO_SESSION", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID")}
+    def test_a_claim_whose_receipt_cannot_be_written_is_found_by_the_log_of_the_identity_and_store_it_used(self):
+        env = {k: v for k, v in os.environ.items() if k not in ("HELIO_AS", "HELIO_STORE", "HELIO_DEFAULT_STORE", "HELIO_SESSION", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID")}
         docs = {}
         for where, text in (("README", self.readme()), ("design", self.design())):
             self.assertIn("When its receipt could not be written", text)
-            self.assertIn("for both forms of the queue call", text)
+            self.assertIn("for every form of the queue call", text)
+            self.assertIn("Use the same store as the claim: its `--store`, or the `HELIO_STORE` it had", text)
+            self.assertIn("else the `lane:` of the checkout's `helio.conf`", text)
             self.assertIn("no open job of that kind is one this caller may take", text)
             self.assertIn("the caller is `--as` or `HELIO_AS`", text)
-            found = re.search(r"`(helio log --json --as <the identity the call used>)`", text)
-            self.assertTrue(found, f"{where}: the recovery is not `helio log --json --as <the identity the call used>`")
+            found = re.search(r"`(helio log --json --as <the identity the call used> --store <the store the claim used>)`", text)
+            self.assertTrue(found, f"{where}: the recovery command is not written with the identity and the store")
             docs[where] = found.group(1)
-        with tempfile.TemporaryDirectory() as bare:
-            forms = (("--lane form", "os/a", ["take", "--kind", "request", "--lane", "a", "--json", "--store", str(self.store)], {}, str(self.store)),
-                     ("HELIO_AS form", "os/b", ["take", "--kind", "request", "--json", "--store", str(self.store)], {"HELIO_AS": "os/b"}, bare))
-            for form, identity, args, more, cwd in forms:
+
+        def store_with_jobs(name):
+            folder = Path(tempfile.mkdtemp(dir=self.store))
+            self.assertEqual(run(folder, "init", me=None).returncode, 0, name)
+            return folder, [run(folder, "ask", "os/all", f"{name} {n}", me="os/main", body="b").stdout.decode().strip() for n in range(3)]
+
+        def states(folder, jobs):
+            rows = json.loads(run(folder, "log", "--json", me="os/main").stdout)["messages"]
+            return {m["id"]: (m["state"], m["taker"]) for m in rows if m["id"] in jobs}
+
+        with tempfile.TemporaryDirectory() as bare, tempfile.TemporaryDirectory() as configured:
+            put(Path(configured) / "helio.conf", "project: os\nlane: cfg\n")
+            forms = (("--lane form", "os/a", ["--lane", "a"], {}, str(self.store)),
+                     ("HELIO_AS form", "os/b", [], {"HELIO_AS": "os/b"}, bare),
+                     ("configured lane form", "os/cfg", [], {}, configured))
+            for form, identity, lane_args, more, cwd in forms:
                 with self.subTest(form=form):
-                    def states():
-                        rows = json.loads(self.helio("log", "--json", me="os/main").stdout)["messages"]
-                        return {m["id"]: (m["state"], m["taker"]) for m in rows if m["id"] in jobs}
-                    before = states()
+                    (lost_store, lost_jobs), (other_store, other_jobs) = store_with_jobs("lost"), store_with_jobs("other")
+
+                    def claim(folder, **kwargs):
+                        return run_group([str(PROGRAM), "take", "--kind", "request", *lane_args, "--json", "--store", str(folder)], cwd=cwd, env={**env, **more}, **kwargs)
+
+                    before = states(lost_store, lost_jobs)
                     with open("/dev/full", "wb") as full:
-                        r = run_group([str(PROGRAM), *args], stdout=full, cwd=cwd, env={**env, **more})
+                        r = claim(lost_store, stdout=full)
                     self.assertEqual(r.returncode, 3, r.stderr)
-                    for job in jobs:
+                    for job in lost_jobs:
                         self.assertNotIn(job.encode(), r.stderr)  # no job is named
-                    for where, written in docs.items():
-                        words = written.replace("<the identity the call used>", identity).split()[1:]
-                        listed = self.helio(*words, me=None)
-                        self.assertEqual(listed.returncode, 0, (where, listed.stderr))
-                        mine = {m["id"] for m in json.loads(listed.stdout)["messages"] if m["taker"] == identity}
-                        self.assertEqual(len(mine), 1, (where, mine))
-                    after = states()
-                    claimed = {i for i in jobs if after[i][1] == identity}
+                    ok = claim(other_store)  # the same identity holds a job in another store as well
+                    self.assertEqual(ok.returncode, 0, ok.stderr)
+                    after = states(lost_store, lost_jobs)
+                    claimed = {job for job in lost_jobs if after[job][1] == identity}
                     self.assertEqual(len(claimed), 1, after)
-                    still_open = {i for i in jobs if before[i][0] == "open" and i not in claimed}
-                    self.assertTrue(still_open and all(after[i][0] == "open" for i in still_open), after)  # the others stay open
-                    self.assertEqual(sum(1 for i in jobs if after[i][0] == "open"), sum(1 for i in jobs if before[i][0] == "open") - 1)
+                    self.assertTrue(all(after[j][0] == "open" for j in lost_jobs if j not in claimed), after)  # the others stay open
+                    self.assertEqual(sum(1 for j in lost_jobs if after[j][0] == "open"), sum(1 for j in lost_jobs if before[j][0] == "open") - 1)
+                    other_claim = {json.loads(ok.stdout)["id"]}
+                    for where, written in docs.items():
+                        for folder, jobs, expected in ((lost_store, lost_jobs, claimed), (other_store, other_jobs, other_claim)):
+                            words = written.replace("<the identity the call used>", identity).replace("<the store the claim used>", str(folder)).split()[1:]
+                            listed = run_group([str(PROGRAM), *words], env=env, cwd=bare)  # the printed command, as written
+                            self.assertEqual(listed.returncode, 0, (where, listed.stderr))
+                            held = {m["id"] for m in json.loads(listed.stdout)["messages"] if m["taker"] == identity}
+                            self.assertEqual((where, held), (where, expected))
 
     def walkthrough_steps(self):
         block = re.search(r"```\n(\$ export HELIO_STORE=.*?)```", self.readme(), re.S).group(1)
@@ -8370,16 +8411,41 @@ class DocsMatchProgram(Base):
         shown = json.loads(run_group([str(PROGRAM), "show", job, "--json", "--as", lane, "--store", str(store)]).stdout)
         self.assertEqual((shown["state"], shown["taker"]), ("taken", lane))
 
+    def effective_store(self, args, env):
+        """The store a call would use, decided as parse() does: a valued option consumes its value, the last --store wins,
+        else HELIO_STORE, else HELIO_DEFAULT_STORE (or its hex form)."""
+        valued, store, i = self.valued_options(), env.get("HELIO_STORE") or env.get("HELIO_DEFAULT_STORE") or "", 0
+        if not store and env.get("HELIO_DEFAULT_STORE_HEX"):
+            store = bytes.fromhex(env["HELIO_DEFAULT_STORE_HEX"]).decode("utf-8")
+        while i < len(args):
+            if args[i] in valued and i + 1 < len(args):
+                if args[i] == "--store":
+                    store = args[i + 1]
+                i += 1
+            i += 1
+        return store
+
     def make_probe(self, bin_dir, home, log):
         """An executable named helio, first on PATH: it records the store the call would use and refuses one outside the home
-        before the real program runs (--store beats HELIO_STORE beats HELIO_DEFAULT_STORE, as in the program)."""
+        before the real program runs. It reads the arguments as parse() does (a valued option consumes its value, so a value
+        that is the literal --store is no store), and --store beats HELIO_STORE beats HELIO_DEFAULT_STORE."""
+        others = "|".join(sorted(self.valued_options() - {"--store"}))
         probe = bin_dir / "helio"
         probe.write_text(f"""#!/bin/sh
 store="${{HELIO_STORE:-${{HELIO_DEFAULT_STORE:-}}}}"
-prev=""
+skip=0
+want=0
 for arg in "$@"; do
-  if [ "$prev" = "--store" ]; then store="$arg"; fi
-  prev="$arg"
+  if [ "$skip" = 1 ]; then
+    if [ "$want" = 1 ]; then store="$arg"; fi
+    skip=0
+    want=0
+    continue
+  fi
+  case "$arg" in
+    --store) skip=1; want=1;;
+    {others}) skip=1;;
+  esac
 done
 printf '%s\\n' "$store" >> {shlex.quote(str(log))}
 if [ -z "$store" ]; then echo "probe: no store" >&2; exit 97; fi
@@ -8416,6 +8482,73 @@ exec {shlex.quote(str(PROGRAM))} "$@"
             good = run_group(["bash", "-c", "env HELIO_STORE=~/ok helio init"], cwd=neutral, env=env)
             self.assertEqual(good.returncode, 0, good.stderr)
             self.assertTrue((home / "ok").is_dir())
+
+    @unittest.skipIf(ON_WINDOWS, "process groups and signals")
+    def test_a_group_is_killed_whole_however_the_helper_ends(self):
+        def alive(pid):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return False
+            return True
+
+        with tempfile.TemporaryDirectory() as temp:
+            pidfile = Path(temp) / "pid"
+            # a normal exit that leaves a child behind
+            r = run_group(["sh", "-c", f"sleep 300 >/dev/null 2>&1 & echo $! > {pidfile}; exit 0"])
+            child = int(pidfile.read_text())
+            for _ in range(50):
+                if not alive(child):
+                    break
+                time.sleep(0.1)
+            self.assertFalse(alive(child), "a normal exit left the group running")
+            # an interrupt while the helper waits
+            pidfile.unlink()
+
+            def interrupted(self_, *args, **kwargs):
+                for _ in range(100):
+                    if pidfile.exists() and pidfile.read_text().strip():
+                        break
+                    time.sleep(0.05)
+                raise KeyboardInterrupt
+
+            from unittest import mock
+            with mock.patch.object(subprocess.Popen, "communicate", interrupted):
+                with self.assertRaises(KeyboardInterrupt):
+                    run_group(["sh", "-c", f"echo $$ > {pidfile}; exec sleep 300"])
+            leader = int(pidfile.read_text())
+            for _ in range(50):
+                if not alive(leader):
+                    break
+                time.sleep(0.1)
+            self.assertFalse(alive(leader), "an interrupt left the process running")
+            # a timeout
+            with self.assertRaises(subprocess.TimeoutExpired):
+                run_group(["sh", "-c", f"echo $$ > {pidfile}; exec sleep 300"], timeout=1)
+            leader = int(pidfile.read_text())
+            time.sleep(0.2)
+            self.assertFalse(alive(leader), "a timeout left the process running")
+
+    @unittest.skipIf(ON_WINDOWS, "the probe is a POSIX shell script")
+    def test_the_probe_and_the_program_select_the_same_store_when_an_option_value_is_store(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home, neutral, outside, log, env = self.shell_world(temp)
+            store_a, store_b = home / "a", home / "b"  # a holds a message; b is no store at all
+            self.assertEqual(run_group([str(PROGRAM), "init", "--store", str(store_a)], env=env, cwd=neutral).returncode, 0)
+            message = run_group([str(PROGRAM), "tell", "os/a", "Which", "--as", "os/main", "--store", str(store_a)], input=b"b", env=env, cwd=neutral).stdout.decode().strip()
+            cases = (({"HELIO_STORE": str(store_a)}, ["show", "--key", "--store", message, "--as", "os/a"]),  # --key's value is the literal --store
+                     ({"HELIO_STORE": str(store_a)}, ["show", message, "--as", "os/a", "--store", str(store_b)]),
+                     ({"HELIO_STORE": str(store_b)}, ["show", message, "--as", "os/a", "--store", str(store_a)]),
+                     ({"HELIO_STORE": str(store_b)}, ["show", "--key", "--store", message, "--as", "os/a"]))
+            for more, args in cases:
+                chosen = {0: store_a, 3: store_b}  # what the program's own exit says it opened: a message found, or no store
+                direct = run_group([str(PROGRAM), *args], env={**env, **more}, cwd=neutral)
+                self.assertIn(direct.returncode, chosen, (args, direct.stderr))
+                log.write_text("")
+                via = run_group([str(home.parent / "bin" / "helio"), *args], env={**env, **more}, cwd=neutral)
+                self.assertEqual(via.returncode, direct.returncode, (args, via.stderr))
+                self.assertEqual(Path(log.read_text().strip()), chosen[direct.returncode], args)
+                self.assertEqual(self.effective_store(args, {**env, **more}), str(chosen[direct.returncode]), args)
 
     @unittest.skipIf(ON_WINDOWS or not shutil.which("bash"), "the documented shell is bash in WSL; Windows runs the same sequence natively")
     def test_the_readme_walkthrough_is_a_real_run_in_bash(self):
@@ -8474,6 +8607,9 @@ exec {shlex.quote(str(PROGRAM))} "$@"
                     continue
                 self.assertEqual(words[0], "helio", command)
                 args = [ids.get(a, a) for a in words[1:]]
+                store = self.effective_store(args, env)  # decided as the probe decides it, before each launch
+                resolved = Path(store).resolve() if store else None
+                self.assertTrue(resolved and (resolved == home or home in resolved.parents), f"{command}: the store {store!r} lies outside the test home")
                 r = run_group([str(PROGRAM), *args], input=body.encode(), cwd=neutral, env=env)
                 actual = r.stdout.decode().replace("\r\n", "\n") + r.stderr.decode().replace("\r\n", "\n")
                 self.assertEqual((self.normal(actual), r.returncode), (self.normal("\n".join(shown)), self.expected_exit(shown)), command)
@@ -8549,9 +8685,16 @@ exec {shlex.quote(str(PROGRAM))} "$@"
         with_flag = send({"HELIO_DEFAULT_STORE": str(folders["default"]), "HELIO_STORE": str(folders["env"])}, "--store", str(folders["flag"]))
         for name, message in (("default", only_default), ("env", with_env), ("flag", with_flag)):
             self.assertEqual([p.name for p in (folders[name] / "messages").glob("*.post")], [f"{message}.post"], name)
+        # the launcher's other form: a path that is not ASCII comes as the hex of its UTF-8 bytes
+        hex_store = Path(tempfile.mkdtemp(dir=self.store)) / "st\u00f6re"
+        self.assertEqual(run(hex_store, "init", me=None, cwd=self.store).returncode, 0)
+        with_hex = send({"HELIO_DEFAULT_STORE_HEX": str(hex_store).encode("utf-8").hex()})
+        self.assertEqual([p.name for p in (hex_store / "messages").glob("*.post")], [f"{with_hex}.post"])
+        shadowed = send({"HELIO_DEFAULT_STORE": str(folders["default"]), "HELIO_DEFAULT_STORE_HEX": str(hex_store).encode("utf-8").hex()})
+        self.assertEqual(sorted(p.name for p in (folders["default"] / "messages").glob("*.post")), sorted([f"{only_default}.post", f"{shadowed}.post"]))
         for text in (self.readme(), self.design()):
-            self.assertIn("`--store` wins over `HELIO_STORE`, and `HELIO_STORE` wins over `HELIO_DEFAULT_STORE`", text)
-            self.assertIn("the launcher gives `HELIO_DEFAULT_STORE`" if text is self.readme() else "launcher gives `HELIO_DEFAULT_STORE`", text)
+            self.assertIn("`--store` wins over `HELIO_STORE`, and `HELIO_STORE` wins over `HELIO_DEFAULT_STORE`, which wins over `HELIO_DEFAULT_STORE_HEX`", text)
+            self.assertIn("launcher gives `HELIO_DEFAULT_STORE` instead (`HELIO_DEFAULT_STORE_HEX`, the path in UTF-8 as hex digits, when the path is not ASCII)", text)
 
     def test_exit_3_can_follow_a_change_already_stored(self):
         for where, text in (("README", self.readme()), ("design", self.design())):
