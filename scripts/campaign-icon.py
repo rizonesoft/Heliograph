@@ -11,9 +11,9 @@ Antigravity's blue sparkle for `agy` (the Gemini runner), Codex's green for `cod
 Stop links carry the same badge as `watch` (a white eye on violet) and `stop` (a white stop square on red). `frames`
 builds a Windows icon
 from two large renders of a project's icon, the detailed one for 96 pixels and up and the heavy one below.
-`overlay` marks an everyday link (one a person opens, where a campaign link starts a run): a rounded square where the
-badge is a circle, the agent shortcuts' tile: the mark's colour deepening downwards, in a clear gap cut out of the
-icon (no outline), with the mark in white from 32 pixels up. Its marks are the
+`overlay` marks an everyday link (one a person opens, where a campaign link starts a run): the badge drawn as a
+rounded square, at the badge's size and place, in the mark's colour inside the same white ring, with the mark in
+white from 32 pixels up. Its marks are the
 three runners' (`claude`, `codex`, `agy`), `wordpress` and `site` (a globe drawn here).
 
 The marks are the official Claude symbol and Google Gemini sparkle (path data from their Wikimedia Commons files,
@@ -26,7 +26,6 @@ is supersampled.
 """
 from __future__ import annotations
 
-import colorsys
 import math
 import os
 from pathlib import Path
@@ -472,58 +471,32 @@ def rounded_square(x: float, y: float, side: float, radius: float, steps: int = 
     return points
 
 
-def erase(rgba: bytearray, cover: list[float]) -> None:
-    """Cut `cover` out of `rgba`: each pixel's alpha falls by its coverage, so the desktop shows through the gap."""
-    for i, c in enumerate(cover):
-        if c > 0:
-            rgba[i * 4 + 3] = round(rgba[i * 4 + 3] * (1 - min(1.0, c)))
-
-
-def deeper(colour: tuple[int, int, int]) -> tuple[int, int, int]:
-    """The foot of a tile's gradient: `colour` a little darker and richer (Claude's #D97757 becomes about #DB6A44)."""
-    h, l, s = colorsys.rgb_to_hls(*(c / 255 for c in colour))
-    return tuple(round(c * 255) for c in colorsys.hls_to_rgb(h, max(0.0, l - 0.035), min(1.0, s + 0.05)))
-
-
-def blend_gradient(rgba: bytearray, size: int, cover: list[float], top: tuple[int, int, int],
-                   bottom: tuple[int, int, int], y0: float, y1: float) -> None:
-    """`blend` with a vertical gradient: `top` at `y0`, `bottom` at `y1`."""
-    for y in range(size):
-        t = min(1.0, max(0.0, (y + 0.5 - y0) / (y1 - y0)))
-        colour = tuple(round(a + (b - a) * t) for a, b in zip(top, bottom))
-        row = cover[y * size:(y + 1) * size]
-        if any(c > 0 for c in row):
-            line = bytearray(rgba[y * size * 4:(y + 1) * size * 4])
-            blend(line, size, row, colour)
-            rgba[y * size * 4:(y + 1) * size * 4] = line
-
-
 def square_mark(out: bytearray, size: int, x: float, side: float, fill: str, mark: str) -> None:
-    """Draw the agent shortcuts' tile into `out`: a rounded square from (x, x), `side` wide, its corners a quarter of
-    its side, filled with `fill` deepening downwards, set in a clear gap a twentieth of its side wide cut out of the
-    icon beneath (no outline), and from MARK_FROM pixels up the mark in white, centred, in a box 0.7 of its side."""
-    gap, corner = side * 0.05, side * 0.243
-    erase(out, coverage([rounded_square(x - gap, x - gap, side + 2 * gap, corner + gap)], size, 1, 0, 0))
-    colour = hex_colour(fill)
-    blend_gradient(out, size, coverage([rounded_square(x, x, side, corner)], size, 1, 0, 0), colour, deeper(colour),
-                   x, x + side)
+    """Draw the round badge as a rounded square into `out`: a white square from (x, x), `side` wide, its corners a
+    quarter of its side, with `fill` inside it a white ring's width in (the badge's ring, a fortieth of the frame),
+    and from MARK_FROM pixels up the mark in white, centred, at the badge's mark size."""
+    ring = max(1.0, size * 0.025)
+    corner = side * 0.243
+    blend(out, size, coverage([rounded_square(x, x, side, corner)], size, 1, 0, 0), (255, 255, 255))
+    blend(out, size, coverage([rounded_square(x + ring, x + ring, side - 2 * ring, max(0.0, corner - ring))],
+                              size, 1, 0, 0), hex_colour(fill))
     if size >= MARK_FROM:
         centre = x + side / 2
         box, path = MARKS[mark]
         bx, by, bw, bh = (float(v) for v in box.split())
-        scale = side * 0.7 / max(bw, bh)
+        scale = side / 2 * 1.15 / max(bw, bh)
         left, top = centre - (bx + bw / 2) * scale, centre - (by + bh / 2) * scale
         blend(out, size, coverage(flatten_path(path), size, scale, left, top), (255, 255, 255))
 
 
 def overlay_frame(size: int, rgba: bytearray, mark: str) -> bytearray:
-    """`rgba` (a `size`-square frame) with an everyday link's mark in the bottom right: a rounded square, where a
-    campaign link's badge is a circle. The geometry is the agent shortcuts' tile, drawn at 512 pixels and scaled: the
-    square at 227 (280 wide, corners of 68) in a clear gap of 14, with the mark in a box 196 wide at its centre."""
+    """`rgba` (a `size`-square frame) with an everyday link's mark in the bottom right: the campaign badge drawn as a
+    rounded square. It takes the badge's place exactly (side the circle's diameter, the same margin, the same white
+    ring and mark size), so the two kinds of link differ only in the shape of the corner mark."""
     out = bytearray(rgba)
     fill, drawn = OVERLAYS[mark]
-    k = size / 512
-    square_mark(out, size, 227 * k, 280 * k, fill, drawn)
+    side = size * 0.48
+    square_mark(out, size, size - side - max(0.25, size * 0.01), side, fill, drawn)
     return out
 
 
