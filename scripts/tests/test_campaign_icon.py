@@ -154,16 +154,20 @@ class OverlayTest(unittest.TestCase):
     def frame(mark, size=256):
         return icon.overlay_frame(size, solid(size), mark)
 
-    def test_the_rounded_square_sits_bottom_right_on_a_white_outline_and_leaves_the_rest(self):
+    def test_the_rounded_square_sits_bottom_right_in_a_clear_gap_and_leaves_the_rest(self):
         out = self.frame("claude")
         orange = icon.hex_colour("#D97757")
-        # 256 is half the 512 geometry: the outline square from 111, the filled one from 118 to 254, corners of 30.
-        self.assertTrue(close(pixel(out, 256, 124, 186), (*orange, 255)), "no fill at the square's centre-left")
-        self.assertTrue(close(pixel(out, 256, 114, 186)[:3], (255, 255, 255), 30), "no white outline on the left")
+        # 256 is half the 512 geometry: the square from 113.5 to 253.5 (corners of 34) in a clear gap from 106.5.
+        self.assertTrue(close(pixel(out, 256, 186, 120), (*orange, 255)), "no fill at the square's top")
+        self.assertTrue(close(pixel(out, 256, 120, 186), (*orange, 255), 12), "no fill at the square's left")
+        self.assertEqual(pixel(out, 256, 110, 186)[3], 0, "no clear gap on the left (the tile has no outline)")
+        self.assertEqual(pixel(out, 256, 186, 110)[3], 0, "no clear gap above")
         self.assertEqual(pixel(out, 256, 0, 0), (*TILE, 255), "the base icon changed outside the overlay")
-        self.assertEqual(pixel(out, 256, 100, 186), (*TILE, 255), "the overlay reaches past its outline")
+        self.assertEqual(pixel(out, 256, 104, 186), (*TILE, 255), "the gap reaches past its width")
         # Inside the rounded corner and outside any circle in the same box: a round badge would leave the tile here.
         self.assertTrue(close(pixel(out, 256, 128, 128), (*orange, 255)), "the corner is not square")
+        # The fill deepens downwards: the foot of the square is darker than its top.
+        self.assertLess(sum(pixel(out, 256, 186, 248)[:3]), sum(pixel(out, 256, 186, 120)[:3]) - 20, "no gradient")
 
     def test_each_mark_has_its_colour_and_a_white_mark_inside_from_32_pixels(self):
         def whites(out, size):
@@ -175,8 +179,8 @@ class OverlayTest(unittest.TestCase):
             with self.subTest(mark=mark):
                 self.assertEqual(icon.OVERLAYS[mark][0], colour)
                 out = self.frame(mark)
-                self.assertTrue(close(pixel(out, 256, 124, 186), (*icon.hex_colour(colour), 255)), mark)
-                # The mark: white inside the filled square (118 to 254 at 256 pixels), beyond the outline's own.
+                self.assertTrue(close(pixel(out, 256, 186, 120), (*icon.hex_colour(colour), 255)), mark)
+                # The mark: white inside the filled square (113.5 to 253.5 at 256 pixels).
                 inside = sum(1 for y in range(140, 232) for x in range(140, 232)
                              if out[(y * 256 + x) * 4:(y * 256 + x) * 4 + 3] == bytearray((255, 255, 255)))
                 self.assertGreater(inside, 400, f"no {mark} mark in white")
@@ -220,9 +224,9 @@ class OverlayTest(unittest.TestCase):
                         frames = icon.read_ico(target.read_bytes())
                         self.assertEqual(sorted(frames), list(icon.SIZES))
                         big = frames[256][2]
-                        self.assertTrue(close(pixel(big, 256, 124, 186), (*icon.hex_colour(colour), 255)), mark)
+                        self.assertTrue(close(pixel(big, 256, 186, 120), (*icon.hex_colour(colour), 255)), mark)
                         self.assertEqual(pixel(big, 256, 0, 0), (*TILE, 255))
-                        mark_box = whites(big, 256, (140, 140, 232, 232))   # the 186 box at 512, inside the fill
+                        mark_box = whites(big, 256, (140, 140, 232, 232))   # inside the 196 box at 512, inside the fill
                         self.assertGreater(len(mark_box), 400, f"no {mark} mark")
                         patterns.setdefault(mark, mark_box)
                         self.assertEqual(patterns[mark], mark_box, "a PNG and an ICO base drew different marks")
