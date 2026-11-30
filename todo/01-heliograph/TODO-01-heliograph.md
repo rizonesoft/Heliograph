@@ -61,7 +61,7 @@ title: "TODO-01 -- Heliograph"
 | 24 | §24 | Folder holds that outlast a busy Windows host | -- | [x] |
 | 25 | §25 | A held archive folder named as held | §24 | [x] |
 | 26 | §26 | File reads and moves that outlast a busy Windows host | §24 | [x] |
-| 27 | §27 | Lock test cleanup and the §26 run record | §26 | [ ] |
+| 27 | §27 | Lock test cleanup and the §26 run record | §26 | [x] |
 | 28 | §28 | Lock helper proofs of release order and closed pipes | §27 | [ ] |
 
 ## 1. Steps that notice an archived job
@@ -938,9 +938,12 @@ Filed 2026-11-30 from reconciliation 2 of `§26` (`docs/reviews/01-heliograph/D0
 - [x] Add the regression `test_a_timer_that_never_started_leaves_its_own_error` in `tests/test_helio.py` (Windows): the helper with `threading.Timer.start` raising a distinctive error. Done when: that error is the one raised, the reader had exited (reaped) before the unlock ran, and the same byte range locks again through a fresh handle afterwards; the regression fails on the cleanup before this section (`RuntimeError: cannot join thread before it is started`).
   **Corrected 2026-11-30 (plan review):** the checkpoint alone could not show the reader reaped before the lock went; a committed regression observes the order and the released range.
 - [x] Correct the `§26` completion-gap line of `docs/phase-runs/2026-11-27-phase-3.md` with a dated note that the reader's cleanup from its start came in `27038d8`. Done when: the line and the findings file agree.
-- [ ] Commit: `test: the lock test joins only a started timer; the §26 record names its commits`
+- [x] Commit: `test: the lock test joins only a started timer; the §26 record names its commits`
 
 **Test checkpoint:** on Windows `test_a_locked_archived_message_is_read_once_released` and `test_a_timer_that_never_started_leaves_its_own_error` pass, and the regression fails against the cleanup before this section.
+
+> **Verified:** 2026-11-30 | §27 | 0a82391d8bc9c472bac2518017ba6135be0de554
+> **Review:** `docs/reviews/d01-t01-s27.json`
 
 ## 28. Lock helper proofs of release order and closed pipes
 

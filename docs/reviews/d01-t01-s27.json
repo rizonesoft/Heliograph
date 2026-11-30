@@ -1,0 +1,89 @@
+{
+  "ref": "D01 T01 \u00a727",
+  "title": "Lock test cleanup and the \u00a726 run record",
+  "implementation_sha": "0a82391d8bc9c472bac2518017ba6135be0de554",
+  "date": "2026-11-30",
+  "reviews": [
+    {
+      "round": 1,
+      "report": "docs/reviews/01-heliograph/D01-T01-s27.md",
+      "verdict": "fixed"
+    }
+  ],
+  "checks": [
+    "Windows python -m unittest HeldFolders FolderHolds -> Ran 29 tests in 143.599s, OK (skipped=1); the regression fails against the old cleanup (RuntimeError) and without the reap (reaped False)"
+  ],
+  "completion": {
+    "report": "docs/reviews/01-heliograph/D01-T01-s27.md",
+    "verdict": "filed",
+    "candidate": "0a82391d8bc9c472bac2518017ba6135be0de554",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "filed": [
+      "D01 T01 \u00a728"
+    ]
+  },
+  "rounds_spent": 1,
+  "round_cap": 33,
+  "plan": {
+    "report": "docs/reviews/01-heliograph/D01-T01-s27.md",
+    "candidate": "7071cb63861f5f0238ba94b59d8f244e30dbc282",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "effort": "medium",
+    "lenses": [
+      "plan"
+    ]
+  },
+  "schedule_sha": "7071cb63861f5f0238ba94b59d8f244e30dbc282",
+  "schedule": {
+    "policy": "three-pass",
+    "pass_cap": 33,
+    "blocking": [
+      "P1",
+      "P2"
+    ],
+    "plan": {
+      "effort": "medium",
+      "lenses": [
+        "plan"
+      ]
+    },
+    "rounds": [
+      {
+        "effort": "medium",
+        "lenses": [
+          "adversarial",
+          "integration",
+          "source-defect",
+          "consistency",
+          "quality",
+          "optimization",
+          "design"
+        ]
+      }
+    ],
+    "completion": {
+      "effort": "low",
+      "lenses": [
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "reconciliation": {
+      "effort": "low",
+      "lenses": [
+        "adversarial",
+        "integration",
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "lenses": {
+      "thread-safety": "Which state is reached from two threads (UI, worker, callback, timer) without one lock or atomic owning it, and which lock order, wait, cancellation or teardown can deadlock or run after its owner is gone?",
+      "memory-safety": "Which pointer, reference, view, handle or iterator can outlive what it refers to, and which size, index or cast is trusted unchecked?"
+    }
+  },
+  "passes_spent": 3,
+  "pass_cap": 33
+}
