@@ -2,7 +2,7 @@
 schema_version: 1
 id: heliograph
 domain: 01-heliograph
-status: done
+status: active
 title: "TODO-01 -- Heliograph"
 ---
 
@@ -64,6 +64,7 @@ title: "TODO-01 -- Heliograph"
 | 27 | §27 | Lock test cleanup and the §26 run record | §26 | [x] |
 | 28 | §28 | Lock helper proofs of release order and closed pipes | §27 | [x] |
 | 29 | §29 | Lock helper release bound under repeated interrupts | §28 | [x] |
+| 30 | §30 | Agent named by the session variable that names the session | §4 | [ ] |
 
 ## 1. Steps that notice an archived job
 
@@ -996,6 +997,30 @@ Filed 2026-11-30 from reconciliation 1 of `§28` (`docs/reviews/01-heliograph/D0
 
 > **Verified:** 2026-11-30 | §29 | 5608abf07fb219028345f26ccf135887b77fc6ed
 > **Review:** `docs/reviews/d01-t01-s29.json`
+
+## 30. Agent named by the session variable that names the session
+
+Filed 2026-11-30 from an operator question (does Heliograph work completely with Antigravity?). The design has sessions announce their agent with `helio hello`, "run by a hook" (design, "How does it find the reader?"), but only Claude has a hook: Codex and Antigravity run `helio` between sections and never `hello`, so their sessions are recorded with an empty `agent:`. Measured 2026-11-30 in the live store: 30 session records, 21 `agent: claude`, 9 empty and none `antigravity`, one of the empty ones a real Antigravity conversation (`1722fcd3...`, repository `impossiblesdk`); reproduced in a scratch store with the installed `helio` (`ANTIGRAVITY_CONVERSATION_ID=agy-1` and `agy-2` recorded empty, `CLAUDE_CODE_SESSION_ID=claude-1` recorded `claude` only through `helio hook claude`). `parse` in `engine/helio.c` already takes the session name from exactly one of `CODEX_THREAD_ID`, `ANTIGRAVITY_CONVERSATION_ID` and `CLAUDE_CODE_SESSION_ID`; the variable that names the session also names its agent. An agent found this way is weaker than a named one: it fills only an empty agent, and a session's merged agent still follows the last `helio hello` in any of its repositories. Messages between Claude and Antigravity sessions already work both ways (proved the same day in the scratch store: `ask --for-session`, inbox, `answer`, and the Claude hook); this section changes only who a session is recorded as.
+
+**Phase:** 3
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Find the agent where the session is found. Done when: a call whose session came from exactly one integration variable carries that variable's agent, and every other call carries none.
+2. Record it below a named agent. Done when: an empty key takes the found agent with agent order 0, and a named agent in any key of the session still reads as the session's agent.
+3. Say so. Done when: the design, the README and the help describe the found agent.
+
+- [ ] Keep the agent of the one integration variable that named the session in `parse` of `engine/helio.c`, as a new `found_agent` in `options` (`CODEX_THREAD_ID` gives `codex`, `ANTIGRAVITY_CONVERSATION_ID` gives `antigravity`, `CLAUDE_CODE_SESSION_ID` gives `claude`), left empty when `--session` or `HELIO_SESSION` names the session or two or more variables are set. Done when: `Sessions.test_a_session_named_by_its_variable_records_its_agent` sees `antigravity`, `codex` and `claude` from `read_session` after a bare `helio inbox` under each variable alone, and an empty agent under `HELIO_SESSION`, under `--session` and with two variables set. Cheaper substitute: adding `helio hello antigravity` to the unattended prompt, which misses attended sessions and every other prompt.
+- [ ] Pass `found_agent` from `announce_session` of `engine/helio.c` to `place_hello` of `engine/place.c` as a new `found` argument, and in `publish_session_key` write it only when the call names no agent and the key holds none, with `agent-order: 0` and `agent-time:` the write's time. Done when: the same test sees the found agent written once and kept, unchanged in `agent-order` and `agent-time`, by the next bare call of that session. Cheaper substitute: passing the found agent as a named one, which would overwrite `helio hello` on every call.
+- [ ] Hold a named agent above a found one across a session's repositories in `merge_record` of `engine/place.c`, unchanged, by proving it. Done when: `Sessions.test_a_named_agent_outranks_a_found_one` (`helio hello codex` in repository `alpha` under `ANTIGRAVITY_CONVERSATION_ID=a1`, then a bare call in `beta` under the same variable) reads `codex` from `read_session` and from `list_sessions`, and reads `codex` again after a later bare call in `alpha`; and fails when `publish_session_key` writes the found agent with the call's order instead of 0. Cheaper substitute: none, this is the rule that keeps `hello` meaningful.
+- [ ] Leave the Claude hook and `helio hello` naming their agent as before in `run` of `engine/helio.c`. Done when: the existing `hello` and hook tests in `tests/test_helio.py` pass unchanged. Cheaper substitute: none.
+- [ ] Correct `docs/specs/2026-11-23-heliograph-design.md`, "How does it find the reader?", with a dated note: a session named by an integration variable is recorded as that agent until `helio hello` names another. Done when: the paragraph names the three variables, their agents and the precedence. Cheaper substitute: none.
+- [ ] Say the same in `README.md` (the `helio hello` row of the command table and the "Silent takers" row) and in the `hello` line of the help table in `engine/helio.c`, kept within the test that compares help with the command reference. Done when: `tests/test_helio.py` help comparison passes and the README row says the agent is found from the session variable when not named. Cheaper substitute: none.
+- [ ] Commit: `sessions: the variable that names a session names its agent`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0 on the section's commit, and each new test fails with its production change reverted (the found agent never kept for the first, written with the call's order for the second).
 
 ## Verification
 

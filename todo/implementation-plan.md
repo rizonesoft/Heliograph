@@ -45,24 +45,25 @@ Sections: 10 | Checklist items: 60
 
 ### Phase 3: Scripts and queues
 
-Sections: 13 | Checklist items: 112
+Sections: 14 | Checklist items: 119
 
-| Status | Reference   | Deliverable                                           | Needs               | Items |
-| ------ | ----------- | ----------------------------------------------------- | ------------------- | ----- |
-| [x]    | D01 T01 §10 | JSON writer and one reply per call                    | none                | 7     |
-| [x]    | D01 T01 §12 | Expiry of seen heads-ups and findings                 | none                | 8     |
-| [x]    | D01 T01 §21 | JSON for the inbox, log, show and check               | none                | 10    |
-| [x]    | D01 T01 §22 | JSON for sending, job changes, archive and working    | none                | 8     |
-| [x]    | D01 T01 §11 | Take the next job as a queue                          | none                | 9     |
-| [x]    | D01 T01 §23 | Summary command read from the day's snapshot          | none                | 10    |
-| [x]    | D01 T01 §13 | Design and help that match the program                | none                | 5     |
-| [x]    | D01 T01 §24 | Folder holds that outlast a busy Windows host         | wsl-windows-interop | 12    |
-| [x]    | D01 T01 §25 | A held archive folder named as held                   | wsl-windows-interop | 19    |
-| [x]    | D01 T01 §26 | File reads and moves that outlast a busy Windows host | wsl-windows-interop | 14    |
-| [x]    | D01 T01 §27 | Lock test cleanup and the §26 run record              | wsl-windows-interop | 4     |
-| [x]    | D01 T01 §28 | Lock helper proofs of release order and closed pipes  | wsl-windows-interop | 3     |
-| [x]    | D01 T01 §29 | Lock helper release bound under repeated interrupts   | wsl-windows-interop | 3     |
+| Status | Reference   | Deliverable                                                | Needs               | Items |
+| ------ | ----------- | ---------------------------------------------------------- | ------------------- | ----- |
+| [x]    | D01 T01 §10 | JSON writer and one reply per call                         | none                | 7     |
+| [x]    | D01 T01 §12 | Expiry of seen heads-ups and findings                      | none                | 8     |
+| [x]    | D01 T01 §21 | JSON for the inbox, log, show and check                    | none                | 10    |
+| [x]    | D01 T01 §22 | JSON for sending, job changes, archive and working         | none                | 8     |
+| [x]    | D01 T01 §11 | Take the next job as a queue                               | none                | 9     |
+| [x]    | D01 T01 §23 | Summary command read from the day's snapshot               | none                | 10    |
+| [x]    | D01 T01 §13 | Design and help that match the program                     | none                | 5     |
+| [x]    | D01 T01 §24 | Folder holds that outlast a busy Windows host              | wsl-windows-interop | 12    |
+| [x]    | D01 T01 §25 | A held archive folder named as held                        | wsl-windows-interop | 19    |
+| [x]    | D01 T01 §26 | File reads and moves that outlast a busy Windows host      | wsl-windows-interop | 14    |
+| [x]    | D01 T01 §27 | Lock test cleanup and the §26 run record                   | wsl-windows-interop | 4     |
+| [x]    | D01 T01 §28 | Lock helper proofs of release order and closed pipes       | wsl-windows-interop | 3     |
+| [x]    | D01 T01 §29 | Lock helper release bound under repeated interrupts        | wsl-windows-interop | 3     |
+| [ ]    | D01 T01 §30 | Agent named by the session variable that names the session | none                | 7     |
 
-Progress: 29/29 verified sections, 0 ready to run now.
+Progress: 29/30 verified sections, 1 ready to run now.
 
-Checklist: 215/215 items completed (includes Commit items).
+Checklist: 215/222 items completed (includes Commit items).
