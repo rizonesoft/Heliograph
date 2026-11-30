@@ -2987,12 +2987,13 @@ class HeldFolders(HoldBase):
         import msvcrt
         import threading
         clean = {k: v for k, v in os.environ.items() if k not in ("HELIO_AS", "HELIO_STORE", "HELIO_SESSION")}
-        done, cleaning = threading.Event(), threading.Event()
+        done, cleaning, releasing = threading.Event(), threading.Event(), threading.Lock()
         proc = None
 
-        def timed_unlock():  # the timer's release, refused once cleanup has begun: cleanup releases in its own order
-            if not cleaning.is_set():
-                unlock()
+        def timed_unlock():  # the timer's release, whole before cleanup begins or not at all: cleanup releases in its order
+            with releasing:
+                if not cleaning.is_set():
+                    unlock()
 
         def unlock():
             if not done.is_set():
@@ -3015,7 +3016,10 @@ class HeldFolders(HoldBase):
                         started = True
                     out, err = proc.communicate(timeout=60)
                 finally:
-                    cleaning.set()  # from here the timer releases nothing
+                    with releasing:  # waits for a timer's release in flight; from here the timer releases nothing
+                        cleaning.set()
+                    if events is not None:
+                        events.append("cleanup")
 
                     def reap():  # never outlives the test: killed and reaped before a range still held is released
                         if proc.poll() is None:
@@ -3095,7 +3099,7 @@ class HeldFolders(HoldBase):
                 mock.patch.object(threading.Timer, "start", side_effect=NoThread("the unlock thread could not start")):
             with self.assertRaises(NoThread):  # its own error, not a RuntimeError from joining a thread never started
                 self.locked_show(post, old, 1.0, events)
-        self.assertEqual(events, ["reaped True", "unlocked True", "descriptor closed"], "the reader had exited before the lock was released")
+        self.assertEqual(events, ["cleanup", "reaped True", "unlocked True", "descriptor closed"], "the reader had exited before the lock was released")
         self.assertTrue(all(p.closed for p in pipes), "the reader's standard output and error are closed")
         fd = os.open(post, os.O_RDWR | os.O_BINARY)
         try:
@@ -3136,8 +3140,8 @@ class HeldFolders(HoldBase):
                 raised = None
             except Exception as e:
                 raised = e
-        self.assertEqual(events[:3], ["waited", "reaped True", "unlocked True"], "reaped by the second wait before the range was released")
-        self.assertLessEqual(set(events[3:]), {"waited", "descriptor closed"}, "after the release only Popen's own wait of a reaped reader")
+        self.assertEqual(events[:4], ["cleanup", "waited", "reaped True", "unlocked True"], "reaped by the second wait before the range was released")
+        self.assertLessEqual(set(events[4:]), {"waited", "descriptor closed"}, "after the release only Popen's own wait of a reaped reader")
         self.assertGreaterEqual(len(waits), 2, "the first cleanup wait was reached, and a second one made")
         self.assertIsInstance(raised, NoThread, "the timer's error stays the one reported")
         # Both cleanup waits cut short: the range is not released while the reader may run; Popen's exit reaps it,
@@ -3259,7 +3263,7 @@ class HeldFolders(HoldBase):
         with p1, p2, p3, p4:
             with self.assertRaises(KeyboardInterrupt):
                 self.locked_show(post, old, 1.0, events)
-        self.assertEqual(events, ["fallback", "fallback", "waited", "closed True", "descriptor closed"], events)
+        self.assertEqual(events, ["cleanup", "fallback", "fallback", "waited", "closed True", "descriptor closed"], events)
         self.range_free(post)
 
     @unittest.skipUnless(ON_WINDOWS, "a range lock is Windows'")
@@ -3290,6 +3294,40 @@ class HeldFolders(HoldBase):
         self.assertEqual(fired, [1], "the timer's release was tried during cleanup")
         released = [e for e in events if e.startswith(("unlocked", "closed"))]
         self.assertEqual(released, ["unlocked True"], f"only cleanup released it, after the reap: {events}")
+        self.range_free(post)
+
+    @unittest.skipUnless(ON_WINDOWS, "a range lock is Windows'")
+    def test_a_timer_release_in_flight_ends_before_cleanup_begins(self):
+        import threading
+        from unittest import mock
+        old, post = self.archived_post()
+        events, timers = [], []
+        in_flight, interrupt = threading.Event(), threading.Event()
+        real_timer = threading.Timer
+        import msvcrt
+        real_locking = msvcrt.locking
+
+        def locking(fd, mode, n):  # the timer's unlock is held mid-way while the main thread is cut short
+            if mode == msvcrt.LK_UNLCK and threading.current_thread() is not threading.main_thread():
+                in_flight.set()
+                time.sleep(0.5)
+            return real_locking(fd, mode, n)
+
+        def communicate(proc, *args, **kwargs):
+            threading.Thread(target=timers[0].function).start()  # the timer's moment, on its own thread
+            in_flight.wait(10)
+            raise KeyboardInterrupt("cut short while the timer's release is in flight")
+
+        def timer(*args, **kwargs):
+            t = real_timer(*args, **kwargs)
+            timers.append(t)
+            return t
+        with mock.patch.object(subprocess.Popen, "communicate", communicate), mock.patch.object(threading, "Timer", timer), \
+                mock.patch.object(msvcrt, "locking", locking):
+            with self.assertRaises(KeyboardInterrupt):
+                self.locked_show(post, old, 30.0, events)
+        self.assertLess(events.index([e for e in events if e.startswith("unlocked")][0]), events.index("cleanup"),
+                        f"a release in flight ends before cleanup begins: {events}")
         self.range_free(post)
 
     @unittest.skipUnless(ON_WINDOWS, "a range lock is Windows'")
