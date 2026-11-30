@@ -18,6 +18,10 @@ void (*plat_pause)(const char *stage) = NULL; /* called between steps of a platf
 unsigned long plat_last_hold_error = 0; /* the Windows error of the last refused folder hold, for a test to report */
 unsigned long plat_last_hold_tries = 0; /* how many opens of that hold were refused */
 unsigned long plat_last_hold_ms = 0;    /* and for how long, from its first refusal */
+/* Kept across calls, for a test to tell a refused folder hold from any other failure in a run of many calls: how many
+   holds met a refusal, how many gave up, and what the last one that gave up met. p_dir_open never clears them. */
+unsigned long plat_holds_refused = 0, plat_holds_given_up = 0;
+unsigned long plat_given_up_error = 0, plat_given_up_tries = 0, plat_given_up_ms = 0;
 #endif
 
 void *p_alloc(size_t bytes) { return im_alloc(bytes); }
@@ -71,10 +75,16 @@ unsigned long plat_retry_probe(unsigned long error, unsigned long *ms) {
     return tries;
 }
 
-/* What a folder hold met: its last refused error, how many opens were refused, and for how long. */
-static void note_hold(DWORD error, unsigned long refused, const p_wait *wait) {
+/* What a folder hold met: its last refused error, how many opens were refused, and for how long; given_up when the
+   hold failed. */
+static void note_hold(DWORD error, unsigned long refused, const p_wait *wait, bool given_up) {
     plat_last_hold_error = error, plat_last_hold_tries = refused;
     plat_last_hold_ms = wait->refused ? (unsigned long)(ms_now() - wait->first) : 0;
+    plat_holds_refused++;
+    if (given_up) {
+        plat_holds_given_up++;
+        plat_given_up_error = plat_last_hold_error, plat_given_up_tries = plat_last_hold_tries, plat_given_up_ms = plat_last_hold_ms;
+    }
 }
 #endif
 static bool is_wsl_unc(const char *path) {
@@ -504,7 +514,7 @@ static p_result hold_folder(const char *path, HANDLE *out) {
         if (!passing_win(&wait, err)) break;
     }
 #ifdef HELIO_TEST_HOOKS
-    if (refused) note_hold(refusal, refused, &wait); /* refused, then held, gone or given up */
+    if (refused) note_hold(refusal, refused, &wait, h == INVALID_HANDLE_VALUE); /* refused, then held, gone or given up */
 #endif
     (void)refused, (void)refusal;
     if (h == INVALID_HANDLE_VALUE) {
@@ -518,7 +528,7 @@ static p_result hold_folder(const char *path, HANDLE *out) {
     im_free(wide);
     if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY) || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
 #ifdef HELIO_TEST_HOOKS
-        note_hold(aerr ? aerr : 0x10000u | (attrs & 0xffffu), refused + 1, &wait);
+        note_hold(aerr ? aerr : 0x10000u | (attrs & 0xffffu), refused + 1, &wait, true);
 #endif
         CloseHandle(h);
         return P_FAILED;
@@ -700,7 +710,7 @@ p_result p_dir_folder(p_dir *dir, const char *name) {
         if (!passing_win(&wait, err)) r = P_FAILED;
     }
 #ifdef HELIO_TEST_HOOKS
-    if (refused) note_hold(err, refused, &wait); /* the new folder is held as itself, so its refusals are a hold's */
+    if (refused) note_hold(err, refused, &wait, r != P_OK); /* the new folder is held as itself, so its refusals are a hold's */
 #endif
     (void)refused;
     if (r == P_OK) {

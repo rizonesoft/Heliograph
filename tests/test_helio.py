@@ -2448,7 +2448,11 @@ class FolderHolds(Base):
         marker = self.marks / f"held-{time.monotonic_ns()}"
         holder = subprocess.Popen([str(RACER), "--hold", str(folder), str(ms), str(marker)], stdin=subprocess.DEVNULL,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.addCleanup(lambda: holder.poll() is None and holder.kill())
+        def reap():  # before the store's own cleanup (cleanups run last first), so no handle is left on its folders
+            if holder.poll() is None:
+                holder.kill()
+            holder.wait(timeout=30)
+        self.addCleanup(reap)
         deadline = time.monotonic() + 30
         while not marker.exists():
             self.assertIsNone(holder.poll(), f"the holder exited {holder.returncode} before it held {folder}")
@@ -2456,11 +2460,26 @@ class FolderHolds(Base):
             time.sleep(0.005)
         return holder
 
+    def probes(self, *rels, root=None):
+        """One p_dir_open of each rel in one racer process: (result, error, tries, ms) for each."""
+        r = subprocess.run([str(RACER), "--hold-probe", str(root or self.store), *rels], stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        rows = [tuple(map(int, line.split())) for line in r.stdout.decode().splitlines()]
+        self.assertEqual(len(rows), len(rels), r.stdout)
+        self.assertEqual(r.returncode, rows[-1][0])
+        return rows
+
     def probe(self, rel):
-        r = subprocess.run([str(RACER), "--hold-probe", str(self.store), rel], stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
-        result, error, tries, ms = map(int, r.stdout.split())
-        self.assertEqual(r.returncode, result)
-        return result, error, tries, ms
+        return self.probes(rel)[0]
+
+    COUNTS = re.compile(rb"(\d+) holds refused, (\d+) given up")
+
+    def take(self, job):
+        """helio take through the racer, which reports how many folder holds the call met and gave up."""
+        clean = {k: v for k, v in os.environ.items() if k not in ("HELIO_AS", "HELIO_STORE", "HELIO_SESSION", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID")}
+        r = subprocess.run([str(RACER), "--hold-count", "take", job, "--store", str(self.store), "--as", "os/userland"], stdin=subprocess.DEVNULL,
+                           capture_output=True, timeout=60, cwd=self.store, env=clean)
+        refused, given_up = map(int, self.COUNTS.search(r.stderr).groups())
+        return r, refused, given_up
 
     def state(self, job):
         r = self.helio("show", job, "--json", me="os/userland")
@@ -2502,21 +2521,41 @@ class FolderHolds(Base):
         self.assertLessEqual(ms, 2500)
         self.assertEqual(holder.wait(timeout=30), 0)
 
+    @unittest.skipUnless(ON_WINDOWS, "the hold is Windows'")
+    def test_a_hold_time_past_ten_minutes_is_refused(self):
+        for ms in ("4294967295", "4294967296", "600001", "", "5x"):  # 4294967295 is INFINITE to Sleep; the next would wrap
+            with self.subTest(ms=ms):
+                marker = self.marks / f"never-{len(ms)}-{ms}"
+                r = subprocess.run([str(RACER), "--hold", str(self.store / "archive"), ms, str(marker)], stdin=subprocess.DEVNULL,
+                                   capture_output=True, timeout=30)
+                self.assertEqual(r.returncode, 104)
+                self.assertFalse(marker.exists())
+
+    @unittest.skipUnless(ON_WINDOWS, "the hold is Windows'")
+    def test_a_hold_left_running_is_reaped_before_the_store_is_removed(self):
+        # The test ends while the holder still holds archive/ for ten minutes: the cleanup kills and reaps it first, or
+        # the store's own cleanup fails on the held folder and this test errors.
+        self.hold(self.store / "archive", 600000)
+
     @unittest.skipIf(ON_WINDOWS, "a Linux hold is refused once, never retried")
     def test_a_refused_linux_hold_is_one_try(self):
         (self.store / "archive").rmdir()
         (self.store / "elsewhere").mkdir()
         (self.store / "archive").symlink_to(self.store / "elsewhere")
-        # O_DIRECTORY with O_NOFOLLOW refuses a symlink as ENOTDIR on Linux
-        self.assertEqual(self.probe("archive"), (self.P_FAILED, 20, 1, 0))
-        self.assertEqual(self.probe("missing")[:3], (2, 0, 0))  # P_MISSING is no refusal
+        # O_DIRECTORY with O_NOFOLLOW refuses a symlink as ENOTDIR on Linux; a missing folder after it, in the same
+        # process, is no refusal and leaves nothing of the one before.
+        self.assertEqual(self.probes("archive", "missing"), [(self.P_FAILED, 20, 1, 0), (2, 0, 0, 0)])
+        put(self.store / "a-file", "x")
+        self.assertEqual(self.probes("archive", root=self.store / "a-file"), [(self.P_FAILED, 20, 1, 0)])  # the root refused
 
     @unittest.skipUnless(ON_WINDOWS, "a sharing refusal is Windows'")
     def test_a_take_waits_out_a_short_hold(self):
         job = self.send(subject="short")
         holder = self.hold(self.store / "archive", 500)
-        r = self.helio("take", job, me="os/userland")
+        r, refused, given_up = self.take(job)
         self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertGreater(refused, 0, "the take must meet the hold, or it proves nothing")
+        self.assertEqual(given_up, 0)
         self.assertEqual(holder.wait(timeout=30), 0)
         self.assertEqual(self.state(job), ("taken", "os/userland"))
 
@@ -2524,9 +2563,10 @@ class FolderHolds(Base):
     def test_a_take_refused_by_a_long_hold_leaves_the_job_open(self):
         job = self.send(subject="long")
         holder = self.hold(self.store / "archive", 3000)
-        r = self.helio("take", job, me="os/userland")
+        r, refused, given_up = self.take(job)
         self.assertIsNone(holder.poll(), "the hold must outlast the take")
         self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertGreater(given_up, 0, "the take must fail at the hold")
         self.assertIn(b"an archived job cannot be read", r.stderr)
         self.assertEqual(holder.wait(timeout=30), 0)
         self.assertEqual(self.state(job), ("open", None))
@@ -2559,9 +2599,12 @@ class FolderHolds(Base):
         r = subprocess.run([str(RACER), "--archive-loop", str(self.store), "1"], stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
         self.assertIsNone(holder.poll(), "the hold must outlast the archive")
         self.assertEqual(r.returncode, 3, r.stderr)
-        error, tries, ms = map(int, self.HOLD.search(r.stderr).groups())
+        refused, given_up = map(int, self.COUNTS.search(r.stderr).groups())
+        self.assertGreater(given_up, 0, "a folder hold given up must be told apart from a refused publication")
+        error, tries, ms = map(int, re.search(rb"last given up: error (\d+) after (\d+) refused tries over (\d+) ms", r.stderr).groups())
         self.assertEqual(error, 32)
-        self.assertGreater(tries, 0, "a refused folder hold must be told apart from a refused publication")
+        self.assertGreater(tries, 1)
+        self.assertGreaterEqual(ms, 2000)
         holder.wait(timeout=30)
 
 

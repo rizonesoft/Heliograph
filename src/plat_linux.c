@@ -73,6 +73,16 @@ void (*plat_pause)(const char *stage) = NULL; /* called between steps of a platf
 unsigned long plat_last_hold_error = 0; /* the errno of the last refused folder hold, for a test to report */
 unsigned long plat_last_hold_tries = 0; /* 1 when refused: Linux has no sharing modes, so a hold is never retried */
 unsigned long plat_last_hold_ms = 0;    /* always 0, for the same reason */
+/* Kept across calls (p_dir_open never clears them): holds refused and given up, which on Linux are the same, and the
+   last one given up. */
+unsigned long plat_holds_refused = 0, plat_holds_given_up = 0;
+unsigned long plat_given_up_error = 0, plat_given_up_tries = 0, plat_given_up_ms = 0;
+
+static void note_refused_hold(int err) {
+    plat_last_hold_error = (unsigned long)err, plat_last_hold_tries = 1, plat_last_hold_ms = 0;
+    plat_holds_refused++, plat_holds_given_up++;
+    plat_given_up_error = (unsigned long)err, plat_given_up_tries = 1, plat_given_up_ms = 0;
+}
 #endif
 /* Flushes the folder that holds path: the held folder itself when dir is one, else path's parent. */
 static bool settle_at(int dir, const char *path) {
@@ -302,7 +312,12 @@ p_result p_dir_open(const char *root, const char *rel, p_dir **out) {
     plat_last_hold_error = 0, plat_last_hold_tries = 0, plat_last_hold_ms = 0;
 #endif
     int at = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (at < 0) return why();
+    if (at < 0) {
+#ifdef HELIO_TEST_HOOKS
+        if (errno != ENOENT) note_refused_hold(errno); /* the root refused is a refused hold too */
+#endif
+        return why();
+    }
     char part[256];
     for (const char *p = rel; *p;) {
         size_t n = 0;
@@ -317,7 +332,7 @@ p_result p_dir_open(const char *root, const char *rel, p_dir **out) {
         close(at);
         if (next < 0) {
 #ifdef HELIO_TEST_HOOKS
-            if (err != ENOENT) plat_last_hold_error = (unsigned long)err, plat_last_hold_tries = 1;
+            if (err != ENOENT) note_refused_hold(err);
 #endif
             return err == ENOENT ? P_MISSING : P_FAILED; /* ELOOP or ENOTDIR: a link or not a folder */
         }

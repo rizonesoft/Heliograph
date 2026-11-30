@@ -23,6 +23,8 @@ extern void (*plat_pause)(const char *stage);
 extern unsigned long plat_last_hold_error;
 extern unsigned long plat_last_hold_tries;
 extern unsigned long plat_last_hold_ms;
+extern unsigned long plat_holds_refused, plat_holds_given_up;
+extern unsigned long plat_given_up_error, plat_given_up_tries, plat_given_up_ms;
 extern size_t store_max_names;
 #endif
 
@@ -230,26 +232,47 @@ static bool any_taken_step(void *user, const char *name) {
     return true;
 }
 
-/* "error E after T refused tries over M ms": what the last folder hold met, from the platform's test hooks. */
-static void add_hold(text *t) {
-    add(t, "error "), add_number(t, plat_last_hold_error, 0), add(t, " after "), add_number(t, plat_last_hold_tries, 0);
-    add(t, " refused tries over "), add_number(t, plat_last_hold_ms, 0), add(t, " ms");
+/* "error E after T refused tries over M ms": what a folder hold met, from the platform's test hooks. */
+static void add_hold_of(text *t, unsigned long error, unsigned long tries, unsigned long ms) {
+    add(t, "error "), add_number(t, error, 0), add(t, " after "), add_number(t, tries, 0);
+    add(t, " refused tries over "), add_number(t, ms, 0), add(t, " ms");
+}
+static void add_hold(text *t) { add_hold_of(t, plat_last_hold_error, plat_last_hold_tries, plat_last_hold_ms); }
+
+/* "R holds refused, G given up (last given up: error E after T refused tries over M ms)", counted since they were zeroed. */
+static void add_hold_counts(text *t) {
+    add_number(t, plat_holds_refused, 0), add(t, " holds refused, "), add_number(t, plat_holds_given_up, 0), add(t, " given up");
+    if (plat_holds_given_up) add(t, " (last given up: "), add_hold_of(t, plat_given_up_error, plat_given_up_tries, plat_given_up_ms), add(t, ")");
 }
 
 int racer(int count, char **args) {
     if (count >= 3 && same(args[1], "--remove")) return (int)p_remove(args[2]);
-    /* --hold-probe <root> <rel>: one p_dir_open of <rel> under <root>; prints "<p_result> <error> <tries> <ms>" for that
-       call and exits with its p_result. */
+    /* --hold-probe <root> <rel>...: one p_dir_open of each <rel> under <root>, in one process; prints
+       "<p_result> <error> <tries> <ms>" for each call on its own line and exits with the last p_result. */
     if (count >= 4 && same(args[1], "--hold-probe")) {
-        p_dir *dir = NULL;
-        p_result r = p_dir_open(args[2], args[3], &dir);
-        p_dir_close(dir);
-        text out = {0};
-        add_number(&out, (uint64_t)r, 0), add(&out, " "), add_number(&out, plat_last_hold_error, 0), add(&out, " ");
-        add_number(&out, plat_last_hold_tries, 0), add(&out, " "), add_number(&out, plat_last_hold_ms, 0), add(&out, "\n");
-        if (!out.failed) p_print(out.data);
-        text_free(&out);
+        p_result r = P_FAILED;
+        for (int i = 3; i < count; i++) {
+            p_dir *dir = NULL;
+            r = p_dir_open(args[2], args[i], &dir);
+            p_dir_close(dir);
+            text out = {0};
+            add_number(&out, (uint64_t)r, 0), add(&out, " "), add_number(&out, plat_last_hold_error, 0), add(&out, " ");
+            add_number(&out, plat_last_hold_tries, 0), add(&out, " "), add_number(&out, plat_last_hold_ms, 0), add(&out, "\n");
+            if (!out.failed) p_print(out.data);
+            text_free(&out);
+        }
         return (int)r;
+    }
+    /* --hold-count <helio words>: one helio call, then "racer: R holds refused, G given up ..." on standard error, so a
+       test knows the call met a held folder; exits with the call's code. */
+    if (count >= 3 && same(args[1], "--hold-count")) {
+        plat_holds_refused = plat_holds_given_up = 0;
+        int code = helio(count - 1, args + 1);
+        text out = {0};
+        add(&out, "racer: "), add_hold_counts(&out), add(&out, "\n");
+        if (!out.failed) p_error(out.data);
+        text_free(&out);
+        return code;
     }
     /* --terminal-loop <store> <id> <rounds> <folder>: asks whether <id> has an archived terminal copy <rounds>
        times; exit 9 the first time the answer is damage, 8 the first time it is anything but nothing (the
@@ -416,12 +439,13 @@ int racer(int count, char **args) {
         for (int i = 0; i < rounds; i++) {
             size_t moved = 0;
             text rep = {0};
+            plat_holds_refused = plat_holds_given_up = 0; /* counted per call, so its failures can be told apart */
             s_result r = archive_store(folder, 1, &moved, &rep, NULL, NULL);
             total_moved += moved;
             if (r == S_DAMAGED) {
                 if (rep.length) p_error(rep.data);
-                text hold = {0}; /* no refused hold here means the refusal was inside a publication, not a folder hold */
-                add(&hold, "racer: archive stopped, last hold "), add_hold(&hold), add(&hold, "\n");
+                text hold = {0}; /* 0 given up means no folder hold failed in this call: each failure was another step */
+                add(&hold, "racer: archive stopped, "), add_hold_counts(&hold), add(&hold, "\n");
                 if (!hold.failed) p_error(hold.data);
                 text_free(&hold), text_free(&rep);
                 return 3;
