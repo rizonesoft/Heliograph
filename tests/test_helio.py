@@ -3320,10 +3320,12 @@ class HeldFolders(HoldBase):
             def __exit__(self, *exc):
                 self.lock.release()
 
+        waits_met = []  # every wait of the doubles, met or timed out: a timed-out one fails the test, never passes it
+
         def locking(fd, mode, n):  # the timer's unlock holds until cleanup has tried the handoff
             if mode == msvcrt.LK_UNLCK and threading.current_thread() is not threading.main_thread():
                 in_flight.set()
-                attempted.wait(10)
+                waits_met.append(("cleanup tried the handoff", attempted.wait(10)))
             return real_locking(fd, mode, n)
 
         callbacks = []
@@ -3331,7 +3333,7 @@ class HeldFolders(HoldBase):
         def communicate(proc, *args, **kwargs):
             callbacks.append(threading.Thread(target=timers[0].function))  # the timer's moment, on its own thread
             callbacks[0].start()
-            in_flight.wait(10)
+            waits_met.append(("the release is in flight", in_flight.wait(10)))
             raise KeyboardInterrupt("cut short while the timer's release is in flight")
         self.addCleanup(lambda: [t.join(15) for t in callbacks])  # the callback thread never outlives the test
 
@@ -3344,7 +3346,10 @@ class HeldFolders(HoldBase):
                 mock.patch.object(msvcrt, "locking", locking):
             with self.assertRaises(KeyboardInterrupt):
                 self.locked_show(post, old, 30.0, events)
-        self.assertTrue(attempted.is_set(), "cleanup tried the handoff while the release was in flight")
+        for t in callbacks:
+            t.join(15)
+        self.assertEqual(waits_met, [("the release is in flight", True), ("cleanup tried the handoff", True)],
+                         "cleanup tried the handoff while the release was in flight, every wait met in time")
         first_release = [e for e in events if e.startswith("unlocked")][0]
         self.assertLess(events.index(first_release), events.index("cleanup"), f"the release in flight ended first: {events}")
         self.range_free(post)
