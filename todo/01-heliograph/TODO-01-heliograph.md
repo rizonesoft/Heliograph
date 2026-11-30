@@ -933,11 +933,13 @@ Filed 2026-11-30 from reconciliation 2 of `§26` (`docs/reviews/01-heliograph/D0
 1. Join only a started timer. Done when: a timer that never started leaves the test's own failure as the one reported.
 2. Correct the record. Done when: the run file names `27038d8` for the cleanup from the reader's start.
 
-- [ ] Cancel and join the unlock timer in `test_a_locked_archived_message_is_read_once_released` of `tests/test_helio.py` only when it started (`timer.is_alive()` or a started flag). Done when: with `timer.start` made to raise, the test reports that error alone, the reader killed and reaped, and the lock released. Cheaper substitute: catching every exception in the cleanup.
+- [ ] Cancel and join the unlock timer in `test_a_locked_archived_message_is_read_once_released` of `tests/test_helio.py` only when it started (a started flag), its scenario moved into a helper the regression below shares. Done when: the test still passes both cases. Cheaper substitute: catching every exception in the cleanup.
+- [ ] Add the regression `test_a_timer_that_never_started_leaves_its_own_error` in `tests/test_helio.py` (Windows): the helper with `threading.Timer.start` raising a distinctive error. Done when: that error is the one raised, the reader had exited (reaped) before the unlock ran, and the same byte range locks again through a fresh handle afterwards; the regression fails on the cleanup before this section (`RuntimeError: cannot join thread before it is started`).
+  **Corrected 2026-11-30 (plan review):** the checkpoint alone could not show the reader reaped before the lock went; a committed regression observes the order and the released range.
 - [ ] Correct the `§26` completion-gap line of `docs/phase-runs/2026-11-27-phase-3.md` with a dated note that the reader's cleanup from its start came in `27038d8`. Done when: the line and the findings file agree.
 - [ ] Commit: `test: the lock test joins only a started timer; the §26 record names its commits`
 
-**Test checkpoint:** `python.exe -m unittest` of `test_a_locked_archived_message_is_read_once_released` on Windows passes, and with `threading.Timer.start` patched to raise it fails with that error alone.
+**Test checkpoint:** on Windows `test_a_locked_archived_message_is_read_once_released` and `test_a_timer_that_never_started_leaves_its_own_error` pass, and the regression fails against the cleanup before this section.
 
 ## Verification
 
