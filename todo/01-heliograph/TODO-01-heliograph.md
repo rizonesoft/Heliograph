@@ -1000,8 +1000,6 @@ Filed 2026-11-30 from reconciliation 1 of `§28` (`docs/reviews/01-heliograph/D0
 
 ## 30. Agent named by the session variable that names the session
 
-> **Started:** 2026-11-30T10:29:14Z
-
 Filed 2026-11-30 from an operator question (does Heliograph work completely with Antigravity?). The design has sessions announce their agent with `helio hello`, "run by a hook" (design, "How does it find the reader?"), but only Claude has a hook: Codex and Antigravity run `helio` between sections and never `hello`, so their sessions are recorded with an empty `agent:`. Measured 2026-11-30 in the live store: 30 session records, 21 `agent: claude`, 9 empty and none `antigravity`, one of the empty ones a real Antigravity conversation (`1722fcd3...`, repository `impossiblesdk`); reproduced in a scratch store with the installed `helio` (`ANTIGRAVITY_CONVERSATION_ID=agy-1` and `agy-2` recorded empty, `CLAUDE_CODE_SESSION_ID=claude-1` recorded `claude` only through `helio hook claude`). `parse` in `engine/helio.c` already takes the session name from exactly one of `CODEX_THREAD_ID`, `ANTIGRAVITY_CONVERSATION_ID` and `CLAUDE_CODE_SESSION_ID`; the variable that names the session also names its agent. An agent found this way is weaker than a named one: it fills only an empty agent, and a session's merged agent still follows the last `helio hello` in any of its repositories. Messages between Claude and Antigravity sessions already work both ways (proved the same day in the scratch store: `ask --for-session`, inbox, `answer`, and the Claude hook); this section changes only who a session is recorded as.
 
 **Phase:** 3
