@@ -981,16 +981,18 @@ Filed 2026-11-30 from reconciliation 1 of `§28` (`docs/reviews/01-heliograph/D0
 **Needs:** wsl-windows-interop
 **Surface:** no
 
+**Corrected 2026-11-30 (plan review, `docs/reviews/01-heliograph/D01-T01-s29.md`):** the bound is for a range still held when cleanup begins (the timed release that lets a live reader succeed is unchanged); an interrupt during a fallback reap is kept until the remaining bounded attempts and the close are done, then raised; the proofs count the fallback attempts and see the descriptor closed; the checkpoint names each test and carries its build environment. The earlier checklist promised five attempts and a close in a `finally` that one interrupt would cut to one.
+
 **Build order:**
 
-1. State the bound. Done when: the helper's docstring says the range is released only after the reader exited, unless five reaps in a row were cut short, and records which.
-2. Keep the close. Done when: an interrupt during a fallback reap still closes the descriptor and goes on.
+1. State the bound. Done when: a range still held when cleanup begins is released only after the reader exited, unless five fallback reaps in a row were cut short, recorded either way.
+2. Keep the close and the interrupt. Done when: an interrupt during a fallback reap is raised after the remaining attempts and the close.
 
-- [ ] Record `closed False` and say so in the docstring of `locked_show` in `tests/test_helio.py` when the five fallback reaps were all cut short, the only case the range is released before the reader is seen to exit. Done when: a regression cutting every wait sees `closed False` and the range free, and with fewer cut sees the release only after the exit. Cheaper substitute: an unbounded loop.
-- [ ] Close the descriptor in a `finally` around the fallback reaps of `locked_show`, so a `KeyboardInterrupt` there still closes it and then goes on. Done when: a regression raising `KeyboardInterrupt` from a fallback wait sees it propagate and the range free afterwards. Cheaper substitute: catching `BaseException` and swallowing the interrupt.
+- [ ] Make up to five fallback reaps in `locked_show` of `tests/test_helio.py` when the reader is not yet reaped after the cleanup and `Popen`'s exit, each recorded as `fallback`, then record `closed <exited>` and close the descriptor, recorded as `descriptor closed`; say in its docstring that a range still held is released before the reader is seen to exit only after five cut-short reaps. Done when: `test_the_lock_helper_releases_after_five_cut_reaps` (every wait cut) sees five `fallback`, `closed False`, `descriptor closed` and the range free; `test_the_lock_helper_reaps_on_the_fifth_fallback` (four fallbacks cut) sees five `fallback`, `waited`, `closed True`; and `test_a_locked_archived_message_is_read_once_released` (the timed release) still passes. Cheaper substitute: an unbounded loop.
+- [ ] Keep an interrupt raised during a fallback reap of `locked_show` until the remaining attempts and the close are done, then raise it. Done when: `test_an_interrupt_during_a_fallback_is_raised_after_the_close` (the first fallback raises `KeyboardInterrupt`) sees it raised, a second `fallback` that reaps, `closed True`, `descriptor closed` and the range free. Cheaper substitute: catching `BaseException` and swallowing the interrupt.
 - [ ] Commit: `test: the lock helper states its release bound and always closes`
 
-**Test checkpoint:** `python.exe -B -m unittest discover -s tests -k test_an_interrupted_cleanup_wait -k test_the_lock_helper_bound` on Windows passes.
+**Test checkpoint:** after `python3 ../SDK/tools/app_build.py . --no-test`, from WSL: `cd /mnt/c/Windows/Temp && IMPOSSIBLE_BUILD="$(wslpath -w ~/impossible/Heliograph/build/linux)" IMPOSSIBLE_SDK_DIR="$(wslpath -w ~/impossible/SDK)" PYTHONPATH="$(wslpath -w ~/impossible/Heliograph/tests)" WSLENV=IMPOSSIBLE_BUILD:IMPOSSIBLE_SDK_DIR:PYTHONPATH python.exe -B -m unittest test_helio.HeldFolders.test_the_lock_helper_releases_after_five_cut_reaps test_helio.HeldFolders.test_the_lock_helper_reaps_on_the_fifth_fallback test_helio.HeldFolders.test_an_interrupt_during_a_fallback_is_raised_after_the_close test_helio.HeldFolders.test_a_locked_archived_message_is_read_once_released` exits 0, and a missing name fails it.
 
 ## Verification
 
