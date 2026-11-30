@@ -9107,7 +9107,7 @@ class Version(unittest.TestCase):
                     arguments = {"before": case} if where == "before" else {}
                     plain = self.version(*([] if where == "before" else case), **arguments)
                     self.assertEqual(plain.returncode, 2, (plain.stdout, plain.stderr))
-                    want = "version takes no options"
+                    want = "version takes no option but --json"
                     self.assertEqual(plain.stderr.decode(), f"helio: {want}\n")
                     self.assertEqual(plain.stdout, b"")
                     structured = self.version(*([] if where == "before" else case), "--json", **arguments)
@@ -9116,9 +9116,21 @@ class Version(unittest.TestCase):
                     self.assertEqual((value["error"], value["code"]), (want, 2))
                     self.assertNotIn("version", value)
         extra = self.version("more")
-        self.assertEqual((extra.returncode, extra.stderr.decode()), (2, "helio: version takes no words\n"))
+        self.assertEqual((extra.returncode, extra.stderr.decode(), extra.stdout), (2, "helio: version takes no words\n", b""))
+        extra = self.version("more", "--json")
+        value = json.loads(extra.stdout)
+        self.assertEqual((extra.returncode, value["error"], value["code"]), (2, "version takes no words", 2))
+        self.assertNotIn("version", value)
         unknown = self.version("--verbose")
         self.assertEqual((unknown.returncode, unknown.stderr.decode()), (2, "helio: there is no such option: see helio help\n"))
+
+    def test_version_resolves_no_session(self):
+        """It answers before the session is resolved: two integration variables would otherwise be hashed into a name."""
+        source = (ROOT / "engine/helio.c").read_text(encoding="utf-8")
+        parse = source[source.index("static bool parse(options"):source.index("static const char MARK_BEGIN")]
+        self.assertLess(parse.index('same(o->words[0], "version")'), parse.index("if (!o->session_flag)"))
+        r = self.version("--json", env={"CODEX_THREAD_ID": "a", "CLAUDE_CODE_SESSION_ID": "b"})
+        self.assertEqual((r.returncode, json.loads(r.stdout)["wiring"]), (0, self.WIRING))
 
     def test_version_reads_no_folder_and_writes_nothing(self):
         line = f"helio {self.expected()}, wiring {self.WIRING}\n"

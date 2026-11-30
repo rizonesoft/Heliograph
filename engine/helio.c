@@ -252,6 +252,7 @@ static bool parse(options *o, int count, char **args) {
         else if (o->count == 4) return o->why = "too many words: put the subject in quotes", false;
         else o->words[o->count++] = args[i];
     }
+    if (o->count && same(o->words[0], "version")) return true; /* a version reads no session and no helio.conf: it answers anywhere */
     if (!o->session_flag) {
         /* Explicit HELIO_SESSION wins; otherwise if exactly one integration session env var
            is set use it verbatim, and if nested integrations set 2+ vars combine them into a
@@ -294,7 +295,6 @@ static bool parse(options *o, int count, char **args) {
         }
         o->session = o->session_env ? o->session_env : "";
     }
-    if (o->count && same(o->words[0], "version")) return true; /* a version reads no helio.conf: it answers anywhere */
     if (place_open(&o->here, &o->why) != S_OK) return false;
     if (!o->me_flag && o->me_env == NULL && o->here.found && *o->here.lane) {
         add(&o->lane, o->here.project), add(&o->lane, "/"), add(&o->lane, o->here.lane);
@@ -1369,7 +1369,7 @@ static int run(options *o, void (*pause)(void *user, const char *stage), void *p
     const char *command = o->count ? o->words[0] : "inbox";
     if (same(command, "version")) { /* first: a version reads no folder and no store, and announces nothing */
         if (o->count != command_named("version")->least) return fail("version takes no words", 2);
-        if (o->optioned) return fail("version takes no options", 2);
+        if (o->optioned) return fail("version takes no option but --json", 2);
         if (reply.on) {
             json_list *f = fields();
             json_put_text(f, "version", HELIO_VERSION), json_put_number(f, "wiring", HELIO_WIRING);
@@ -1386,7 +1386,7 @@ static int run(options *o, void (*pause)(void *user, const char *stage), void *p
         return fail(same(command, "take") ? "a job id cannot come with --kind or --lane" : "--kind and --lane are only for take", 2);
     if (take_queue && o->kind_flag && !same(o->kind, "request") && !same(o->kind, "handoff")) return fail("--kind is request or handoff: only those are jobs", 2);
     static const char *const structured[] = {"inbox", "log", "check", "show", "take", "release", "done", "refuse", "landed", "hello",
-                                             "init", "working", "archive", "ask", "hand", "tell", "find", "answer", "summary", "version"};
+                                             "init", "working", "archive", "ask", "hand", "tell", "find", "answer", "summary"};
     for (size_t i = 0; i < sizeof structured / sizeof *structured; i++)
         if (same(command, structured[i])) reply.key = NULL;
     if (same(command, "help")) {
