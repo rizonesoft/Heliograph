@@ -1,0 +1,342 @@
+{
+  "schema_version": 1,
+  "about": "Each state the WPF console must match pixel for pixel. tools/design_reference.py renders every state from source/ into reference/<id>.png and reference/<id>.json. Actions click elements, or set a field's text with [\"set\", id, text], by their data-parity id, which is the AutomationId of the same element in the WPF console.",
+  "blobs": {
+    "c84a760eaaeb488e301a215962818e22": "brand/icon/icon.svg",
+    "8618e3fade2739e428b0c6e9500b1d8a": "brand/icon/icon-24.svg"
+  },
+  "states": [
+    {
+      "id": "messages-light",
+      "page": "Console.dc.html",
+      "viewport": [
+        1440,
+        940
+      ],
+      "scheme": "light",
+      "actions": []
+    },
+    {
+      "id": "messages-dark",
+      "page": "Console.dc.html",
+      "viewport": [
+        1440,
+        940
+      ],
+      "scheme": "light",
+      "actions": [
+        "title.theme.dark"
+      ]
+    },
+    {
+      "id": "messages-system-dark",
+      "page": "Console.dc.html",
+      "viewport": [
+        1440,
+        940
+      ],
+      "scheme": "dark",
+      "actions": []
+    },
+    {
+      "id": "messages-all-lanes-light",
+      "page": "Console.dc.html",
+      "viewport": [
+        1440,
+        940
+      ],
+      "scheme": "light",
+      "actions": [
+        "nav.all"
+      ]
+    },
+    {
+      "id": "messages-owner-dark",
+      "page": "Console.dc.html",
+      "viewport": [
+        1440,
+        940
+      ],
+      "scheme": "light",
+      "actions": [
+        "title.theme.dark",
+        "nav.lane.owner"
+      ]
+    },
+    {
+      "id": "messages-job-light",
+      "page": "Console.dc.html",
+      "viewport": [
+        1440,
+        940
+      ],
+      "scheme": "light",
+      "actions": [
+        "tabs.jobs"
+      ]
+    },
+    {
+      "id": "messages-sent-light",
+      "page": "Console.dc.html",
+      "viewport": [
+        1440,
+        940
+      ],
+      "scheme": "light",
+      "actions": [
+        "tabs.sent"
+      ]
+    },
+    {
+      "id": "messages-log-light",
+      "page": "Console.dc.html",
+      "viewport": [
+        1440,
+        940
+      ],
+      "scheme": "light",
+      "actions": [
+        "tabs.log"
+      ]
+    },
+    {
+      "id": "messages-answer-dark",
+      "page": "Console.dc.html",
+      "viewport": [
+        1440,
+        940
+      ],
+      "scheme": "light",
+      "actions": [
+        "title.theme.dark",
+        "reader.answer"
+      ]
+    },
+    {
+      "id": "messages-answer-sent-light",
+      "page": "Console.dc.html",
+      "viewport": [
+        1440,
+        940
+      ],
+      "scheme": "light",
+      "actions": [
+        "reader.answer",
+        [
+          "set",
+          "composer.text",
+          "Seen it. The hook shows it at the next prompt."
+        ],
+        "composer.send"
+      ]
+    },
+    {
+      "id": "messages-seen-light",
+      "page": "Console.dc.html",
+      "viewport": [
+        1440,
+        940
+      ],
+      "scheme": "light",
+      "actions": [
+        "reader.seen"
+      ]
+    },
+    {
+      "id": "messages-copied-light",
+      "page": "Console.dc.html",
+      "viewport": [
+        1440,
+        940
+      ],
+      "scheme": "light",
+      "actions": [
+        "reader.copy"
+      ]
+    },
+    {
+      "id": "impl-light",
+      "page": "Implementations.dc.html",
+      "viewport": [
+        1440,
+        1000
+      ],
+      "scheme": "light",
+      "actions": []
+    },
+    {
+      "id": "impl-dark",
+      "page": "Implementations.dc.html",
+      "viewport": [
+        1440,
+        1000
+      ],
+      "scheme": "light",
+      "actions": [
+        "title.theme.dark"
+      ]
+    },
+    {
+      "id": "impl-filter-old-light",
+      "page": "Implementations.dc.html",
+      "viewport": [
+        1440,
+        1000
+      ],
+      "scheme": "light",
+      "actions": [
+        "filters.old"
+      ]
+    },
+    {
+      "id": "impl-filter-current-light",
+      "page": "Implementations.dc.html",
+      "viewport": [
+        1440,
+        1000
+      ],
+      "scheme": "light",
+      "actions": [
+        "filters.current"
+      ]
+    },
+    {
+      "id": "impl-collapsed-light",
+      "page": "Implementations.dc.html",
+      "viewport": [
+        1440,
+        1000
+      ],
+      "scheme": "light",
+      "actions": [
+        "row.sdk.expand"
+      ]
+    },
+    {
+      "id": "impl-edited-light",
+      "page": "Implementations.dc.html",
+      "viewport": [
+        1440,
+        1000
+      ],
+      "scheme": "light",
+      "actions": [
+        "row.sdk.expand",
+        "row.brand.expand"
+      ]
+    },
+    {
+      "id": "impl-upgrade-dark",
+      "page": "Implementations.dc.html",
+      "viewport": [
+        1440,
+        1000
+      ],
+      "scheme": "light",
+      "actions": [
+        "title.theme.dark",
+        "row.sdk.upgrade"
+      ]
+    },
+    {
+      "id": "impl-upgrade-all-light",
+      "page": "Implementations.dc.html",
+      "viewport": [
+        1440,
+        1000
+      ],
+      "scheme": "light",
+      "actions": [
+        "impl.upgradeAll"
+      ]
+    },
+    {
+      "id": "impl-upgraded-light",
+      "page": "Implementations.dc.html",
+      "viewport": [
+        1440,
+        1000
+      ],
+      "scheme": "light",
+      "actions": [
+        "row.sdk.upgrade",
+        "dialog.upgrade.confirm"
+      ]
+    },
+    {
+      "id": "impl-add-empty-light",
+      "page": "Implementations.dc.html",
+      "viewport": [
+        1440,
+        1000
+      ],
+      "scheme": "light",
+      "actions": [
+        "impl.add"
+      ]
+    },
+    {
+      "id": "impl-add-browsed-dark",
+      "page": "Implementations.dc.html",
+      "viewport": [
+        1440,
+        1000
+      ],
+      "scheme": "light",
+      "actions": [
+        "title.theme.dark",
+        "impl.add",
+        "dialog.add.browse"
+      ]
+    },
+    {
+      "id": "impl-wire-light",
+      "page": "Implementations.dc.html",
+      "viewport": [
+        1440,
+        1000
+      ],
+      "scheme": "light",
+      "actions": [
+        "row.plans.wire"
+      ]
+    },
+    {
+      "id": "impl-added-light",
+      "page": "Implementations.dc.html",
+      "viewport": [
+        1440,
+        1000
+      ],
+      "scheme": "light",
+      "actions": [
+        "row.conclave.add",
+        "dialog.add.confirm"
+      ]
+    },
+    {
+      "id": "impl-add-folder-light",
+      "page": "Implementations.dc.html",
+      "viewport": [
+        1440,
+        1000
+      ],
+      "scheme": "light",
+      "actions": [
+        "folders.add"
+      ]
+    },
+    {
+      "id": "impl-show-all-light",
+      "page": "Implementations.dc.html",
+      "viewport": [
+        1440,
+        1000
+      ],
+      "scheme": "light",
+      "actions": [
+        "impl.showAll"
+      ]
+    }
+  ]
+}

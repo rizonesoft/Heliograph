@@ -1,0 +1,25 @@
+{
+  "v": 3,
+  "createdOnFiles": {"v": 1, "at": "2026-11-30T11:20:00Z"},
+  "title": "Heliograph Console: three WPF directions",
+  "launch": {"view": "canvas"},
+  "pages": [],
+  "boards": {
+    "Main.dc.html": {"x": 0, "y": 0, "w": 1440, "h": 940, "title": "A · Signal Map (dark, store as the hub)", "expand": "fill", "is_interactive": true},
+    "Switchboard.dc.html": {"x": 1520, "y": 0, "w": 1440, "h": 940, "title": "B · Switchboard (light, lanes over time)", "expand": "fill", "is_interactive": true},
+    "RelayDesk.dc.html": {"x": 3040, "y": 0, "w": 1440, "h": 940, "title": "C · Relay Desk (mail client with a flow ribbon)", "expand": "fill", "is_interactive": true},
+    "Console.dc.html": {"x": 5240, "y": 0, "w": 1440, "h": 940, "title": "Chosen · Messages (C shell, A's signal map, Light/Dark/System)", "expand": "fill", "is_interactive": true},
+    "Implementations.dc.html": {"x": 6760, "y": 0, "w": 1440, "h": 1000, "title": "Chosen · Implementations (watched folders, wiring, upgrade, add)", "expand": "fill", "is_interactive": true}
+  },
+  "order": ["Main.dc.html", "Switchboard.dc.html", "RelayDesk.dc.html", "Console.dc.html", "Implementations.dc.html"],
+  "notes": {
+    "heading": {"x": 0, "y": -300, "text": "Heliograph Console · three WPF directions", "kind": "title1", "maxW": 4480},
+    "buildA": {"x": 0, "y": 1060, "w": 640, "size": "m", "fill": "blue", "text": "A in WPF (.NET 11)\n\nThe map is a Canvas inside a Viewbox. Lanes and the store are ItemsControl items with Canvas.Left/Top bindings; edges are Line shapes bound to the same view models.\n\nBeams: a DoubleAnimation on StrokeDashOffset, started when the store watcher sees a new .post file, so a beam means a real file just landed.\n\nTheme: ThemeMode=\"Dark\" (Fluent) with the Mica backdrop; brand blues as resource overrides."},
+    "buildB": {"x": 1520, "y": 1060, "w": 640, "size": "m", "fill": "teal", "text": "B in WPF (.NET 11)\n\nThe board is one custom FrameworkElement that draws rows, arrows and job bars in OnRender with DrawingContext, so hundreds of messages stay cheap. Hit testing picks an arrow.\n\nThe time axis follows the range picker (15 min, 1 hour, Today) and scrolls with the mouse wheel.\n\nTheme: ThemeMode=\"Light\" (Fluent); follows the Windows setting when set to System."},
+    "buildC": {"x": 3040, "y": 1060, "w": 640, "size": "m", "fill": "purple", "text": "C in WPF (.NET 11)\n\nA classic three-pane shell: a TreeView of hosts and lanes, a ListView with virtualization, and a reader. The flow ribbon is a Path per pair with a Bezier geometry; thickness is the message count.\n\nThe tray icon carries the total unread count and a toast for NOW messages.\n\nTheme: Fluent with a navy navigation pane; Light, Dark and System."},
+    "shared": {"x": 4560, "y": 0, "w": 600, "size": "m", "fill": "gray", "text": "Same in all three\n\nData: the app reads the store through helio --json (log, inbox, show, summary) and watches the store folder with FileSystemWatcher, so the C program stays the only writer and the one-taker rule is never bypassed.\n\nReading a message in the app does not mark it seen; Mark seen runs helio show as that lane.\n\nSample data is drawn from the real store layout: lanes, kinds, job states, ids."},
+    "chosen": {"x": 5240, "y": 1060, "w": 640, "size": "m", "fill": "green", "text": "Chosen 2026-11-30\n\nShell: C (sidebar with badges, list, reader, Log tab, tray).\nMovement: A's signal map in place of the relay ribbon: Windows lanes left, WSL lanes right, the store between them, beams out and in.\n\nFirst build: read-only plus Answer, Mark seen and Copy id, each run as helio for the chosen lane. No Take, Release, Done or Refuse yet.\n\nTheme: Light, Dark and System in the title bar of every page; System follows the Windows app mode and changes with it live (ThemeMode=\"System\")."},
+    "implNotes": {"x": 6760, "y": 1120, "w": 700, "size": "m", "fill": "orange", "text": "Implementations: what it needs that does not exist yet\n\nVersion stamp (decided 2026-11-30): helio.conf gains a wiring: <n> line. Today no repo carries one, so a folder without it shows as unversioned and counts as old. A hand-edited wiring point is caught by comparing it with the expected text.\n\nCommit (decided 2026-11-30): add and upgrade write the files; a checkbox, off by default, commits on that repo's main branch.\n\nWiring points: one repo holds several per agent (Claude: .claude/settings.json hooks, CLAUDE.md, .claude/skills; Codex: AGENTS.md, .codex/skills, unattended prompt; Antigravity: AGENTS.md, .agents/skills, .agents/hooks.json). Each is checked on its own.\n\nOwner of the logic: new helio setup commands (setup <folder>, setup --check --json, setup --upgrade) in Heliograph itself, so the console, the installer and an agent all wire a folder the same way. The console only calls them.\n\nScanning: watched folders and one level below them; WSL paths through \\\\wsl$ from Windows."}
+  },
+  "designSystems": []
+}

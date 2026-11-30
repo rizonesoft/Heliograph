@@ -64,6 +64,100 @@ Sections: 14 | Checklist items: 119
 | [x]    | D01 T01 §29 | Lock helper release bound under repeated interrupts        | wsl-windows-interop | 3     |
 | [ ]    | D01 T01 §30 | Agent named by the session variable that names the session | none                | 7     |
 
-Progress: 29/30 verified sections, 1 ready to run now.
+### Phase 4: Console feeds in the engine
 
-Checklist: 215/222 items completed (includes Commit items).
+Sections: 9 | Checklist items: 49
+
+| Status | Reference  | Deliverable                                              | Needs | Items |
+| ------ | ---------- | -------------------------------------------------------- | ----- | ----- |
+| [ ]    | D01 T02 §1 | Program and wiring version command                       | none  | 6     |
+| [ ]    | D01 T02 §2 | A wiring line accepted in helio.conf                     | none  | 5     |
+| [ ]    | D01 T02 §3 | Hosts recorded in session records                        | none  | 5     |
+| [ ]    | D01 T02 §4 | Lanes with sessions and counts                           | none  | 6     |
+| [ ]    | D01 T02 §5 | Steps, seen marks and unread targets in the operator log | none  | 6     |
+| [ ]    | D01 T02 §6 | Change feed since a cursor                               | none  | 6     |
+| [ ]    | D01 T02 §7 | JSON reader with its own check program                   | none  | 5     |
+| [ ]    | D01 T02 §8 | Wiring templates and point classifier                    | none  | 5     |
+| [ ]    | D01 T02 §9 | Setup check of a folder                                  | none  | 5     |
+
+### Phase 5: Setup writes in the engine
+
+Sections: 4 | Checklist items: 18
+
+| Status | Reference   | Deliverable                            | Needs | Items |
+| ------ | ----------- | -------------------------------------- | ----- | ----- |
+| [ ]    | D01 T02 §10 | Contained, conflict-safe wiring writes | none  | 3     |
+| [ ]    | D01 T02 §11 | Setup that adds missing wiring         | none  | 7     |
+| [ ]    | D01 T02 §12 | Setup upgrade of old wiring            | none  | 5     |
+| [ ]    | D01 T02 §13 | Feeds and setup docs reconciled        | none  | 3     |
+
+### Phase 6: Console foundation
+
+Sections: 14 | Checklist items: 76
+
+| Status | Reference   | Deliverable                                   | Needs          | Items |
+| ------ | ----------- | --------------------------------------------- | -------------- | ----- |
+| [ ]    | D02 T01 §1  | Console solution built from WSL               | dotnet-windows | 7     |
+| [ ]    | D02 T01 §2  | Console tests run from WSL                    | dotnet-windows | 6     |
+| [ ]    | D02 T01 §3  | Console build and tests in CI                 | dotnet-windows | 4     |
+| [ ]    | D02 T01 §4  | Theme dictionaries generated from the tokens  | dotnet-windows | 5     |
+| [ ]    | D02 T01 §5  | Settings file with atomic write and read-back | dotnet-windows | 5     |
+| [ ]    | D02 T01 §6  | Theme service for Light, Dark and System      | dotnet-windows | 4     |
+| [ ]    | D02 T01 §7  | Helio runner with limits and exit mapping     | dotnet-windows | 6     |
+| [ ]    | D02 T01 §8  | Readers of real helio JSON                    | dotnet-windows | 5     |
+| [ ]    | D02 T01 §9  | Fixture data source with a fixed clock        | dotnet-windows | 4     |
+| [ ]    | D02 T01 §10 | Store refresh loop and freshness              | dotnet-windows | 5     |
+| [ ]    | D02 T01 §11 | Window shell and navigation frame             | dotnet-windows | 7     |
+| [ ]    | D02 T01 §12 | Theme switch in the title strip               | dotnet-windows | 4     |
+| [ ]    | D02 T01 §13 | Off-screen parity harness                     | dotnet-windows | 9     |
+| [ ]    | D02 T01 §14 | Console install and Start menu shortcut       | dotnet-windows | 5     |
+
+### Phase 7: Console pages
+
+Sections: 31 | Checklist items: 128
+
+| Status | Reference   | Deliverable                           | Needs          | Items |
+| ------ | ----------- | ------------------------------------- | -------------- | ----- |
+| [ ]    | D02 T02 §1  | Lanes in the navigation with badges   | dotnet-windows | 8     |
+| [ ]    | D02 T02 §2  | Search everything                     | dotnet-windows | 4     |
+| [ ]    | D02 T02 §3  | Signal map layout and routes          | dotnet-windows | 6     |
+| [ ]    | D02 T02 §4  | Signal map beams                      | dotnet-windows | 4     |
+| [ ]    | D02 T02 §5  | Signal map at scale                   | dotnet-windows | 4     |
+| [ ]    | D02 T02 §6  | Tabs with counts                      | dotnet-windows | 4     |
+| [ ]    | D02 T02 §7  | Message rows for Inbox, Sent and Jobs | dotnet-windows | 4     |
+| [ ]    | D02 T02 §8  | Log tab                               | dotnet-windows | 3     |
+| [ ]    | D02 T02 §9  | Reader of one message                 | dotnet-windows | 4     |
+| [ ]    | D02 T02 §10 | Answer composer                       | dotnet-windows | 5     |
+| [ ]    | D02 T02 §11 | Mark seen                             | dotnet-windows | 4     |
+| [ ]    | D02 T02 §12 | Copy id                               | dotnet-windows | 3     |
+| [ ]    | D02 T02 §13 | Status bar line and tray totals       | dotnet-windows | 3     |
+| [ ]    | D02 T02 §14 | Tray icon and NOW toast               | dotnet-windows | 4     |
+| [ ]    | D02 T02 §15 | Messages parity states                | dotnet-windows | 4     |
+| [ ]    | D02 T03 §1  | Watched folders and their chips       | dotnet-windows | 4     |
+| [ ]    | D02 T03 §2  | Add a watched folder inline           | dotnet-windows | 5     |
+| [ ]    | D02 T03 §3  | Folder scanner over setup check       | dotnet-windows | 5     |
+| [ ]    | D02 T03 §4  | Watch for new folders                 | dotnet-windows | 3     |
+| [ ]    | D02 T03 §5  | Scan now and last scan                | dotnet-windows | 4     |
+| [ ]    | D02 T03 §6  | Implementations table and agent chips | dotnet-windows | 4     |
+| [ ]    | D02 T03 §7  | Filters with counts                   | dotnet-windows | 4     |
+| [ ]    | D02 T03 §8  | Wiring points of a row                | dotnet-windows | 3     |
+| [ ]    | D02 T03 §9  | Upgrade dialog                        | dotnet-windows | 5     |
+| [ ]    | D02 T03 §10 | Upgrade all old implementations       | dotnet-windows | 3     |
+| [ ]    | D02 T03 §11 | Commit after setup                    | dotnet-windows | 4     |
+| [ ]    | D02 T03 §12 | Add Heliograph dialog                 | dotnet-windows | 5     |
+| [ ]    | D02 T03 §13 | Wire missing agents                   | dotnet-windows | 3     |
+| [ ]    | D02 T03 §14 | Show all current implementations      | dotnet-windows | 3     |
+| [ ]    | D02 T03 §15 | Result note and navigation badge      | dotnet-windows | 4     |
+| [ ]    | D02 T03 §16 | Implementations parity states         | dotnet-windows | 5     |
+
+### Phase 99: Manual, operator only
+
+Sections: 1 | Checklist items: 3
+
+| Status | Reference   | Deliverable                           | Needs    | Items |
+| ------ | ----------- | ------------------------------------- | -------- | ----- |
+| [ ]    | D02 T01 §15 | Operator check of drag, snap and tray | operator | 3     |
+
+Progress: 29/89 verified sections, 6 ready to run now.
+
+Checklist: 215/496 items completed (includes Commit items).

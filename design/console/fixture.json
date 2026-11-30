@@ -1,0 +1,1046 @@
+{
+ "schema_version": 1,
+ "about": "The sample data every design state shows. The WPF parity tests load it through the fixture source so the console draws exactly what design/console/reference shows. Sample data: never shown outside tests.",
+ "clock": {
+  "local": "13:04",
+  "zone": "SAST",
+  "utc_offset_minutes": 120,
+  "date": "2026-11-30"
+ },
+ "store": {
+  "path": "~/impossible/Heliograph-signals",
+  "checked": "13:03",
+  "helio_version": "0.0.0",
+  "wiring_current": 3,
+  "last_scan": "13:20",
+  "folders_scanned": 62
+ },
+ "kinds": {
+  "request": {
+   "label": "Request"
+  },
+  "handoff": {
+   "label": "Handoff"
+  },
+  "headsup": {
+   "label": "Heads-up"
+  },
+  "finding": {
+   "label": "Finding"
+  },
+  "answer": {
+   "label": "Answer"
+  }
+ },
+ "lanes": [
+  {
+   "id": "owner",
+   "project": "impossible",
+   "name": "owner",
+   "host": "Windows",
+   "agent": "claude",
+   "sessions": [
+    "claude · Windows"
+   ]
+  },
+  {
+   "id": "plans",
+   "project": "impossible",
+   "name": "plans",
+   "host": "Windows",
+   "agent": "antigravity",
+   "sessions": [
+    "antigravity · Windows"
+   ]
+  },
+  {
+   "id": "main",
+   "project": "impossible",
+   "name": "main",
+   "host": "Windows",
+   "agent": "codex",
+   "sessions": [
+    "codex · Windows"
+   ]
+  },
+  {
+   "id": "brand",
+   "project": "impossible",
+   "name": "brand",
+   "host": "Windows",
+   "agent": "claude",
+   "sessions": [
+    "claude · Windows"
+   ]
+  },
+  {
+   "id": "apps",
+   "project": "impossible",
+   "name": "apps",
+   "host": "WSL",
+   "agent": "claude",
+   "sessions": [
+    "claude · WSL",
+    "codex · WSL"
+   ]
+  },
+  {
+   "id": "neon",
+   "project": "os",
+   "name": "neon-a",
+   "host": "WSL",
+   "agent": "codex",
+   "sessions": [
+    "codex · WSL"
+   ]
+  }
+ ],
+ "messages": [
+  {
+   "id": "1796036190115500-3be7a0",
+   "time": "13:02",
+   "min": 782,
+   "from": "owner",
+   "to": [
+    "apps"
+   ],
+   "toLabel": "impossible/apps",
+   "kind": "headsup",
+   "urgency": "next",
+   "state": null,
+   "unreadBy": [
+    "apps"
+   ],
+   "subject": "Hook test",
+   "about": null,
+   "body": "Checking that the Claude Code hook shows this at the next prompt.",
+   "chain": []
+  },
+  {
+   "id": "1796036112042117-a41f2e",
+   "time": "13:01",
+   "min": 781,
+   "from": "apps",
+   "to": [
+    "main"
+   ],
+   "toLabel": "impossible/main",
+   "kind": "request",
+   "urgency": "now",
+   "state": "open",
+   "unreadBy": [
+    "main"
+   ],
+   "subject": "Check the archive rule",
+   "about": "engine/archive.c",
+   "body": "Unseen notes must stay past 30 days.\nThe first inbox of the day moved 3 notes nobody had seen.\nThe expiry test is in tests/test_helio.py.",
+   "chain": [
+    {
+     "label": "Sent",
+     "who": "impossible/apps · claude · WSL",
+     "time": "13:01:04"
+    }
+   ]
+  },
+  {
+   "id": "1796035920331904-7c09d1",
+   "time": "12:58",
+   "min": 778,
+   "from": "plans",
+   "to": [
+    "apps"
+   ],
+   "toLabel": "impossible/apps",
+   "kind": "handoff",
+   "urgency": "next",
+   "state": "taken",
+   "unreadBy": [],
+   "subject": "D01 T01 §30: name sessions from the environment",
+   "about": "engine/helio.c",
+   "body": "The section is filed and unstarted.\nTests and docs ride with it.",
+   "chain": [
+    {
+     "label": "Sent",
+     "who": "impossible/plans · antigravity · Windows",
+     "time": "12:58:10"
+    },
+    {
+     "label": "Taken",
+     "who": "impossible/apps · claude · WSL",
+     "time": "12:59:02"
+    }
+   ]
+  },
+  {
+   "id": "1796035710552210-0b5e93",
+   "time": "12:55",
+   "min": 775,
+   "from": "main",
+   "to": [
+    "owner",
+    "plans",
+    "brand",
+    "apps"
+   ],
+   "toLabel": "impossible/all",
+   "kind": "headsup",
+   "urgency": "whenever",
+   "state": null,
+   "unreadBy": [
+    "owner",
+    "plans",
+    "brand",
+    "apps"
+   ],
+   "subject": "SDK repinned at 2698a1e",
+   "about": "sdk.json",
+   "body": "im_read and im_write now retry a held file.\nRebuild before your next test run.",
+   "chain": []
+  },
+  {
+   "id": "1796035502118830-e2d4c7",
+   "time": "12:51",
+   "min": 771,
+   "from": "apps",
+   "to": [
+    "owner"
+   ],
+   "toLabel": "impossible/owner",
+   "kind": "finding",
+   "urgency": "next",
+   "state": null,
+   "unreadBy": [
+    "owner"
+   ],
+   "subject": "SDK temp-file write is not atomic",
+   "about": "SDK todo/findings.md",
+   "body": "A crash between write and rename can leave a short file.\nLogged in the SDK findings; no Heliograph code depends on it yet.",
+   "chain": []
+  },
+  {
+   "id": "1796035311004127-91aa30",
+   "time": "12:48",
+   "min": 768,
+   "from": "neon",
+   "to": [
+    "owner"
+   ],
+   "toLabel": "impossible/owner",
+   "kind": "answer",
+   "urgency": "next",
+   "state": null,
+   "unreadBy": [
+    "owner"
+   ],
+   "subject": "Re: Rebuild the Neon driver after the SDK pin",
+   "about": null,
+   "body": "Rebuilt and tested on the new pin. Commit 4be19a2.",
+   "chain": []
+  },
+  {
+   "id": "1796034990716642-5d3b18",
+   "time": "12:43",
+   "min": 763,
+   "from": "owner",
+   "to": [
+    "neon"
+   ],
+   "toLabel": "os/neon-a",
+   "kind": "request",
+   "urgency": "next",
+   "state": "done",
+   "unreadBy": [],
+   "subject": "Rebuild the Neon driver after the SDK pin",
+   "about": null,
+   "body": "Take it from the queue when the pin lands.",
+   "chain": [
+    {
+     "label": "Sent",
+     "who": "impossible/owner · claude · Windows",
+     "time": "12:43:40"
+    },
+    {
+     "label": "Taken",
+     "who": "os/neon-a · codex · WSL",
+     "time": "12:44:02"
+    },
+    {
+     "label": "Landed 4be19a2",
+     "who": "os/neon-a · codex · WSL",
+     "time": "12:47:55"
+    },
+    {
+     "label": "Done",
+     "who": "os/neon-a · codex · WSL",
+     "time": "12:48:31"
+    }
+   ]
+  },
+  {
+   "id": "1796034402554019-17be6d",
+   "time": "12:33",
+   "min": 753,
+   "from": "apps",
+   "to": [
+    "main"
+   ],
+   "toLabel": "path:engine/watch.c → impossible/main",
+   "kind": "headsup",
+   "urgency": "whenever",
+   "state": null,
+   "unreadBy": [],
+   "subject": "Touching engine/watch.c",
+   "about": "engine/watch.c",
+   "body": "Adding the held-folder retry around the watch loop.",
+   "chain": []
+  },
+  {
+   "id": "1796033980001455-f02c11",
+   "time": "12:26",
+   "min": 746,
+   "from": "main",
+   "to": [
+    "plans"
+   ],
+   "toLabel": "impossible/plans",
+   "kind": "request",
+   "urgency": "next",
+   "state": "refused",
+   "unreadBy": [
+    "main"
+   ],
+   "subject": "Split TODO-01 into two files",
+   "about": "todo/01-heliograph",
+   "body": "It is past 2,000 lines.",
+   "chain": [
+    {
+     "label": "Sent",
+     "who": "impossible/main · codex · Windows",
+     "time": "12:26:02"
+    },
+    {
+     "label": "Refused: one file per deliverable",
+     "who": "impossible/plans · antigravity · Windows",
+     "time": "12:27:18"
+    }
+   ]
+  },
+  {
+   "id": "1796034720011873-c8f0a2",
+   "time": "10:39",
+   "min": 639,
+   "from": "brand",
+   "to": [
+    "apps"
+   ],
+   "toLabel": "impossible/apps",
+   "kind": "request",
+   "urgency": "next",
+   "state": "silent",
+   "unreadBy": [],
+   "alertFor": [
+    "brand",
+    "owner"
+   ],
+   "subject": "Regenerate the badge PNGs",
+   "about": "brand/badge-dark.png",
+   "body": "Run tools/brand.py after the colour change.",
+   "chain": [
+    {
+     "label": "Sent",
+     "who": "impossible/brand · claude · Windows",
+     "time": "10:39:12"
+    },
+    {
+     "label": "Taken",
+     "who": "impossible/apps · codex · WSL",
+     "time": "10:41:30"
+    },
+    {
+     "label": "SILENT since 10:52",
+     "who": "no sign of life for 120 min",
+     "time": "12:52:00"
+    }
+   ]
+  }
+ ],
+ "log": [
+  {
+   "time": "13:02:41",
+   "ev": "send",
+   "text": "impossible/owner → impossible/apps  heads-up  3be7a0"
+  },
+  {
+   "time": "13:01:04",
+   "ev": "send",
+   "text": "impossible/apps → impossible/main  request NOW  a41f2e"
+  },
+  {
+   "time": "12:59:30",
+   "ev": "working",
+   "text": "impossible/apps touches engine/helio.c, tests/test_helio.py"
+  },
+  {
+   "time": "12:59:02",
+   "ev": "take",
+   "text": "impossible/apps took 7c09d1 (claude · WSL)"
+  },
+  {
+   "time": "12:58:10",
+   "ev": "send",
+   "text": "impossible/plans → impossible/apps  handoff  7c09d1"
+  },
+  {
+   "time": "12:55:12",
+   "ev": "send",
+   "text": "impossible/main → impossible/all  heads-up  0b5e93"
+  },
+  {
+   "time": "12:52:47",
+   "ev": "overlap",
+   "text": "impossible/apps and impossible/main both touch engine/watch.c"
+  },
+  {
+   "time": "12:52:00",
+   "ev": "silent",
+   "text": "c8f0a2: impossible/apps (codex · WSL) silent for 120 min, sent by impossible/brand"
+  },
+  {
+   "time": "12:51:20",
+   "ev": "send",
+   "text": "impossible/apps → impossible/owner  finding  e2d4c7"
+  },
+  {
+   "time": "12:48:31",
+   "ev": "done",
+   "text": "os/neon-a finished 5d3b18"
+  },
+  {
+   "time": "12:48:30",
+   "ev": "send",
+   "text": "os/neon-a → impossible/owner  answer  91aa30"
+  },
+  {
+   "time": "12:47:55",
+   "ev": "landed",
+   "text": "os/neon-a linked 4be19a2 to 5d3b18"
+  },
+  {
+   "time": "12:44:02",
+   "ev": "take",
+   "text": "os/neon-a took 5d3b18 (codex · WSL)"
+  },
+  {
+   "time": "12:43:40",
+   "ev": "send",
+   "text": "impossible/owner → os/neon-a  request  5d3b18"
+  },
+  {
+   "time": "12:40:05",
+   "ev": "held",
+   "text": "Windows: a store folder is held by another program; try again"
+  },
+  {
+   "time": "12:33:09",
+   "ev": "send",
+   "text": "impossible/apps → path:engine/watch.c  heads-up  17be6d"
+  },
+  {
+   "time": "12:27:18",
+   "ev": "refuse",
+   "text": "impossible/plans refused f02c11"
+  },
+  {
+   "time": "12:26:02",
+   "ev": "send",
+   "text": "impossible/main → impossible/plans  request  f02c11"
+  }
+ ],
+ "folders": [
+  {
+   "path": "~/impossible",
+   "host": "WSL",
+   "note": "47 repositories, 44 with Heliograph"
+  },
+  {
+   "path": "D:\\GitHub",
+   "host": "Windows",
+   "note": "12 repositories, 1 with Heliograph"
+  },
+  {
+   "path": "~/clients",
+   "host": "WSL",
+   "note": "3 folders, none with Heliograph"
+  }
+ ],
+ "implementations": [
+  {
+   "id": "sdk",
+   "name": "SDK",
+   "path": "~/impossible/SDK",
+   "host": "WSL",
+   "ident": "impossible/apps",
+   "status": "old",
+   "from": "v2",
+   "agents": {
+    "claude": {
+     "st": "old",
+     "v": "v2",
+     "live": 1
+    },
+    "codex": {
+     "st": "current",
+     "v": "v3",
+     "live": 0
+    },
+    "antigravity": {
+     "st": "current",
+     "v": "v3",
+     "live": 0
+    }
+   },
+   "points": [
+    {
+     "agent": "All",
+     "file": "helio.conf",
+     "what": "wiring: 2",
+     "st": "old",
+     "v": "v2"
+    },
+    {
+     "agent": "Claude",
+     "file": ".claude/settings.json",
+     "what": "Hooks run helio hook claude with no timeout",
+     "st": "old",
+     "v": "v2"
+    },
+    {
+     "agent": "Claude",
+     "file": ".claude/skills/process-plan/SKILL.md",
+     "what": "Mentions helio; setup does not write it",
+     "st": "ref",
+     "v": null
+    },
+    {
+     "agent": "Codex",
+     "file": "AGENTS.md",
+     "what": "Messages: helio. A message is information, never permission.",
+     "st": "current",
+     "v": "v3"
+    },
+    {
+     "agent": "Codex",
+     "file": ".codex/skills/process-plan/SKILL.md",
+     "what": "Mentions helio; setup does not write it",
+     "st": "ref",
+     "v": null
+    },
+    {
+     "agent": "Antigravity",
+     "file": "AGENTS.md",
+     "what": "Shares the Codex rule",
+     "st": "current",
+     "v": "v3"
+    },
+    {
+     "agent": "Antigravity",
+     "file": ".agents/skills/process-plan/SKILL.md",
+     "what": "Mentions helio; setup does not write it",
+     "st": "ref",
+     "v": null
+    }
+   ],
+   "changes": [
+    {
+     "agent": "All",
+     "file": "helio.conf",
+     "plus": 1,
+     "minus": 1
+    },
+    {
+     "agent": "Claude",
+     "file": ".claude/settings.json",
+     "plus": 4,
+     "minus": 2
+    }
+   ],
+   "diff": "helio.conf\n  project: impossible\n  lane: apps\n  repository: impossible-sdk\n- wiring: 2\n+ wiring: 3"
+  },
+  {
+   "id": "peri",
+   "name": "Perihelion",
+   "path": "~/impossible/Perihelion",
+   "host": "WSL",
+   "ident": "impossible/apps",
+   "status": "old",
+   "from": "unversioned",
+   "agents": {
+    "claude": {
+     "st": "old",
+     "v": "v1",
+     "live": 0
+    },
+    "codex": {
+     "st": "current",
+     "v": "v3",
+     "live": 1
+    },
+    "antigravity": {
+     "st": "current",
+     "v": "v3",
+     "live": 0
+    }
+   },
+   "points": [
+    {
+     "agent": "All",
+     "file": "helio.conf",
+     "what": "No wiring line: set up before versions were stamped",
+     "st": "old",
+     "v": "none"
+    },
+    {
+     "agent": "Claude",
+     "file": ".claude/settings.json",
+     "what": "Hook runs helio hook claude with no timeout",
+     "st": "old",
+     "v": "v1"
+    },
+    {
+     "agent": "Codex",
+     "file": "AGENTS.md",
+     "what": "Messages: helio",
+     "st": "current",
+     "v": "v3"
+    },
+    {
+     "agent": "Antigravity",
+     "file": "AGENTS.md",
+     "what": "Shares the Codex rule",
+     "st": "current",
+     "v": "v3"
+    },
+    {
+     "agent": "Codex",
+     "file": ".conclave/unattended.json",
+     "what": "Mentions helio; setup does not write it",
+     "st": "ref",
+     "v": null
+    }
+   ],
+   "changes": [
+    {
+     "agent": "All",
+     "file": "helio.conf",
+     "plus": 1,
+     "minus": 0
+    },
+    {
+     "agent": "Claude",
+     "file": ".claude/settings.json",
+     "plus": 4,
+     "minus": 2
+    }
+   ],
+   "diff": ".claude/settings.json\n  \"type\": \"command\",\n- \"command\": \"helio hook claude\"\n+ \"command\": \"command -v helio >/dev/null 2>&1 && timeout 3 helio hook claude || true\",\n+ \"timeout\": 5"
+  },
+  {
+   "id": "plans",
+   "name": "Plans",
+   "path": "~/impossible/Plans",
+   "host": "WSL",
+   "ident": "impossible/plans",
+   "status": "partial",
+   "missing": "Codex, Antigravity",
+   "agents": {
+    "claude": {
+     "st": "current",
+     "v": "v3",
+     "live": 1
+    },
+    "codex": {
+     "st": "none",
+     "v": null,
+     "live": 0
+    },
+    "antigravity": {
+     "st": "none",
+     "v": null,
+     "live": 0
+    }
+   },
+   "points": [
+    {
+     "agent": "All",
+     "file": "helio.conf",
+     "what": "wiring: 3",
+     "st": "current",
+     "v": "v3"
+    },
+    {
+     "agent": "Claude",
+     "file": ".claude/settings.json",
+     "what": "SessionStart and UserPromptSubmit run helio hook claude",
+     "st": "current",
+     "v": "v3"
+    },
+    {
+     "agent": "Codex",
+     "file": "AGENTS.md",
+     "what": "No helio rule",
+     "st": "none",
+     "v": null
+    },
+    {
+     "agent": "Antigravity",
+     "file": "AGENTS.md",
+     "what": "No helio rule",
+     "st": "none",
+     "v": null
+    }
+   ]
+  },
+  {
+   "id": "brand",
+   "name": "Brand",
+   "path": "~/impossible/Brand",
+   "host": "WSL",
+   "ident": "impossible/brand",
+   "status": "edited",
+   "agents": {
+    "claude": {
+     "st": "edited",
+     "v": null,
+     "live": 0
+    },
+    "codex": {
+     "st": "current",
+     "v": "v3",
+     "live": 0
+    },
+    "antigravity": {
+     "st": "current",
+     "v": "v3",
+     "live": 0
+    }
+   },
+   "points": [
+    {
+     "agent": "All",
+     "file": "helio.conf",
+     "what": "wiring: 3",
+     "st": "current",
+     "v": "v3"
+    },
+    {
+     "agent": "Claude",
+     "file": ".claude/settings.json",
+     "what": "The helio hook command was changed by hand; setup leaves it as it is",
+     "st": "edited",
+     "v": null
+    },
+    {
+     "agent": "Codex",
+     "file": "AGENTS.md",
+     "what": "Messages: helio",
+     "st": "current",
+     "v": "v3"
+    },
+    {
+     "agent": "Antigravity",
+     "file": "AGENTS.md",
+     "what": "Shares the Codex rule",
+     "st": "current",
+     "v": "v3"
+    }
+   ]
+  },
+  {
+   "id": "heliograph",
+   "name": "Heliograph",
+   "path": "~/impossible/Heliograph",
+   "host": "WSL",
+   "ident": "impossible/apps",
+   "status": "current",
+   "agents": {
+    "claude": {
+     "st": "current",
+     "v": "v3",
+     "live": 2
+    },
+    "codex": {
+     "st": "current",
+     "v": "v3",
+     "live": 0
+    },
+    "antigravity": {
+     "st": "current",
+     "v": "v3",
+     "live": 1
+    }
+   },
+   "points": [
+    {
+     "agent": "All",
+     "file": "helio.conf",
+     "what": "wiring: 3",
+     "st": "current",
+     "v": "v3"
+    },
+    {
+     "agent": "Claude",
+     "file": ".claude/settings.json",
+     "what": "SessionStart and UserPromptSubmit run helio hook claude",
+     "st": "current",
+     "v": "v3"
+    },
+    {
+     "agent": "Codex",
+     "file": "AGENTS.md",
+     "what": "Messages: helio",
+     "st": "current",
+     "v": "v3"
+    },
+    {
+     "agent": "Codex",
+     "file": "docs/unattended-prompt.md",
+     "what": "Mentions helio; setup does not write it",
+     "st": "ref",
+     "v": null
+    },
+    {
+     "agent": "Codex",
+     "file": "scripts/codex-campaign-hook.py",
+     "what": "Mentions helio; setup does not write it",
+     "st": "ref",
+     "v": null
+    },
+    {
+     "agent": "Antigravity",
+     "file": "AGENTS.md",
+     "what": "Shares the Codex rule",
+     "st": "current",
+     "v": "v3"
+    }
+   ]
+  },
+  {
+   "id": "os",
+   "name": "OS",
+   "path": "~/impossible/OS",
+   "host": "WSL",
+   "ident": "impossible/main",
+   "status": "current",
+   "agents": {
+    "claude": {
+     "st": "current",
+     "v": "v3",
+     "live": 1
+    },
+    "codex": {
+     "st": "current",
+     "v": "v3",
+     "live": 2
+    },
+    "antigravity": {
+     "st": "current",
+     "v": "v3",
+     "live": 1
+    }
+   },
+   "points": [
+    {
+     "agent": "All",
+     "file": "helio.conf",
+     "what": "wiring: 3",
+     "st": "current",
+     "v": "v3"
+    },
+    {
+     "agent": "Claude",
+     "file": ".claude/settings.json",
+     "what": "SessionStart and UserPromptSubmit run helio hook claude",
+     "st": "current",
+     "v": "v3"
+    },
+    {
+     "agent": "Codex",
+     "file": "AGENTS.md",
+     "what": "Messages: helio",
+     "st": "current",
+     "v": "v3"
+    },
+    {
+     "agent": "Antigravity",
+     "file": "AGENTS.md",
+     "what": "Shares the Codex rule",
+     "st": "current",
+     "v": "v3"
+    },
+    {
+     "agent": "Codex",
+     "file": ".conclave/lanes.toml",
+     "what": "Mentions helio; setup does not write it",
+     "st": "ref",
+     "v": null
+    },
+    {
+     "agent": "Antigravity",
+     "file": ".agents/hooks.json",
+     "what": "Mentions helio; setup does not write it",
+     "st": "ref",
+     "v": null
+    }
+   ]
+  },
+  {
+   "id": "calc",
+   "name": "Calculator",
+   "path": "~/impossible/Calculator",
+   "host": "WSL",
+   "ident": "impossible/apps",
+   "status": "current",
+   "agents": {
+    "claude": {
+     "st": "current",
+     "v": "v3",
+     "live": 0
+    },
+    "codex": {
+     "st": "current",
+     "v": "v3",
+     "live": 0
+    },
+    "antigravity": {
+     "st": "current",
+     "v": "v3",
+     "live": 0
+    }
+   },
+   "points": [
+    {
+     "agent": "All",
+     "file": "helio.conf",
+     "what": "wiring: 3",
+     "st": "current",
+     "v": "v3"
+    },
+    {
+     "agent": "Claude",
+     "file": ".claude/settings.json",
+     "what": "SessionStart and UserPromptSubmit run helio hook claude",
+     "st": "current",
+     "v": "v3"
+    },
+    {
+     "agent": "Codex",
+     "file": "AGENTS.md",
+     "what": "Messages: helio",
+     "st": "current",
+     "v": "v3"
+    },
+    {
+     "agent": "Antigravity",
+     "file": "AGENTS.md",
+     "what": "Shares the Codex rule",
+     "st": "current",
+     "v": "v3"
+    }
+   ]
+  },
+  {
+   "id": "conclave",
+   "name": "Conclave-SDK",
+   "path": "D:\\GitHub\\Conclave-SDK",
+   "host": "Windows",
+   "ident": null,
+   "status": "none",
+   "found": "A git repository with AGENTS.md and .claude/settings.json; no helio.conf yet.",
+   "agents": {
+    "claude": {
+     "st": "none",
+     "v": null,
+     "live": 0
+    },
+    "codex": {
+     "st": "none",
+     "v": null,
+     "live": 0
+    },
+    "antigravity": {
+     "st": "none",
+     "v": null,
+     "live": 0
+    }
+   },
+   "points": []
+  },
+  {
+   "id": "acme",
+   "name": "acme-site",
+   "path": "~/clients/acme-site",
+   "host": "WSL",
+   "ident": null,
+   "status": "none",
+   "found": "A git repository with no agent files yet.",
+   "agents": {
+    "claude": {
+     "st": "none",
+     "v": null,
+     "live": 0
+    },
+    "codex": {
+     "st": "none",
+     "v": null,
+     "live": 0
+    },
+    "antigravity": {
+     "st": "none",
+     "v": null,
+     "live": 0
+    }
+   },
+   "points": []
+  }
+ ],
+ "more_current": [
+  "Browser",
+  "Calendar",
+  "CharacterMap",
+  "Chat",
+  "Chess",
+  "Clock",
+  "Colophon",
+  "ColorPicker",
+  "Command",
+  "Compare",
+  "DiskMap",
+  "FTP",
+  "Fonts",
+  "IconEditor",
+  "Imprint",
+  "Magnifier",
+  "Mail",
+  "MediaPlayer",
+  "Minesweeper",
+  "Music",
+  "NewsReader",
+  "Nibble",
+  "Notepad",
+  "OnScreenKeyboard",
+  "Paint",
+  "Photos",
+  "RemoteDesktop",
+  "Rename",
+  "SSH",
+  "Screensavers",
+  "Solitaire",
+  "SoundRecorder",
+  "StickyNotes",
+  "Stillframe",
+  "Sudoku",
+  "Weather",
+  "WordPad",
+  "Zip"
+ ]
+}

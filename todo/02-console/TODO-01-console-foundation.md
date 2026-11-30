@@ -1,0 +1,393 @@
+---
+schema_version: 1
+id: console-foundation
+domain: 02-console
+status: active
+title: "TODO-01 -- Console foundation"
+---
+
+# TODO-01 -- Console foundation
+
+> **Goal:** A WPF program on .NET 11 builds and tests from WSL, draws its window shell in Light, Dark and System exactly as `design/SPEC.md` says, reads the store only through `helio --json` with a refresh loop that stays true, keeps its settings safely, installs beside `helio`, and has an off-screen parity harness that compares any page with `design/console/reference` without showing a window or taking input.
+
+> **Current state:** Measured 2026-11-30 at `17c7844`. There is no `console/` folder and no C# in the repository. The .NET SDK 11.0.100 is installed on Windows (`dotnet.exe --list-sdks`) and reached from WSL; the repository lives on WSL's disk. The design, its 25 reference states, the fixture and the tokens are in `design/` (`design/SPEC.md`, `design/tokens.json`, `design/console/`). `.conclave/design-lint.json` runs the strict design lint on `console/src` from the pre-commit hook. CI (`.github/workflows/build.yml`) builds the C program on Linux and Windows only.
+
+## Inputs
+
+- `design/SPEC.md`: "Units, fonts and window", "Themes", "Shell", "Data and truth", "Parity ids" and "Visual parity tests".
+- `design/tokens.json` (every colour, font and size), `design/console/states.json`, `design/console/fixture.json`, `design/console/reference/*.png` and `*.json`.
+- `docs/specs/2026-11-30-heliograph-console-design.md`: "Parts", "Console data flow", "Build, test and install".
+- `tools/install.py` (the Windows install `--windows`), `.github/workflows/build.yml`, `scripts/design-lint.py`.
+- -> XREF: D01 T02 §1 -- `helio version --json` is read by the readers here.
+- -> XREF: D02 T02 §15 -- the messages parity tests use the harness built here.
+- -> XREF: D02 T03 §16 -- the implementations parity tests use the harness built here.
+
+## Outcome
+
+- `python3 tools/console_build.py --test` builds and runs every console test on Windows from WSL and exits 0, in CI too.
+- The console opens in its window shell with the navigation, title strip and theme switch, in Light, Dark and System, with System following Windows live, and keeps the choice.
+- The console reads `helio version`, `lanes` and `log --since` into one snapshot, refreshed every 2 s and fully every 60 s, and shows when it is stale.
+- `ShellParityTests` renders the shell off screen and matches the shell elements of `messages-light`, `messages-dark` and `impl-light`.
+- `python3 tools/install.py --console` installs the console with a Start menu shortcut, and `--console --remove` removes both.
+
+**Adjacency:** list=not-applicable (this file draws no list; the lane and message lists are D02 T02); document=not-applicable (nothing is carried or printed); settings=applicable @ D02 T01 §5; reporting=not-applicable (no report here); notifications=not-applicable (the tray belongs to D02 T02); permissions=not-applicable (a local program for the owner of the machine; helio applies its own rules); audit=applicable @ D02 T01 §7; exchange=not-applicable (settings are not imported or exported); reverse=applicable @ D02 T01 §14
+
+**Adjacency rationale:** The settings file is the only state the console owns (§5); every other value is read from helio. The helio runner records every call it makes and its exit for diagnosis (§7). The install can be removed (§14).
+
+## Implementation Order
+
+| Order | Section | Deliverable | Depends On | Status |
+| ----- | ------- | ----------- | ---------- | ------ |
+| 1 | §1 | Console solution built from WSL | -- | [ ] |
+| 2 | §2 | Console tests run from WSL | §1 | [ ] |
+| 3 | §3 | Console build and tests in CI | §2 | [ ] |
+| 4 | §4 | Theme dictionaries generated from the tokens | §1 | [ ] |
+| 5 | §5 | Settings file with atomic write and read-back | §2 | [ ] |
+| 6 | §6 | Theme service for Light, Dark and System | §4, §5 | [ ] |
+| 7 | §7 | Helio runner with limits and exit mapping | §2 | [ ] |
+| 8 | §8 | Readers of real helio JSON | §7, D01 T02 §4, D01 T02 §5, D01 T02 §6 | [ ] |
+| 9 | §9 | Fixture data source with a fixed clock | §8 | [ ] |
+| 10 | §10 | Store refresh loop and freshness | §8 | [ ] |
+| 11 | §11 | Window shell and navigation frame | §6, §9, §10 | [ ] |
+| 12 | §12 | Theme switch in the title strip | §11 | [ ] |
+| 13 | §13 | Off-screen parity harness | §9, §11 | [ ] |
+| 14 | §14 | Console install and Start menu shortcut | §2 | [ ] |
+| 15 | §15 | Operator check of drag, snap and tray | §11, §14 | [ ] |
+
+## 1. Console solution built from WSL
+
+The console is C# and must build with the Windows .NET 11 SDK while the repository stays on WSL's disk, from one command an unattended run can call.
+
+**Phase:** 6
+**Needs:** dotnet-windows
+**Surface:** no
+
+**Build order:**
+
+1. Lay out the solution. Done when: `console/Heliograph.Console.sln` holds `src/Heliograph.Console.Core` (net11.0), `src/Heliograph.Console` (net11.0-windows, WPF) and the two test projects of §2, with shared settings in `console/Directory.Build.props`.
+2. Build it from WSL. Done when: `python3 tools/console_build.py` copies `console/` and `design/` to a build folder on the Windows disk, runs `dotnet.exe build -c Release` there, and exits with its code.
+
+- [ ] Write `console/Directory.Build.props` with `Nullable` enable, `TreatWarningsAsErrors` true, `LangVersion` latest and `Deterministic` true (spec "Parts"). Done when: a warning fails the build. Cheaper substitute: per-project settings that drift.
+- [ ] Create `console/src/Heliograph.Console.Core/Heliograph.Console.Core.csproj` targeting `net11.0` with no WPF reference. Done when: it builds and holds no `System.Windows` using. Cheaper substitute: one WPF project for everything, which cannot be unit tested without WPF.
+- [ ] Create `console/src/Heliograph.Console/Heliograph.Console.csproj` targeting `net11.0-windows` with `UseWPF` and `UseWindowsForms` (for the tray icon), `App.xaml` and an empty `Shell/MainWindow.xaml`, and the Heliograph icon from `brand/icon.ico`. Done when: the build produces `Heliograph.Console.exe`. Cheaper substitute: none.
+- [ ] Write `tools/console_build.py` that resolves the Windows build folder (`%LOCALAPPDATA%\Heliograph\console-build` through `cmd.exe /c echo %LOCALAPPDATA%` and `wslpath`), mirrors `console/`, `design/` and `brand/` there with `rsync --delete`, and runs `dotnet.exe build` with the output bounded and the full log written to the scratch folder (`paths.scratch` of `.conclave/local.toml`, else the temporary folder). Done when: `python3 tools/console_build.py` exits 0 and prints the log path. Cheaper substitute: building over the `\\wsl.localhost` share, which is slow and unreliable for restore.
+- [ ] Start the build through `tools/console_build.ps1` on the Windows side, which starts `dotnet.exe` itself (`Start-Process -NoNewWindow -PassThru`) and, past 15 minutes, stops its whole Windows process tree with `taskkill.exe /T /F /PID` on the Windows process id it owns (global rule: a child never outlives its test; a WSL process id means nothing to Windows). Done when: `ConsoleBuild.test_timeout_kills_the_windows_tree` in `tests/test_console_build.py` runs the script with a fake that starts a child and sleeps, and finds neither left in `tasklist.exe` by their own ids. Cheaper substitute: `taskkill.exe` on the WSL interop process id, which can hit an unrelated Windows process or none.
+- [ ] Add `console/` build output folders (`bin/`, `obj/`) to `.gitignore`. Done when: `git status --short` is clean after a build. Cheaper substitute: none.
+- [ ] Commit: `console: solution that builds on Windows from WSL`
+
+**Test checkpoint:** `python3 tools/console_build.py` exits 0, and `python3 -m unittest tests.test_console_build` passes, failing when the script kills only `dotnet.exe` and leaves its child.
+
+## 2. Console tests run from WSL
+
+Every later section proves itself with `dotnet test`, so the runner must take a filter, run unit and parity tests, and bring results and failure images back to WSL.
+
+**Phase:** 6
+**Needs:** dotnet-windows
+**Surface:** no
+
+**Build order:**
+
+1. Add the test projects. Done when: `console/tests/Heliograph.Console.Tests` (xUnit v3, net11.0) and `console/tests/Heliograph.Console.Parity` (xUnit v3, net11.0-windows, WPF) build in the solution.
+2. Run them. Done when: `python3 tools/console_build.py --test [--filter <expr>]` runs `dotnet.exe test`, prints the pass and fail counts, and copies the TRX results and the `parity-out` folder to the scratch folder.
+
+- [ ] Create `console/tests/Heliograph.Console.Tests/Heliograph.Console.Tests.csproj` referencing Core, with a first `SmokeTests.Core_builds` test. Done when: it passes under `--test`. Cheaper substitute: none.
+- [ ] Create `console/tests/Heliograph.Console.Parity/Heliograph.Console.Parity.csproj` referencing the WPF project, with `StaFact` support through a small `StaTheoryAttribute` helper that runs a test on its own STA thread. Done when: `Parity.SmokeTests.Runs_on_sta` asserts `Thread.CurrentThread.GetApartmentState() == STA`. Cheaper substitute: a WPF test on the pool thread, which throws.
+- [ ] Add `--test`, `--filter` and `--parity` (parity tests only) to `tools/console_build.py`, passing `--logger trx` and `--results-directory`, and copying results back. Done when: a failing test makes the command exit 1 and print its name. Cheaper substitute: printing the whole `dotnet test` log, which floods the terminal.
+- [ ] Name the console's build and test commands in the "This repository" list of `AGENTS.md` (`python3 tools/console_build.py --test` and `--parity`). Done when: the line is there. Cheaper substitute: leaving agents to find the tool.
+- [ ] Set `HELIO_CONSOLE_DESIGN` for the tests to the copied `design/` folder so tests find references without a relative climb. Done when: the parity smoke test reads `design/console/states.json` through it. Cheaper substitute: `../../../..` paths, which break in CI.
+- [ ] Commit: `console: unit and parity test projects run from WSL`
+
+**Test checkpoint:** `python3 tools/console_build.py --test` exits 0 with two passing tests, and exits 1 when `SmokeTests.Core_builds` asserts false.
+
+## 3. Console build and tests in CI
+
+The console is built and tested on every push, on the Windows runner the C program already uses.
+
+**Phase:** 6
+**Needs:** dotnet-windows
+**Surface:** no
+
+**Build order:**
+
+1. Add a job. Done when: `.github/workflows/build.yml` has a `console` job on `windows-latest` that sets up .NET 11 and runs `dotnet test console/Heliograph.Console.sln -c Release`.
+2. Keep evidence. Done when: the job uploads the TRX results and any parity failure images as an artifact on failure.
+
+- [ ] Add the `console` job with `actions/setup-dotnet` pinned to `11.0.x` and `HELIO_CONSOLE_DESIGN` set to the checkout's `design` folder. Done when: the job is green on a push. Cheaper substitute: running only `build`, which never runs a parity test.
+- [ ] Install Cascadia Code (OFL) from its GitHub release in a first step and check that `segoeui.ttf`, `seguisb.ttf` and `segoeuib.ttf` are present (Segoe UI ships with every Windows image), failing with the missing file named. Done when: the step passes on `windows-latest` and names the fonts in the job summary. Cheaper substitute: letting a missing font fail parity with an unclear diff, or skipping parity in CI.
+- [ ] Upload `TestResults/` and `parity-out/` with `actions/upload-artifact` when the job fails. Done when: a deliberately failing run shows the artifact. Cheaper substitute: none.
+- [ ] Commit: `ci: build and test the console`
+
+**Test checkpoint:** `python3 scripts/ci_status.py` reports the `console` job green on the section's commit.
+
+## 4. Theme dictionaries generated from the tokens
+
+Every colour and font the console draws comes from `design/tokens.json`; the XAML dictionaries are generated so they cannot drift.
+
+**Phase:** 6
+**Needs:** dotnet-windows
+**Surface:** no
+
+**Build order:**
+
+1. Generate. Done when: `python3 tools/console_tokens.py` writes `console/src/Heliograph.Console/Themes/Generated/Tokens.Light.xaml`, `Tokens.Dark.xaml` and `Tokens.Shared.xaml` from `design/tokens.json`.
+2. Guard. Done when: `python3 tools/console_tokens.py --check` exits 1 when a generated file differs from the tokens, and the build runs it.
+
+- [ ] Write `tools/console_tokens.py` turning each colour into a `Color` and a `SolidColorBrush` keyed `Color.<name>` and `Brush.<name>` (rgba to `#AARRGGBB`), each type style into a `Style` keyed `Text.<name>`, sizes, spaces and radii into `sys:Double` and `CornerRadius` resources, and fonts into `FontFamily` resources. Done when: the three files are written with a generated-file notice and every token appears once. Cheaper substitute: hand-written XAML.
+- [ ] Write through a temporary file and `os.replace`. Done when: an interrupted run leaves the old files whole (`ConsoleTokens.test_atomic_write` in `tests/test_console_tokens.py`). Cheaper substitute: direct writes.
+- [ ] Add `--check` and call it from `tools/console_build.py` before the build. Done when: changing one token value without regenerating fails the build with the token named. Cheaper substitute: none.
+- [ ] Prove every colour of `design/tokens.json` reaches XAML in `ConsoleTokens.test_every_colour_is_generated`. Done when: the test fails when one colour is dropped from the generator.
+- [ ] Commit: `console: theme dictionaries generated from design tokens`
+
+**Test checkpoint:** `python3 -m unittest tests.test_console_tokens` passes and `python3 tools/console_tokens.py --check` exits 0; the check exits 1 after editing one generated brush by hand.
+
+## 5. Settings file with atomic write and read-back
+
+The console's own state (theme, watched folders, watch flag, selected lane, window placement) lives in one file that survives a crash.
+
+**Phase:** 6
+**Needs:** dotnet-windows
+**Surface:** no
+
+**Build order:**
+
+1. Model and store. Done when: `ConsoleSettings` and `SettingsStore` in `console/src/Heliograph.Console.Core/Settings/` load and save `%LOCALAPPDATA%\Heliograph\console.json`.
+2. Prove safety. Done when: a save writes a temporary file, replaces the old one, and reads it back; a damaged file loads defaults and is kept as `console.json.damaged`.
+
+- [ ] Define `ConsoleSettings` (`Theme` Light, Dark or System; `WatchedFolders` list of host, WSL distribution and absolute path; `WatchNewFolders`; `SelectedLane`; `WindowPlacement`) with System, `~/impossible` in the default WSL distribution resolved to its absolute path at first start, and true as the first-start values (SPEC "Themes", "Implementations page"). Done when: `SettingsTests.Defaults_match_the_contract` passes with a fake distribution whose home is `/home/u`. Cheaper substitute: storing `~/impossible` unresolved, which another distribution reads differently.
+- [ ] Save to a uniquely named temporary file beside it (`console.json.<guid>.tmp`), then `File.Move(tmp, path, overwrite: true)`, which both creates the file on first save and replaces it after, then read it back and compare. Done when: `SettingsTests.First_save_creates`, `SettingsTests.Save_reads_back` and `SettingsTests.Interrupted_save_keeps_old_file` (a writer that throws after the temp write) pass from an empty settings folder, and two instances saving at once leave one whole file. Cheaper substitute: `File.Replace`, which fails when the file does not exist yet, or `File.WriteAllText` on the real file.
+- [ ] Load a file that is not valid JSON as defaults, after moving it to `console.json.damaged`, and report it once through the runner log of §7. Done when: `SettingsTests.Damaged_file_is_kept_aside` passes. Cheaper substitute: throwing on start, which locks the owner out.
+- [ ] Ignore unknown keys and keep a newer `schema_version` file untouched (load defaults, never overwrite it). Done when: `SettingsTests.Newer_file_is_not_overwritten` passes. Cheaper substitute: writing over a newer console's settings.
+- [ ] Commit: `console: settings with atomic save and read-back`
+
+**Test checkpoint:** `python3 tools/console_build.py --test --filter SettingsTests` exits 0, and `Save_reads_back` fails when the read-back is removed and the writer corrupts the file.
+
+## 6. Theme service for Light, Dark and System
+
+The theme is applied to the whole window at once, and System follows the Windows app mode while the console runs.
+
+**Phase:** 6
+**Needs:** dotnet-windows
+**Surface:** no
+
+**Build order:**
+
+1. Apply a theme. Done when: `ThemeService.Apply(ThemeChoice)` swaps the generated Light or Dark dictionary into `Application.Resources` and sets WPF's `ThemeMode` to match.
+2. Follow Windows. Done when: with System, a change of `AppsUseLightTheme` (read through `SystemEvents.UserPreferenceChanged` and the registry value) swaps the dictionary within a second.
+
+- [ ] Write `ThemeService` in `console/src/Heliograph.Console/Themes/ThemeService.cs` with `Choice`, `Effective` (Light or Dark) and `Changed`. Done when: `ThemeTests.Apply_dark_swaps_dictionary` (parity project, STA) finds `Brush.bg` equal to `#0A1430`. Cheaper substitute: per-control triggers on a theme flag.
+- [ ] Read the Windows app mode through an `IAppModeSource` with a registry implementation and a fixed one for tests. Done when: `ThemeTests.System_follows_app_mode` flips Effective when the fixed source flips. Cheaper substitute: reading the registry once at start.
+- [ ] Save the choice through `SettingsStore` and apply the saved one at start before the window is drawn. Done when: `ThemeTests.Choice_is_kept` passes. Cheaper substitute: applying after show, which flashes the wrong theme.
+- [ ] Commit: `console: Light, Dark and System themes`
+
+**Test checkpoint:** `python3 tools/console_build.py --test --filter ThemeTests` exits 0, and `System_follows_app_mode` fails when the change event is not subscribed.
+
+## 7. Helio runner with limits and exit mapping
+
+Every read and action goes through `helio`, so one runner owns finding it, calling it, bounding it and reading its exit.
+
+**Phase:** 6
+**Needs:** dotnet-windows
+**Surface:** no
+
+**Build order:**
+
+1. Find and call helio. Done when: `HelioRunner` finds the Windows install's `bin\helio.exe` (`%LOCALAPPDATA%\Heliograph\bin\helio.exe`) and the store that install names (the value `tools/win_install.py` gives `helio.cmd` as `HELIO_DEFAULT_STORE`), and runs it directly with an argument list, an optional identity (`--as`, `--session`), an optional body on standard input, and `--json`, from a neutral working folder with `HELIO_AS` and `HELIO_SESSION` removed for operator reads.
+2. Bound and map. Done when: a call over 10 s is stopped with its whole process tree, and the JSON reply on standard output with exits 0, 1, 2 and 3 maps to `Ok`, `Nothing`, `Refused` and `Failed`, with the reply's `error` as the reason and the held-folder reason mapped to `Held`.
+
+- [ ] Write `HelioRunner` and `HelioResult` in `console/src/Heliograph.Console.Core/Helio/` using `ProcessStartInfo.ArgumentList` with `CreateNoWindow` and redirected streams, never `helio.cmd` (its `%*` expands an argument's quotes and `&`). Done when: `HelioRunnerTests.Arguments_round_trip` passes a subject holding `" & % ^ | < >` and a body with a NUL-free 64 KiB text through a fake `helio.exe` (a small test console program that echoes its argv and stdin as JSON) unchanged. Cheaper substitute: a shell string, which breaks on spaces and metacharacters.
+- [ ] Stop the tree on timeout with `Process.Kill(entireProcessTree: true)` and report `Failed("helio did not answer in 10 s")`. Done when: `HelioRunnerTests.Timeout_kills_tree` finds no child of a fake that starts a child and sleeps; the fake writes at most 1 KiB. Cheaper substitute: killing the direct child.
+- [ ] Map the JSON reply: `error` and `code` give the reason for exits 2 and 3, `a store folder is held by another program` gives `Held`, a reply followed by a late non-zero exit keeps the reply and the failure, and stderr is read only when there is no reply. Done when: `HelioRunnerTests.Reply_envelope_maps` covers ok, nothing, refused, failed, held and late failure using replies captured from the real helio (`tools/console_capture.py --refusals`). Cheaper substitute: reading stderr, where a `--json` refusal never is.
+- [ ] Report helio not found as `Missing` with the paths looked at. Done when: `HelioRunnerTests.Missing_names_paths` passes. Cheaper substitute: an exception dialog.
+- [ ] Keep the last 200 calls (arguments without bodies, exit, time taken) in a ring for diagnosis, written to `%LOCALAPPDATA%\Heliograph\console.log` at most 1 MiB, rotated once. Done when: `HelioRunnerTests.Calls_are_logged_and_bounded` passes. Cheaper substitute: unbounded logging.
+- [ ] Commit: `console: one bounded runner for every helio call`
+
+**Test checkpoint:** `python3 tools/console_build.py --test --filter HelioRunnerTests` exits 0, and `Timeout_kills_tree` fails when `entireProcessTree` is false.
+
+## 8. Readers of real helio JSON
+
+The console's models are read from what helio really prints, proven against output captured from a real store.
+
+**Phase:** 6
+**Needs:** dotnet-windows
+**Surface:** no
+
+**Build order:**
+
+1. Capture real output. Done when: `tools/console_capture.py` seeds a scratch store with the built helio and writes `version`, `lanes`, the operator `log --all` and `feed --since` JSON, and refusal and held replies, into `console/tests/Heliograph.Console.Tests/Captured/`.
+2. Read it. Done when: `VersionReader`, `LanesReader`, `LogReader` and `FeedReader` in `console/src/Heliograph.Console.Core/Store/` read every captured file into `HelioVersion`, `LaneInfo`, `SessionInfo`, `MessageInfo`, `JobStep`, `ReaderTarget` and `Change` records.
+
+- [ ] Write `tools/console_capture.py` that runs helio with `HELIO_STORE` set to a new scratch folder, sends a request, a handoff, a heads-up, a finding and an answer, takes, lands and finishes a job, refuses one, marks two seen, and saves each JSON output. Done when: the folder holds the four files and the script deletes its store. Cheaper substitute: hand-written JSON, which proves nothing about helio.
+- [ ] Write the records and readers with `System.Text.Json` source generation, failing on a missing required field with its name. Done when: `ReaderTests.Reads_captured_lanes` and `ReaderTests.Reads_captured_log` pass. Cheaper substitute: `dynamic` reads that fail late.
+- [ ] Read `steps`, `seen_by`, `unread_targets`, `taker`, `state`, `silent`, `overdue`, `landed` and `urgency` of every message, and each feed change with its identity. Done when: `ReaderTests.Reads_job_states` finds open, taken, done, refused, the landed commit and a four-step chain, and `ReaderTests.Reads_feed_changes` finds a post, a step and a seen mark by identity. Cheaper substitute: subject and body only.
+- [ ] Refuse a newer version than the console knows (`helio <v> is newer than this console`) as a stale state rather than a crash. Done when: `ReaderTests.Newer_helio_is_reported` passes. Cheaper substitute: none.
+- [ ] Commit: `console: models read from real helio output`
+
+**Test checkpoint:** `python3 tools/console_build.py --test --filter ReaderTests` exits 0, and `Reads_captured_lanes` fails when `seen_by` is read from the wrong key.
+
+## 9. Fixture data source with a fixed clock
+
+The parity tests must draw exactly the design's data; a fixture source reads `design/console/fixture.json` behind the same interface the live source implements.
+
+**Phase:** 6
+**Needs:** dotnet-windows
+**Surface:** no
+
+**Build order:**
+
+1. Define the source. Done when: `IStoreSource` (snapshot, changes) and `IClock` in Core have a live implementation (runner, real clock) and a fixture implementation.
+2. Read the fixture. Done when: `FixtureSource` loads lanes, messages, log, folders, implementations and the store card of the fixture, and `FixedClock` reads 13:04 SAST on 2026-11-30.
+
+- [ ] Write `IStoreSource`, `StoreSnapshot` and `IClock` in `console/src/Heliograph.Console.Core/Store/`. Done when: the live source compiles against them. Cheaper substitute: view models reading files directly.
+- [ ] Write `FixtureSource` mapping each fixture field to the records of §8 (`unreadBy` to `seen_by` as its complement over each message's lanes). Done when: `FixtureTests.Counts_match_design` finds apps 2, main 2 (one NOW), owner 3, plans 1, brand 1, neon-a 0 unread, as `design/console/reference/messages-light.json` shows. Cheaper substitute: a second hand-made sample.
+- [ ] Label the fixture as sample data: it loads only in tests and when the console starts with `--demo`, which shows `Sample data` in the title strip. Done when: `FixtureTests.Demo_is_labelled` passes (AGENTS.md: demo data stays behind an explicit demo mode, labelled). Cheaper substitute: a hidden switch.
+- [ ] Commit: `console: fixture source with the design's data and clock`
+
+**Test checkpoint:** `python3 tools/console_build.py --test --filter FixtureTests` exits 0, and `Counts_match_design` fails when seen marks are not applied.
+
+## 10. Store refresh loop and freshness
+
+What the console shows must stay true: the watcher is a hint, the 2 s poll and the 60 s full read are the truth, and a failed read shows as stale.
+
+**Phase:** 6
+**Needs:** dotnet-windows
+**Surface:** no
+
+**Build order:**
+
+1. Loop. Done when: `RefreshLoop` reads `version`, `lanes` and the operator `log --all` at start, then every 2 s `lanes` and `feed --since <cursor>` (the reply's `next`), every 60 s everything, and 250 ms after a store watcher event.
+2. Freshness. Done when: `Freshness` is `Ok(checked at)` after a good read and `Stale(since)` after any failed one, until a good read.
+
+- [ ] Write `RefreshLoop` in `console/src/Heliograph.Console.Core/Refresh/` with an injectable timer and clock, upserting each feed change into the snapshot by its identity (a repeated change replaces, never duplicates) and replacing the snapshot whole on a full read. Done when: `RefreshTests.Feed_upserts_by_identity_and_full_replaces` passes with a scripted runner that repeats a change, delivers a late post and a seen mark on an old message. Cheaper substitute: appending changes, or counting from events in the console.
+- [ ] Debounce watcher events (250 ms) and never let a watcher event replace the 2 s poll. Done when: `RefreshTests.Watcher_is_a_hint` sees one read for ten events and still polls with no events. Cheaper substitute: watcher only.
+- [ ] Mark stale on `Failed`, `Held`, `Missing` or a reader refusal, keeping the last snapshot and its time, and record each `Held` as a console `held` event for the log. Expose one `Freshness` every view binds its counts to; before the first good read it is `Waiting`. Done when: `RefreshTests.Failure_marks_stale_and_keeps_snapshot`, `RefreshTests.First_read_failure_is_waiting` and `RefreshTests.Recovery_clears_stale` pass. Cheaper substitute: clearing the screen, or showing old numbers as fresh.
+- [ ] Never run two reads at once; a tick during a read is skipped. Done when: `RefreshTests.No_overlapping_reads` passes with a slow scripted runner. Cheaper substitute: none.
+- [ ] Commit: `console: refresh loop that stays true and shows when stale`
+
+**Test checkpoint:** `python3 tools/console_build.py --test --filter RefreshTests` exits 0, and `Failure_marks_stale_and_keeps_snapshot` fails when a failure leaves Freshness Ok.
+
+## 11. Window shell and navigation frame
+
+The window: own title strip with breadcrumb and window buttons, the navy navigation with header and store card, the content area and the status bar, per page.
+
+**Phase:** 6
+**Needs:** dotnet-windows
+**Surface:** yes
+**Fidelity:** `design/console/reference/messages-light.png`, `messages-dark.png`, `impl-light.png` and their JSON (elements `nav`, `nav.store`, `status`), `design/SPEC.md` "Units, fonts and window" and "Shell"
+**Job:** The owner opens the console and sees where they are (page, lane) and whether the store was read.
+**Treatment:** WPF with `WindowChrome`, the generated token dictionaries, Segoe UI Variable Text and Cascadia Code, no third-party controls.
+**Chrome:** The console window only: own title strip 40 high, Minimize, Maximize and Close 46 by 40, system caption behaviour kept.
+
+**Build order:**
+
+1. Draw the frame. Done when: `MainWindow` hosts `NavPane` (272 to 300 wide), `TitleStrip`, the page area and, on Messages, `StatusBar`, laid out as the reference boxes.
+2. Behave like a window. Done when: drag, double click to maximize, snap layouts on Maximize hover, and the saved placement restore work.
+
+- [ ] Set `WindowChrome` on `console/src/Heliograph.Console/Shell/MainWindow.xaml` with `CaptionHeight` 40 and the three buttons marked `WindowChrome.IsHitTestVisibleInChrome`, and answer `WM_NCHITTEST` through `ShellHitTest.Answer(point)`: `HTMAXBUTTON` over Maximize, `HTCAPTION` over the strip's empty part, `HTCLIENT` over controls. Done when: `ShellTests.Hit_test_answers` checks points over each part with no window shown and no input. Cheaper substitute: `WindowStyle=None` with a drag handler, which loses snap layouts.
+- [ ] Switch pages with `Implementations` and `Messages` in the navigation through `NavigateCommand`, keeping each page's selection and starting a scan on the first visit to Implementations. Done when: `ShellTests.Navigation_round_trip` invokes both items through their peers from the application root and finds the lane selection kept and one scan started. Cheaper substitute: two separate windows.
+- [ ] Build `Shell/NavPane.xaml` with the header (mark from `brand/icon/icon-24.svg` converted to a XAML `DrawingImage`, `Heliograph`, `Console`) and the store card bound to Freshness (`Store OK, checked <time>` or `Stale since <time>, retrying`), with AutomationIds `nav` and `nav.store`. Done when: `ShellTests.Shell_boxes_match_reference` arranges the shell at 1440 by 940 and finds `nav`, `nav.store` and `status` within 2 px of `design/console/reference/messages-light.json`. Cheaper substitute: a PNG of the mark, which blurs at 125%.
+- [ ] Build `Shell/TitleStrip.xaml` with the breadcrumb (`Console / <lane>` with the lane in the code font) and the window buttons. Done when: the breadcrumb text equals the reference. Cheaper substitute: the system title bar.
+- [ ] Build `Shell/StatusBar.xaml` (`status`) with `Latest` and the newest log line, and `Tray: <n> unread, <m> NOW`, bound to the snapshot. Done when: its box and text match `messages-light.json`. Cheaper substitute: none.
+- [ ] Enforce the 1100 by 720 minimum and restore the saved placement on a visible monitor. Done when: `ShellTests.Placement_off_screen_is_reset` passes. Cheaper substitute: none.
+- [ ] Commit: `console: window shell, navigation frame and status bar`
+
+**Test checkpoint:** `python3 tools/console_build.py --parity --filter ShellTests` exits 0, and `Shell_boxes_match_reference` fails when the navigation is 280 wide.
+
+## 12. Theme switch in the title strip
+
+The Light, Dark and System switch on every page, with the note that says what System follows.
+
+**Phase:** 6
+**Needs:** dotnet-windows
+**Surface:** yes
+**Fidelity:** `design/console/reference/messages-light.png`, `messages-dark.png`, `messages-system-dark.png` (elements `title.theme`, `title.theme.light`, `title.theme.dark`, `title.theme.system`), `design/SPEC.md` "Themes"
+**Job:** The owner picks how the console looks, or lets it follow Windows.
+**Treatment:** A segmented group of three `RadioButton`s styled from the tokens, sun, moon and monitor icons as `Path` geometry taken from the source.
+**Chrome:** In the title strip, left of the window buttons; the note `Following Windows: light` or `dark` beside it only for System.
+
+**Build order:**
+
+1. Draw. Done when: the group matches the reference boxes, the pressed one filled `primary` with `on-primary` text.
+2. Act. Done when: choosing one applies it through `ThemeService` at once and keeps it.
+
+- [ ] Build `Shell/ThemeSwitch.xaml` with AutomationIds `title.theme.light`, `title.theme.dark`, `title.theme.system`, icons copied from the `ICON` paths of `design/console/source/Console.dc.html`. Done when: the boxes are within 2 px of `messages-light.json`. Cheaper substitute: a ComboBox.
+- [ ] Bind the note to `ThemeService.Choice` and `Effective`. Done when: it reads `Following Windows: dark` in `messages-system-dark` and is empty in `messages-dark`. Cheaper substitute: always showing the note.
+- [ ] Expose Toggle on each button's AutomationPeer so the harness can press it without input. Done when: `ThemeSwitchTests.Toggle_pattern_applies_theme` passes. Cheaper substitute: a click handler only.
+- [ ] Commit: `console: Light, Dark and System switch`
+
+**Test checkpoint:** `python3 tools/console_build.py --test --filter ThemeSwitchTests` exits 0, and fails when the Toggle pattern does not call `ThemeService.Apply`.
+
+## 13. Off-screen parity harness
+
+The harness renders a page's root element off screen with the fixture, reaches a state by invoking named elements through UI Automation, and compares geometry, style, text and pixels with the reference, as `design/SPEC.md` "Visual parity tests" says, without ever showing a window or taking input.
+
+**Phase:** 6
+**Needs:** dotnet-windows
+**Surface:** no
+
+**Build order:**
+
+1. Render. Done when: `ParityRenderer.Render(page, state)` builds the page's root `UserControl` with `FixtureSource` and `FixedClock`, sets the theme and app mode of the state, applies its actions, freezes beams, and returns a 96 DPI `RenderTargetBitmap` of the reference size.
+2. Compare. Done when: `ParityComparer.Compare(render, reference)` returns every failing element with its reason, and writes render, reference and difference images to `parity-out/<state>/` on failure.
+
+- [ ] Write `ParityRenderer` in `console/tests/Heliograph.Console.Parity/Harness/`: `Measure` and `Arrange` the root at the viewport, then at its desired height for full-page states, with no `Window` and no `Show`. Done when: `HarnessTests.Never_creates_a_window` asserts `Application.Current.Windows.Count == 0` after a render. Cheaper substitute: a hidden shown window, which can take focus.
+- [ ] Apply actions by AutomationId: find the element, get its AutomationPeer, and call `IInvokeProvider.Invoke`, `IToggleProvider.Toggle` or `ISelectionItemProvider.Select`, then run the dispatcher to idle. Done when: `HarnessTests.Actions_use_patterns_not_input` passes and the harness references no `Mouse`, `Keyboard` or `SendInput` (asserted by a source scan in the test). Cheaper substitute: raising Click events, which skips commands' CanExecute.
+- [ ] Read each reference element by AutomationId and compare its bounds (`TransformToAncestor`) within 2 px. Done when: `HarnessTests.Geometry_off_by_three_fails` fails a control moved 3 px and passes one moved 2 px. Cheaper substitute: whole-image diff only.
+- [ ] Compare background, foreground and border colours within 6 per channel, and font size and weight exactly and family against the reference's `fonts_used` (Segoe UI, Segoe UI Semibold, Cascadia Code), reading them from the element and the `TextBlock`s inside it. Done when: `HarnessTests.Wrong_brush_fails` and `HarnessTests.Fallback_font_fails` pass. Cheaper substitute: comparing declared family names, which a fallback passes.
+- [ ] Compare whole text after joining whitespace, and pixels: per element box at most 3% over 24 per channel, whole image at most 2%. Done when: `HarnessTests.Pixel_thresholds` passes on synthetic images at and over each limit. Cheaper substitute: an exact pixel match, which fails on glyph edges between engines.
+- [ ] Calibrate the pixel limits once on real controls: render `nav.lane.apps`, `reader.answer`, `reader.body` and `list.row.3be7a0` from `messages-light` in WPF, measure their differing-pixel share against the reference, and keep the SPEC limits if every one passes with margin, else record new limits with the measurements under "Visual parity tests" in `design/SPEC.md` in this section's commit. Done when: the measurements are in the section's run notes and `HarnessTests.Calibrated_controls_pass` passes. Cheaper substitute: limits chosen on synthetic images only.
+- [ ] Freeze beams and animations by `Timeline.DesiredFrameRate` and the map's `Animate` false, drawing each beam at the start of its line (SPEC "Signal map"). Done when: two renders of one state are pixel identical. Cheaper substitute: waiting for an animation frame.
+- [ ] Add `ShellParityTests` comparing the shell elements (`nav`, `nav.store`, `status`, `title.theme.*`) of `messages-light`, `messages-dark` and `impl-light`. Done when: they pass, and fail when the navigation brush is the light `surface`. Cheaper substitute: none.
+- [ ] Commit: `console: off-screen parity harness`
+
+**Test checkpoint:** `python3 tools/console_build.py --parity --filter HarnessTests` exits 0, and `Never_creates_a_window` fails when the renderer calls `Show`.
+
+## 14. Console install and Start menu shortcut
+
+The console installs beside the Windows helio, from the same installer, and can be removed.
+
+**Phase:** 6
+**Needs:** dotnet-windows
+**Surface:** no
+
+**Build order:**
+
+1. Publish. Done when: `python3 tools/console_build.py --publish` produces a framework-dependent `Heliograph.Console.exe` folder on the Windows disk.
+2. Install and remove. Done when: `python3 tools/install.py --console` copies it to `%LOCALAPPDATA%\Heliograph\console\`, adds a Start menu shortcut named `Heliograph Console`, and `--console --remove` removes both.
+
+- [ ] Add `--publish` to `tools/console_build.py` running `dotnet.exe publish -c Release` for the WPF project. Done when: the folder holds the exe and its dlls. Cheaper substitute: copying `bin/Release`.
+- [ ] Add `--console` and `--console --remove` to `tools/install.py`, keeping the previous console folder as `console.previous` for `--back`. Done when: `InstallConsole.test_install_and_remove` in `tests/test_install.py` passes with a fake publish folder. Cheaper substitute: no way back.
+- [ ] Create the shortcut with the existing Windows shortcut helper used by `.conclave/launchers.json` (`scripts/lib/launchers.py`), never starting the console during the test (`CREATE_NO_WINDOW` on every console child). Done when: the test finds the `.lnk` and no process was started. Cheaper substitute: starting the app to check it, which opens a window.
+- [ ] Add the console to the phase install (`python3 tools/install.py --phase <n>`) for phases 5 and 6. Done when: `--phase 5 --status` lists the console. Cheaper substitute: a separate manual step.
+- [ ] Commit: `install: the console beside helio, with a Start menu shortcut`
+
+**Test checkpoint:** `python3 -m unittest tests.test_install` passes, and `InstallConsole.test_install_and_remove` fails when `--remove` leaves the shortcut.
+
+## 15. Operator check of drag, snap and tray
+
+What needs a person's hands is checked by the operator once, on the installed console, because no unattended run may move the mouse or send a key.
+
+**Phase:** 99
+**Needs:** operator
+**Surface:** yes
+**Fidelity:** `design/SPEC.md` "Units, fonts and window" and "Shell"
+**Job:** Confirm the window behaves like any Windows window and the tray works.
+**Treatment:** The installed console, by hand.
+**Chrome:** The console window and the notification area.
+
+**Build order:**
+
+1. Check by hand. Done when: the operator drags the window by its title strip, double-clicks it to maximize, opens snap layouts by hovering Maximize, and closes to the tray and quits from it.
+2. Record. Done when: the result is written under this section with the date and the installed commit.
+
+- [ ] Drag, maximize by double click, and open snap layouts by hovering Maximize on the console installed by D02 T01 §14. Done when: each works and is recorded with the date. Cheaper substitute: none.
+- [ ] Close the window and find the console in the tray, open it again from the tray, and quit from the tray menu. Done when: each works and is recorded. Cheaper substitute: none.
+- [ ] Commit: `console: operator check of window and tray recorded`
+
+**Test checkpoint:** `python3 scripts/todo-graph.py validate` exits 0 with this section's record present under it.
+
+## Verification
+
+- `python3 tools/console_build.py --test` and `--parity` exit 0 on the last commit, and the CI `console` job is green.
+- `python3 tools/console_tokens.py --check` and `python3 scripts/design-lint.py` exit 0.
+- The installed console opens, switches between Light, Dark and System, follows a Windows app mode change under System, shows `Store OK, checked <time>`, and shows `Stale since <time>, retrying` while helio is renamed away.
+- `python3 scripts/todo-graph.py validate` and `python3 scripts/todo-graph.py plan --check` pass.

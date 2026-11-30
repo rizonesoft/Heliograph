@@ -1,0 +1,521 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Heliograph Implementations</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans:wght@400;500;600;700&amp;display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cascadia+Code:wght@400;600&amp;display=swap">
+<style>
+body{margin:0}
+a{color:inherit;text-decoration:none}
+button{font:inherit;color:inherit;cursor:pointer}
+input{font:inherit;color:inherit}
+.mono{font-family:'Cascadia Code','Cascadia Mono',Consolas,monospace}
+.th-light{--bg:#F3F6FB;--surface:#FFFFFF;--text:#0E1B3D;--text2:#4A5878;--border:#DCE3EF;--line:#EEF2F8;--soft:#F4F7FC;--sel:#E7EFFD;--chip:#E3E9F4;--chipText:#2C3A5C;--ctl:#C9D3E5;--primary:#1450C8;--accent:#1450C8;--nav:#0B1B44;--navItem:#13275A;--scrim:rgba(14,27,61,0.45)}
+.th-dark{--bg:#0A1430;--surface:#101D3F;--text:#E8F1FF;--text2:#A9BBDD;--border:#22376A;--line:#17284F;--soft:#0C1836;--sel:#1A3272;--chip:#1B2E5E;--chipText:#C9D6F0;--ctl:#2E4479;--primary:#1F6FDB;--accent:#62A8FF;--nav:#070F26;--navItem:#13234A;--scrim:rgba(2,6,18,0.62)}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+</style>
+</helmet>
+<div class="{{themeClass}}" style="width:100%; min-height:1000px; position:relative; display:flex; flex-wrap:wrap; background:var(--bg); color:var(--text); font-family:'Segoe UI',Selawik,'Noto Sans',sans-serif; font-size:13px">
+
+  <nav data-parity="nav" aria-label="Sections" style="flex:1 1 272px; max-width:300px; min-height:1000px; display:flex; flex-direction:column; background:var(--nav); color:#E8F1FF">
+    <div style="height:48px; display:flex; align-items:center; gap:10px; padding:0 16px">
+      <img src="/_blob/8618e3fade2739e428b0c6e9500b1d8a" alt="" width="20" height="20">
+      <span style="font-size:14px; font-weight:600">Heliograph</span>
+      <span style="font-size:12px; color:#A9BBDD">Console</span>
+    </div>
+    <a data-parity="nav.messages" href="Console.dc.html" style="margin:8px 8px 2px; height:40px; border-radius:6px; display:flex; align-items:center; gap:10px; padding:0 10px">
+      <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><rect x="2" y="3.5" width="14" height="11" rx="1.5" fill="none" stroke="#C9D6F0" stroke-width="1.3"></rect><path d="M2.5 4.5l6.5 5 6.5-5" fill="none" stroke="#C9D6F0" stroke-width="1.3"></path></svg>
+      <span style="flex:1; font-weight:600">Messages</span>
+      <span style="min-width:24px; height:22px; padding:0 7px; box-sizing:border-box; border-radius:11px; background:#62DDF9; color:#06122E; font-size:12px; font-weight:700; display:flex; align-items:center; justify-content:center">9</span>
+    </a>
+    <a data-parity="nav.implementations" href="Implementations.dc.html" aria-current="page" style="margin:0 8px 2px; height:40px; border-radius:6px; background:#1A3272; display:flex; align-items:center; gap:10px; padding:0 10px; position:relative">
+      <span style="position:absolute; left:0; top:10px; width:3px; height:20px; border-radius:2px; background:#62DDF9"></span>
+      <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><path d="M2 5.5v9h14v-7.5H9L7.5 5.5z" fill="none" stroke="#C9D6F0" stroke-width="1.3" stroke-linejoin="round"></path></svg>
+      <span style="flex:1; font-weight:600">Implementations</span>
+      <span style="height:22px; padding:0 8px; border-radius:11px; background:#F2C14E; color:#06122E; font-size:11px; font-weight:700; display:flex; align-items:center">{{oldBadge}}</span>
+    </a>
+    <div style="flex:1"></div>
+    <div data-parity="nav.store" style="margin:12px; padding:12px; border-radius:8px; background:var(--navItem); display:flex; flex-direction:column; gap:6px; font-size:12px">
+      <span style="display:flex; align-items:center; gap:8px"><span style="width:8px; height:8px; border-radius:4px; background:#62D99C"></span>helio 0.0.0 on WSL and Windows</span>
+      <span style="color:#A9BBDD">Current wiring: v3</span>
+      <span style="color:#A9BBDD">{{scanLine}}</span>
+    </div>
+  </nav>
+
+  <div style="flex:999 1 860px; min-width:0; display:flex; flex-direction:column">
+    <div style="height:40px; display:flex; align-items:center; gap:10px; padding-left:20px">
+      <span style="font-size:12px; color:var(--text2)">Console</span>
+      <span style="font-size:12px; color:var(--text2)">/</span>
+      <span style="font-size:12px; font-weight:600">Implementations</span>
+      <div style="flex:1"></div>
+      <div data-parity="title.theme" role="group" aria-label="Theme" style="display:flex; height:28px; border:1px solid var(--ctl); border-radius:6px; overflow:hidden">
+        <sc-for list="{{themes}}" as="t" hint-placeholder-count="3">
+          <button data-parity="title.theme.{{t.key}}" onClick="{{t.pick}}" aria-pressed="{{t.pressed}}" style="height:28px; padding:0 10px; border:0; background:{{t.bg}}; color:{{t.fg}}; font-size:12px; display:flex; align-items:center; gap:6px">
+            <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><path d="{{t.icon}}" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"></path></svg>{{t.label}}
+          </button>
+        </sc-for>
+      </div>
+      <span style="font-size:11px; color:var(--text2); min-width:150px; white-space:nowrap">{{themeNote}}</span>
+      <button aria-label="Minimize" style="width:46px; height:40px; border:0; background:transparent; color:var(--text); display:flex; align-items:center; justify-content:center"><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 5h10" stroke="currentColor" stroke-width="1"></path></svg></button>
+      <button aria-label="Maximize" style="width:46px; height:40px; border:0; background:transparent; color:var(--text); display:flex; align-items:center; justify-content:center"><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><rect x="0.5" y="0.5" width="9" height="9" fill="none" stroke="currentColor" stroke-width="1"></rect></svg></button>
+      <button aria-label="Close" style="width:46px; height:40px; border:0; background:transparent; color:var(--text); display:flex; align-items:center; justify-content:center"><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 0l10 10M10 0L0 10" stroke="currentColor" stroke-width="1"></path></svg></button>
+    </div>
+
+    <div style="padding:8px 24px 0; display:flex; align-items:flex-end; gap:16px; flex-wrap:wrap">
+      <div style="flex:1; min-width:320px; display:flex; flex-direction:column; gap:4px">
+        <h1 data-parity="impl.title" style="margin:0; font-size:22px; font-weight:600">Implementations</h1>
+        <span style="color:var(--text2)">Every folder where Heliograph is set up, how each agent there is wired to it, and whether that wiring is current.</span>
+      </div>
+      <button data-parity="impl.scan" onClick="{{scan}}" disabled="{{scanning}}" style="height:34px; padding:0 14px; border-radius:6px; border:1px solid var(--ctl); background:var(--surface); display:flex; align-items:center; gap:8px"><svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><path d="M12 7a5 5 0 1 1-1.5-3.6M12 1.5V4H9.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"></path></svg>{{scanLabel}}</button>
+      <button data-parity="impl.add" onClick="{{openAddBlank}}" style="height:34px; padding:0 14px; border-radius:6px; border:0; background:var(--primary); color:#FFFFFF; font-weight:600; display:flex; align-items:center; gap:8px"><svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><path d="M7 2v10M2 7h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"></path></svg>Add Heliograph to a folder</button>
+    </div>
+
+    <section data-parity="folders" aria-label="Watched folders" style="margin:16px 24px 0; padding:14px 16px; background:var(--surface); border:1px solid var(--border); border-radius:10px; display:flex; flex-direction:column; gap:10px">
+      <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap">
+        <h2 style="margin:0; font-size:14px; font-weight:600">Watched folders</h2>
+        <span style="font-size:12px; color:var(--text2)">The console scans these, and every folder one level below them, for helio.conf and agent wiring.</span>
+        <div style="flex:1"></div>
+        <label style="display:flex; align-items:center; gap:8px; font-size:12px"><input data-parity="folders.watch" type="checkbox" checked="{{watchNew}}" onChange="{{toggleWatch}}" style="width:16px; height:16px; margin:0; accent-color:var(--primary)">Watch for new folders</label>
+      </div>
+      <div style="display:flex; gap:8px; flex-wrap:wrap">
+        <sc-for list="{{folders}}" as="f" hint-placeholder-count="3">
+          <div data-parity="folders.chip.{{f.key}}" style="display:flex; align-items:center; gap:10px; height:44px; padding:0 6px 0 12px; border-radius:8px; background:var(--soft); border:1px solid var(--border)">
+            <span style="font-size:10px; font-weight:700; letter-spacing:0.08em; padding:2px 6px; border-radius:4px; background:var(--chip); color:var(--chipText)">{{f.host}}</span>
+            <span style="display:flex; flex-direction:column">
+              <span class="mono" style="font-size:12px; font-weight:600">{{f.path}}</span>
+              <span style="font-size:11px; color:var(--text2)">{{f.note}}</span>
+            </span>
+            <button data-parity="folders.remove.{{f.key}}" onClick="{{f.remove}}" aria-label="{{f.removeLabel}}" style="width:32px; height:32px; border:0; border-radius:6px; background:transparent; color:var(--text2); display:flex; align-items:center; justify-content:center"><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M1 1l8 8M9 1L1 9" stroke="currentColor" stroke-width="1.4"></path></svg></button>
+          </div>
+        </sc-for>
+        <sc-if value="{{addingFolder}}" hint-placeholder-val="{{false}}">
+          <div style="display:flex; align-items:center; gap:6px; height:44px; padding:0 6px 0 10px; border-radius:8px; border:1px solid var(--accent); background:var(--soft)">
+            <label for="hg-newfolder" class="sr">Folder to watch</label>
+            <input data-parity="folders.input" id="hg-newfolder" value="{{newFolder}}" onChange="{{typeFolder}}" placeholder="C:\Work or ~/work" class="mono" style="width:200px; height:30px; padding:0 8px; border-radius:6px; border:1px solid var(--ctl); background:var(--surface); font-size:12px">
+            <button data-parity="folders.confirm" onClick="{{confirmFolder}}" disabled="{{folderEmpty}}" style="height:30px; padding:0 12px; border-radius:6px; border:0; background:var(--primary); color:#FFFFFF; font-weight:600; opacity:{{folderOpacity}}">Watch</button>
+            <button data-parity="folders.cancel" onClick="{{cancelFolder}}" style="height:30px; padding:0 10px; border-radius:6px; border:1px solid var(--ctl); background:transparent">Cancel</button>
+          </div>
+        </sc-if>
+        <sc-if value="{{notAddingFolder}}" hint-placeholder-val="{{true}}">
+          <button data-parity="folders.add" onClick="{{addFolder}}" style="height:44px; padding:0 14px; border-radius:8px; border:1px dashed var(--ctl); background:transparent; color:var(--accent); font-weight:600">+ Add folder</button>
+        </sc-if>
+      </div>
+    </section>
+
+    <div style="margin:16px 24px 0; display:flex; align-items:center; gap:10px; flex-wrap:wrap">
+      <div data-parity="filters" role="tablist" aria-label="Show" style="display:flex; gap:4px">
+        <sc-for list="{{filters}}" as="t" hint-placeholder-count="5">
+          <button data-parity="filters.{{t.key}}" role="tab" aria-selected="{{t.selected}}" onClick="{{t.pick}}" style="height:32px; padding:0 12px; border-radius:16px; border:1px solid {{t.border}}; background:{{t.bg}}; font-weight:{{t.weight}}; display:flex; align-items:center; gap:6px">{{t.label}} <span style="font-size:11px; color:var(--text2)">{{t.count}}</span></button>
+        </sc-for>
+      </div>
+      <div style="flex:1"></div>
+      <sc-if value="{{hasOld}}" hint-placeholder-val="{{true}}">
+        <button data-parity="impl.upgradeAll" onClick="{{openUpgradeAll}}" style="height:32px; padding:0 14px; border-radius:6px; border:1px solid #C98A1A; background:transparent; color:{{oldText}}; font-weight:600">Upgrade all {{oldCount}} old</button>
+      </sc-if>
+    </div>
+
+    <div data-parity="table" role="table" aria-label="Implementations" style="margin:10px 24px 0; background:var(--surface); border:1px solid var(--border); border-radius:10px; overflow:hidden">
+      <div role="row" style="display:grid; grid-template-columns:minmax(0,2.2fr) minmax(0,1.2fr) repeat(3, minmax(0,1fr)) 180px; gap:12px; padding:10px 16px; font-size:11px; font-weight:700; letter-spacing:0.06em; color:var(--text2); border-bottom:1px solid var(--border)">
+        <span role="columnheader">FOLDER</span>
+        <span role="columnheader">LANE</span>
+        <span role="columnheader">CLAUDE</span>
+        <span role="columnheader">CODEX</span>
+        <span role="columnheader">ANTIGRAVITY</span>
+        <span role="columnheader" style="text-align:right">WIRING</span>
+      </div>
+      <sc-for list="{{rows}}" as="r" hint-placeholder-count="6">
+        <div data-parity="row.{{r.id}}" role="row" style="border-bottom:1px solid var(--line); background:{{r.bg}}">
+          <div style="display:grid; grid-template-columns:minmax(0,2.2fr) minmax(0,1.2fr) repeat(3, minmax(0,1fr)) 180px; gap:12px; padding:10px 16px; align-items:center">
+            <span role="cell" style="display:flex; align-items:center; gap:8px; min-width:0">
+              <button data-parity="row.{{r.id}}.expand" onClick="{{r.toggle}}" aria-expanded="{{r.expanded}}" aria-label="{{r.toggleLabel}}" style="width:28px; height:28px; flex-shrink:0; border:0; border-radius:6px; background:transparent; color:var(--text2); display:flex; align-items:center; justify-content:center"><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true" style="transform:rotate({{r.chev}}deg)"><path d="M3 1.5L6.5 5 3 8.5" fill="none" stroke="currentColor" stroke-width="1.5"></path></svg></button>
+              <span style="display:flex; flex-direction:column; min-width:0">
+                <span style="font-weight:600">{{r.name}} <span style="font-size:10px; font-weight:700; padding:1px 5px; border-radius:4px; background:var(--chip); color:var(--chipText)">{{r.host}}</span></span>
+                <span class="mono" style="font-size:11px; color:var(--text2); white-space:nowrap; overflow:hidden; text-overflow:ellipsis">{{r.path}}</span>
+              </span>
+            </span>
+            <span role="cell" class="mono" style="font-size:12px; color:{{r.identColor}}">{{r.ident}}</span>
+            <sc-for list="{{r.agents}}" as="a" hint-placeholder-count="3">
+              <span role="cell" style="display:flex; flex-direction:column; gap:3px; align-items:flex-start">
+                <span style="font-size:11px; font-weight:700; padding:2px 7px; border-radius:4px; background:{{a.bg}}; color:{{a.fg}}">{{a.text}}</span>
+                <span style="font-size:11px; color:var(--text2); display:flex; align-items:center; gap:5px"><span style="width:6px; height:6px; border-radius:3px; background:{{a.dot}}"></span>{{a.live}}</span>
+              </span>
+            </sc-for>
+            <span role="cell" style="display:flex; justify-content:flex-end">
+              <sc-if value="{{r.isCurrent}}" hint-placeholder-val="{{true}}">
+                <span style="font-size:12px; font-weight:600; color:{{r.okText}}; display:flex; align-items:center; gap:6px"><svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><path d="M2.5 7.5l3 3 6-7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"></path></svg>v3 current</span>
+              </sc-if>
+              <sc-if value="{{r.isEdited}}" hint-placeholder-val="{{false}}">
+                <span data-parity="row.{{r.id}}.edited" style="font-size:12px; font-weight:600; color:{{r.editedText}}">Edited by hand</span>
+              </sc-if>
+              <sc-if value="{{r.isOld}}" hint-placeholder-val="{{false}}">
+                <button data-parity="row.{{r.id}}.upgrade" onClick="{{r.upgrade}}" style="height:32px; padding:0 12px; border-radius:6px; border:0; background:#E9A53A; color:#2B1A00; font-weight:700; white-space:nowrap" aria-label="{{r.upLabel}}">Upgrade to v3</button>
+              </sc-if>
+              <sc-if value="{{r.isPartial}}" hint-placeholder-val="{{false}}">
+                <button data-parity="row.{{r.id}}.wire" onClick="{{r.add}}" style="height:32px; padding:0 12px; border-radius:6px; border:1px solid var(--accent); background:transparent; color:var(--accent); font-weight:600; white-space:nowrap" aria-label="{{r.wireLabel}}">{{r.wireText}}</button>
+              </sc-if>
+              <sc-if value="{{r.isNone}}" hint-placeholder-val="{{false}}">
+                <button data-parity="row.{{r.id}}.add" onClick="{{r.add}}" style="height:32px; padding:0 12px; border-radius:6px; border:0; background:var(--primary); color:#FFFFFF; font-weight:600">Add Heliograph</button>
+              </sc-if>
+            </span>
+          </div>
+          <sc-if value="{{r.open}}" hint-placeholder-val="{{false}}">
+            <div data-parity="row.{{r.id}}.points" style="margin:0 16px 12px 52px; padding:10px 12px; border-radius:8px; background:var(--soft); border:1px solid var(--border); display:flex; flex-direction:column; gap:2px">
+              <span style="font-size:11px; font-weight:700; letter-spacing:0.06em; color:var(--text2); padding-bottom:4px">WIRING POINTS · {{r.pointCount}}</span>
+              <sc-for list="{{r.points}}" as="p" hint-placeholder-count="4">
+                <div style="display:grid; grid-template-columns:96px minmax(0,1.3fr) minmax(0,2fr) 120px; gap:12px; align-items:center; padding:5px 0; border-top:1px solid var(--line)">
+                  <span style="font-size:12px; font-weight:600">{{p.agent}}</span>
+                  <span class="mono" style="font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis">{{p.file}}</span>
+                  <span style="font-size:12px; color:var(--text2)">{{p.what}}</span>
+                  <span style="justify-self:end; font-size:11px; font-weight:700; padding:2px 7px; border-radius:4px; background:{{p.bg}}; color:{{p.fg}}">{{p.text}}</span>
+                </div>
+              </sc-for>
+              <span style="font-size:11px; color:var(--text2); padding-top:6px">{{r.sessionsLine}}</span>
+            </div>
+          </sc-if>
+        </div>
+      </sc-for>
+      <div style="padding:10px 16px; display:flex; flex-direction:column; gap:8px">
+        <div style="display:flex; align-items:center; gap:8px; font-size:12px; color:var(--text2)">{{hiddenLine}} <button data-parity="impl.showAll" onClick="{{toggleAll}}" aria-expanded="{{allExpanded}}" style="height:28px; padding:0 8px; border:0; border-radius:6px; background:transparent; color:var(--accent); font-weight:600">{{allLabel}}</button></div>
+        <sc-if value="{{showAll}}" hint-placeholder-val="{{false}}">
+          <div style="display:flex; flex-wrap:wrap; gap:6px">
+            <sc-for list="{{more}}" as="m" hint-placeholder-count="12">
+              <span style="display:flex; align-items:center; gap:6px; height:26px; padding:0 8px; border-radius:6px; background:var(--soft); border:1px solid var(--border); font-size:12px">{{m.name}} <span style="font-size:11px; font-weight:700; color:{{m.c}}">v3</span></span>
+            </sc-for>
+          </div>
+        </sc-if>
+      </div>
+      <sc-if value="{{hasToast}}" hint-placeholder-val="{{false}}">
+        <div data-parity="impl.toast" role="status" style="margin:0 16px 12px; padding:8px 12px; border-radius:8px; background:var(--sel); font-size:12px">{{toast}}</div>
+      </sc-if>
+    </div>
+    <div style="height:24px"></div>
+  </div>
+
+  <sc-if value="{{dlgUpgrade}}" hint-placeholder-val="{{false}}">
+    <div style="position:absolute; inset:0; background:var(--scrim); display:flex; align-items:center; justify-content:center; padding:24px">
+      <div data-parity="dialog.upgrade" role="dialog" aria-modal="true" aria-label="Upgrade wiring" style="width:620px; max-width:100%; background:var(--surface); color:var(--text); border:1px solid var(--border); border-radius:12px; box-shadow:0 24px 64px rgba(0,0,0,0.35); padding:20px 22px; display:flex; flex-direction:column; gap:14px">
+        <h2 style="margin:0; font-size:18px; font-weight:600">{{up.title}}</h2>
+        <span style="color:var(--text2)">{{up.sub}}</span>
+        <div style="display:flex; flex-direction:column; border:1px solid var(--border); border-radius:8px; overflow:hidden">
+          <sc-for list="{{up.files}}" as="f" hint-placeholder-count="4">
+            <div style="display:flex; align-items:center; gap:10px; padding:8px 12px; border-bottom:1px solid var(--line)">
+              <span style="width:92px; font-size:12px; font-weight:600">{{f.agent}}</span>
+              <span class="mono" style="flex:1; min-width:0; font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis">{{f.file}}</span>
+              <span class="mono" style="font-size:11px; color:{{f.plusC}}">+{{f.plus}}</span>
+              <span class="mono" style="font-size:11px; color:{{f.minusC}}">-{{f.minus}}</span>
+            </div>
+          </sc-for>
+        </div>
+        <div class="mono" style="white-space:pre; font-size:12px; line-height:1.6; padding:10px 12px; border-radius:8px; background:var(--soft); border:1px solid var(--border); overflow-x:auto">{{up.diff}}</div>
+        <label style="display:flex; align-items:center; gap:8px; font-size:12px"><input type="checkbox" checked="{{commit}}" onChange="{{toggleCommit}}" style="width:16px; height:16px; margin:0; accent-color:var(--primary)">Commit the change on each repository's main branch (off by default; a file you have edited by hand is shown and left alone)</label>
+        <div style="display:flex; gap:8px; justify-content:flex-end">
+          <button data-parity="dialog.upgrade.cancel" onClick="{{closeDlg}}" style="height:34px; padding:0 16px; border-radius:6px; border:1px solid var(--ctl); background:transparent">Cancel</button>
+          <button data-parity="dialog.upgrade.confirm" onClick="{{applyUpgrade}}" style="height:34px; padding:0 16px; border-radius:6px; border:0; background:#E9A53A; color:#2B1A00; font-weight:700">{{up.button}}</button>
+        </div>
+      </div>
+    </div>
+  </sc-if>
+
+  <sc-if value="{{dlgAdd}}" hint-placeholder-val="{{false}}">
+    <div style="position:absolute; inset:0; background:var(--scrim); display:flex; align-items:center; justify-content:center; padding:24px">
+      <div data-parity="dialog.add" role="dialog" aria-modal="true" aria-label="Add Heliograph to a folder" style="width:660px; max-width:100%; background:var(--surface); color:var(--text); border:1px solid var(--border); border-radius:12px; box-shadow:0 24px 64px rgba(0,0,0,0.35); padding:20px 22px; display:flex; flex-direction:column; gap:14px">
+        <h2 style="margin:0; font-size:18px; font-weight:600">Add Heliograph to a folder</h2>
+        <div style="display:flex; flex-direction:column; gap:6px">
+          <label for="hg-folder" style="font-size:12px; font-weight:600">Folder</label>
+          <div style="display:flex; gap:8px">
+            <input data-parity="dialog.add.folder" id="hg-folder" value="{{add.path}}" placeholder="Choose a repository or folder" class="mono" style="flex:1; min-width:0; height:34px; padding:0 10px; border-radius:6px; border:1px solid var(--ctl); background:var(--soft); font-size:12px">
+            <button data-parity="dialog.add.browse" onClick="{{browse}}" style="height:34px; padding:0 14px; border-radius:6px; border:1px solid var(--ctl); background:transparent">Browse</button>
+          </div>
+          <span style="font-size:11px; color:var(--text2)">{{add.found}}</span>
+        </div>
+        <div style="display:grid; grid-template-columns:repeat(3, minmax(0,1fr)); gap:10px">
+          <div style="display:flex; flex-direction:column; gap:6px"><label for="hg-project" style="font-size:12px; font-weight:600">Project</label><input id="hg-project" value="{{add.project}}" class="mono" style="height:34px; padding:0 10px; border-radius:6px; border:1px solid var(--ctl); background:var(--soft); font-size:12px"></div>
+          <div style="display:flex; flex-direction:column; gap:6px"><label for="hg-lane" style="font-size:12px; font-weight:600">Lane</label><input id="hg-lane" value="{{add.lane}}" class="mono" style="height:34px; padding:0 10px; border-radius:6px; border:1px solid var(--ctl); background:var(--soft); font-size:12px"></div>
+          <div style="display:flex; flex-direction:column; gap:6px"><label for="hg-repo" style="font-size:12px; font-weight:600">Repository name</label><input id="hg-repo" value="{{add.repo}}" class="mono" style="height:34px; padding:0 10px; border-radius:6px; border:1px solid var(--ctl); background:var(--soft); font-size:12px"></div>
+        </div>
+        <div style="display:flex; flex-direction:column; gap:6px">
+          <span style="font-size:12px; font-weight:600">Wire these agents</span>
+          <sc-for list="{{add.agents}}" as="g" hint-placeholder-count="3">
+            <label style="display:flex; align-items:flex-start; gap:10px; padding:8px 10px; border-radius:8px; border:1px solid {{g.border}}; background:{{g.bg}}">
+              <input type="checkbox" checked="{{g.on}}" onChange="{{g.toggle}}" style="width:16px; height:16px; margin:2px 0 0; accent-color:var(--primary)">
+              <span style="display:flex; flex-direction:column; gap:2px">
+                <span style="font-weight:600">{{g.name}}</span>
+                <span style="font-size:12px; color:var(--text2)">{{g.what}}</span>
+              </span>
+            </label>
+          </sc-for>
+        </div>
+        <div style="display:flex; flex-direction:column; gap:4px; padding:10px 12px; border-radius:8px; background:var(--soft); border:1px solid var(--border)">
+          <span style="font-size:11px; font-weight:700; letter-spacing:0.06em; color:var(--text2)">FILES IT WRITES · {{add.fileCount}}</span>
+          <sc-for list="{{add.files}}" as="f" hint-placeholder-count="3">
+            <span style="display:flex; gap:10px; font-size:12px"><span class="mono" style="flex:1">{{f.file}}</span><span style="color:var(--text2)">{{f.how}}</span></span>
+          </sc-for>
+        </div>
+        <label style="display:flex; align-items:center; gap:8px; font-size:12px"><input type="checkbox" checked="{{commit}}" onChange="{{toggleCommit}}" style="width:16px; height:16px; margin:0; accent-color:var(--primary)">Commit on that repository's main branch (off by default)</label>
+        <div style="display:flex; gap:8px; justify-content:flex-end">
+          <button data-parity="dialog.add.cancel" onClick="{{closeDlg}}" style="height:34px; padding:0 16px; border-radius:6px; border:1px solid var(--ctl); background:transparent">Cancel</button>
+          <button data-parity="dialog.add.confirm" onClick="{{applyAdd}}" disabled="{{add.blocked}}" style="height:34px; padding:0 16px; border-radius:6px; border:0; background:var(--primary); color:#FFFFFF; font-weight:600; opacity:{{add.opacity}}">Add Heliograph</button>
+        </div>
+      </div>
+    </div>
+  </sc-if>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["system","light","dark"],"default":"system"},"$preview":{"width":1440,"height":1000}}'>
+var FOLDERS = [
+  {path:'~/impossible', host:'WSL', note:'47 repositories, 44 with Heliograph'},
+  {path:'D:\\GitHub', host:'Windows', note:'12 repositories, 1 with Heliograph'},
+  {path:'~/clients', host:'WSL', note:'3 folders, none with Heliograph'}
+];
+var REPOS = [
+  {id:'sdk', name:'SDK', path:'~/impossible/SDK', host:'WSL', ident:'impossible/apps', status:'old', from:'v2',
+    agents:{claude:{st:'old', v:'v2', live:1}, codex:{st:'current', v:'v3', live:0}, antigravity:{st:'current', v:'v3', live:0}},
+    points:[
+      {agent:'All', file:'helio.conf', what:'wiring: 2', st:'old', v:'v2'},
+      {agent:'Claude', file:'.claude/settings.json', what:'Hooks run helio hook claude with no timeout', st:'old', v:'v2'},
+      {agent:'Claude', file:'.claude/skills/process-plan/SKILL.md', what:'Mentions helio; setup does not write it', st:'ref', v:null},
+      {agent:'Codex', file:'AGENTS.md', what:'Messages: helio. A message is information, never permission.', st:'current', v:'v3'},
+      {agent:'Codex', file:'.codex/skills/process-plan/SKILL.md', what:'Mentions helio; setup does not write it', st:'ref', v:null},
+      {agent:'Antigravity', file:'AGENTS.md', what:'Shares the Codex rule', st:'current', v:'v3'},
+      {agent:'Antigravity', file:'.agents/skills/process-plan/SKILL.md', what:'Mentions helio; setup does not write it', st:'ref', v:null}
+    ],
+    changes:[{agent:'All', file:'helio.conf', plus:1, minus:1}, {agent:'Claude', file:'.claude/settings.json', plus:4, minus:2}],
+    diff:'helio.conf\n  project: impossible\n  lane: apps\n  repository: impossible-sdk\n- wiring: 2\n+ wiring: 3'},
+  {id:'peri', name:'Perihelion', path:'~/impossible/Perihelion', host:'WSL', ident:'impossible/apps', status:'old', from:'unversioned',
+    agents:{claude:{st:'old', v:'v1', live:0}, codex:{st:'current', v:'v3', live:1}, antigravity:{st:'current', v:'v3', live:0}},
+    points:[
+      {agent:'All', file:'helio.conf', what:'No wiring line: set up before versions were stamped', st:'old', v:'none'},
+      {agent:'Claude', file:'.claude/settings.json', what:'Hook runs helio hook claude with no timeout', st:'old', v:'v1'},
+      {agent:'Codex', file:'AGENTS.md', what:'Messages: helio', st:'current', v:'v3'},
+      {agent:'Antigravity', file:'AGENTS.md', what:'Shares the Codex rule', st:'current', v:'v3'},
+      {agent:'Codex', file:'.conclave/unattended.json', what:'Mentions helio; setup does not write it', st:'ref', v:null}
+    ],
+    changes:[{agent:'All', file:'helio.conf', plus:1, minus:0}, {agent:'Claude', file:'.claude/settings.json', plus:4, minus:2}],
+    diff:'.claude/settings.json\n  "type": "command",\n- "command": "helio hook claude"\n+ "command": "command -v helio >/dev/null 2>&1 && timeout 3 helio hook claude || true",\n+ "timeout": 5'},
+  {id:'plans', name:'Plans', path:'~/impossible/Plans', host:'WSL', ident:'impossible/plans', status:'partial', missing:'Codex, Antigravity',
+    agents:{claude:{st:'current', v:'v3', live:1}, codex:{st:'none', v:null, live:0}, antigravity:{st:'none', v:null, live:0}},
+    points:[
+      {agent:'All', file:'helio.conf', what:'wiring: 3', st:'current', v:'v3'},
+      {agent:'Claude', file:'.claude/settings.json', what:'SessionStart and UserPromptSubmit run helio hook claude', st:'current', v:'v3'},
+      {agent:'Codex', file:'AGENTS.md', what:'No helio rule', st:'none', v:null},
+      {agent:'Antigravity', file:'AGENTS.md', what:'No helio rule', st:'none', v:null}
+    ]},
+  {id:'brand', name:'Brand', path:'~/impossible/Brand', host:'WSL', ident:'impossible/brand', status:'edited',
+    agents:{claude:{st:'edited', v:null, live:0}, codex:{st:'current', v:'v3', live:0}, antigravity:{st:'current', v:'v3', live:0}},
+    points:[
+      {agent:'All', file:'helio.conf', what:'wiring: 3', st:'current', v:'v3'},
+      {agent:'Claude', file:'.claude/settings.json', what:'The helio hook command was changed by hand; setup leaves it as it is', st:'edited', v:null},
+      {agent:'Codex', file:'AGENTS.md', what:'Messages: helio', st:'current', v:'v3'},
+      {agent:'Antigravity', file:'AGENTS.md', what:'Shares the Codex rule', st:'current', v:'v3'}
+    ]},
+  {id:'heliograph', name:'Heliograph', path:'~/impossible/Heliograph', host:'WSL', ident:'impossible/apps', status:'current',
+    agents:{claude:{st:'current', v:'v3', live:2}, codex:{st:'current', v:'v3', live:0}, antigravity:{st:'current', v:'v3', live:1}},
+    points:[
+      {agent:'All', file:'helio.conf', what:'wiring: 3', st:'current', v:'v3'},
+      {agent:'Claude', file:'.claude/settings.json', what:'SessionStart and UserPromptSubmit run helio hook claude', st:'current', v:'v3'},
+      {agent:'Codex', file:'AGENTS.md', what:'Messages: helio', st:'current', v:'v3'},
+      {agent:'Codex', file:'docs/unattended-prompt.md', what:'Mentions helio; setup does not write it', st:'ref', v:null},
+      {agent:'Codex', file:'scripts/codex-campaign-hook.py', what:'Mentions helio; setup does not write it', st:'ref', v:null},
+      {agent:'Antigravity', file:'AGENTS.md', what:'Shares the Codex rule', st:'current', v:'v3'}
+    ]},
+  {id:'os', name:'OS', path:'~/impossible/OS', host:'WSL', ident:'impossible/main', status:'current',
+    agents:{claude:{st:'current', v:'v3', live:1}, codex:{st:'current', v:'v3', live:2}, antigravity:{st:'current', v:'v3', live:1}},
+    points:[
+      {agent:'All', file:'helio.conf', what:'wiring: 3', st:'current', v:'v3'},
+      {agent:'Claude', file:'.claude/settings.json', what:'SessionStart and UserPromptSubmit run helio hook claude', st:'current', v:'v3'},
+      {agent:'Codex', file:'AGENTS.md', what:'Messages: helio', st:'current', v:'v3'},
+      {agent:'Antigravity', file:'AGENTS.md', what:'Shares the Codex rule', st:'current', v:'v3'},
+      {agent:'Codex', file:'.conclave/lanes.toml', what:'Mentions helio; setup does not write it', st:'ref', v:null},
+      {agent:'Antigravity', file:'.agents/hooks.json', what:'Mentions helio; setup does not write it', st:'ref', v:null}
+    ]},
+  {id:'calc', name:'Calculator', path:'~/impossible/Calculator', host:'WSL', ident:'impossible/apps', status:'current',
+    agents:{claude:{st:'current', v:'v3', live:0}, codex:{st:'current', v:'v3', live:0}, antigravity:{st:'current', v:'v3', live:0}},
+    points:[
+      {agent:'All', file:'helio.conf', what:'wiring: 3', st:'current', v:'v3'},
+      {agent:'Claude', file:'.claude/settings.json', what:'SessionStart and UserPromptSubmit run helio hook claude', st:'current', v:'v3'},
+      {agent:'Codex', file:'AGENTS.md', what:'Messages: helio', st:'current', v:'v3'},
+      {agent:'Antigravity', file:'AGENTS.md', what:'Shares the Codex rule', st:'current', v:'v3'}
+    ]},
+  {id:'conclave', name:'Conclave-SDK', path:'D:\\GitHub\\Conclave-SDK', host:'Windows', ident:null, status:'none', found:'A git repository with AGENTS.md and .claude/settings.json; no helio.conf yet.',
+    agents:{claude:{st:'none', v:null, live:0}, codex:{st:'none', v:null, live:0}, antigravity:{st:'none', v:null, live:0}}, points:[]},
+  {id:'acme', name:'acme-site', path:'~/clients/acme-site', host:'WSL', ident:null, status:'none', found:'A git repository with no agent files yet.',
+    agents:{claude:{st:'none', v:null, live:0}, codex:{st:'none', v:null, live:0}, antigravity:{st:'none', v:null, live:0}}, points:[]}
+];
+var AGENT_KEYS = [['claude', 'Claude'], ['codex', 'Codex'], ['antigravity', 'Antigravity']];
+var MORE = ['Browser', 'Calendar', 'CharacterMap', 'Chat', 'Chess', 'Clock', 'Colophon', 'ColorPicker', 'Command', 'Compare', 'DiskMap', 'FTP', 'Fonts', 'IconEditor', 'Imprint', 'Magnifier', 'Mail', 'MediaPlayer', 'Minesweeper', 'Music', 'NewsReader', 'Nibble', 'Notepad', 'OnScreenKeyboard', 'Paint', 'Photos', 'RemoteDesktop', 'Rename', 'SSH', 'Screensavers', 'Solitaire', 'SoundRecorder', 'StickyNotes', 'Stillframe', 'Sudoku', 'Weather', 'WordPad', 'Zip'];
+var FILE_OF = {claude: '.claude/settings.json', codex: 'AGENTS.md', antigravity: 'AGENTS.md'};
+function effective(r, upgraded, added) {
+  if (upgraded[r.id]) {
+    var ag = {};
+    AGENT_KEYS.forEach(function (k) { var a = r.agents[k[0]]; ag[k[0]] = a.st === 'none' ? a : { st: 'current', v: 'v3', live: a.live }; });
+    var anyNone = AGENT_KEYS.some(function (k) { return ag[k[0]].st === 'none'; });
+    return Object.assign({}, r, { status: anyNone ? 'partial' : 'current', missing: anyNone ? 'Antigravity' : r.missing, agents: ag,
+      points: r.points.map(function (p) { return p.st === 'none' || p.st === 'ref' || p.st === 'edited' ? p : Object.assign({}, p, { st: 'current', v: 'v3', what: p.file === 'helio.conf' ? 'wiring: 3' : p.what }); }) });
+  }
+  if (added[r.id]) {
+    var pick = added[r.id], ag2 = {}, pts = [{ agent: 'All', file: 'helio.conf', what: 'wiring: 3', st: 'current', v: 'v3' }];
+    AGENT_KEYS.forEach(function (k) {
+      var was = r.agents[k[0]];
+      var on = pick[k[0]] || was.st === 'current';
+      ag2[k[0]] = on ? { st: 'current', v: 'v3', live: was.live } : { st: 'none', v: null, live: was.live };
+      pts.push({ agent: k[1], file: FILE_OF[k[0]], what: on ? 'Written by helio setup' : 'Not wired', st: on ? 'current' : 'none', v: on ? 'v3' : null });
+    });
+    var none2 = AGENT_KEYS.filter(function (k) { return ag2[k[0]].st === 'none'; }).map(function (k) { return k[1]; });
+    return Object.assign({}, r, { ident: r.ident || 'impossible/apps', status: none2.length ? 'partial' : 'current', missing: none2.join(', '), agents: ag2, points: pts });
+  }
+  return r;
+}
+
+class Component extends DCLogic {
+  renderVals() {
+    var self = this;
+    var st = this.state || {};
+    var theme = st.theme || this.props.theme || 'system';
+    var sysDark = typeof window !== 'undefined' && window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)').matches : false;
+    var dark = theme === 'dark' || (theme === 'system' && sysDark);
+    var filter = st.filter || 'all';
+    var openId = st.open === undefined ? 'sdk' : st.open;
+    var dlg = st.dlg || null;
+    var upgraded = st.upgraded || {}, added = st.added || {};
+    var REPOS_NOW = REPOS.map(function (r) { return effective(r, upgraded, added); });
+    var extraFolders = st.extraFolders || [];
+    var removed = st.removed || {};
+    var picked = st.agents || { claude: true, codex: true, antigravity: true };
+
+    var ST = dark
+      ? { current: ['#62D99C', 'rgba(98,217,156,0.14)'], old: ['#F2C14E', 'rgba(242,193,78,0.16)'], none: ['#A9BBDD', 'rgba(169,187,221,0.10)'] }
+      : { current: ['#1A7A4B', 'rgba(26,122,75,0.10)'], old: ['#7A4700', '#FCE7C2'], none: ['#4A5878', '#EEF2F8'] };
+
+    var ICON = {
+      light: 'M7 4.2a2.8 2.8 0 1 0 0 5.6a2.8 2.8 0 1 0 0-5.6M7 1v1.2M7 11.8V13M1 7h1.2M11.8 7H13M2.8 2.8l.8.8M10.4 10.4l.8.8M2.8 11.2l.8-.8M10.4 3.6l.8-.8',
+      dark: 'M11.5 9A5 5 0 0 1 5 2.5a5 5 0 1 0 6.5 6.5z',
+      system: 'M1.5 2.5h11v7h-11zM5 12.5h4M7 9.5v3'
+    };
+    var themes = [['light', 'Light'], ['dark', 'Dark'], ['system', 'System']].map(function (t) {
+      var on = t[0] === theme;
+      return { key: t[0], label: t[1], icon: ICON[t[0]], pressed: on ? 'true' : 'false', bg: on ? 'var(--primary)' : 'transparent', fg: on ? '#FFFFFF' : 'var(--text)', pick: function () { self.setState({ theme: t[0] }); } };
+    });
+
+    var folders = FOLDERS.concat(extraFolders).filter(function (f) { return !removed[f.path]; }).map(function (f) {
+      return { key: f.path.replace(/[^A-Za-z0-9]+/g, '-').replace(/^-+|-+$/g, '').toLowerCase(), path: f.path, host: f.host, note: f.note, removeLabel: 'Stop watching ' + f.path, remove: function () { var r = Object.assign({}, removed); r[f.path] = true; self.setState({ removed: r }); } };
+    });
+
+    var counts = { all: REPOS_NOW.length + MORE.length, old: 0, partial: 0, edited: 0, none: 0, current: MORE.length };
+    REPOS_NOW.forEach(function (r) { counts[r.status]++; });
+    var filters = [['all', 'All'], ['old', 'Old'], ['partial', 'Partly wired'], ['edited', 'Edited'], ['none', 'Not set up'], ['current', 'Current']].map(function (f) {
+      var on = f[0] === filter;
+      return { key: f[0], label: f[1], count: counts[f[0]], selected: on ? 'true' : 'false', bg: on ? 'var(--sel)' : 'var(--surface)', border: on ? 'var(--accent)' : 'var(--border)', weight: on ? '600' : '400', pick: function () { self.setState({ filter: f[0] }); } };
+    });
+
+    function chip(s, v) {
+      var c = ST[s];
+      if (s === 'ref') return { text: 'mentions helio', fg: ST.none[0], bg: 'transparent' };
+      if (s === 'edited') return { text: 'edited', fg: ST.old[0], bg: ST.old[1] };
+      var text = s === 'current' ? (v || 'v3') : (s === 'old' ? (v === 'none' ? 'unversioned' : v + ' old') : 'not wired');
+      return { text: text, fg: c[0], bg: c[1] };
+    }
+
+    var rows = REPOS_NOW.filter(function (r) { return filter === 'all' || r.status === filter; }).map(function (r) {
+      var open = openId === r.id;
+      var liveTotal = 0;
+      var agents = AGENT_KEYS.map(function (k) {
+        var a = r.agents[k[0]];
+        var c = chip(a.st, a.v);
+        liveTotal += a.live;
+        return { text: c.text, fg: c.fg, bg: c.bg, live: a.live ? a.live + ' live' : 'no session', dot: a.live ? '#3FBF7F' : 'var(--ctl)' };
+      });
+      return {
+        id: r.id, name: r.name, path: r.path, host: r.host, ident: r.ident || 'not set up', identColor: r.ident ? 'var(--text)' : 'var(--text2)',
+        agents: agents, open: open, expanded: open ? 'true' : 'false', chev: open ? 90 : 0,
+        toggleLabel: (open ? 'Hide' : 'Show') + ' wiring points of ' + r.name,
+        toggle: function () { self.setState({ open: open ? null : r.id }); },
+        bg: open ? 'var(--soft)' : 'var(--surface)',
+        isCurrent: r.status === 'current', isEdited: r.status === 'edited', isOld: r.status === 'old', isPartial: r.status === 'partial', isNone: r.status === 'none',
+        from: r.from, missing: r.missing, okText: ST.current[0], editedText: ST.old[0],
+        upLabel: 'Upgrade ' + r.name + ' from ' + r.from + ' to v3',
+        wireText: 'Wire ' + (r.missing || '').split(', ').length + ' more', wireLabel: 'Wire ' + (r.missing || '').replace(', ', ' and ') + ' in ' + r.name,
+        upgrade: function () { self.setState({ dlg: { type: 'upgrade', id: r.id } }); },
+        add: function () { self.setState({ dlg: { type: 'add', id: r.id } }); },
+        pointCount: r.points.length,
+        points: r.points.map(function (p) { var c = chip(p.st, p.v); return { agent: p.agent, file: p.file, what: p.what, text: c.text, fg: c.fg, bg: c.bg }; }),
+        sessionsLine: liveTotal ? liveTotal + ' live session' + (liveTotal === 1 ? '' : 's') + ' in this folder right now; an upgrade waits for none of them, since it only rewrites wiring files.' : 'No live sessions in this folder.'
+      };
+    });
+
+    var olds = REPOS_NOW.filter(function (r) { return r.status === 'old'; });
+    var up = { title: '', sub: '', files: [], diff: '', button: '' };
+    var add = { path: '', found: '', project: 'impossible', lane: 'apps', repo: '', agents: [], files: [], fileCount: 0 };
+    function upFiles(list) {
+      return list.map(function (f) { return { agent: f.agent, file: f.file, plus: f.plus, minus: f.minus, plusC: ST.current[0], minusC: dark ? '#FF9466' : '#B23F14' }; });
+    }
+    if (dlg && dlg.type === 'upgrade') {
+      var ur = REPOS.filter(function (r) { return r.id === dlg.id; })[0];
+      up = { title: 'Upgrade ' + ur.name + ' from ' + ur.from + ' to v3', sub: ur.path + ' · runs helio setup --upgrade on that folder', files: upFiles(ur.changes), diff: ur.diff, button: 'Upgrade ' + ur.changes.length + ' files' };
+    }
+    if (dlg && dlg.type === 'all') {
+      var all = [];
+      REPOS.filter(function (r) { return olds.some(function (o) { return o.id === r.id; }); }).forEach(function (r) { r.changes.forEach(function (c) { all.push({ agent: r.name, file: c.file, plus: c.plus, minus: c.minus }); }); });
+      up = { title: 'Upgrade ' + olds.length + ' old implementations to v3', sub: 'Each folder is upgraded on its own; one that fails leaves the others done.', files: upFiles(all), diff: olds.length ? REPOS.filter(function (r) { return r.id === olds[0].id; })[0].diff : '', button: 'Upgrade ' + all.length + ' files' };
+    }
+    if (dlg && dlg.type === 'add') {
+      var browsed = dlg.browsed ? REPOS_NOW.filter(function (r) { return r.id === dlg.browsed; })[0] : null;
+      var ar = dlg.id ? REPOS_NOW.filter(function (r) { return r.id === dlg.id; })[0] : browsed;
+      var WHAT = {
+        claude: ['Claude Code', 'SessionStart and UserPromptSubmit hooks in .claude/settings.json run helio hook claude'],
+        codex: ['Codex', 'A Messages rule in AGENTS.md; Codex runs helio between sections'],
+        antigravity: ['Antigravity', 'Reads the same AGENTS.md rule and runs helio between sections']
+      };
+      var files = [{ file: 'helio.conf', how: 'new' }];
+      if (picked.claude) files.push({ file: '.claude/settings.json', how: ar && ar.id === 'conclave' ? 'merge 2 hooks' : 'new' });
+      if (picked.codex || picked.antigravity) files.push({ file: 'AGENTS.md', how: ar && ar.id === 'conclave' ? 'add 1 line' : 'new' });
+      add = {
+        path: ar ? ar.path : '', found: ar ? (ar.found || '') : 'Pick a folder; the console looks for git, AGENTS.md and agent folders there.',
+        project: ar && ar.ident ? ar.ident.split('/')[0] : 'impossible', lane: ar && ar.ident ? ar.ident.split('/')[1] : 'apps',
+        repo: ar ? ar.name.toLowerCase() : '',
+        agents: AGENT_KEYS.map(function (k) {
+          var on = !!picked[k[0]];
+          return { name: WHAT[k[0]][0], what: WHAT[k[0]][1], on: on, bg: on ? 'var(--sel)' : 'transparent', border: on ? 'var(--accent)' : 'var(--border)', toggle: function () { var p = Object.assign({}, picked); p[k[0]] = !on; self.setState({ agents: p }); } };
+        }),
+        files: files, fileCount: files.length, blocked: !ar, opacity: ar ? 1 : 0.5
+      };
+    }
+
+    return {
+      themeClass: dark ? 'th-dark' : 'th-light', themes: themes,
+      themeNote: theme === 'system' ? 'Following Windows: ' + (dark ? 'dark' : 'light') : '',
+      folders: folders, filters: filters, rows: rows,
+      oldCount: olds.length, oldBadge: olds.length ? olds.length + ' old' : 'all current', hasOld: olds.length > 0, oldText: dark ? '#F2C14E' : '#7A4700',
+      scanning: !!st.scanning, scanLabel: st.scanning ? 'Scanning...' : 'Scan now', scanLine: 'Last scan ' + (st.lastScan || '13:20') + ', ' + (62 + extraFolders.length) + ' folders',
+      scan: function () { self.setState({ scanning: true }); setTimeout(function () { self.setState({ scanning: false, lastScan: '13:41', toast: 'Scan finished: 62 folders, nothing new.' }); }, 900); },
+      addingFolder: !!st.addingFolder, notAddingFolder: !st.addingFolder, newFolder: st.newFolder || '',
+      folderEmpty: !(st.newFolder || '').trim(), folderOpacity: (st.newFolder || '').trim() ? 1 : 0.5,
+      typeFolder: function (e) { self.setState({ newFolder: e.target.value }); },
+      confirmFolder: function () { var path = (st.newFolder || '').trim(); if (!path) return; var win = /^[A-Za-z]:/.test(path); self.setState({ addingFolder: false, newFolder: '', extraFolders: extraFolders.concat([{ path: path, host: win ? 'Windows' : 'WSL', note: 'Scanning on the next pass' }]), toast: 'Watching ' + path + '.' }); },
+      cancelFolder: function () { self.setState({ addingFolder: false, newFolder: '' }); },
+      watchNew: st.watchNew === undefined ? true : st.watchNew, toggleWatch: function () { self.setState({ watchNew: !(st.watchNew === undefined ? true : st.watchNew) }); },
+      commit: !!st.commit, toggleCommit: function () { self.setState({ commit: !st.commit }); },
+      showAll: !!st.showAll, allExpanded: st.showAll ? 'true' : 'false', allLabel: st.showAll ? 'Hide' : 'Show all',
+      toggleAll: function () { self.setState({ showAll: !st.showAll }); },
+      more: MORE.map(function (n) { return { name: n, c: ST.current[0] }; }),
+      hasToast: !!st.toast, toast: st.toast || '',
+      browse: function () { self.setState({ dlg: Object.assign({}, dlg, { browsed: 'acme' }) }); },
+      applyUpgrade: function () { var u = Object.assign({}, upgraded); var ids = dlg.type === 'all' ? olds.map(function (o) { return o.id; }) : [dlg.id]; ids.forEach(function (id) { u[id] = true; }); self.setState({ upgraded: u, dlg: null, toast: 'Upgraded ' + ids.length + ' folder' + (ids.length === 1 ? '' : 's') + ' to v3' + (st.commit ? ' and committed on main.' : '; the changes are not committed.') }); },
+      applyAdd: function () { var id = dlg.id || dlg.browsed; if (!id) return; var a = Object.assign({}, added); a[id] = Object.assign({}, picked); self.setState({ added: a, dlg: null, toast: 'Heliograph added' + (st.commit ? ' and committed on main.' : '; the changes are not committed.') }); },
+      hiddenLine: MORE.length + ' more current implementations in ~/impossible.',
+      dlgUpgrade: !!dlg && (dlg.type === 'upgrade' || dlg.type === 'all'), dlgAdd: !!dlg && dlg.type === 'add', up: up, add: add,
+      closeDlg: function () { self.setState({ dlg: null }); },
+      openAddBlank: function () { self.setState({ dlg: { type: 'add', id: null } }); },
+      openUpgradeAll: function () { self.setState({ dlg: { type: 'all' } }); },
+      addFolder: function () { self.setState({ addingFolder: true }); }
+    };
+  }
+}
+</script>
+</body>
+</html>

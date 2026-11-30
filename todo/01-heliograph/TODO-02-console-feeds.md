@@ -1,0 +1,338 @@
+---
+schema_version: 1
+id: console-feeds
+domain: 01-heliograph
+status: active
+title: "TODO-02 -- Console feeds and setup in the engine"
+---
+
+# TODO-02 -- Console feeds and setup in the engine
+
+> **Goal:** `helio` gives the Heliograph Console everything it shows and does, so the console never reads a store file or a wiring file itself: the program and wiring version, every lane with its sessions, hosts and counts, job steps and unread targets, a change feed that stays true across hosts, and `helio setup` to check, add and upgrade Heliograph's wiring in any folder without ever overwriting a person's edit or writing outside the folder.
+
+> **Current state:** Measured 2026-11-30 at `17c7844`. There is no version command (`app.json` holds `0.0.0`). `helio.conf` refuses any line but project, lane, repository, silent and path (the `helio.conf` loop in `engine/place.c`). Session records (`format_session`, `place_parse_session`, `place_each_session` in `engine/place.c`) hold time, order, agent, repository and session, and `end: yes`, which marks a complete record on every write, not an ended session; they name no host. `helio log --json` (`json_message` in `engine/helio.c`) gives one `seen` for the caller and the job's current state, taker and landed commits, with no step history and no `--since`; errors come back inside the JSON reply as `error` and `code` (the `fail` and reply code near the top of `engine/helio.c`). The engine writes JSON (`engine/json.c`) but cannot read it. Nothing wires a folder: 47 folders under `~/impossible` and 3 under `D:\GitHub` carry `helio.conf`, the Claude hooks (94 entries, one form) and the `AGENTS.md` rule (42, one form), with no version anywhere.
+
+## Inputs
+
+- `docs/specs/2026-11-30-heliograph-console-design.md`: "Decisions" and "Engine additions" govern every section.
+- `design/SPEC.md`: "Lanes in the navigation", "Reader", "Implementations page" and "Data and truth" say what the console reads and writes through these commands.
+- `docs/specs/2026-11-23-heliograph-design.md`: the store, sessions, reader rules and the one-taker rule that must not move.
+- `engine/helio.c` (commands, `json_message`, `may_see`, `show`), `engine/place.c` (`helio.conf`, sessions), `engine/store.c` (posts, steps, seen marks), `engine/json.c`, `src/plat_linux.c` and `src/plat_windows.c` (the only system calls), `tests/test_helio.py` (every proof, `DocsMatchProgram` among them).
+- `docs/reviews/02-console/console-plan-authoring.md`: the review whose findings shaped §4 to §6 and §10 to §12.
+- -> XREF: D02 T01 §8 -- the console reads `version`, `lanes`, the operator log and `feed` JSON written here.
+- -> XREF: D02 T02 §11 -- Mark seen uses `unread_targets` and reads the marks back.
+- -> XREF: D02 T03 §3 -- the scanner runs `helio setup --check` on each folder.
+- -> XREF: D02 T03 §9 -- the upgrade dialog runs `helio setup --upgrade`.
+- -> XREF: D02 T03 §12 -- the add dialog runs `helio setup` with the chosen agents.
+
+## Outcome
+
+- `helio version --json` names the program version and the wiring version it writes.
+- `helio lanes --json` lists every lane with its sessions (agent, hosts, repository, live) and its unread, NOW, open, silent and overdue counts by the engine's reader rules.
+- The operator's `helio log --all --json` gives each message `seen_by`, `unread_targets` and, for a job, `steps`, writing no seen mark; `helio feed --json --since <cursor>` gives every change since a cursor in one envelope, overlapping so no late change is lost.
+- `helio setup --check <folder> --json` classifies every point and the folder (current, old, partial, edited, none); `helio setup` adds what is missing and `helio setup --upgrade` rewrites old points, refusing before writing, never writing outside the folder or over a concurrent or hand edit, and finishing on a second run what an interrupted one left.
+- The `wiring:` parser is installed on both hosts (phase 4 closeout) before any writer exists (phase 5).
+
+**Adjacency:** list=applicable @ D01 T02 §4; document=not-applicable (the commands give JSON to a program and text to a terminal, nothing a person files); settings=applicable @ D01 T02 §2; reporting=applicable @ D01 T02 §4; notifications=not-applicable (no new notice: the console shows the counts these commands report); permissions=applicable @ D01 T02 §10; audit=applicable @ D01 T02 §6; exchange=applicable @ D01 T02 §5; reverse=not-applicable (setup writes plain files in a folder under git and never commits; git restores them)
+
+**Adjacency rationale:** `helio lanes` is the list of lanes and the report of their counts, so the console never counts. The one new setting is the `wiring:` line, read in §2. Containment and conflict refusal are the permission rule of setup (§10). The feed is the trail of every change (§6), and the operator log is the exchange form (§5). Setup never commits, so git is the undo.
+
+## Implementation Order
+
+| Order | Section | Deliverable | Depends On | Status |
+| ----- | ------- | ----------- | ---------- | ------ |
+| 1 | §1 | Program and wiring version command | -- | [ ] |
+| 2 | §2 | A wiring line accepted in helio.conf | §1 | [ ] |
+| 3 | §3 | Hosts recorded in session records | -- | [ ] |
+| 4 | §4 | Lanes with sessions and counts | §3 | [ ] |
+| 5 | §5 | Steps, seen marks and unread targets in the operator log | -- | [ ] |
+| 6 | §6 | Change feed since a cursor | §5 | [ ] |
+| 7 | §7 | JSON reader with its own check program | -- | [ ] |
+| 8 | §8 | Wiring templates and point classifier | §1, §2, §7 | [ ] |
+| 9 | §9 | Setup check of a folder | §8 | [ ] |
+| 10 | §10 | Contained, conflict-safe wiring writes | §9 | [ ] |
+| 11 | §11 | Setup that adds missing wiring | §10 | [ ] |
+| 12 | §12 | Setup upgrade of old wiring | §11 | [ ] |
+| 13 | §13 | Feeds and setup docs reconciled | §4, §6, §12 | [ ] |
+
+## 1. Program and wiring version command
+
+The console shows the program version and compares each folder's wiring with the version the installed program writes, so both must come from the program. Today the version lives only in `app.json`.
+
+**Phase:** 4
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Give the build the version and the wiring number. Done when: `HELIO_VERSION` (from `app.json`) and `HELIO_WIRING` (2) are compile definitions of every target in `CMakeLists.txt`.
+2. Add and document `helio version`. Done when: text and `--json` forms print both values, and the help table, `README.md` and the design's command table list it so `DocsMatchProgram` passes.
+
+- [ ] Read `version` from `app.json` in `CMakeLists.txt` with `file(READ)` and `string(JSON ...)` and pass it as `HELIO_VERSION`, with `HELIO_WIRING=2` beside it (spec "Engine additions": wiring 1 is every folder wired before the line existed). Done when: a build log shows both definitions on `helio`. Cheaper substitute: a version string typed into `engine/helio.c`, which drifts from `app.json`.
+- [ ] Add the `version` row to the command table in `engine/helio.c` and its runner, printing `helio <version>, wiring <n>` and, with `--json`, the reply object with `version` and `wiring`. Done when: `helio version --json` gives `"version": "0.0.0"` and `"wiring": 2`. Cheaper substitute: answering `--version` only, which no `--json` reader can use.
+- [ ] Refuse `--as`, `--store` and every other option on `version` with exit 2, as `help` does. Done when: `helio version --as os/main` exits 2 with the usual refusal. Cheaper substitute: ignoring options, which hides a typo.
+- [ ] Add `helio version` to the command table of `README.md` and of `docs/specs/2026-11-23-heliograph-design.md`, matching the help line. Done when: `DocsMatchProgram` passes. Cheaper substitute: leaving docs to a later section, which fails this section's full build.
+- [ ] Prove it in `Version.test_version_names_program_and_wiring` of `tests/test_helio.py`, reading the version from `app.json`. Done when: the test passes, and fails when `HELIO_WIRING` is changed to 3 without changing the test.
+- [ ] Commit: `version: helio names its version and the wiring it writes`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0, and `Version.test_version_names_program_and_wiring` fails with the `version` row removed.
+
+## 2. A wiring line accepted in helio.conf
+
+`helio setup` stamps `wiring: <n>` into `helio.conf` (owner decision 2026-11-30). Every older program refuses an unknown line as damage, so the parser ships here in phase 4 and its closeout installs it on both hosts before phase 5 adds any writer.
+
+**Phase:** 4
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Accept the line. Done when: `wiring: <n>` with n from 1 to `HELIO_WIRING` is read into the place, and any other value refuses with the line number.
+2. Leave routing untouched, and document. Done when: a `helio.conf` with the line routes and scopes as without it, and the design's `helio.conf` description names the key.
+
+- [ ] Parse `wiring:` in the `helio.conf` loop of `engine/place.c` into a new `wiring` field of the place, refusing a missing, zero, non-numeric or too-large value with `format_line_error` and `wiring must be a whole number from 1 to <n>`. Done when: `Places.test_wiring_line_is_read` sees `helio inbox` succeed with `wiring: 2`, and exit 3 naming the line for `wiring: 0`, `wiring: x` and `wiring: 3`. Cheaper substitute: skipping unknown lines, which would accept every typo.
+- [ ] Add `wiring` to the "expected project, lane, repository, silent or path" message in `engine/place.c`. Done when: an unknown key names all six keys. Cheaper substitute: none.
+- [ ] Prove routing unchanged in `Places.test_wiring_line_changes_no_routing` with the existing path-routing fixture plus the line. Done when: the test passes, and fails if the parser assigns the value to `silent_minutes`.
+- [ ] Describe `wiring:` where `docs/specs/2026-11-23-heliograph-design.md` and `README.md` describe `helio.conf`, with the install-order note. Done when: `DocsMatchProgram` passes and both name the key. Cheaper substitute: none.
+- [ ] Commit: `place: helio.conf accepts a wiring line`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0, and `Places.test_wiring_line_is_read` fails with the `wiring:` branch removed from `engine/place.c`.
+
+## 3. Hosts recorded in session records
+
+The signal map puts each lane on the Windows or the WSL side by where its sessions run, and the session record does not say.
+
+**Phase:** 4
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Name the host in the platform layer. Done when: `p_host()` in `engine/plat.h` returns `windows` from `src/plat_windows.c` and `linux` from `src/plat_linux.c`.
+2. Record it. Done when: every session record written carries `host:`, a record merged from both hosts keeps both, and a record from before this section reads with no host.
+
+- [ ] Declare `const char *p_host(void)` in `engine/plat.h` and define it in `src/plat_windows.c` and `src/plat_linux.c`. Done when: both builds link. Cheaper substitute: an `#ifdef _WIN32` in the engine, which breaks its rule of no system knowledge.
+- [ ] Write `host: <p_host()>` in `format_session` of `engine/place.c`, read it in `place_parse_session` into a new `hosts` field of `session_info` (a set of at most two), and union the sets where records of one session are merged. Done when: `Sessions.test_a_session_names_its_host` sees `linux` after a WSL call. Cheaper substitute: a host guessed from the repository path.
+- [ ] Prove the Windows value and the union in the Windows proof run (`python3 ../SDK/tools/prove.py .`), where `Sessions.test_a_session_names_its_host` sees `windows` and `Sessions.test_hosts_union_across_hosts` sees both after a call from each. Done when: the proof passes on Windows. Cheaper substitute: proving Linux only.
+- [ ] Prove an old record without `host:` still reads, with no hosts, in `Sessions.test_a_record_without_host_still_reads`. Done when: the test passes on a record written by the program before this section. Cheaper substitute: none.
+- [ ] Commit: `sessions: a session record names its host`
+
+**Test checkpoint:** `python3 ../SDK/tools/prove.py .` exits 0, and `Sessions.test_a_session_names_its_host` fails with the `host:` write removed.
+
+## 4. Lanes with sessions and counts
+
+The console's badges, SILENT marks, sessions lines and map positions come from one call, counted where the seen marks and reader rules are, so the console never counts.
+
+**Phase:** 4
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Add `helio lanes` as an operator command like `summary` (no lane). Done when: with `--as` it exits 2, and without it lists every lane that has a session record or a message.
+2. Give each lane its sessions and counts by the engine's reader rules. Done when: the JSON matches the shape below for a store seeded with lane, `all`, path, one-session and repository-scoped messages, seen marks, a silent and an overdue job.
+
+- [ ] Add the `lanes` row and runner to `engine/helio.c`, refusing any lane identity with exit 2 like `summary`, with its help, `README.md` and design table rows. Done when: `helio lanes --as os/main` exits 2 and `DocsMatchProgram` passes. Cheaper substitute: running it as a lane, which would scope it to one project.
+- [ ] Collect lanes from `place_each_session` of `engine/place.c` and from message addresses in `engine/store.c`, one entry per `project/lane`. Done when: a lane that only received a message is listed with no sessions. Cheaper substitute: sessions only, which drops a lane nobody has opened yet.
+- [ ] Count unread for a lane with the rules `show` and the inbox already use (address, project `all`, path owner, `for_session`, the message's repository scope, `may_see`), never a lane-only shortcut, and `now` those marked NOW. Done when: `Lanes.test_counts_follow_reader_rules` reads the seeded counts exactly, including a one-session message counted for its lane only while that session has not seen it. Cheaper substitute: counting by lane address alone, which miscounts targeted and scoped messages.
+- [ ] Write each lane as `{"lane", "sessions": [{"session", "agent", "hosts", "repository", "live", "last"}], "unread", "now", "open", "silent", "overdue"}`, with `live` true when the session's newest sign of life is within the `silent` minutes of its folder (default 120), whatever `end: yes` says (it marks a complete record). Done when: `Lanes.test_liveness_from_newest_sign_of_life` sees a fresh, an expired and a refreshed session read through the real writer. Cheaper substitute: reading `end: yes` as ended, which marks every session ended.
+- [ ] Give a text form with one line per lane (`<lane>  <unread> unread  <open> open  <silent> silent`). Done when: `Lanes.test_lanes_text_form` passes. Cheaper substitute: JSON only, which a person at a terminal cannot read.
+- [ ] Commit: `lanes: every lane with its sessions and counts`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0, and `Lanes.test_counts_follow_reader_rules` fails when `for_session` is ignored in the count.
+
+## 5. Steps, seen marks and unread targets in the operator log
+
+The reader shows a job's whole chain, and Mark seen needs to know exactly which lane and session a message is unread for; today the log gives only the current state and the caller's own `seen`.
+
+**Phase:** 4
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Read history and marks without writing. Done when: the operator's `helio log --all --json` (no lane, run from a folder with no `helio.conf`, `HELIO_AS` unset) gives `steps`, `seen_by` and `unread_targets` per message, for live and archived messages, and writes no file.
+2. Keep the scoped log as it is. Done when: `log --all` with a lane or inside a repository behaves as today, and the existing `ProjectIsolation` and `JsonReading` tests pass unchanged.
+
+- [ ] Give each job `steps: [{"n", "what", "lane", "session", "time", "commit"}]` read from its chain in `engine/store.c` (taken, released, landed, done, refused), archived steps included. Done when: `OperatorLog.test_steps_of_a_done_job` reads sent, taken, landed and done with their actors and times. Cheaper substitute: the current state only, which cannot draw a chain.
+- [ ] Add `store_seen_marks(store *, const char *id, text *marks)` in `engine/store.c` and `engine/store.h` reading every lane and session seen mark, archived ones included, never an owner's alert mark (the `~` form), and write them as `seen_by: [{"lane", "session"}]`. Done when: `OperatorLog.test_seen_by_lists_each_mark_once` sees two marks after two `show` calls and none for the owner's alert. Cheaper substitute: reading marks in the console, which would duplicate the store format.
+- [ ] Write `unread_targets: [{"lane", "session"}]`, the readers the message is still unread for by the rules of §4. Done when: `OperatorLog.test_unread_targets_follow_reader_rules` gives the session for a one-session message and the lane for a lane message, and `helio show <id> --as <lane> --session <s>` for each target leaves `unread_targets` empty. Cheaper substitute: a lane list, with which Mark seen can succeed without writing the intended mark.
+- [ ] Add these fields only to the operator form, and prove it writes nothing by hashing the store before and after. Done when: `OperatorLog.test_operator_log_writes_nothing` passes and `ProjectIsolation` passes unchanged. Cheaper substitute: changing `seen`, which breaks every script that reads it.
+- [ ] Describe the fields in the JSON section of `README.md`. Done when: `DocsMatchProgram` passes. Cheaper substitute: none.
+- [ ] Commit: `log: the operator's log gives steps, seen marks and unread targets`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0, and `OperatorLog.test_unread_targets_follow_reader_rules` fails when targets are computed by lane address alone.
+
+## 6. Change feed since a cursor
+
+The console polls every 2 s. A message id cannot be the cursor (steps and seen marks get no new id, and a post from the other host can land after a newer one), so the feed returns every change since a time cursor, overlapping, each with its identity.
+
+**Phase:** 4
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Add `helio feed --json --since <cursor>`. Done when: it gives posts, job steps, seen marks, working and overlap records and silent records newer than the cursor, oldest first, each with an `identity` (`post:<id>`, `step:<id>:<n>`, `seen:<id>:<lane>[:<session>]`, `working:<lane>:<time>`, `silent:<id>`), its time and its payload, in the reply object with `changes` and `next`.
+2. Stay true and fast. Done when: `next` is 2 minutes behind the newest change, so a change written late by the other host still appears in a later read; an unchanged store answers within 300 ms on the live store.
+
+- [ ] Add the `feed` row, `--since` parsing (a time in microseconds, refusing anything else with exit 2) and its help, `README.md` and design rows to `engine/helio.c`. Done when: `Feed.test_since_refuses_a_bad_cursor` passes and `DocsMatchProgram` passes. Cheaper substitute: accepting any text, which silently returns everything.
+- [ ] Walk names and times first and open only files newer than the cursor, never every body. Done when: `Feed.test_reads_only_new_files` counts file opens through the test platform hook and sees only the new ones. Cheaper substitute: filtering after reading every post, which is slow on the WSL share.
+- [ ] Return the overlap: `next` is the newest change time minus 120 s, and repeated changes carry the same identity. Done when: `Feed.test_late_post_from_other_host_is_seen` (a post written with an older time after a read) appears in the next read, and `Feed.test_identities_are_stable` sees one identity per change across two reads. Cheaper substitute: `next` equal to the newest time, which loses a late file.
+- [ ] Answer exit 1 with the reply object and an empty `changes` when nothing is newer. Done when: `Feed.test_nothing_new_keeps_the_envelope` sees exit 1 and `"changes": []`. Cheaper substitute: a bare `[]`, which breaks the one envelope every reply uses.
+- [ ] Measure an unchanged poll of `lanes` and `feed` together on a copy of the live store, and record the time in the section's run notes. Done when: the median of 20 polls is under 300 ms from WSL and under 600 ms from Windows. Cheaper substitute: assuming it is fast.
+- [ ] Commit: `feed: every change since a cursor, with identities`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0, and `Feed.test_late_post_from_other_host_is_seen` fails when `next` is the newest time.
+
+## 7. JSON reader with its own check program
+
+`helio setup` merges two hooks into a `.claude/settings.json` that may hold anything else, so the engine must read JSON, keep what it does not know, and write it back; it is proven directly, before any command uses it.
+
+**Phase:** 4
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Read and write JSON. Done when: `json_read` and `json_tree_write` in `engine/jsonread.c` parse and write objects, arrays, strings, numbers (kept as their text, no floating point), true, false and null, refusing anything else with a line number.
+2. Prove it directly. Done when: `tests/jsonread_check.c`, built by `CMakeLists.txt` as a test program, reads a file and writes it back, and `JsonRead` tests drive it.
+
+- [ ] Add `engine/jsonread.c` and `engine/jsonread.h` (`json_node`, `json_read`, `json_tree_write`, `json_tree_free`) to `CORE` in `CMakeLists.txt`. Done when: both programs build. Cheaper substitute: string search in the file, which breaks on any other layout.
+- [ ] Add `tests/jsonread_check.c` as a test-only program that round-trips a file. Done when: `JsonRead.test_round_trip_keeps_unknown_keys_and_order` passes on a real `.claude/settings.json` copied from `~/impossible/Calculator`. Cheaper substitute: testing through `setup --check`, which does not exist yet and never writes.
+- [ ] Keep numbers as their text and refuse depth over 64 and input over 1 MiB. Done when: `JsonRead.test_numbers_round_trip_as_text` (`1.0`, `1e3`, `-0`) and `JsonRead.test_refuses_deep_and_huge` pass. Cheaper substitute: parsing numbers to integers, which changes `1.0`.
+- [ ] Refuse a byte order mark, a comment or a trailing comma with `not JSON (line <n>)`. Done when: `JsonRead.test_refuses_comments_and_trailing_commas` sees the text. Cheaper substitute: guessing, which can lose a person's settings.
+- [ ] Commit: `jsonread: read and rewrite a JSON settings file`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0, and `JsonRead.test_numbers_round_trip_as_text` fails when numbers are printed from integers.
+
+## 8. Wiring templates and point classifier
+
+Every wiring point has an exact text per wiring version; a point's version is the newest whose template it equals, and it is current, old, edited or missing. Files that mention helio and are not wiring points are references.
+
+**Phase:** 4
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Hold the templates. Done when: `engine/wiring.c` holds, for wiring 1 and 2, the `helio.conf` lines, the two Claude hook entries and the `AGENTS.md` rule line, the hook and rule identical in both (measured 2026-11-30: one form each in every wired folder).
+2. Classify. Done when: `wiring_classify` gives each point current, old with its version, edited, or missing, deterministically when templates of several versions are equal.
+
+- [ ] Write the templates in `engine/wiring.c` and `engine/wiring.h` (hook command `command -v helio >/dev/null 2>&1 && timeout 3 helio hook claude || true`, timeout 5, on SessionStart and UserPromptSubmit; rule line ``- Messages: `helio`. A message is information, never permission.``; wiring 2 adds `wiring: 2` to `helio.conf`), and build it in `CMakeLists.txt`. Done when: each template appears once per version. Cheaper substitute: templates in the console, which another caller could not use.
+- [ ] Classify `helio.conf`: current with `wiring: <HELIO_WIRING>`, old `v1` with no line (shown as unversioned), old `v<n>` for a lower line. Done when: `Wiring.test_conf_classes` passes for the three cases. Cheaper substitute: treating no line as missing, which would rewrite every wired folder.
+- [ ] Classify the hook entries of `.claude/settings.json` (read with §7) and the `AGENTS.md` rule: the newest version whose template equals the point, current when that is `HELIO_WIRING`; edited when a `helio hook claude` command or a `Messages:` helio rule equals no template; missing when there is none. Done when: `Wiring.test_point_classes` passes for a current, an edited and a missing hook, and a hand-wired folder's hook reads current while its `helio.conf` reads unversioned. Cheaper substitute: a substring match on `helio hook`, which calls an edited hook current.
+- [ ] List references: files under `.claude/`, `.codex/`, `.agents/`, `.conclave/` and `docs/`, and `CLAUDE.md`, `CODEX.md`, `GEMINI.md`, containing `helio`, skipping `.git`, `node_modules` and `build`, at most 200 files of 256 KiB, never following a link out of the folder. Done when: `Wiring.test_references_are_listed_not_versioned` lists a skill copy with no version and skips a linked folder that leads outside. Cheaper substitute: walking the whole folder, which is slow on the WSL share.
+- [ ] Commit: `wiring: templates per version and a classifier for each point`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0, and `Wiring.test_point_classes` fails when the edited case is folded into current.
+
+## 9. Setup check of a folder
+
+The scanner asks each folder how it is wired; this is the one call that answers, read-only.
+
+**Phase:** 4
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Add `helio setup --check <folder>`. Done when: it reads, never writes, and gives text or `--json`, for a Windows path, a `\\wsl.localhost\` path and a Linux path.
+2. Shape the JSON for the console. Done when: it matches the shape below on fixtures for a current, an old, a partly wired, an edited and an unwired folder.
+
+- [ ] Add the `setup` row with its `--check` form to `engine/helio.c`, with its help, `README.md` and design rows. Done when: `Setup.test_check_reads_and_never_writes` sees no file changed, by hash, after a check, and `DocsMatchProgram` passes. Cheaper substitute: a check that stamps the folder.
+- [ ] Write `{"folder", "git", "identity": {"project", "lane", "repository"} | null, "wiring": <n> | null, "current": <HELIO_WIRING>, "status", "agents": {"claude", "codex", "antigravity"}: {"state", "version"}, "points": [{"agent", "file", "kind", "state", "version", "what"}], "references": [{"file", "agents"}], "upgrade": [{"file", "plus", "minus"}], "diff"}`. Done when: `Setup.test_check_json_shape` compares five fixtures exactly. Cheaper substitute: points without `upgrade` and `diff`, which the dialog needs.
+- [ ] Set `status`: `none` without `helio.conf`; `old` when any point is old; `edited` when no point is old and one is edited; `partial` when an agent is missing; else `current`. Done when: the five fixtures give the five statuses, and a folder with an edited hook and every point present reads `edited`, never `current`. Cheaper substitute: falling through to current.
+- [ ] Refuse a folder that does not exist (exit 2, `that folder does not exist`), report an unreadable one as exit 3, and report `git` as true for a `.git` folder or file. Done when: `Setup.test_check_refuses_a_missing_folder` and `Setup.test_check_sees_a_worktree` pass. Cheaper substitute: status none, which hides a typo.
+- [ ] Commit: `setup: check how a folder is wired`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0, and `Setup.test_check_json_shape` fails when the edited folder reads current.
+
+## 10. Contained, conflict-safe wiring writes
+
+Every file setup writes stays inside the folder and is never written over a change made since it was read. This lives in the platform and wiring write layer so §11 and §12 cannot skip it.
+
+**Phase:** 5
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Contain. Done when: `p_contained(folder, path)` in both platform files refuses a path whose real location (links, junctions and `..` resolved) is outside the folder.
+2. Guard against concurrent edits. Done when: `wiring_replace(folder, file, expected_hash, data)` re-reads the file, refuses with `<file> changed while setup was running; nothing was written to it` when its hash differs, and otherwise writes a temporary file and replaces.
+
+- [ ] Add `p_contained` to `engine/plat.h`, `src/plat_linux.c` (`realpath`) and `src/plat_windows.c` (`GetFinalPathNameByHandleW`). Done when: `SetupWrites.test_link_out_of_the_folder_is_refused` makes `.claude` a link to a folder outside and finds that folder's file byte-identical after an add, on WSL and in the Windows proof. Cheaper substitute: checking the path text for `..`, which links pass.
+- [ ] Add `wiring_replace` in `engine/wiring.c` using the store's temporary-file-then-replace write. Done when: `SetupWrites.test_concurrent_edit_is_kept` edits the settings file between the read and the replace (through the test hook the racer tests use) and finds the edit kept and the refusal reported. Cheaper substitute: atomic replace alone, which overwrites the edit.
+- [ ] Commit: `wiring: writes stay in the folder and never overwrite a concurrent edit`
+
+**Test checkpoint:** `python3 ../SDK/tools/prove.py .` exits 0, and `SetupWrites.test_concurrent_edit_is_kept` fails when the hash check is removed.
+
+## 11. Setup that adds missing wiring
+
+`helio setup <folder>` writes what is missing for the chosen agents and nothing else, refuses before writing anything, and finishes on a second run what an interrupted one left.
+
+**Phase:** 5
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Refuse first. Done when: every refusal below is checked before the first write, so a refused run changes nothing.
+2. Write in a safe order. Done when: the hooks and the rule are written through §10, `helio.conf` (with `wiring:`) last, and a run cut after any file is finished by running it again.
+
+- [ ] Parse `--project`, `--lane`, `--repository` and `--agents claude,codex,antigravity` for `setup` in `engine/helio.c` with the existing `pair_ok` and `repo_ok` rules, with its help, `README.md` and design rows. Done when: `Setup.test_add_refuses_bad_names` passes and `DocsMatchProgram` passes. Cheaper substitute: writing whatever is given.
+- [ ] Check every refusal before writing: `helio.conf` naming another project or lane (`helio.conf names <p>/<l>`), a settings file that is not JSON, a link out of the folder. Done when: `Setup.test_refusal_writes_nothing` hashes the folder before and after each refusal. Cheaper substitute: refusing midway, which leaves half the wiring.
+- [ ] Merge the two hook entries into `.claude/settings.json` with §7, creating `hooks.SessionStart` and `hooks.UserPromptSubmit` where absent and leaving every other key. Done when: `Setup.test_add_merges_hooks_and_keeps_other_settings` keeps a fixture's permissions block equal in value. Cheaper substitute: overwriting the file.
+- [ ] Add the rule line to `AGENTS.md` under its first `##` section, or create `AGENTS.md` with a title and the line, for Codex or Antigravity, once. Done when: `Setup.test_add_writes_the_rule_once` sees one line after two runs. Cheaper substitute: appending every run.
+- [ ] Write `helio.conf` last, and make a second run finish a first run cut after the settings file. Done when: `Setup.test_interrupted_add_finishes_on_retry` (a test hook stops after the first file) checks partial and unstamped, then current after a retry. Cheaper substitute: writing `helio.conf` first, which stamps a folder whose wiring is not there.
+- [ ] Leave an edited point alone and report `{"written": [{"file", "how": "new" | "merged"}], "left": [{"file", "why"}]}`. Done when: `Setup.test_add_leaves_edited_points` sees the edited hook unchanged and named under `left`. Cheaper substitute: overwriting with the template.
+- [ ] Commit: `setup: add Heliograph's wiring to a folder`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0, and `Setup.test_interrupted_add_finishes_on_retry` fails when `helio.conf` is written first.
+
+## 12. Setup upgrade of old wiring
+
+`helio setup --upgrade <folder>` rewrites every old point to the current template and stamps the wiring line, leaving edited points and references alone, under the same guards as §11.
+
+**Phase:** 5
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Rewrite old points. Done when: an old folder checks as current after the upgrade, apart from points that were edited.
+2. Report. Done when: the JSON names each file written with lines added and removed, and each left with why.
+
+- [ ] Add `--upgrade` to `setup` in `engine/helio.c`, refusing a folder without `helio.conf` (`that folder has no Heliograph; add it first`), with its help, `README.md` and design rows. Done when: `Setup.test_upgrade_refuses_an_unwired_folder` and `DocsMatchProgram` pass. Cheaper substitute: adding silently.
+- [ ] Replace each old point through §10 and set `wiring: <HELIO_WIRING>` last. Done when: `Setup.test_upgrade_makes_old_current` checks a hand-wired copy of `~/impossible/Calculator` as current afterwards with only the `wiring:` line added. Cheaper substitute: stamping the line without rewriting old points.
+- [ ] Leave edited points and references untouched and list them under `left`. Done when: `Setup.test_upgrade_leaves_edited_and_references` compares their hashes. Cheaper substitute: none.
+- [ ] Count `plus` and `minus` per file as `--check` reported them. Done when: the test compares `--check` before with `--upgrade` after. Cheaper substitute: none.
+- [ ] Commit: `setup: upgrade old wiring to the current version`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0, and `Setup.test_upgrade_makes_old_current` fails when the `wiring:` line is not written.
+
+## 13. Feeds and setup docs reconciled
+
+Each command was documented in its own section; this one reads the whole set again so the README, the help and the design tell one story.
+
+**Phase:** 5
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Reconcile. Done when: `README.md` "What works today?" has a row for the console feeds and setup, and `docs/specs/2026-11-23-heliograph-design.md` has a dated "Console feeds" note.
+2. Prove. Done when: `DocsMatchProgram` passes.
+
+- [ ] Add a "What works today?" row for setup and the console feeds in `README.md`, linking `docs/specs/2026-11-30-heliograph-console-design.md`. Done when: the row is present and `DocsMatchProgram` passes. Cheaper substitute: none.
+- [ ] Add a dated "Console feeds" note to `docs/specs/2026-11-23-heliograph-design.md` naming `wiring:`, `host:`, `steps`, `seen_by`, `unread_targets`, `feed` and the three setup forms. Done when: the note names each. Cheaper substitute: none.
+- [ ] Commit: `docs: console feeds and setup reconciled`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0 with `DocsMatchProgram` passing, and failing when the `feed` README row is removed.
+
+## Verification
+
+- On a scratch copy of a hand-wired folder, `helio setup --check` reports old (unversioned), `helio setup --upgrade` makes it current, and `git diff` there shows only the `wiring:` line; on an unwired git folder, `helio setup ... --agents claude` adds `helio.conf` and the hooks and `--check` reports partial, and a second run with `--agents codex` adds the rule and `--check` reports current.
+- `helio lanes --json` agrees with `helio --as <lane>` for each lane of a seeded store, and `helio feed` with a cursor sees every change a full log shows.
+- `python3 ../SDK/tools/prove.py .` exits 0 after the last commit; the phase 4 closeout installs the parser on both hosts before §10.
+- `python3 scripts/todo-graph.py validate` and `python3 scripts/todo-graph.py plan --check` pass.
