@@ -45,20 +45,21 @@ Sections: 10 | Checklist items: 60
 
 ### Phase 3: Scripts and queues
 
-Sections: 9 | Checklist items: 66
+Sections: 10 | Checklist items: 78
 
-| Status | Reference   | Deliverable                                        | Needs               | Items |
-| ------ | ----------- | -------------------------------------------------- | ------------------- | ----- |
-| [x]    | D01 T01 §10 | JSON writer and one reply per call                 | none                | 7     |
-| [x]    | D01 T01 §12 | Expiry of seen heads-ups and findings              | none                | 8     |
-| [x]    | D01 T01 §21 | JSON for the inbox, log, show and check            | none                | 10    |
-| [x]    | D01 T01 §22 | JSON for sending, job changes, archive and working | none                | 8     |
-| [x]    | D01 T01 §11 | Take the next job as a queue                       | none                | 9     |
-| [x]    | D01 T01 §23 | Summary command read from the day's snapshot       | none                | 10    |
-| [x]    | D01 T01 §13 | Design and help that match the program             | none                | 5     |
-| [ ]    | D01 T01 §24 | Folder holds that outlast a busy Windows host      | wsl-windows-interop | 5     |
-| [ ]    | D01 T01 §25 | A held archive folder named as held                | wsl-windows-interop | 4     |
+| Status | Reference   | Deliverable                                           | Needs               | Items |
+| ------ | ----------- | ----------------------------------------------------- | ------------------- | ----- |
+| [x]    | D01 T01 §10 | JSON writer and one reply per call                    | none                | 7     |
+| [x]    | D01 T01 §12 | Expiry of seen heads-ups and findings                 | none                | 8     |
+| [x]    | D01 T01 §21 | JSON for the inbox, log, show and check               | none                | 10    |
+| [x]    | D01 T01 §22 | JSON for sending, job changes, archive and working    | none                | 8     |
+| [x]    | D01 T01 §11 | Take the next job as a queue                          | none                | 9     |
+| [x]    | D01 T01 §23 | Summary command read from the day's snapshot          | none                | 10    |
+| [x]    | D01 T01 §13 | Design and help that match the program                | none                | 5     |
+| [ ]    | D01 T01 §24 | Folder holds that outlast a busy Windows host         | wsl-windows-interop | 12    |
+| [ ]    | D01 T01 §25 | A held archive folder named as held                   | wsl-windows-interop | 4     |
+| [ ]    | D01 T01 §26 | File reads and moves that outlast a busy Windows host | wsl-windows-interop | 5     |
 
-Progress: 23/25 verified sections, 1 ready to run now.
+Progress: 23/26 verified sections, 1 ready to run now.
 
-Checklist: 160/169 items completed (includes Commit items).
+Checklist: 160/181 items completed (includes Commit items).

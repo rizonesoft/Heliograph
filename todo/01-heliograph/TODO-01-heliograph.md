@@ -60,6 +60,7 @@ title: "TODO-01 -- Heliograph"
 | 23 | §23 | Summary command read from the day's snapshot | §10 | [x] |
 | 24 | §24 | Folder holds that outlast a busy Windows host | -- | [ ] |
 | 25 | §25 | A held archive folder named as held | §24 | [ ] |
+| 26 | §26 | File reads and moves that outlast a busy Windows host | §24 | [ ] |
 
 ## 1. Steps that notice an archived job
 
@@ -790,20 +791,28 @@ Filed 2026-11-27 from the CI status read after `D01 T01 §12`: `Archive.test_arc
 **Needs:** wsl-windows-interop
 **Surface:** no
 
+**Corrected 2026-11-30:** after the plan review (`docs/reviews/01-heliograph/D01-T01-s24.md`): the budget is measured with `QueryPerformanceCounter`, since `GetTickCount64` is outside the SDK's Tier 0 imports; the budget is proven by a probe that reports tries and elapsed time, not by two exit codes; the hold is a Windows racer adapter and the hold tests are Windows only; each take uses a fresh job and reads its state back; the diagnostics are forced once and checked; the WSL race test is run and its archive-copy failure is told apart (a folder hold refused, or a publication refused inside the SDK's `im_write`, whose own count-bound retry is filed as `§26`); the proof is of the implementation commit and is recorded in a later commit. The earlier checklist asked for `GetTickCount64`, a 500 ms and a 3 s take exit code, a message with tries only, and twenty runs quoted in the implementation commit's body.
+
 **Build order:**
 
-1. Bound the retry by time in `src/plat_windows.c`. Done when: a hold refused for 500 ms succeeds and one refused for 3 s fails with its error.
-2. Prove it on Windows in `tests/test_helio.py`. Done when: the flaky test passes 20 runs in a row on the Windows prove.
+1. Bound the retry by time in `src/plat_windows.c`. Done when: the retry probe gives a refusal time of 2 s to 2.5 s for each admitted error and one try for any other.
+2. Hold a folder from the Windows racer and prove the hold path. Done when: a hold of 500 ms is waited out and one of 3 s fails after the budget, by the probe and by `helio take`.
+3. Prove it on Windows and WSL. Done when: the implementation commit is proved, the flaky test passes 20 runs in a row on Windows and the WSL race test passes 5 of 5, recorded in a later commit.
 
-- [ ] Replace the attempt count in `passing_win` of `src/plat_windows.c` with a budget of 2 s measured by `GetTickCount64` from the first refusal, sleeping 4 ms between tries, for `ERROR_SHARING_VIOLATION`, `ERROR_LOCK_VIOLATION` and `ERROR_ACCESS_DENIED` only. Done when: every caller of `passing_win` passes its own start time and no caller loops past 2 s. Cheaper substitute: raising the count.
-- [ ] Add a racer entry point `--hold <folder> <ms>` in `tests/racer.c` that opens a folder with `DELETE` access (as a rename in progress does), so an open that does not share delete is refused, writes `held` beside it once the hold is in place, and closes it after the given milliseconds. Done when: `tests/test_helio.py` holds a store's `archive/` folder 500 ms and a concurrent `helio take` of a live job exits 0, and holds it 3 s and the take exits 3 with the store's `an archived job cannot be read` (`engine/store.c`). Cheaper substitute: only rerunning the flaky test.
-  **Corrected 2026-11-30:** said the 3 s take "exits 3 naming the hold". The take reports any archive read failure as `an archived job cannot be read`, and the archive's own reason for a refused hold is `the archive folder is not a real directory`; naming a held folder as held needs a new platform result carried through `engine/archive.c` and `engine/store.c`, filed as `§25`. A holder opened without `DELETE` access refuses nothing to `hold_folder`, which asks only list and attribute access, so the hold is made with `DELETE` access.
-- [ ] Print the number of refused tries and the milliseconds refused (`plat_last_hold_tries`, `plat_last_hold_ms`, test hooks set by `hold_folder` in `src/plat_windows.c` and `p_dir_open` in `src/plat_linux.c`) beside `plat_last_hold_error` in the `--terminal-loop` damage message of `tests/racer.c`. Done when: a failure names the error, the tries and how long it was refused.
-- [ ] Run `Archive.test_archive_folder_created_meanwhile_is_never_damage` 20 times in a row on Windows against the programs `python3 ../SDK/tools/prove.py .` built and proved, with Windows' Python and the environment `prove.py` gives it (`IMPOSSIBLE_BUILD`, `IMPOSSIBLE_SDK_DIR`). Done when: 20 of 20 pass, quoted in the commit body.
-  **Corrected 2026-11-30:** said "through `prove.py`", which runs the whole suite and takes no test name; twenty whole proofs would take hours, so the one proof is followed by twenty runs of the one test against the same build.
-- [ ] Commit: `plat: a folder hold waits out a busy Windows host`
+- [ ] Replace the attempt count in `passing_win` of `src/plat_windows.c` with a budget of 2000 ms from the first refusal, measured by `QueryPerformanceCounter` and `QueryPerformanceFrequency` (Tier 0), sleeping 4 ms between tries and giving up when the budget has passed on waking, for `ERROR_SHARING_VIOLATION`, `ERROR_LOCK_VIOLATION` and `ERROR_ACCESS_DENIED` only. Done when: every caller of `passing_win` passes its own start, zeroed before its loop, and no caller retries past the budget. Cheaper substitute: raising the count.
+- [ ] Add the test hook `plat_retry_probe` in `src/plat_windows.c` (under `HELIO_TEST_HOOKS`) that runs `passing_win` against an operation always refused with a given error and reports its tries and milliseconds, reached through `racer --retry-probe <error>` in `tests/racer_windows.c`. Done when: `tests/test_helio.py` on Windows gets, for errors 32, 33 and 5, more than one try and 2000 to 2500 ms, and for error 2 one try and under 50 ms. Cheaper substitute: asserting only exit codes.
+- [ ] Keep the last hold's diagnostics in the test hooks `plat_last_hold_error`, `plat_last_hold_tries` and `plat_last_hold_ms`, cleared at the start of each `p_dir_open` and set by a hold that met a refusal: on Windows by `hold_folder` in `src/plat_windows.c` (its refused tries and the milliseconds from the first refusal, whether it then succeeded or failed), on Linux by `p_dir_open` in `src/plat_linux.c` (the errno, 1 try, 0 ms, since Linux never retries). Done when: `racer --hold-probe <root> <rel>` prints the result and the three values of that one call. Cheaper substitute: values left from an earlier call.
+- [ ] Add `racer --hold <folder> <ms> <marker>` in `tests/racer_windows.c` that opens the folder with `DELETE` access (as a rename in progress does, so an open that does not share delete is refused), writes `<marker>` once the hold is in place, and closes it after the given milliseconds; `tests/racer_linux.c` answers it with exit 104. Done when: the Windows racer holds a folder for the time asked and the Linux racer builds unchanged. Cheaper substitute: only rerunning the flaky test.
+- [ ] Prove the hold path with the probe in `tests/test_helio.py`, Windows only. Done when: a 500 ms hold of a store's `archive/` gives `P_OK` with error 32 and more than one try; a 3 s hold gives `P_FAILED` with error 32, more than one try and 2000 to 2500 ms, returned while the holder still runs; and on Linux a symlink in place of `archive/` gives `P_FAILED` with `ELOOP`, 1 try and 0 ms.
+- [ ] Prove `helio take` under a hold in `tests/test_helio.py`, Windows only, with a fresh open job for each case. Done when: under a 500 ms hold of `archive/` the take exits 0 and `helio show --json` reads the job taken by its taker; under a 3 s hold the take exits 3 with the store's `an archived job cannot be read` (`engine/store.c`), the job reads back still open after the holder exits, and the same take then exits 0 and reads back taken.
+- [ ] Print the last hold's error, tries and milliseconds in the `--terminal-loop` damage message of `tests/racer.c`. Done when: a terminal loop run on Windows against a 3 s hold of `archive/` exits 9 and its message names error 32, more than one try and at least 2000 ms.
+- [ ] Print the last hold's error, tries and milliseconds beside the reason of an `--archive-loop` failure in `tests/racer.c`, so an archive-copy failure says whether a folder hold was refused (tries above 0) or the publication was refused inside the SDK's `im_write` (no refused hold). Done when: an archive loop run on Windows against a 3 s hold of `archive/` fails and its message names error 32 and its tries.
+- [ ] Commit the build as `plat: a folder hold waits out a busy Windows host`. Done when: `git log` shows it with the gate results of the build in its body.
+- [ ] Prove the implementation commit with `python3 ../SDK/tools/prove.py .`, then run `Archive.test_archive_folder_created_meanwhile_is_never_damage` 20 times in a row with Windows' Python against the programs that proof built, with the environment `prove.py` gives it (`IMPOSSIBLE_BUILD`, `IMPOSSIBLE_SDK_DIR`), and run `Archive.test_windows_and_linux_archive_race_1000_rounds` 5 times from WSL. Done when: the proof exits 0, 20 of 20 and 5 of 5 pass, each failure (if any) is attributed from its message, and the results with the proved commit are recorded in the run file and the findings file in a later commit.
+- [ ] Run the negative control: rebuild with `passing_win` put back to 50 tries (not committed) and run the 3 s probe test on Windows. Done when: it fails on the refusal time, and the file is restored byte for byte, recorded with the proof.
+- [ ] Commit: `run: D01 T01 §24 proved on Windows and WSL`
 
-**Test checkpoint:** `python3 ../SDK/tools/prove.py .` exits 0 and the 500 ms hold test fails when `passing_win` is put back to 50 tries.
+**Test checkpoint:** `python3 ../SDK/tools/prove.py .` exits 0 on the implementation commit, the twenty Windows runs and five WSL race runs pass, and the 3 s probe test fails against a rebuild with `passing_win` put back to 50 tries.
 
 ## 25. A held archive folder named as held
 
@@ -824,6 +833,27 @@ Filed 2026-11-30 while planning `§24`: when `hold_folder` in `src/plat_windows.
 - [ ] Commit: `archive: a held archive folder is named as held`
 
 **Test checkpoint:** `python3 ../SDK/tools/prove.py .` exits 0 and the held-folder take test fails when `hold_folder` returns `P_FAILED` for a hold.
+
+## 26. File reads and moves that outlast a busy Windows host
+
+Filed 2026-11-30 from the plan review of `§24`: the pinned Impossible SDK's `passing` in `src/file.c` retries a sharing, lock or access-denied refusal 50 times 4 ms apart in `im_read` and in the move that publishes `im_write`, the same count-bound wait `§24` replaces in `passing_win`. Heliograph's `p_write`, `p_read` and `p_dir_write` in `src/plat_windows.c` reach it, so a file held a little over 200 ms by an indexer or antivirus fails a write or read. The fix belongs in the SDK, through `python3 ../SDK/tools/contribute.py`, and Heliograph takes it by its pin.
+
+**Phase:** 3
+**Needs:** wsl-windows-interop
+**Surface:** no
+
+**Build order:**
+
+1. Bound the SDK's retry by time. Done when: the SDK's own tests show a file held 500 ms is read and replaced, and one held 3 s fails after its budget.
+2. Take the SDK change by its pin. Done when: `sdk.json` names the contributed commit and Heliograph's proof passes on it.
+
+- [ ] Look for the change on the SDK's work list and its `main` before contributing. Done when: the run file records whether it is listed or already there.
+- [ ] Replace the attempt count in `passing` of the SDK's `src/file.c` with a 2000 ms budget from the first refusal measured by `QueryPerformanceCounter`, in a folder from `python3 ../SDK/tools/contribute.py start`, with an SDK test that holds a file 500 ms and 3 s. Done when: the SDK test passes on Windows and fails with the 50-try count. Cheaper substitute: raising the count.
+- [ ] Have Codex review the SDK change there (`python3 scripts/review-dispatch.py --writer claude --kind round`) and fix its findings. Done when: the round is recorded in the SDK folder and every finding is fixed or answered.
+- [ ] Finish the contribution with `python3 ../SDK/tools/contribute.py finish <folder>` and commit the new pin in `sdk.json`. Done when: `sdk.json` names the SDK commit that holds the change.
+- [ ] Commit: `sdk: file reads and moves wait out a busy Windows host`
+
+**Test checkpoint:** `python3 ../SDK/tools/prove.py .` exits 0 on the new pin and the SDK's held-file test fails against the 50-try count.
 
 ## Verification
 
