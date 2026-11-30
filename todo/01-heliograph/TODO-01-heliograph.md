@@ -59,7 +59,7 @@ title: "TODO-01 -- Heliograph"
 | 22 | §22 | JSON for sending, job changes, archive and working | §10, §21 | [x] |
 | 23 | §23 | Summary command read from the day's snapshot | §10 | [x] |
 | 24 | §24 | Folder holds that outlast a busy Windows host | -- | [x] |
-| 25 | §25 | A held archive folder named as held | §24 | [ ] |
+| 25 | §25 | A held archive folder named as held | §24 | [x] |
 | 26 | §26 | File reads and moves that outlast a busy Windows host | §24 | [ ] |
 
 ## 1. Steps that notice an archived job
@@ -863,11 +863,14 @@ Filed 2026-11-30 while planning `§24`: when `hold_folder` in `src/plat_windows.
   **Corrected 2026-11-30:** added during the build: without it a listing waits 2 s on each job under one held folder, so an inbox of fifty jobs would take over a minute and outlast the hold it reports.
 - [x] Show a job whose state could not be read because of a hold as ` unread (archive folder held)` in text and with `state` null and `damaged` false in JSON (`format_line` and the row writer in `engine/helio.c`). Done when: `show` of a live job under a hold gives no state and no damage in either mode.
   **Corrected 2026-11-30:** added during the build: the rows of `show`, the inbox and the hook said ` damaged`, and a first fix that cleared the row's damage showed the live job as `open`, a guess.
-- [ ] Commit: `archive: a held archive folder is named as held`
+- [x] Commit: `archive: a held archive folder is named as held`
 
 **Corrected 2026-11-30 (Round 1, `docs/reviews/01-heliograph/D01-T01-s25.md`):** the reason is `a store folder is held by another program; try again` (`FOLDER_HELD`), since `summary/` is held the same way; the hook's notice is `Heliograph: a store folder is held by another program.`; a held error keeps its own reason in JSON `problems` even when it is the only one; a failure to write the output outranks the hold in text and JSON alike; `check` reports a held archive or month as held, never `not a real directory`; a daily archive stopped by a hold gives its slot back; a `summary --json` deferred by a hold gives the reason in `warnings`, the `{"day", "deferred"}` value unchanged. Every earlier mention of `the archive folder is held by another program; try again` or `ARCHIVE_HELD` reads as this one.
 
 **Test checkpoint:** `python3 ../SDK/tools/prove.py .` exits 0, the WSL `app_build.py` exits 0, and the held-folder take test fails when `hold_folder` returns `P_FAILED` for a hold.
+
+> **Verified:** 2026-11-30 | §25 | 072f0bd5cbf258d7b191cad1a0542a875757be33
+> **Review:** `docs/reviews/d01-t01-s25.json`
 
 ## 26. File reads and moves that outlast a busy Windows host
 

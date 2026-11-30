@@ -57,9 +57,9 @@ Sections: 10 | Checklist items: 93
 | [x]    | D01 T01 §23 | Summary command read from the day's snapshot          | none                | 10    |
 | [x]    | D01 T01 §13 | Design and help that match the program                | none                | 5     |
 | [x]    | D01 T01 §24 | Folder holds that outlast a busy Windows host         | wsl-windows-interop | 12    |
-| [ ]    | D01 T01 §25 | A held archive folder named as held                   | wsl-windows-interop | 19    |
+| [x]    | D01 T01 §25 | A held archive folder named as held                   | wsl-windows-interop | 19    |
 | [ ]    | D01 T01 §26 | File reads and moves that outlast a busy Windows host | wsl-windows-interop | 5     |
 
-Progress: 24/26 verified sections, 2 ready to run now.
+Progress: 25/26 verified sections, 1 ready to run now.
 
-Checklist: 190/196 items completed (includes Commit items).
+Checklist: 191/196 items completed (includes Commit items).
