@@ -16,6 +16,8 @@ uint64_t plat_now_override = 0;
 uint64_t plat_now_step = 0; /* when set, each reading of the clock moves it on by this much, for a test that crosses midnight */
 void (*plat_pause)(const char *stage) = NULL; /* called between steps of a platform call, for a test to act */
 unsigned long plat_last_hold_error = 0; /* the Windows error of the last refused folder hold, for a test to report */
+unsigned long plat_last_hold_tries = 0; /* how many opens of that hold were refused */
+unsigned long plat_last_hold_ms = 0;    /* and for how long, from its first refusal */
 #endif
 
 void *p_alloc(size_t bytes) { return im_alloc(bytes); }
@@ -32,11 +34,49 @@ p_result p_write(const char *path, const char *data, size_t length, bool replace
     return r;
 }
 
-static bool passing_win(int attempt, DWORD error) {
-    if (attempt >= 50 || (error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED && error != ERROR_LOCK_VIOLATION)) return false;
-    Sleep(4);
-    return true;
+/* Milliseconds of a monotonic clock (QueryPerformanceCounter, in Tier 0), split so the product cannot overflow. */
+static uint64_t ms_now(void) {
+    LARGE_INTEGER count, frequency;
+    QueryPerformanceCounter(&count), QueryPerformanceFrequency(&frequency);
+    uint64_t c = (uint64_t)count.QuadPart, f = (uint64_t)frequency.QuadPart;
+    return c / f * 1000u + c % f * 1000u / f;
 }
+
+/* A wait for a file or folder another program holds (an indexer, antivirus, or a rename in progress): sharing, lock and
+   access-denied refusals are retried 4 ms apart for 2 s from the first refusal, so how long it may wait does not depend
+   on how long each Sleep takes on a busy host. Each caller zeroes its own wait before its loop. */
+enum { HOLD_BUDGET_MS = 2000 };
+typedef struct {
+    uint64_t first; /* ms_now() of the first refusal */
+    unsigned long refused;
+} p_wait;
+
+static bool passing_win(p_wait *wait, DWORD error) {
+    if (error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED && error != ERROR_LOCK_VIOLATION) return false;
+    if (!wait->refused++) wait->first = ms_now();
+    if (ms_now() - wait->first >= HOLD_BUDGET_MS) return false;
+    Sleep(4);
+    return ms_now() - wait->first < HOLD_BUDGET_MS; /* a budget that ran out while asleep gets no further try */
+}
+
+#ifdef HELIO_TEST_HOOKS
+/* Runs the wait against an operation refused every time with error; returns its tries and sets *ms to their time. */
+unsigned long plat_retry_probe(unsigned long error, unsigned long *ms) {
+    p_wait wait = {0};
+    uint64_t start = ms_now();
+    unsigned long tries = 0;
+    do tries++;
+    while (passing_win(&wait, (DWORD)error));
+    *ms = (unsigned long)(ms_now() - start);
+    return tries;
+}
+
+/* What a folder hold met: its last refused error, how many opens were refused, and for how long. */
+static void note_hold(DWORD error, unsigned long refused, const p_wait *wait) {
+    plat_last_hold_error = error, plat_last_hold_tries = refused;
+    plat_last_hold_ms = wait->refused ? (unsigned long)(ms_now() - wait->first) : 0;
+}
+#endif
 static bool is_wsl_unc(const char *path) {
     static const char p1[] = "\\\\wsl.localhost\\";
     static const char p2[] = "\\\\wsl$\\";
@@ -94,13 +134,13 @@ p_result p_remove(const char *path) {
     if (!wide) return P_FAILED;
     DWORD err = 0;
     bool deleted = false;
-    for (int attempt = 0;; attempt++) {
+    for (p_wait wait = {0};;) {
         if (DeleteFileW(wide)) {
             deleted = true;
             break;
         }
         err = GetLastError();
-        if (!passing_win(attempt, err)) break;
+        if (!passing_win(&wait, err)) break;
     }
     im_free(wide);
     if (!deleted) {
@@ -178,7 +218,7 @@ p_result p_create_excl(const char *path, const char *data, size_t length) {
         /* 2. Atomically publish complete flushed temp without replacing an existing destination
               (same non-replacing MoveFileExW semantics as ImpossibleSDK im_write(replace=false)). */
         p_result res = P_FAILED;
-        for (int attempt = 0;; attempt++) {
+        for (p_wait wait = {0};;) {
             if (MoveFileExW(wtemp, wpath, MOVEFILE_WRITE_THROUGH)) {
                 res = P_OK;
                 break;
@@ -193,7 +233,7 @@ p_result p_create_excl(const char *path, const char *data, size_t length) {
                 res = P_MISSING;
                 break;
             }
-            if (!passing_win(attempt, merr)) {
+            if (!passing_win(&wait, merr)) {
                 res = P_FAILED;
                 break;
             }
@@ -264,13 +304,13 @@ p_result p_claim_remove(const char *path, const char *unique) {
     }
     DWORD err = 0;
     bool moved = false;
-    for (int attempt = 0;; attempt++) {
+    for (p_wait wait = {0};;) {
         if (MoveFileExW(from, to, MOVEFILE_WRITE_THROUGH)) {
             moved = true;
             break;
         }
         err = GetLastError();
-        if (!passing_win(attempt, err)) break;
+        if (!passing_win(&wait, err)) break;
     }
     im_free(from);
     if (!moved) {
@@ -279,13 +319,13 @@ p_result p_claim_remove(const char *path, const char *unique) {
         return P_FAILED;
     }
     bool deleted = false;
-    for (int attempt = 0;; attempt++) {
+    for (p_wait wait = {0};;) {
         if (DeleteFileW(to)) {
             deleted = true;
             break;
         }
         err = GetLastError();
-        if (!passing_win(attempt, err)) break;
+        if (!passing_win(&wait, err)) break;
     }
     im_free(to);
     if (!deleted && err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) return P_FAILED;
@@ -451,18 +491,24 @@ static p_result hold_folder(const char *path, HANDLE *out) {
     if (!wide) return P_FAILED;
     HANDLE h = INVALID_HANDLE_VALUE;
     DWORD err = 0;
-    for (int attempt = 0;; attempt++) {
+    p_wait wait = {0};
+    unsigned long refused = 0;
+    DWORD refusal = 0; /* the last error that refused the hold, kept when the folder then goes missing */
+    for (;;) {
         h = CreateFileW(wide, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
                         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
         if (h != INVALID_HANDLE_VALUE) break;
         err = GetLastError();
-        if (!passing_win(attempt, err)) break;
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) break;
+        refused++, refusal = err;
+        if (!passing_win(&wait, err)) break;
     }
+#ifdef HELIO_TEST_HOOKS
+    if (refused) note_hold(refusal, refused, &wait); /* refused, then held, gone or given up */
+#endif
+    (void)refused, (void)refusal;
     if (h == INVALID_HANDLE_VALUE) {
         im_free(wide);
-#ifdef HELIO_TEST_HOOKS
-        if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) plat_last_hold_error = err;
-#endif
         return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND ? P_MISSING : P_FAILED;
     }
     DWORD attrs = GetFileAttributesW(wide); /* the held folder: its name cannot change while h is open */
@@ -472,7 +518,7 @@ static p_result hold_folder(const char *path, HANDLE *out) {
     im_free(wide);
     if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY) || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
 #ifdef HELIO_TEST_HOOKS
-        plat_last_hold_error = aerr ? aerr : 0x10000u | (attrs & 0xffffu);
+        note_hold(aerr ? aerr : 0x10000u | (attrs & 0xffffu), refused + 1, &wait);
 #endif
         CloseHandle(h);
         return P_FAILED;
@@ -490,6 +536,9 @@ void p_dir_close(p_dir *dir) {
 
 p_result p_dir_open(const char *root, const char *rel, p_dir **out) {
     *out = NULL;
+#ifdef HELIO_TEST_HOOKS
+    plat_last_hold_error = 0, plat_last_hold_tries = 0, plat_last_hold_ms = 0;
+#endif
     p_dir *dir = im_alloc(sizeof *dir);
     if (!dir) return P_FAILED;
     im_text path = {0};
@@ -547,11 +596,11 @@ static p_result open_inside(const char *path, DWORD access, HANDLE *out) {
     if (!wide) return P_FAILED;
     HANDLE h = INVALID_HANDLE_VALUE;
     DWORD err = 0;
-    for (int attempt = 0;; attempt++) {
+    for (p_wait wait = {0};;) {
         h = CreateFileW(wide, access, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
         if (h != INVALID_HANDLE_VALUE) break;
         err = GetLastError();
-        if (!passing_win(attempt, err)) break;
+        if (!passing_win(&wait, err)) break;
     }
     if (h == INVALID_HANDLE_VALUE) {
         im_free(wide);
@@ -640,13 +689,20 @@ p_result p_dir_folder(p_dir *dir, const char *name) {
     if (r == P_OK && !wide) r = P_FAILED;
     HANDLE h = INVALID_HANDLE_VALUE;
     DWORD err = 0;
-    for (int attempt = 0; r == P_OK; attempt++) {
+    p_wait wait = {0};
+    unsigned long refused = 0;
+    while (r == P_OK) {
         h = CreateFileW(wide, GENERIC_WRITE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                         OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
         if (h != INVALID_HANDLE_VALUE) break;
         err = GetLastError();
-        if (!passing_win(attempt, err)) r = P_FAILED;
+        refused++;
+        if (!passing_win(&wait, err)) r = P_FAILED;
     }
+#ifdef HELIO_TEST_HOOKS
+    if (refused) note_hold(err, refused, &wait); /* the new folder is held as itself, so its refusals are a hold's */
+#endif
+    (void)refused;
     if (r == P_OK) {
         DWORD attrs = GetFileAttributesW(wide); /* the folder h holds: its name cannot change while h is open */
         if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY) || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) r = P_FAILED;

@@ -21,6 +21,8 @@ extern uint64_t plat_now_override;
 extern uint64_t plat_now_step;
 extern void (*plat_pause)(const char *stage);
 extern unsigned long plat_last_hold_error;
+extern unsigned long plat_last_hold_tries;
+extern unsigned long plat_last_hold_ms;
 extern size_t store_max_names;
 #endif
 
@@ -228,8 +230,27 @@ static bool any_taken_step(void *user, const char *name) {
     return true;
 }
 
+/* "error E after T refused tries over M ms": what the last folder hold met, from the platform's test hooks. */
+static void add_hold(text *t) {
+    add(t, "error "), add_number(t, plat_last_hold_error, 0), add(t, " after "), add_number(t, plat_last_hold_tries, 0);
+    add(t, " refused tries over "), add_number(t, plat_last_hold_ms, 0), add(t, " ms");
+}
+
 int racer(int count, char **args) {
     if (count >= 3 && same(args[1], "--remove")) return (int)p_remove(args[2]);
+    /* --hold-probe <root> <rel>: one p_dir_open of <rel> under <root>; prints "<p_result> <error> <tries> <ms>" for that
+       call and exits with its p_result. */
+    if (count >= 4 && same(args[1], "--hold-probe")) {
+        p_dir *dir = NULL;
+        p_result r = p_dir_open(args[2], args[3], &dir);
+        p_dir_close(dir);
+        text out = {0};
+        add_number(&out, (uint64_t)r, 0), add(&out, " "), add_number(&out, plat_last_hold_error, 0), add(&out, " ");
+        add_number(&out, plat_last_hold_tries, 0), add(&out, " "), add_number(&out, plat_last_hold_ms, 0), add(&out, "\n");
+        if (!out.failed) p_print(out.data);
+        text_free(&out);
+        return (int)r;
+    }
     /* --terminal-loop <store> <id> <rounds> <folder>: asks whether <id> has an archived terminal copy <rounds>
        times; exit 9 the first time the answer is damage, 8 the first time it is anything but nothing (the
        fixture archives nothing), 0 when it is always nothing, printing how many times it found
@@ -246,8 +267,7 @@ int racer(int count, char **args) {
             s_result got = archive_has_terminal_job(args[2], args[3], NULL);
             if (got == S_DAMAGED) {
                 text why = {0};
-                add(&why, "racer: damage in round "), add_number(&why, i, 0), add(&why, ", last refused hold error "),
-                    add_number(&why, plat_last_hold_error, 0), add(&why, "\n");
+                add(&why, "racer: damage in round "), add_number(&why, i, 0), add(&why, ", last hold "), add_hold(&why), add(&why, "\n");
                 if (!why.failed) p_error(why.data);
                 text_free(&why);
                 return 9;
@@ -400,7 +420,10 @@ int racer(int count, char **args) {
             total_moved += moved;
             if (r == S_DAMAGED) {
                 if (rep.length) p_error(rep.data);
-                text_free(&rep);
+                text hold = {0}; /* no refused hold here means the refusal was inside a publication, not a folder hold */
+                add(&hold, "racer: archive stopped, last hold "), add_hold(&hold), add(&hold, "\n");
+                if (!hold.failed) p_error(hold.data);
+                text_free(&hold), text_free(&rep);
                 return 3;
             }
             text_free(&rep);

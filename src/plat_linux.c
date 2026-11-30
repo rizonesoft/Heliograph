@@ -71,6 +71,8 @@ uint64_t plat_now_override = 0;
 uint64_t plat_now_step = 0; /* when set, each reading of the clock moves it on by this much, for a test that crosses midnight */
 void (*plat_pause)(const char *stage) = NULL; /* called between steps of a platform call, for a test to act */
 unsigned long plat_last_hold_error = 0; /* the errno of the last refused folder hold, for a test to report */
+unsigned long plat_last_hold_tries = 0; /* 1 when refused: Linux has no sharing modes, so a hold is never retried */
+unsigned long plat_last_hold_ms = 0;    /* always 0, for the same reason */
 #endif
 /* Flushes the folder that holds path: the held folder itself when dir is one, else path's parent. */
 static bool settle_at(int dir, const char *path) {
@@ -296,6 +298,9 @@ struct p_dir {
 
 p_result p_dir_open(const char *root, const char *rel, p_dir **out) {
     *out = NULL;
+#ifdef HELIO_TEST_HOOKS
+    plat_last_hold_error = 0, plat_last_hold_tries = 0, plat_last_hold_ms = 0;
+#endif
     int at = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (at < 0) return why();
     char part[256];
@@ -312,7 +317,7 @@ p_result p_dir_open(const char *root, const char *rel, p_dir **out) {
         close(at);
         if (next < 0) {
 #ifdef HELIO_TEST_HOOKS
-            if (err != ENOENT) plat_last_hold_error = (unsigned long)err;
+            if (err != ENOENT) plat_last_hold_error = (unsigned long)err, plat_last_hold_tries = 1;
 #endif
             return err == ENOENT ? P_MISSING : P_FAILED; /* ELOOP or ENOTDIR: a link or not a folder */
         }

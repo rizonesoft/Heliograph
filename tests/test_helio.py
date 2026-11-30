@@ -2430,6 +2430,141 @@ class Archive(Base):
         self.assertEqual(self.helio("check", me=None).returncode, 0)
 
 
+class FolderHolds(Base):
+    """A folder another program holds (an indexer, antivirus, a rename in progress) is waited out for 2 s from its first
+    refusal, however long each wait takes on a busy host (D01 T01 §24)."""
+
+    P_OK, P_FAILED = 0, 4
+
+    def setUp(self):
+        super().setUp()
+        marks = tempfile.TemporaryDirectory()  # outside the store, which must hold only its own files
+        self.addCleanup(marks.cleanup)
+        self.marks = Path(marks.name)
+        (self.store / "archive").mkdir()
+
+    def hold(self, folder, ms):
+        """Holds folder for ms milliseconds from a second process; returns once the hold is in place."""
+        marker = self.marks / f"held-{time.monotonic_ns()}"
+        holder = subprocess.Popen([str(RACER), "--hold", str(folder), str(ms), str(marker)], stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: holder.poll() is None and holder.kill())
+        deadline = time.monotonic() + 30
+        while not marker.exists():
+            self.assertIsNone(holder.poll(), f"the holder exited {holder.returncode} before it held {folder}")
+            self.assertLess(time.monotonic(), deadline, "the holder never held the folder")
+            time.sleep(0.005)
+        return holder
+
+    def probe(self, rel):
+        r = subprocess.run([str(RACER), "--hold-probe", str(self.store), rel], stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        result, error, tries, ms = map(int, r.stdout.split())
+        self.assertEqual(r.returncode, result)
+        return result, error, tries, ms
+
+    def state(self, job):
+        r = self.helio("show", job, "--json", me="os/userland")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        v = json.loads(r.stdout)
+        return v["state"], v["taker"]
+
+    @unittest.skipUnless(ON_WINDOWS, "the wait is for Windows sharing refusals")
+    def test_the_wait_is_two_seconds_from_the_first_refusal(self):
+        for error in (32, 33, 5):  # sharing, lock, access denied
+            with self.subTest(error=error):
+                r = subprocess.run([str(RACER), "--retry-probe", str(error)], stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                tries, ms = map(int, r.stdout.split())
+                self.assertGreater(tries, 1)
+                self.assertGreaterEqual(ms, 2000)
+                self.assertLessEqual(ms, 2500, "the wait ran past its budget")
+        r = subprocess.run([str(RACER), "--retry-probe", "2"], stdin=subprocess.DEVNULL, capture_output=True, timeout=60)  # not found
+        tries, ms = map(int, r.stdout.split())
+        self.assertEqual(tries, 1, "an error that is no hold is never retried")
+        self.assertLess(ms, 50)
+
+    @unittest.skipUnless(ON_WINDOWS, "a sharing refusal is Windows'")
+    def test_a_short_hold_is_waited_out(self):
+        holder = self.hold(self.store / "archive", 500)
+        result, error, tries, ms = self.probe("archive")
+        self.assertEqual((result, error), (self.P_OK, 32))
+        self.assertGreater(tries, 1, "the probe must meet the hold, or it proves nothing")
+        self.assertEqual(holder.wait(timeout=30), 0)
+
+    @unittest.skipUnless(ON_WINDOWS, "a sharing refusal is Windows'")
+    def test_a_long_hold_fails_after_the_budget(self):
+        holder = self.hold(self.store / "archive", 3000)
+        result, error, tries, ms = self.probe("archive")
+        self.assertIsNone(holder.poll(), "the hold must outlast the probe, or the budget is not what ended it")
+        self.assertEqual((result, error), (self.P_FAILED, 32))
+        self.assertGreater(tries, 1)
+        self.assertGreaterEqual(ms, 2000)
+        self.assertLessEqual(ms, 2500)
+        self.assertEqual(holder.wait(timeout=30), 0)
+
+    @unittest.skipIf(ON_WINDOWS, "a Linux hold is refused once, never retried")
+    def test_a_refused_linux_hold_is_one_try(self):
+        (self.store / "archive").rmdir()
+        (self.store / "elsewhere").mkdir()
+        (self.store / "archive").symlink_to(self.store / "elsewhere")
+        # O_DIRECTORY with O_NOFOLLOW refuses a symlink as ENOTDIR on Linux
+        self.assertEqual(self.probe("archive"), (self.P_FAILED, 20, 1, 0))
+        self.assertEqual(self.probe("missing")[:3], (2, 0, 0))  # P_MISSING is no refusal
+
+    @unittest.skipUnless(ON_WINDOWS, "a sharing refusal is Windows'")
+    def test_a_take_waits_out_a_short_hold(self):
+        job = self.send(subject="short")
+        holder = self.hold(self.store / "archive", 500)
+        r = self.helio("take", job, me="os/userland")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(holder.wait(timeout=30), 0)
+        self.assertEqual(self.state(job), ("taken", "os/userland"))
+
+    @unittest.skipUnless(ON_WINDOWS, "a sharing refusal is Windows'")
+    def test_a_take_refused_by_a_long_hold_leaves_the_job_open(self):
+        job = self.send(subject="long")
+        holder = self.hold(self.store / "archive", 3000)
+        r = self.helio("take", job, me="os/userland")
+        self.assertIsNone(holder.poll(), "the hold must outlast the take")
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn(b"an archived job cannot be read", r.stderr)
+        self.assertEqual(holder.wait(timeout=30), 0)
+        self.assertEqual(self.state(job), ("open", None))
+        r = self.helio("take", job, me="os/userland")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.state(job), ("taken", "os/userland"))
+
+    HOLD = re.compile(rb"last hold error (\d+) after (\d+) refused tries over (\d+) ms")
+
+    @unittest.skipUnless(ON_WINDOWS, "a sharing refusal is Windows'")
+    def test_the_terminal_loop_names_the_hold_that_failed(self):
+        live = self.send(to="os/all", subject="live")
+        holder = self.hold(self.store / "archive", 3000)
+        r = subprocess.run([str(RACER), "--terminal-loop", str(self.store), live, "1000", str(self.store / "archive")],
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        self.assertEqual(r.returncode, 9, r.stderr)
+        error, tries, ms = map(int, self.HOLD.search(r.stderr).groups())
+        self.assertEqual(error, 32)
+        self.assertGreater(tries, 1)
+        self.assertGreaterEqual(ms, 2000)
+        holder.wait(timeout=30)
+
+    @unittest.skipUnless(ON_WINDOWS, "a sharing refusal is Windows'")
+    def test_an_archive_loop_failure_names_the_hold(self):
+        Archive.make_aged_closed_job(self, created_us=1739577600_000_000, subject="old")
+        put(self.store / "go", "x")
+        # An archive waits on the hold at more than one step (the day's snapshot lists archive/ before the move), so the
+        # hold must outlast all of them for the move's own hold to be the one that fails.
+        holder = self.hold(self.store / "archive", 10000)
+        r = subprocess.run([str(RACER), "--archive-loop", str(self.store), "1"], stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        self.assertIsNone(holder.poll(), "the hold must outlast the archive")
+        self.assertEqual(r.returncode, 3, r.stderr)
+        error, tries, ms = map(int, self.HOLD.search(r.stderr).groups())
+        self.assertEqual(error, 32)
+        self.assertGreater(tries, 0, "a refused folder hold must be told apart from a refused publication")
+        holder.wait(timeout=30)
+
+
 class JsonWriter(unittest.TestCase):
     """engine/json.c writes JSON in UTF-8 whatever bytes it is given: escaped, and a byte sequence that is not UTF-8
     replaced by U+FFFD the way Python's errors="replace" does."""
