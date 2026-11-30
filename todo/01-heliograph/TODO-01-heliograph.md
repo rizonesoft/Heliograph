@@ -62,6 +62,7 @@ title: "TODO-01 -- Heliograph"
 | 25 | §25 | A held archive folder named as held | §24 | [x] |
 | 26 | §26 | File reads and moves that outlast a busy Windows host | §24 | [x] |
 | 27 | §27 | Lock test cleanup and the §26 run record | §26 | [ ] |
+| 28 | §28 | Lock helper proofs of release order and closed pipes | §27 | [ ] |
 
 ## 1. Steps that notice an archived job
 
@@ -940,6 +941,25 @@ Filed 2026-11-30 from reconciliation 2 of `§26` (`docs/reviews/01-heliograph/D0
 - [ ] Commit: `test: the lock test joins only a started timer; the §26 record names its commits`
 
 **Test checkpoint:** on Windows `test_a_locked_archived_message_is_read_once_released` and `test_a_timer_that_never_started_leaves_its_own_error` pass, and the regression fails against the cleanup before this section.
+
+## 28. Lock helper proofs of release order and closed pipes
+
+Filed 2026-11-30 from the completion review of `§27` (`docs/reviews/01-heliograph/D01-T01-s27.md`, gaps 1 and 2, both P3): in `locked_show` of `tests/test_helio.py`, an interrupted wait for the reader still releases the range (the inner `finally`) before the reader is known to be gone; and the regression does not check that the reader's pipes were closed.
+
+**Phase:** 3
+**Needs:** wsl-windows-interop
+**Surface:** no
+
+**Build order:**
+
+1. Release the range only after the reader is gone. Done when: an interrupted wait leaves the range held until the reader is reaped, or reaps it first.
+2. Prove the pipes closed. Done when: the regression fails when the `Popen` context manager is removed.
+
+- [ ] Release the range in `locked_show` of `tests/test_helio.py` only once the reader has exited, killing and reaping it again when the first wait was interrupted. Done when: with `proc.wait` made to raise once, the reader has exited before the first unlock, recorded in `events`. Cheaper substitute: releasing it whatever the reap did.
+- [ ] Check in `test_a_timer_that_never_started_leaves_its_own_error` that the reader's standard output and error were closed after the helper raised. Done when: the regression fails with the `Popen` context manager removed.
+- [ ] Commit: `test: the lock helper releases the range after the reader and closes its pipes`
+
+**Test checkpoint:** on Windows `test_a_timer_that_never_started_leaves_its_own_error` passes, and fails with the context manager removed and with the release before the reap.
 
 ## Verification
 
