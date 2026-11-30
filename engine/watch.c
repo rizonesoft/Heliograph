@@ -642,7 +642,7 @@ s_result watch_summary(store *s, const place *here, uint64_t now, char day_out[1
                return S_NOTHING (deferred) so the caller prints a diagnostic, retries on the next
                call once the transient fault clears, and lets the caller's own inbox decide its exit code. */
             for (int i = 0; i < PARTS; i++) text_free(&parts[i]);
-            s->why = folder_held  ? "the summary was deferred: " ARCHIVE_HELD
+            s->why = folder_held  ? "the summary was deferred: " FOLDER_HELD
                      : liveness_err ? "the summary was deferred: session or threshold could not be read"
                      : held_err   ? "the summary was deferred: a seen mark or the sessions could not be read for a held message"
                                   : "the summary was deferred: what a lane is working on could not be read";

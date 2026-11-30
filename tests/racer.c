@@ -264,6 +264,20 @@ int racer(int count, char **args) {
         }
         return (int)r;
     }
+    /* --hold-calls <n> <helio words>: the same helio call n times in one process, with "racer: call K exit C" for each on
+       standard error, so a test sees each call start its own wait (p_holds_call); exits with the last call's code. */
+    if (count >= 4 && same(args[1], "--hold-calls")) {
+        int n = 0, code = 0;
+        for (const char *p = args[2]; *p >= '0' && *p <= '9'; p++) n = n * 10 + (*p - '0');
+        for (int k = 1; k <= n; k++) {
+            code = helio(count - 2, args + 2);
+            text out = {0};
+            add(&out, "racer: call "), add_number(&out, (uint64_t)k, 0), add(&out, " exit "), add_number(&out, (uint64_t)code, 0), add(&out, "\n");
+            if (!out.failed) p_error(out.data);
+            text_free(&out);
+        }
+        return code;
+    }
     /* --hold-count <helio words>: one helio call, then "racer: R holds refused, G given up ..." on standard error, so a
        test knows the call met a held folder; exits with the call's code. */
     if (count >= 3 && same(args[1], "--hold-count")) {

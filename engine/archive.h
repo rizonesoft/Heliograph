@@ -51,8 +51,9 @@ typedef struct expiry_life {
 } expiry_life;
 expiry archive_expiry(const message *m, char *const *seen, size_t seen_count, const expiry_life *life, size_t life_count, uint64_t now);
 
-/* The reason for a folder another program held past the wait (P_HELD): nothing is damaged, and a later call may succeed. */
-#define ARCHIVE_HELD "the archive folder is held by another program; try again"
+/* The reason for a store folder (archive/, a month, summary/) another program held past the wait (P_HELD): nothing is
+   damaged, and a later call may succeed. */
+#define FOLDER_HELD "a store folder is held by another program; try again"
 
 /* Validates archive/<YYYY-MM>/<id>.post and its archived chain to DONE or REFUSED.
    Returns S_OK (valid terminal archived job, sets *links_out if non-NULL), S_NOTHING (no archive post), or S_DAMAGED. */

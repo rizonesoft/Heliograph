@@ -202,10 +202,14 @@ static bool parse_link_index(const char *ev, unsigned *out) {
 
 /* Holds archive/<month>/ once to learn whether it is there: S_OK (a real folder below a real archive/), S_NOTHING
    (either is absent) or S_DAMAGED (a symlink, a junction or not a folder). */
-static s_result check_arch_dirs(const char *folder, const char *month) {
+static p_result arch_dirs(const char *folder, const char *month) {
     p_dir *d = NULL;
     p_result r = arch_hold(folder, month, &d);
     p_dir_close(d);
+    return r;
+}
+static s_result check_arch_dirs(const char *folder, const char *month) {
+    p_result r = arch_dirs(folder, month);
     return r == P_OK ? S_OK : r == P_MISSING ? S_NOTHING : S_DAMAGED;
 }
 
@@ -217,7 +221,7 @@ s_result archive_read_message(store *s, const char *id, message *out) {
     p_result hr = arch_hold(s->folder, month, &d);
     if (hr == P_MISSING) return S_NOTHING;
     if (hr != P_OK) {
-        s->why = hr == P_HELD ? ARCHIVE_HELD : "the archive folder is not a real directory";
+        s->why = hr == P_HELD ? FOLDER_HELD : "the archive folder is not a real directory";
         return S_DAMAGED;
     }
     text name = {0};
@@ -1642,9 +1646,16 @@ s_result archive_daily(const char *folder, text *report, void (*pause)(void *use
         /* This process exclusively owns slot `slot` (at most 20 jobs); run its batch and write .done.<slot>
            only on non-damaged completion so concurrent peers never publish .archived while a live slot runs. */
         size_t moved = 0;
+        unsigned long holds_before = p_holds_held();
         s_result ar = archive_store(folder, 20, &moved, report, pause, pause_user);
         spent += moved;
         if (ar == S_DAMAGED) {
+            if (p_holds_held() != holds_before) { /* a held folder stopped it: give the slot back for a later call */
+                text back = {0};
+                add(&back, sdir.data), add(&back, "/"), add(&back, day.data), add(&back, ".slot."), add_number(&back, slot, 0);
+                if (!back.failed) p_remove(back.data);
+                text_free(&back);
+            }
             res = S_DAMAGED;
             break;
         }
@@ -2451,7 +2462,7 @@ s_result archive_check(store *s, text *report) {
         return S_OK;
     }
     if (r != P_OK || ml.failed) {
-        add_report(report, "archive", "the archive cannot be read");
+        add_report(report, "archive", r == P_HELD ? FOLDER_HELD : "the archive cannot be read");
         list_free(&ml.months), list_free(&ml.bad);
         return S_DAMAGED;
     }
@@ -2463,8 +2474,9 @@ s_result archive_check(store *s, text *report) {
     sort_list(&ml.months);
     for (size_t mi = 0; mi < ml.months.count; mi++) {
         const char *month = ml.months.items[mi];
-        if (check_arch_dirs(s->folder, month) != S_OK) {
-            report_arch(report, month, "", "archive month is not a real directory");
+        p_result dirs = arch_dirs(s->folder, month);
+        if (dirs != P_OK) { /* a held month is whole: say so, never that it is not a directory */
+            report_arch(report, month, "", dirs == P_HELD ? FOLDER_HELD : "archive month is not a real directory");
             all = S_DAMAGED;
             continue;
         }
