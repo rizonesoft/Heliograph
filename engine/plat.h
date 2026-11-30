@@ -4,7 +4,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-typedef enum { P_OK, P_EXISTS, P_MISSING, P_TOO_LARGE, P_FAILED, P_UNFLUSHED } p_result;
+/* P_HELD: a folder another program held (a sharing or lock refusal) for the whole wait of a hold; nothing is damaged,
+   and a later call may succeed. Only Windows has it. */
+typedef enum { P_OK, P_EXISTS, P_MISSING, P_TOO_LARGE, P_FAILED, P_UNFLUSHED, P_HELD } p_result;
 
 void *p_alloc(size_t bytes); /* zeroed */
 void p_free(void *memory);
@@ -26,7 +28,8 @@ p_result p_folder(const char *path);
 p_result p_real_dir(const char *path);
 /* A folder held open below a trusted root, for acting on names inside it without following a folder swapped
    meanwhile. p_dir_open opens rel ("a" or "a/b", no "." or "..") under root: P_MISSING when a folder of it is
-   absent, P_FAILED when one is a symlink, a junction or anything but a real folder. While held, the folder cannot
+   absent, P_FAILED when one is a symlink, a junction or anything but a real folder, P_HELD when another program
+   held one for the whole wait. While held, the folder cannot
    be renamed or removed on Windows; on Linux every name is reached through the held descriptor. The calls below
    act on a plain name inside it, never following a link in its place, and match their path counterparts. */
 typedef struct p_dir p_dir;
@@ -38,6 +41,12 @@ p_result p_dir_remove(p_dir *dir, const char *name);
 p_result p_dir_sync(p_dir *dir, const char *name);
 p_result p_dir_folder(p_dir *dir, const char *name);
 p_result p_dir_list(p_dir *dir, bool (*each)(void *user, const char *name), void *user);
+/* How many holds of this process ended P_HELD (p_dir_open and p_dir_folder), so a caller can tell a failure a held
+   folder caused from damage: read it before and after a call. Always 0 on Linux. */
+unsigned long p_holds_held(void);
+/* Starts a call: until one of its holds ends P_HELD, a hold waits out a refusal; after that, the call's later holds try
+   once, so a listing of many jobs under one held folder fails in one wait, not one per job. */
+void p_holds_call(void);
 /* Current working directory as newly allocated UTF-8 string, or P_FAILED. */
 p_result p_cwd(char **path_out);
 p_result p_list(const char *path, bool (*each)(void *user, const char *name), void *user);

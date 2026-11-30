@@ -306,6 +306,9 @@ struct p_dir {
     int fd;
 };
 
+unsigned long p_holds_held(void) { return 0; } /* no sharing modes: a Linux folder is never held against an open */
+void p_holds_call(void) {}
+
 p_result p_dir_open(const char *root, const char *rel, p_dir **out) {
     *out = NULL;
 #ifdef HELIO_TEST_HOOKS

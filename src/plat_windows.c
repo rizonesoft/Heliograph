@@ -53,19 +53,33 @@ enum { HOLD_BUDGET_MS = 2000 };
 typedef struct {
     uint64_t first; /* ms_now() of the first refusal */
     unsigned long refused;
+    bool once; /* a folder hold after one of the call's holds was held: a sharing or lock refusal is not waited out */
 } p_wait;
+
+static bool held_refusal(DWORD error);
 
 static bool passing_win(p_wait *wait, DWORD error) {
     if (error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED && error != ERROR_LOCK_VIOLATION) return false;
+    if (wait->once && held_refusal(error)) return false;
     if (!wait->refused++) wait->first = ms_now();
     if (ms_now() - wait->first >= HOLD_BUDGET_MS) return false;
     Sleep(4);
     return ms_now() - wait->first < HOLD_BUDGET_MS; /* a budget that ran out while asleep gets no further try */
 }
 
+/* A refusal that means another program holds the name (not a permission, which refuses as access denied too). */
+static bool held_refusal(DWORD error) { return error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION; }
+
+static unsigned long holds_held = 0, holds_at_call = 0; /* one call at a time: Heliograph runs no threads */
+unsigned long p_holds_held(void) { return holds_held; }
+void p_holds_call(void) { holds_at_call = holds_held; }
+static bool call_held(void) { return holds_held != holds_at_call; } /* this call has met a held folder already */
+
 #ifdef HELIO_TEST_HOOKS
-/* Runs the wait against an operation refused every time with error; returns its tries and sets *ms to their time. */
-unsigned long plat_retry_probe(unsigned long error, unsigned long *ms) {
+/* Runs the wait against an operation refused every time with error; returns its tries, sets *ms to their time and
+   *held to whether a hold given up on that error is P_HELD. */
+unsigned long plat_retry_probe(unsigned long error, unsigned long *ms, bool *held) {
+    *held = held_refusal((DWORD)error);
     p_wait wait = {0};
     uint64_t start = ms_now();
     unsigned long tries = 0;
@@ -501,7 +515,7 @@ static p_result hold_folder(const char *path, HANDLE *out) {
     if (!wide) return P_FAILED;
     HANDLE h = INVALID_HANDLE_VALUE;
     DWORD err = 0;
-    p_wait wait = {0};
+    p_wait wait = {.once = call_held()};
     unsigned long refused = 0;
     DWORD refusal = 0; /* the last error that refused the hold, kept when the folder then goes missing */
     for (;;) {
@@ -519,7 +533,9 @@ static p_result hold_folder(const char *path, HANDLE *out) {
     (void)refused, (void)refusal;
     if (h == INVALID_HANDLE_VALUE) {
         im_free(wide);
-        return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND ? P_MISSING : P_FAILED;
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return P_MISSING;
+        if (held_refusal(err)) return holds_held++, P_HELD; /* the wait ran out on another program's hold */
+        return P_FAILED;
     }
     DWORD attrs = GetFileAttributesW(wide); /* the held folder: its name cannot change while h is open */
 #ifdef HELIO_TEST_HOOKS
@@ -699,7 +715,7 @@ p_result p_dir_folder(p_dir *dir, const char *name) {
     if (r == P_OK && !wide) r = P_FAILED;
     HANDLE h = INVALID_HANDLE_VALUE;
     DWORD err = 0;
-    p_wait wait = {0};
+    p_wait wait = {.once = call_held()};
     unsigned long refused = 0;
     while (r == P_OK) {
         h = CreateFileW(wide, GENERIC_WRITE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
@@ -707,7 +723,7 @@ p_result p_dir_folder(p_dir *dir, const char *name) {
         if (h != INVALID_HANDLE_VALUE) break;
         err = GetLastError();
         refused++;
-        if (!passing_win(&wait, err)) r = P_FAILED;
+        if (!passing_win(&wait, err)) r = held_refusal(err) ? (holds_held++, P_HELD) : P_FAILED;
     }
 #ifdef HELIO_TEST_HOOKS
     if (refused) note_hold(err, refused, &wait, r != P_OK); /* the new folder is held as itself, so its refusals are a hold's */

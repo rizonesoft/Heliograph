@@ -241,7 +241,8 @@ static void add_hold(text *t) { add_hold_of(t, plat_last_hold_error, plat_last_h
 
 /* "R holds refused, G given up (last given up: error E after T refused tries over M ms)", counted since they were zeroed. */
 static void add_hold_counts(text *t) {
-    add_number(t, plat_holds_refused, 0), add(t, " holds refused, "), add_number(t, plat_holds_given_up, 0), add(t, " given up");
+    add_number(t, plat_holds_refused, 0), add(t, " holds refused, "), add_number(t, plat_holds_given_up, 0), add(t, " given up, ");
+    add_number(t, p_holds_held(), 0), add(t, " held");
     if (plat_holds_given_up) add(t, " (last given up: "), add_hold_of(t, plat_given_up_error, plat_given_up_tries, plat_given_up_ms), add(t, ")");
 }
 
@@ -440,6 +441,7 @@ int racer(int count, char **args) {
             size_t moved = 0;
             text rep = {0};
             plat_holds_refused = plat_holds_given_up = 0; /* counted per call, so its failures can be told apart */
+            p_holds_call(); /* each round is a call: its first hold waits again */
             s_result r = archive_store(folder, 1, &moved, &rep, NULL, NULL);
             total_moved += moved;
             if (r == S_DAMAGED) {

@@ -2,7 +2,7 @@
 #include <windows.h>
 #include "base.h"
 int racer(int, char **);
-unsigned long plat_retry_probe(unsigned long error, unsigned long *ms);
+unsigned long plat_retry_probe(unsigned long error, unsigned long *ms, bool *held);
 
 /* A whole number up to most; anything else (empty, not digits, larger) is refused rather than wrapped. */
 static bool number(const char *p, unsigned long most, unsigned long *out) {
@@ -20,7 +20,7 @@ enum { MOST_HOLD_MS = 600000 }; /* ten minutes: never INFINITE (0xFFFFFFFF), whi
 
 /* The racer's Windows-only entries, -1 for any other:
    --retry-probe <error>: runs the platform's wait against an operation refused every time with that error and prints
-   "<tries> <ms>".
+   "<tries> <ms> <held>", held 1 when a hold given up on that error is P_HELD.
    --hold <folder> <ms> <marker>: opens the folder with DELETE access, as a rename in progress does, so an open that does
    not share delete is refused; writes <marker> once it holds, and closes it after <ms> milliseconds (at most ten
    minutes; a larger or malformed time exits 104). */
@@ -28,9 +28,11 @@ static int native(int count, char **args) {
     unsigned long value = 0;
     if (count >= 3 && same(args[1], "--retry-probe")) {
         if (!number(args[2], 0xFFFFFFFFul, &value)) return 104;
-        unsigned long ms = 0, tries = plat_retry_probe(value, &ms);
+        unsigned long ms = 0;
+        bool held = false;
+        unsigned long tries = plat_retry_probe(value, &ms, &held);
         text out = {0};
-        add_number(&out, tries, 0), add(&out, " "), add_number(&out, ms, 0), add(&out, "\n");
+        add_number(&out, tries, 0), add(&out, " "), add_number(&out, ms, 0), add(&out, held ? " 1\n" : " 0\n");
         bool good = !out.failed && p_print(out.data);
         text_free(&out);
         return good ? 0 : 3;

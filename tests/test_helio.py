@@ -2430,11 +2430,10 @@ class Archive(Base):
         self.assertEqual(self.helio("check", me=None).returncode, 0)
 
 
-class FolderHolds(Base):
-    """A folder another program holds (an indexer, antivirus, a rename in progress) is waited out for 2 s from its first
-    refusal, however long each wait takes on a busy host (D01 T01 §24)."""
+class HoldBase(Base):
+    """A second process that holds a store folder, and probes of what the platform met (D01 T01 §24, §25)."""
 
-    P_OK, P_FAILED = 0, 4
+    P_OK, P_MISSING, P_FAILED, P_HELD = 0, 2, 4, 6
 
     def setUp(self):
         super().setUp()
@@ -2487,18 +2486,26 @@ class FolderHolds(Base):
         v = json.loads(r.stdout)
         return v["state"], v["taker"]
 
+
+
+class FolderHolds(HoldBase):
+    """A folder another program holds (an indexer, antivirus, a rename in progress) is waited out for 2 s from its first
+    refusal, however long each wait takes on a busy host (D01 T01 §24)."""
+
     @unittest.skipUnless(ON_WINDOWS, "the wait is for Windows sharing refusals")
     def test_the_wait_is_two_seconds_from_the_first_refusal(self):
         for error in (32, 33, 5):  # sharing, lock, access denied
             with self.subTest(error=error):
                 r = subprocess.run([str(RACER), "--retry-probe", str(error)], stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
                 self.assertEqual(r.returncode, 0, r.stderr)
-                tries, ms = map(int, r.stdout.split())
+                tries, ms, held = map(int, r.stdout.split())
+                self.assertEqual(held, 1 if error in (32, 33) else 0, "access denied is a permission too, never a hold")
                 self.assertGreater(tries, 1)
                 self.assertGreaterEqual(ms, 2000)
                 self.assertLessEqual(ms, 2500, "the wait ran past its budget")
         r = subprocess.run([str(RACER), "--retry-probe", "2"], stdin=subprocess.DEVNULL, capture_output=True, timeout=60)  # not found
-        tries, ms = map(int, r.stdout.split())
+        tries, ms, held = map(int, r.stdout.split())
+        self.assertEqual(held, 0)
         self.assertEqual(tries, 1, "an error that is no hold is never retried")
         self.assertLess(ms, 50)
 
@@ -2515,7 +2522,7 @@ class FolderHolds(Base):
         holder = self.hold(self.store / "archive", 3000)
         result, error, tries, ms = self.probe("archive")
         self.assertIsNone(holder.poll(), "the hold must outlast the probe, or the budget is not what ended it")
-        self.assertEqual((result, error), (self.P_FAILED, 32))
+        self.assertEqual((result, error), (self.P_HELD, 32))  # held, not failed (§25)
         self.assertGreater(tries, 1)
         self.assertGreaterEqual(ms, 2000)
         self.assertLessEqual(ms, 2500)
@@ -2567,7 +2574,8 @@ class FolderHolds(Base):
         self.assertIsNone(holder.poll(), "the hold must outlast the take")
         self.assertEqual(r.returncode, 3, r.stderr)
         self.assertGreater(given_up, 0, "the take must fail at the hold")
-        self.assertIn(b"an archived job cannot be read", r.stderr)
+        self.assertIn(b"held by another program", r.stderr)  # named as held, not damage (§25)
+        self.assertNotIn(b"cannot be read", r.stderr)
         self.assertEqual(holder.wait(timeout=30), 0)
         self.assertEqual(self.state(job), ("open", None))
         r = self.helio("take", job, me="os/userland")
@@ -2596,16 +2604,304 @@ class FolderHolds(Base):
         # An archive waits on the hold at more than one step (the day's snapshot lists archive/ before the move), so the
         # hold must outlast all of them for the move's own hold to be the one that fails.
         holder = self.hold(self.store / "archive", 10000)
+        started = time.monotonic()
         r = subprocess.run([str(RACER), "--archive-loop", str(self.store), "1"], stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        took = time.monotonic() - started
         self.assertIsNone(holder.poll(), "the hold must outlast the archive")
         self.assertEqual(r.returncode, 3, r.stderr)
         refused, given_up = map(int, self.COUNTS.search(r.stderr).groups())
         self.assertGreater(given_up, 0, "a folder hold given up must be told apart from a refused publication")
-        error, tries, ms = map(int, re.search(rb"last given up: error (\d+) after (\d+) refused tries over (\d+) ms", r.stderr).groups())
+        # The last hold given up may be one that tried once: after the call's first held folder its later holds do not
+        # wait again (§25). The call itself waited the budget once.
+        error = int(re.search(rb"last given up: error (\d+)", r.stderr).group(1))
         self.assertEqual(error, 32)
-        self.assertGreater(tries, 1)
-        self.assertGreaterEqual(ms, 2000)
+        self.assertGreaterEqual(took, 2)
         holder.wait(timeout=30)
+
+
+class HeldFolders(HoldBase):
+    """A folder another program held past the wait is named as held in every reply, never as damage, and the day's
+    snapshot is not saved from a scan that met one (D01 T01 §25)."""
+
+    HELD = b"the archive folder is held by another program; try again"
+    DAMAGE = (b"damaged", b"cannot be read", b"not a real directory")
+
+    def no_damage(self, r):
+        for word in self.DAMAGE:
+            self.assertNotIn(word, r.stderr + r.stdout, r)
+
+    def held_text(self, r):
+        self.assertEqual(r.returncode, 3, r)
+        self.assertIn(self.HELD, r.stderr)
+        self.assertEqual(r.stderr.count(self.HELD), 1, "said once")
+        self.no_damage(r)
+
+    def held_json(self, r):
+        self.assertEqual(r.returncode, 3, r)
+        v = json.loads(r.stdout)
+        self.assertEqual(v["error"], self.HELD.decode())
+        self.assertIn(v.get("damaged"), (None, False), "unread for a held folder is not damage")
+        if "state" in v:
+            self.assertIsNone(v["state"], "a state that could not be read is not guessed")
+        return v
+
+    def month(self, job):
+        return time.strftime("%Y-%m", time.gmtime(int(job.split("-")[0]) / 1_000_000))
+
+    def paused(self, stage, *args):
+        clean = {k: v for k, v in os.environ.items() if k not in ("HELIO_AS", "HELIO_STORE", "HELIO_SESSION", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID")}
+        proc = subprocess.Popen([str(RACER), "--pause-cli", stage, str(self.store), *args, "--store", str(self.store)], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.store, env=clean)
+        self.addCleanup(lambda: proc.poll() is None and (proc.kill(), proc.wait(timeout=30)))
+        for _ in range(600):
+            if (self.store / f"paused.{stage}").exists():
+                return proc
+            self.assertIsNone(proc.poll(), proc.stderr.read() if proc.poll() is not None else b"")
+            time.sleep(0.05)
+        self.fail(f"no pause at {stage}")
+
+    def resume(self, stage, proc):
+        put(self.store / f"resume.{stage}", "go")
+        out, err = proc.communicate(timeout=60)
+        for name in (f"paused.{stage}", f"resume.{stage}"):
+            (self.store / name).unlink(missing_ok=True)
+        return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
+
+    def release(self, holder):
+        """Ends a hold early: the command under test has already met it."""
+        if holder.poll() is None:
+            holder.kill()
+        holder.wait(timeout=30)
+
+    def links(self, job):
+        return sorted(p.name for p in (self.store / "messages").glob(f"{job}.link.*"))
+
+    @unittest.skipUnless(ON_WINDOWS, "a sharing refusal is Windows'")
+    def test_a_folder_made_inside_a_held_one_is_held(self):
+        (self.store / "archive" / "2026-01").mkdir()
+        holder = self.hold(self.store / "archive" / "2026-01", 10000)
+        r = subprocess.run([str(RACER), "--dir", "folder", str(self.store), "archive", "2026-01", ""], stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        self.assertIsNone(holder.poll())
+        self.assertEqual(r.returncode, self.P_HELD, r.stderr)
+        self.assertEqual(self.probe("nothing-here")[0], self.P_MISSING)
+
+    @unittest.skipUnless(ON_WINDOWS, "a junction is Windows'")
+    def test_a_junction_is_damage_never_held(self):
+        import _winapi
+        job = self.send(subject="junction")
+        (self.store / "archive").rename(self.store / "archive.real")
+        (self.store / "elsewhere").mkdir()
+        _winapi.CreateJunction(str(self.store / "elsewhere"), str(self.store / "archive"))
+        self.addCleanup(lambda: os.rmdir(self.store / "archive"))
+        self.assertEqual(self.probe("archive")[0], self.P_FAILED)
+        r, refused, given_up = self.take(job)
+        self.assertEqual(r.returncode, 3, r)
+        self.assertIn(b"an archived job cannot be read", r.stderr)
+        self.assertIn(b", 0 held", r.stderr)
+        self.assertNotIn(self.HELD, r.stderr)
+
+    @unittest.skipUnless(ON_WINDOWS, "a sharing refusal is Windows'")
+    def test_a_listing_under_a_hold_waits_once(self):
+        for i in range(8):
+            self.send(subject=f"job {i}")
+        holder = self.hold(self.store / "archive", 20000)
+        started = time.monotonic()
+        r = self.helio("inbox", me="os/userland")
+        took = time.monotonic() - started
+        self.assertIsNone(holder.poll())
+        self.assertEqual(r.returncode, 3, r)
+        self.assertIn(self.HELD, r.stderr)
+        self.assertLess(took, 6, "eight jobs under one held folder wait once (2 s), not eight times")
+        self.release(holder)
+        self.assertIn(self.helio("inbox", me="os/userland").returncode, (0, 1), "the next call waits again and reads them")
+
+    @unittest.skipUnless(ON_WINDOWS, "a sharing refusal is Windows'")
+    def test_a_take_held_before_its_write_in_text_and_json(self):
+        for json_mode in (False, True):
+            with self.subTest(json=json_mode):
+                job = self.send(subject=f"before {json_mode}")
+                holder = self.hold(self.store / "archive", 10000)
+                r = self.helio("take", job, *(["--json"] if json_mode else []), me="os/userland")
+                self.assertIsNone(holder.poll(), "the hold must outlast the take")
+                if json_mode:
+                    self.held_json(r)
+                else:
+                    self.held_text(r)
+                self.release(holder)
+                self.assertEqual(self.state(job), ("open", None))
+                self.assertEqual(self.links(job), [])
+
+    @unittest.skipUnless(ON_WINDOWS, "a sharing refusal is Windows'")
+    def test_a_take_held_after_its_write_is_put_back(self):
+        for json_mode in (False, True):
+            with self.subTest(json=json_mode):
+                job = self.send(subject=f"after {json_mode}")
+                proc = self.paused("after-write", "take", job, *(["--json"] if json_mode else []), "--as", "os/userland")
+                holder = self.hold(self.store / "archive", 10000)
+                r = self.resume("after-write", proc)
+                self.assertIsNone(holder.poll())
+                self.held_json(r) if json_mode else self.held_text(r)
+                self.release(holder)
+                self.assertEqual(self.state(job), ("open", None))
+                self.assertEqual(self.helio("take", job, me="os/userland").returncode, 0)
+                self.assertEqual(self.state(job), ("taken", "os/userland"))
+                self.assertEqual(self.links(job), [f"{job}.link.0000"], "exactly one new step")
+
+    @unittest.skipUnless(ON_WINDOWS, "a sharing refusal is Windows'")
+    def test_release_done_and_refuse_held(self):
+        for verb, after in (("release", "open"), ("done", "done"), ("refuse", "refused")):
+            with self.subTest(verb=verb):
+                job = self.send(subject=verb)
+                self.assertEqual(self.helio("take", job, me="os/userland").returncode, 0)
+                holder = self.hold(self.store / "archive", 10000)
+                r = self.helio(verb, job, me="os/userland")
+                self.assertIsNone(holder.poll())
+                self.held_text(r)
+                self.release(holder)
+                self.assertEqual(self.state(job)[0], "taken")
+                self.assertEqual(len(self.links(job)), 1)
+                self.assertEqual(self.helio(verb, job, me="os/userland").returncode, 0)
+                self.assertEqual(self.state(job)[0], after)
+                self.assertEqual(len(self.links(job)), 2, "the retry makes its one change")
+
+    @unittest.skipUnless(ON_WINDOWS, "a sharing refusal is Windows'")
+    def test_landed_held_before_and_after_its_mark(self):
+        for stage in (None, "after-landed"):
+            with self.subTest(stage=stage):
+                job = self.send(subject=f"landed {stage}")
+                self.assertEqual(self.helio("take", job, me="os/userland").returncode, 0)
+                if stage:
+                    proc = self.paused(stage, "landed", job, "abcdef1", "--as", "os/userland")
+                    holder = self.hold(self.store / "archive", 10000)
+                    r = self.resume(stage, proc)
+                else:
+                    holder = self.hold(self.store / "archive", 10000)
+                    r = self.helio("landed", job, "abcdef1", me="os/userland")
+                self.assertIsNone(holder.poll())
+                self.held_text(r)
+                self.release(holder)
+                self.assertEqual(self.helio("landed", job, "abcdef1", me="os/userland").returncode, 0)
+                v = json.loads(self.helio("show", job, "--json", me="os/userland").stdout)
+                self.assertEqual(v["landed"], ["abcdef1"], "exactly the one mark of the retry")
+
+    @unittest.skipUnless(ON_WINDOWS, "a sharing refusal is Windows'")
+    def test_show_of_a_live_and_an_archived_job_held(self):
+        live = self.send(subject="live show")
+        old = Archive.make_aged_closed_job(self, created_us=1739577600_000_000, subject="old show")
+        self.assertEqual(self.helio("archive", me=None).returncode, 0)
+        self.assertTrue((self.store / "archive" / self.month(old) / f"{old}.post").exists())
+        for job in (live, old):
+            for json_mode in (False, True):
+                with self.subTest(job=job, json=json_mode):
+                    holder = self.hold(self.store / "archive", 10000)
+                    r = self.helio("show", job, *(["--json"] if json_mode else []), me="os/userland")
+                    self.assertIsNone(holder.poll())
+                    self.held_json(r) if json_mode else self.held_text(r)
+                    self.release(holder)
+                    self.assertFalse((self.store / "messages" / f"{job}.seen.os+userland").exists(), "never marked seen")
+
+    @unittest.skipUnless(ON_WINDOWS, "a sharing refusal is Windows'")
+    def test_inbox_log_and_check_held_then_the_damage_alone(self):
+        job = self.send(subject="listed")
+        broken = self.send(subject="broken")
+        put(self.store / "messages" / f"{broken}.link.0000", "not a step\n")  # damage that outlasts the hold
+        (self.store / "archive" / self.month(job)).mkdir()
+        for folder in ("archive", f"archive/{self.month(job)}"):
+            for words, me in ((("inbox",), "os/userland"), (("log", "--all"), "os/main"), (("check",), None)):
+                for json_mode in (False, True):
+                    with self.subTest(folder=folder, words=words, json=json_mode):
+                        holder = self.hold(self.store / folder, 10000)
+                        r = self.helio(*words, *(["--json"] if json_mode else []), me=me)
+                        self.assertIsNone(holder.poll())
+                        self.assertEqual(r.returncode, 3, r)
+                        if json_mode:
+                            self.assertEqual(json.loads(r.stdout)["error"], self.HELD.decode())
+                        else:
+                            self.assertIn(self.HELD, r.stderr)
+                        self.release(holder)
+        r = self.helio("check", me=None)
+        self.assertEqual(r.returncode, 3)
+        self.assertNotIn(self.HELD, r.stderr + r.stdout)
+        self.assertIn(broken.encode(), r.stdout + r.stderr, "after the release the damage alone is reported")
+
+    @unittest.skipUnless(ON_WINDOWS, "a sharing refusal is Windows'")
+    def test_the_hook_names_the_hold_and_keeps_its_exit(self):
+        self.send(subject="for the hook")
+        quiet = self.helio("hook", "claude", me="os/userland")
+        for json_mode in (False, True):
+            with self.subTest(json=json_mode):
+                holder = self.hold(self.store / "archive", 10000)
+                r = self.helio("hook", "claude", *(["--json"] if json_mode else []), me="os/userland")
+                self.assertIsNone(holder.poll())
+                self.assertEqual(r.returncode, quiet.returncode)
+                if json_mode:
+                    v = json.loads(r.stdout)
+                    self.assertTrue(v.get("held"))
+                    self.assertNotIn("damaged", v)
+                else:
+                    self.assertIn(b"Heliograph: the archive is held by another program; try again.\n", r.stdout)
+                    self.assertNotIn(b"damaged", r.stdout)
+                self.release(holder)
+
+    @unittest.skipUnless(ON_WINDOWS, "a sharing refusal is Windows'")
+    def test_archive_and_the_daily_archive_held(self):
+        old = Archive.make_aged_closed_job(self, created_us=1739577600_000_000, subject="to move")
+        for words in (("archive",), ("archive", "--json")):
+            with self.subTest(words=words):
+                holder = self.hold(self.store / "archive", 10000)
+                r = self.helio(*words, me=None)
+                self.assertIsNone(holder.poll(), "the hold must outlast the archive")
+                self.assertEqual(r.returncode, 3, r)
+                if "--json" in words:
+                    self.assertEqual(json.loads(r.stdout)["error"], self.HELD.decode())
+                else:
+                    self.assertIn(self.HELD, r.stderr)
+                self.release(holder)
+                self.assertTrue((self.store / "messages" / f"{old}.post").exists(), "the job stays")
+        # The daily archive: the first call of a new day under the hold, then after its release.
+        tomorrow = (int(time.time()) // 86400 + 1) * 86400 * 1_000_000 + 3600_000_000
+        holder = self.hold(self.store / "archive", 10000)
+        r = run_at(self.store, tomorrow, "inbox", me="os/userland")
+        self.assertIsNone(holder.poll())
+        self.assertEqual(r.returncode, 3, r)
+        self.assertIn(self.HELD, r.stderr)
+        self.release(holder)
+        self.assertTrue((self.store / "messages" / f"{old}.post").exists())
+        r = run_at(self.store, tomorrow + 1_000_000, "inbox", me="os/userland")
+        self.assertIn(r.returncode, (0, 1), r)
+        self.assertFalse((self.store / "messages" / f"{old}.post").exists(), "the next call moves it")
+        self.assertTrue((self.store / "archive" / self.month(old) / f"{old}.post").exists())
+
+    @unittest.skipUnless(ON_WINDOWS, "a sharing refusal is Windows'")
+    def test_the_days_snapshot_waits_out_a_hold(self):
+        job = self.send(subject="open all day")
+        tomorrow = (int(time.time()) // 86400 + 1) * 86400 * 1_000_000 + 7200_000_000
+        day = time.strftime("%Y-%m-%d", time.gmtime(tomorrow / 1_000_000))
+        holder = self.hold(self.store / "archive", 10000)
+        r = run_at(self.store, tomorrow, "inbox", me="os/userland")
+        self.assertIsNone(holder.poll())
+        self.assertEqual(r.returncode, 3, r)
+        self.release(holder)
+        self.assertFalse((self.store / "summary" / f"{day}.md").exists(), "no snapshot from a scan that met a hold")
+        self.assertIn(run_at(self.store, tomorrow + 1_000_000, "inbox", me="os/userland").returncode, (0, 1))
+        self.assertTrue((self.store / "summary" / f"{day}.md").exists())
+        v = json.loads(run_at(self.store, tomorrow + 2_000_000, "summary", "--json").stdout)
+        self.assertEqual((v["open"], v["damaged"]), (1, 0), v)
+
+    @unittest.skipUnless(ON_WINDOWS, "a sharing refusal is Windows'")
+    def test_an_existing_copy_unread_is_never_called_different(self):
+        old = Archive.make_aged_closed_job(self, created_us=1739577600_000_000, subject="copied")
+        month = self.month(old)
+        (self.store / "archive" / month).mkdir()
+        (self.store / "archive" / month / f"{old}.post").write_bytes((self.store / "messages" / f"{old}.post").read_bytes())
+        proc = self.paused("arch-exists", "archive")
+        holder = self.hold(self.store / "archive" / month, 10000)
+        r = self.resume("arch-exists", proc)
+        self.assertIsNone(holder.poll())
+        self.assertEqual(r.returncode, 3, r)
+        self.assertNotIn(b"differs", r.stdout + r.stderr)
+        self.assertIn(self.HELD, r.stderr)
+        self.release(holder)
 
 
 class JsonWriter(unittest.TestCase):

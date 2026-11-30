@@ -581,6 +581,7 @@ s_result watch_summary(store *s, const place *here, uint64_t now, char day_out[1
         unsigned counts[PARTS] = {0}, damaged = 0;
         session_cache sc = {0};
         bool liveness_err = false, held_err = false;
+        unsigned long holds_before = p_holds_held(); /* a folder held by another program during the scan defers the day */
         archive_posts *archived = NULL;
         for (size_t i = 0; i < s->count; i++) {
             size_t n = len(s->names[i]);
@@ -635,12 +636,14 @@ s_result watch_summary(store *s, const place *here, uint64_t now, char day_out[1
         sessions_cache_free(&sc);
         archive_posts_free(archived);
         bool work_err = !summary_overlaps(s, now, &parts[OVERLAPS], &counts[OVERLAPS]);
-        if (liveness_err || held_err || work_err) {
+        bool folder_held = p_holds_held() != holds_before; /* what it read as damaged may be whole */
+        if (liveness_err || held_err || work_err || folder_held) {
             /* Do not freeze an incomplete daily summary when session or threshold reads failed:
                return S_NOTHING (deferred) so the caller prints a diagnostic, retries on the next
                call once the transient fault clears, and lets the caller's own inbox decide its exit code. */
             for (int i = 0; i < PARTS; i++) text_free(&parts[i]);
-            s->why = liveness_err ? "the summary was deferred: session or threshold could not be read"
+            s->why = folder_held  ? "the summary was deferred: " ARCHIVE_HELD
+                     : liveness_err ? "the summary was deferred: session or threshold could not be read"
                      : held_err   ? "the summary was deferred: a seen mark or the sessions could not be read for a held message"
                                   : "the summary was deferred: what a lane is working on could not be read";
             p_free(there), text_free(&day), text_free(&folder), text_free(&path), text_free(&unique);

@@ -217,7 +217,7 @@ s_result archive_read_message(store *s, const char *id, message *out) {
     p_result hr = arch_hold(s->folder, month, &d);
     if (hr == P_MISSING) return S_NOTHING;
     if (hr != P_OK) {
-        s->why = "the archive folder is not a real directory";
+        s->why = hr == P_HELD ? ARCHIVE_HELD : "the archive folder is not a real directory";
         return S_DAMAGED;
     }
     text name = {0};
@@ -373,8 +373,14 @@ static s_result copy_durable_ex(const char *src, const arch_at *dst, const char 
     if (w == P_EXISTS) {
         char *there = NULL;
         size_t tlen = 0;
+        arch_pause("arch-exists");
         p_result dr = arch_read(dst, MOST_FILE, &there, &tlen);
-        bool equal = dr == P_OK && tlen == length;
+        if (dr != P_OK) { /* unread is not different: the copy may be whole */
+            p_free(there), p_free(data);
+            *why = "an archive copy cannot be read";
+            return S_DAMAGED;
+        }
+        bool equal = tlen == length;
         for (size_t i = 0; equal && i < length; i++) equal = there[i] == data[i];
         p_free(there);
         p_free(data);
