@@ -66,11 +66,11 @@ Sections: 14 | Checklist items: 119
 
 ### Phase 4: Console feeds in the engine
 
-Sections: 9 | Checklist items: 49
+Sections: 9 | Checklist items: 51
 
 | Status | Reference  | Deliverable                                              | Needs | Items |
 | ------ | ---------- | -------------------------------------------------------- | ----- | ----- |
-| [ ]    | D01 T02 §1 | Program and wiring version command                       | none  | 6     |
+| [ ]    | D01 T02 §1 | Program and wiring version command                       | none  | 8     |
 | [ ]    | D01 T02 §2 | A wiring line accepted in helio.conf                     | none  | 5     |
 | [ ]    | D01 T02 §3 | Hosts recorded in session records                        | none  | 5     |
 | [ ]    | D01 T02 §4 | Lanes with sessions and counts                           | none  | 6     |
@@ -93,7 +93,7 @@ Sections: 4 | Checklist items: 18
 
 ### Phase 6: Console foundation
 
-Sections: 14 | Checklist items: 76
+Sections: 14 | Checklist items: 77
 
 | Status | Reference   | Deliverable                                   | Needs          | Items |
 | ------ | ----------- | --------------------------------------------- | -------------- | ----- |
@@ -103,7 +103,7 @@ Sections: 14 | Checklist items: 76
 | [ ]    | D02 T01 §4  | Theme dictionaries generated from the tokens  | dotnet-windows | 5     |
 | [ ]    | D02 T01 §5  | Settings file with atomic write and read-back | dotnet-windows | 5     |
 | [ ]    | D02 T01 §6  | Theme service for Light, Dark and System      | dotnet-windows | 4     |
-| [ ]    | D02 T01 §7  | Helio runner with limits and exit mapping     | dotnet-windows | 6     |
+| [ ]    | D02 T01 §7  | Helio runner with limits and exit mapping     | dotnet-windows | 7     |
 | [ ]    | D02 T01 §8  | Readers of real helio JSON                    | dotnet-windows | 5     |
 | [ ]    | D02 T01 §9  | Fixture data source with a fixed clock        | dotnet-windows | 4     |
 | [ ]    | D02 T01 §10 | Store refresh loop and freshness              | dotnet-windows | 5     |
@@ -160,4 +160,4 @@ Sections: 1 | Checklist items: 3
 
 Progress: 29/89 verified sections, 6 ready to run now.
 
-Checklist: 215/496 items completed (includes Commit items).
+Checklist: 215/499 items completed (includes Commit items).
