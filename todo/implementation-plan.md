@@ -56,10 +56,10 @@ Sections: 10 | Checklist items: 78
 | [x]    | D01 T01 §11 | Take the next job as a queue                          | none                | 9     |
 | [x]    | D01 T01 §23 | Summary command read from the day's snapshot          | none                | 10    |
 | [x]    | D01 T01 §13 | Design and help that match the program                | none                | 5     |
-| [ ]    | D01 T01 §24 | Folder holds that outlast a busy Windows host         | wsl-windows-interop | 12    |
+| [x]    | D01 T01 §24 | Folder holds that outlast a busy Windows host         | wsl-windows-interop | 12    |
 | [ ]    | D01 T01 §25 | A held archive folder named as held                   | wsl-windows-interop | 4     |
 | [ ]    | D01 T01 §26 | File reads and moves that outlast a busy Windows host | wsl-windows-interop | 5     |
 
-Progress: 23/26 verified sections, 1 ready to run now.
+Progress: 24/26 verified sections, 2 ready to run now.
 
-Checklist: 171/181 items completed (includes Commit items).
+Checklist: 172/181 items completed (includes Commit items).

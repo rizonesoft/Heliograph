@@ -58,7 +58,7 @@ title: "TODO-01 -- Heliograph"
 | 21 | §21 | JSON for the inbox, log, show and check | §10 | [x] |
 | 22 | §22 | JSON for sending, job changes, archive and working | §10, §21 | [x] |
 | 23 | §23 | Summary command read from the day's snapshot | §10 | [x] |
-| 24 | §24 | Folder holds that outlast a busy Windows host | -- | [ ] |
+| 24 | §24 | Folder holds that outlast a busy Windows host | -- | [x] |
 | 25 | §25 | A held archive folder named as held | §24 | [ ] |
 | 26 | §26 | File reads and moves that outlast a busy Windows host | §24 | [ ] |
 
@@ -814,9 +814,12 @@ Filed 2026-11-27 from the CI status read after `D01 T01 §12`: `Archive.test_arc
 - [x] Prove the implementation commit with `python3 ../SDK/tools/prove.py .`, then run `Archive.test_archive_folder_created_meanwhile_is_never_damage` 20 times in a row with Windows' Python against the programs that proof built, with the environment `prove.py` gives it (`IMPOSSIBLE_BUILD`, `IMPOSSIBLE_SDK_DIR`), and run `Archive.test_windows_and_linux_archive_race_1000_rounds` 5 times from WSL. Done when: the proof exits 0, 20 of 20 pass, the five race runs are recorded with every failure attributed from its message, and the results with the proved commit are recorded in the run file and the findings file in a later commit.
   **Corrected 2026-11-30:** the race test passed 4 of 5 on `a5db366`; run 3 failed with three `an archive copy cannot be written` from the Windows archiver and `last hold error 0 after 0 refused tries over 0 ms`. That diagnostic read the last hold only, which a later successful open in the same call clears, so the failed stage of those three copies is undetermined: a folder hold given up and then cleared, or another step such as the publication inside the SDK's `im_write`. **Corrected 2026-11-30 (Round 1):** the archive loop now counts the holds given up in each call; the five runs repeated on `d7ef5a1` passed 5 of 5, and the twenty Windows runs are repeated on the same build. `§26` owns the SDK's count-bound retry on its own evidence (`src/file.c` `passing`), not on run 3.
 - [x] Run the negative control: rebuild with `passing_win` put back to 50 tries (not committed) and run the 3 s probe test on Windows. Done when: it fails on the refusal time, and the file is restored byte for byte, recorded with the proof.
-- [ ] Commit: `run: D01 T01 §24 proved on Windows and WSL`
+- [x] Commit: `run: D01 T01 §24 proved on Windows and WSL`
 
 **Test checkpoint:** `python3 ../SDK/tools/prove.py .` exits 0 on the implementation commit, the twenty Windows runs pass, the five WSL race runs pass or each failure is attributed by its count of holds given up (a failure with none given up is owed by `§26`), and the 3 s probe test fails against a rebuild with `passing_win` put back to 50 tries.
+
+> **Verified:** 2026-11-30 | §24 | 546b764c25814c4dc24c3c695221d569ff52770f
+> **Review:** `docs/reviews/d01-t01-s24.json`
 
 ## 25. A held archive folder named as held
 
