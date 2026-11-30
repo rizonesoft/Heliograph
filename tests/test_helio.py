@@ -2811,7 +2811,7 @@ class HeldFolders(HoldBase):
                             self.assertEqual((v["id"], v["state"], v["damaged"]), (live, None, False), v)
                         else:
                             row = next(line for line in r.stdout.decode().splitlines() if live in line)
-                            self.assertIn(" unread (store folder held)", row)
+                            self.assertIn(" unread (archive folder held)", row)
                             self.assertNotIn(" open", row)
                     self.release(holder)
                     self.assertFalse((self.store / "messages" / f"{job}.seen.os+userland").exists(), "never marked seen")
@@ -2866,6 +2866,7 @@ class HeldFolders(HoldBase):
     @unittest.skipUnless(ON_WINDOWS, "a sharing refusal is Windows'")
     def test_archive_and_the_daily_archive_held(self):
         old = Archive.make_aged_closed_job(self, created_us=1739577600_000_000, subject="to move")
+        before = {p.name: p.read_bytes() for p in (self.store / "messages").glob(f"{old}.*")}
         for words in (("archive",), ("archive", "--json")):
             with self.subTest(words=words):
                 holder = self.hold(self.store / "archive", 10000)
@@ -2891,8 +2892,9 @@ class HeldFolders(HoldBase):
         r = run_at(self.store, tomorrow + 1_000_000, "inbox", me="os/userland")
         self.assertIn(r.returncode, (0, 1), r)
         self.assertFalse((self.store / "messages" / f"{old}.post").exists(), "the next call moves it")
-        moved = sorted(p.name for p in (self.store / "archive" / self.month(old)).glob(f"{old}.*"))
-        self.assertEqual(moved, [f"{old}.link.0000", f"{old}.link.0001", f"{old}.post"], "with its marks")
+        moved = {p.name: p.read_bytes() for p in (self.store / "archive" / self.month(old)).glob(f"{old}.*")}
+        self.assertEqual(sorted(moved), [f"{old}.link.0000", f"{old}.link.0001", f"{old}.post"], "with its marks")
+        self.assertEqual(moved, before, "each file moved whole, byte for byte")
         self.assertEqual(list((self.store / "messages").glob(f"{old}.*")), [])
 
     @unittest.skipUnless(ON_WINDOWS, "a sharing refusal is Windows'")
@@ -2988,8 +2990,9 @@ class HeldFolders(HoldBase):
                 self.assertEqual(r.returncode, 3, r)
                 self.assertNotIn(b"differs", r.stdout + r.stderr)
                 if json_mode:  # the public reason is the hold; the read that failed is its problem
-                    self.assertEqual(json.loads(r.stdout)["error"], self.HELD.decode())
-                    self.assertIn(b"an archive copy cannot be read", r.stdout)
+                    v = json.loads(r.stdout)
+                    self.assertEqual(v["error"], self.HELD.decode())
+                    self.assertTrue(any("an archive copy cannot be read" in json.dumps(p) for p in v["problems"]), v["problems"])
                 else:
                     self.assertIn(self.HELD, r.stderr)
                 self.release(holder)

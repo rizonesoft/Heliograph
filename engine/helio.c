@@ -310,7 +310,7 @@ static void format_line(text *out, const message *m, const job *now, bool good, 
     if (is_job(m)) {
         static const char *const names[] = {" open", " taken by ", " done by ", " refused by "};
         if (good) add(out, names[now->state]), add(out, now->by);
-        else add(out, held_now() ? " unread (store folder held)" : " damaged");
+        else add(out, held_now() ? " unread (archive folder held)" : " damaged"); /* a job's steps are read from archive/ */
         if (good && overdue) add(out, " OVERDUE");
     }
     if (good && silent) add(out, " SILENT");
