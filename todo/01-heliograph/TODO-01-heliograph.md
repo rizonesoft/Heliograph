@@ -874,21 +874,28 @@ Filed 2026-11-30 while planning `§24`: when `hold_folder` in `src/plat_windows.
 
 ## 26. File reads and moves that outlast a busy Windows host
 
-Filed 2026-11-30 from the plan review of `§24`: the pinned Impossible SDK's `passing` in `src/file.c` retries a sharing, lock or access-denied refusal 50 times 4 ms apart in `im_read` and in the move that publishes `im_write`, the same count-bound wait `§24` replaces in `passing_win`. Heliograph's `p_write`, `p_read` and `p_dir_write` in `src/plat_windows.c` reach it, so a file held a little over 200 ms by an indexer or antivirus fails a write or read. The fix belongs in the SDK, through `python3 ../SDK/tools/contribute.py`, and Heliograph takes it by its pin.
+> **Started:** 2026-11-30T04:58:08Z
+
+Filed 2026-11-30 from the plan review of `§24`: the pinned Impossible SDK's `passing` in `src/file.c` retries a sharing, lock or access-denied refusal 50 times 4 ms apart in `im_read` and in the move that publishes `im_write`, the same count-bound wait `§24` replaces in `passing_win`. Heliograph's `p_write`, `p_read` and `p_dir_write` in `src/plat_windows.c` reach it, so a file held a little over 200 ms by an indexer or antivirus fails a write or read (50 sleeps took 727 to 751 ms on this host, `§24`). The fix belongs in the SDK, through `python3 ../SDK/tools/contribute.py`, and Heliograph takes it by its pin.
 
 **Phase:** 3
 **Needs:** wsl-windows-interop
 **Surface:** no
 
+**Corrected 2026-11-30:** before its plan review, against the SDK as it is: not on the SDK's work list (`../SDK/todo/`, no section names `passing` or a held file) nor on its `main` (`origin/main` `src/file.c` still counts 50 tries). The SDK tests file functions through fixture programs in `tests/fixtures/` listed in its `CMakeLists.txt` and run on Windows by `tests/test_seed.py` (`Samples`), and every public function's comment in `include/impossible/file.h` and its page `docs/guide/text-and-files.md` are checked by `python3 tools/site/build.py --check`. The budget is the same as `§24`: 2 s from the first refusal by `QueryPerformanceCounter` (Tier 0), no further try once the budget ran out while asleep.
+
 **Build order:**
 
-1. Bound the SDK's retry by time. Done when: the SDK's own tests show a file held 500 ms is read and replaced, and one held 3 s fails after its budget.
-2. Take the SDK change by its pin. Done when: `sdk.json` names the contributed commit and Heliograph's proof passes on it.
+1. Bound the SDK's retry by time. Done when: the SDK's own test shows a file held 500 ms is read and replaced, and one held 3 s fails after 2 s to 2.5 s, on Windows.
+2. Take the SDK change by its pin. Done when: `sdk.json` names the contributed commit, Heliograph's proof passes on it, and the WSL race test passes 5 of 5.
 
-- [ ] Look for the change on the SDK's work list and its `main` before contributing. Done when: the run file records whether it is listed or already there.
-- [ ] Replace the attempt count in `passing` of the SDK's `src/file.c` with a 2000 ms budget from the first refusal measured by `QueryPerformanceCounter`, in a folder from `python3 ../SDK/tools/contribute.py start`, with an SDK test that holds a file 500 ms and 3 s. Done when: the SDK test passes on Windows and fails with the 50-try count. Cheaper substitute: raising the count.
-- [ ] Have Codex review the SDK change there (`python3 scripts/review-dispatch.py --writer claude --kind round`) and fix its findings. Done when: the round is recorded in the SDK folder and every finding is fixed or answered.
-- [ ] Finish the contribution with `python3 ../SDK/tools/contribute.py finish <folder>` and commit the new pin in `sdk.json`. Done when: `sdk.json` names the SDK commit that holds the change.
+- [x] Look for the change on the SDK's work list and its `main` before contributing. Done when: the run file records whether it is listed or already there. Neither: recorded in the run file on 2026-11-30.
+- [ ] Replace the attempt count in `passing` of the SDK's `src/file.c` with a 2000 ms budget from the first refusal measured by `QueryPerformanceCounter`, giving up when the budget ran out during a sleep, in a folder from `python3 ../SDK/tools/contribute.py start`. Done when: every caller of `passing` (`im_read`, the move of `im_write`) passes its own start, zeroed before its loop. Cheaper substitute: raising the count.
+- [ ] Add the SDK fixture `tests/fixtures/held_file.c` (a Tier 0 console program in the SDK's `CMakeLists.txt`) that holds a file with no sharing for a given time, writing a marker once it holds, and that reads or replaces a file through `im_read` and `im_write`, printing the result and the milliseconds taken. Done when: it builds with the SDK and passes the SDK's import check for Tier 0. Cheaper substitute: rerunning Heliograph's race test only.
+- [ ] Prove the wait in the SDK's `tests/test_seed.py` on native Windows (a WSL store path cannot hold a file against another open). Done when: under a 500 ms hold `im_read` and `im_write` succeed after meeting the hold, and under a 3 s hold each fails in 2000 to 2500 ms while the holder still holds; the same tests fail against the 50-try count.
+- [ ] Say in the comments of `im_read` and `im_write` in the SDK's `include/impossible/file.h` and in `docs/guide/text-and-files.md` that a file another program holds is waited out for 2 s. Done when: `python3 tools/site/build.py --check` passes in the SDK folder.
+- [ ] Have Codex review the SDK change there (`python3 scripts/review-dispatch.py --writer claude --kind round` in the SDK folder) and fix its findings. Done when: the round is recorded in the SDK folder and every finding is fixed or answered.
+- [ ] Finish the contribution with `python3 ../SDK/tools/contribute.py finish <folder>` from this folder and commit the new pin in `sdk.json`. Done when: `sdk.json` names the SDK commit that holds the change, and `contribute.py` reports it pushed.
 - [ ] Commit: `sdk: file reads and moves wait out a busy Windows host`
 
 **Test checkpoint:** `python3 ../SDK/tools/prove.py .` exits 0 on the new pin, the SDK's held-file test fails against the 50-try count, and `Archive.test_windows_and_linux_archive_race_1000_rounds` passes 5 of 5 from WSL on the new pin.
