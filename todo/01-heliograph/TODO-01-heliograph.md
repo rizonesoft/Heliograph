@@ -823,20 +823,25 @@ Filed 2026-11-27 from the CI status read after `D01 T01 §12`: `Archive.test_arc
 
 ## 25. A held archive folder named as held
 
+> **Started:** 2026-11-30T02:29:49Z
+
 Filed 2026-11-30 while planning `§24`: when `hold_folder` in `src/plat_windows.c` gives up on a folder another program holds past its time budget, `arch_hold` in `engine/archive.c` reports `the archive folder is not a real directory`, and `helio take` replaces that with `an archived job cannot be read`. Both read as damage to an operator, though nothing is damaged and a retry later succeeds. The reason belongs to the platform layer, which alone knows the refusal was a hold, and the store keeps it on its way to the reply.
 
 **Phase:** 3
 **Needs:** wsl-windows-interop
 **Surface:** no
 
+**Corrected 2026-11-30:** before its plan review: the held result reaches the operator through every archive check, not only `take`: `store_job` (read by `show` and the inbox), `change_job` before and after its write (`take`, `release`, `done`, `refuse`), `store_landed` and its `settle_archived_landed`, and the `archive` command's `archive folder cannot be created` (`ensure_archive_month`). The earlier checklist named `take` only. `ERROR_ACCESS_DENIED` stays a failure, not a hold, since a permission refuses the same way.
+
 **Build order:**
 
-1. Return a held result from the platform. Done when: `p_dir_open` gives `P_HELD` for a folder held past the budget and `P_FAILED` for a link or a file in its place.
-2. Carry it to the reply. Done when: a take against a held `archive/` exits 3 naming the hold, and a take against a junction still names damage.
+1. Return a held result from the platform. Done when: `p_dir_open` and `p_dir_folder` give `P_HELD` for a folder held past the budget and `P_FAILED` for a link or a file in its place.
+2. Carry it to every reply. Done when: `take`, `show`, `landed` and `archive` against a held `archive/` exit 3 naming the hold, and against a junction still name damage.
 
-- [ ] Add `P_HELD` to `p_result` in `engine/plat.h` and return it from `hold_folder` in `src/plat_windows.c` when the last refusal past the budget was `ERROR_SHARING_VIOLATION` or `ERROR_LOCK_VIOLATION`. Done when: `racer --dir` on a folder held by `racer --hold` 3 s exits with `P_HELD`, and on a junction exits with `P_FAILED`. Cheaper substitute: matching the error text in the store.
-- [ ] Say `the archive folder is held by another program; try again` in `archive_read_message` of `engine/archive.c` for `P_HELD`. Done when: the archive's reason for a held folder names the hold and a link still reads `not a real directory`. Cheaper substitute: changing the wording of the damage message for every failure.
-- [ ] Keep the archive's reason in the take's reply in `engine/store.c` where an archive check returns `S_DAMAGED` for a held folder. Done when: `tests/test_helio.py` holds `archive/` 3 s and `helio take` of a live job exits 3 with `held by another program` on stderr, and `--json` gives the same reason. Cheaper substitute: a second message only in the text reply.
+- [ ] Add `P_HELD` after `P_UNFLUSHED` to `p_result` in `engine/plat.h` and return it from `hold_folder` and `p_dir_folder` in `src/plat_windows.c` when the budget ran out on `ERROR_SHARING_VIOLATION` or `ERROR_LOCK_VIOLATION`. Done when: `racer --hold-probe` on a store's `archive/` held 3 s by `racer --hold` prints result 6 with error 32, a junction in its place prints 4, and the Linux platform never returns it. Cheaper substitute: matching the error text in the store.
+- [ ] Give the archive's reason for a held folder in `engine/archive.c`: `ARCHIVE_HELD` (`the archive folder is held by another program; try again`) from `archive_read_message` and from the link reads of `archive_has_terminal_job`, which gains a `const char **why` out parameter that every caller passes or leaves `NULL`. Done when: a held folder gives `ARCHIVE_HELD` and a link still gives `the archive folder is not a real directory`. Cheaper substitute: changing the wording of the damage message for every failure.
+- [ ] Keep `ARCHIVE_HELD` in the reply wherever `engine/store.c` reports `an archived job cannot be read` after an archive check: `store_job`, `change_job` before and after its write, and `store_landed` with `settle_archived_landed`. Done when: `tests/test_helio.py` (Windows) holds `archive/` 3 s and `helio take` of a fresh job exits 3 with `held by another program` on stderr, `--json` gives the same reason, and the job reads back open and is then taken; `helio show` and `helio landed` of a job under the same hold exit 3 naming the hold; a junction in place of `archive/` still gives `an archived job cannot be read`. Cheaper substitute: a second message only in the text reply of `take`.
+- [ ] Name a held archive folder in the report of `helio archive` (`ensure_archive_month` in `engine/archive.c` returning its `p_result`): `the archive folder is held by another program; try again` instead of `archive folder cannot be created`. Done when: `helio archive` (Windows) of an eligible job under a 10 s hold of `archive/` exits 3 with that report and leaves the job in `messages/`, and a later run moves it. Cheaper substitute: the same message for every failure to make the folder.
 - [ ] Commit: `archive: a held archive folder is named as held`
 
 **Test checkpoint:** `python3 ../SDK/tools/prove.py .` exits 0 and the held-folder take test fails when `hold_folder` returns `P_FAILED` for a hold.
