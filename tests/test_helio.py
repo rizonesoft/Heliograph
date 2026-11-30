@@ -2985,14 +2985,15 @@ class HeldFolders(HoldBase):
         clean = {k: v for k, v in os.environ.items() if k not in ("HELIO_AS", "HELIO_STORE", "HELIO_SESSION")}
         fd = os.open(post, os.O_RDWR | os.O_BINARY)
         done = threading.Event()
+        proc = None
 
         def unlock():
             if not done.is_set():
                 os.lseek(fd, 0, 0)
                 msvcrt.locking(fd, msvcrt.LK_UNLCK, 16)
                 done.set()
-                if events is not None:
-                    events.append("unlocked")
+                if events is not None:  # with whether the reader had exited by then
+                    events.append(f"unlocked {proc is not None and proc.returncode is not None}")
         try:
             msvcrt.locking(fd, msvcrt.LK_NBLCK, 16)
             with subprocess.Popen([str(PROGRAM), "show", job, "--json", "--store", str(self.store), "--as", "os/userland"],
@@ -3022,8 +3023,11 @@ class HeldFolders(HoldBase):
                     finally:
                         if started:  # a timer that never started is not joined: its own error stays the one reported
                             timer.cancel(), timer.join()
-                        unlock()
+                        if proc.returncode is not None:  # a reader not yet reaped keeps the range: Popen's exit
+                            unlock()  # waits for it, and the descriptor's close below releases it after
         finally:
+            if events is not None and not done.is_set():
+                events.append(f"closed {proc is not None and proc.returncode is not None}")
             os.close(fd)
         return proc.returncode, out, err
 
@@ -3063,7 +3067,7 @@ class HeldFolders(HoldBase):
                 mock.patch.object(threading.Timer, "start", side_effect=NoThread("the unlock thread could not start")):
             with self.assertRaises(NoThread):  # its own error, not a RuntimeError from joining a thread never started
                 self.locked_show(post, old, 1.0, events)
-        self.assertEqual(events, ["reaped True", "unlocked"], "the reader had exited before the lock was released")
+        self.assertEqual(events, ["reaped True", "unlocked True"], "the reader had exited before the lock was released")
         self.assertTrue(all(p.closed for p in pipes), "the reader's standard output and error are closed")
         fd = os.open(post, os.O_RDWR | os.O_BINARY)
         try:
@@ -3089,11 +3093,12 @@ class HeldFolders(HoldBase):
         events, waits = [], []
         real_wait = subprocess.Popen.wait
 
-        def wait(proc, *args, **kwargs):  # the first cleanup wait is cut short, before it reaps anything
-            waits.append(proc.poll())
-            if len(waits) == 1:
+        def wait(proc, *args, **kwargs):  # the first cleanup wait is cut short, before it reaps anything; never polls
+            waits.append(1)
+            if len(waits) <= cut:
                 raise CutShort("the wait was cut short")
             return real_wait(proc, *args, **kwargs)
+        cut = 1
         with mock.patch.object(subprocess.Popen, "wait", wait), \
                 mock.patch.object(threading.Timer, "start", side_effect=NoThread("the unlock thread could not start")):
             try:
@@ -3101,9 +3106,20 @@ class HeldFolders(HoldBase):
                 raised = None
             except Exception as e:
                 raised = e
-        self.assertEqual(events, ["reaped True", "unlocked"], "reaped by the second wait before the range was released")
+        self.assertEqual(events, ["reaped True", "unlocked True"], "reaped by the second wait before the range was released")
         self.assertGreaterEqual(len(waits), 2, "the first cleanup wait was reached, and a second one made")
         self.assertIsInstance(raised, NoThread, "the timer's error stays the one reported")
+        # Both cleanup waits cut short: the range is not released while the reader may run; Popen's exit reaps it,
+        # then the descriptor's close releases the range.
+        events.clear(), waits.clear()
+        cut = 2
+        with mock.patch.object(subprocess.Popen, "wait", wait), \
+                mock.patch.object(threading.Timer, "start", side_effect=NoThread("the unlock thread could not start")):
+            with self.assertRaises(CutShort):
+                self.locked_show(post, old, 1.0, events)
+        # Whether the retry's own look found it gone (unlocked) or Popen's exit reaped it (closed), the range was released
+        # only once the reader had exited.
+        self.assertIn(events, (["unlocked True"], ["closed True"]), "never released while the reader may run")
         fd = os.open(post, os.O_RDWR | os.O_BINARY)
         try:
             msvcrt.locking(fd, msvcrt.LK_NBLCK, 16)  # the range is free again
