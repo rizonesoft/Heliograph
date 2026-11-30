@@ -9066,6 +9066,82 @@ class DaySummary(Base):
 ROOT = Path(__file__).resolve().parent.parent
 
 
+class Version(unittest.TestCase):
+    """D01 T02 §1: helio version names the version of app.json and the wiring version setup writes."""
+
+    WIRING = 2  # the wiring version of this build: a change of HELIO_WIRING in CMakeLists.txt changes this test too
+    VALUED = ("--as", "--store", "--session", "--for-session", "--key", "--due", "--about", "--kind", "--lane")
+    SWITCHES = ("--all", "--now", "--whenever")
+
+    @staticmethod
+    def environment(extra=None):
+        clean = {k: v for k, v in os.environ.items() if k not in ("HELIO_AS", "HELIO_STORE", "HELIO_DEFAULT_STORE", "HELIO_DEFAULT_STORE_HEX")}
+        clean.update(extra or {})
+        return clean
+
+    def version(self, *arguments, before=(), env=None, cwd=None):
+        with tempfile.TemporaryDirectory() as folder:
+            return subprocess.run([str(PROGRAM), *before, "version", *arguments], capture_output=True, timeout=60, cwd=cwd or folder,
+                                  env=self.environment(env))
+
+    def expected(self):
+        return json.loads((ROOT / "app.json").read_text(encoding="utf-8"))["version"]
+
+    def test_version_names_program_and_wiring(self):
+        r = self.version()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.decode(), f"helio {self.expected()}, wiring {self.WIRING}\n")
+        self.assertEqual(r.stderr, b"")
+        r = self.version("--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        value = json.loads(r.stdout)
+        self.assertEqual(value, {"version": self.expected(), "wiring": self.WIRING})
+        self.assertIsInstance(value["version"], str)
+        self.assertIs(type(value["wiring"]), int)
+
+    def test_version_refuses_options_and_words(self):
+        cases = [[option, "x"] for option in self.VALUED] + [[switch] for switch in self.SWITCHES]
+        for case in cases:
+            for where in ("after", "before"):
+                with self.subTest(case=case, where=where):
+                    arguments = {"before": case} if where == "before" else {}
+                    plain = self.version(*([] if where == "before" else case), **arguments)
+                    self.assertEqual(plain.returncode, 2, (plain.stdout, plain.stderr))
+                    want = "version takes no options"
+                    self.assertEqual(plain.stderr.decode(), f"helio: {want}\n")
+                    self.assertEqual(plain.stdout, b"")
+                    structured = self.version(*([] if where == "before" else case), "--json", **arguments)
+                    self.assertEqual(structured.returncode, 2)
+                    value = json.loads(structured.stdout)
+                    self.assertEqual((value["error"], value["code"]), (want, 2))
+                    self.assertNotIn("version", value)
+        extra = self.version("more")
+        self.assertEqual((extra.returncode, extra.stderr.decode()), (2, "helio: version takes no words\n"))
+        unknown = self.version("--verbose")
+        self.assertEqual((unknown.returncode, unknown.stderr.decode()), (2, "helio: there is no such option: see helio help\n"))
+
+    def test_version_reads_no_folder_and_writes_nothing(self):
+        line = f"helio {self.expected()}, wiring {self.WIRING}\n"
+        with tempfile.TemporaryDirectory() as folder:
+            put(Path(folder) / "helio.conf", "not a helio.conf line\n")
+            r = self.version(cwd=folder)
+            self.assertEqual((r.returncode, r.stdout.decode(), r.stderr), (0, line, b""))
+        with tempfile.TemporaryDirectory() as folder:
+            store = Path(folder) / "store"
+            put(Path(folder) / "helio.conf", "project: os\nlane: main\n")
+            store.mkdir()
+            self.assertEqual(run(store, "init", me=None).returncode, 0)
+            self.assertTrue((store / "messages").is_dir())
+
+            def tree():
+                return {str(f.relative_to(store)): hashlib.sha256(f.read_bytes()).hexdigest() for f in sorted(store.rglob("*")) if f.is_file()}
+
+            before = tree()
+            r = self.version(cwd=folder, env={"HELIO_AS": "os/main", "HELIO_STORE": str(store), "HELIO_SESSION": "s1"})
+            self.assertEqual((r.returncode, r.stdout.decode(), r.stderr), (0, line, b""))
+            self.assertEqual(tree(), before)
+
+
 class DocsMatchProgram(Base):
     """D01 T01 §13: the help, the README and the design say what the program does, and what they show runs."""
 
@@ -9136,6 +9212,8 @@ class DocsMatchProgram(Base):
         tokens = [job if t == "<id>" else t for t in tokens]
         if word in ("release", "done", "refuse", "landed"):
             self.assertEqual(self.helio("take", job, me="os/apps").returncode, 0)
+        if word == "version":  # it takes no option, so it runs without the --store every other call is given
+            return subprocess.run([str(PROGRAM), *tokens], capture_output=True, timeout=60, cwd=self.store)
         extra = ["--session", "s1"] if word in ("hello", "landed") else []
         me = None if word in ("summary", "init", "help") or "--kind" in tokens else "os/apps"
         if "--as" in tokens:

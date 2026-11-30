@@ -32,11 +32,17 @@ static const command_spec commands[] = {
     {"hello", 2, 2, {"helio hello <agent>"}, {"announce this session (claude, codex, antigravity)"}},
     {"landed", 3, 3, {"helio landed <id> <commit>"}, {"mark a job landed with a commit (7..64 hex)"}},
     {"summary", 1, 1, {"helio summary"}, {"the operator's day summary (no lane): read from the day's saved snapshot"}},
+    {"version", 1, 1, {"helio version"}, {"the program's version and the wiring version it writes"}},
     {"help", 1, 1, {"helio help"}, {"this text"}},
     {"init", 1, 1, {"helio init"}, {"make the store (once)"}},
     {"archive", 1, 1, {"helio archive"}, {"move closed jobs and expired notes to archive/<YYYY-MM>"}},
 };
 enum { COMMAND_COUNT = sizeof commands / sizeof *commands };
+
+/* The build passes both from CMakeLists.txt: the version from app.json, and the wiring version helio setup writes. */
+#if !defined(HELIO_VERSION) || !defined(HELIO_WIRING)
+#error "the build defines HELIO_VERSION and HELIO_WIRING"
+#endif
 
 static const command_spec *command_named(const char *name) {
     for (int i = 0; i < COMMAND_COUNT; i++)
@@ -69,6 +75,7 @@ static void help_text(text *out) {
 typedef struct options {
     const char *me, *about, *urgency, *folder, *session, *for_session, *key, *due, *kind, *lane_word;
     bool all, from_default, me_flag, session_flag, for_session_flag, kind_flag, lane_flag;
+    bool optioned; /* any option but --json was given */
     char *words[4]; /* the command and what follows it */
     int count;
     place here;
@@ -228,6 +235,7 @@ static bool parse(options *o, int count, char **args) {
                            : same(args[i], "--lane") ? &o->lane_word
                            : NULL;
         if (value) {
+            o->optioned = true;
             if (++i == count) return o->why = "an option has no value", false;
             *value = args[i];
             if (value == &o->folder) o->from_default = false;
@@ -236,9 +244,9 @@ static bool parse(options *o, int count, char **args) {
             if (value == &o->for_session) o->for_session_flag = true;
             if (value == &o->kind) o->kind_flag = true;
             if (value == &o->lane_word) o->lane_flag = true;
-        } else if (same(args[i], "--all")) o->all = true;
-        else if (same(args[i], "--now")) o->urgency = "now";
-        else if (same(args[i], "--whenever")) o->urgency = "whenever";
+        } else if (same(args[i], "--all")) o->all = o->optioned = true;
+        else if (same(args[i], "--now")) o->urgency = "now", o->optioned = true;
+        else if (same(args[i], "--whenever")) o->urgency = "whenever", o->optioned = true;
         else if (same(args[i], "--json")) {} /* found for the whole call by json_flag */
         else if (starts(args[i], "--")) return o->why = "there is no such option: see helio help", false;
         else if (o->count == 4) return o->why = "too many words: put the subject in quotes", false;
@@ -286,6 +294,7 @@ static bool parse(options *o, int count, char **args) {
         }
         o->session = o->session_env ? o->session_env : "";
     }
+    if (o->count && same(o->words[0], "version")) return true; /* a version reads no helio.conf: it answers anywhere */
     if (place_open(&o->here, &o->why) != S_OK) return false;
     if (!o->me_flag && o->me_env == NULL && o->here.found && *o->here.lane) {
         add(&o->lane, o->here.project), add(&o->lane, "/"), add(&o->lane, o->here.lane);
@@ -1358,13 +1367,26 @@ static int summary_command(options *o, void (*pause)(void *user, const char *sta
 static int run(options *o, void (*pause)(void *user, const char *stage), void *pause_user) {
     archive_pauses(pause, pause_user);
     const char *command = o->count ? o->words[0] : "inbox";
+    if (same(command, "version")) { /* first: a version reads no folder and no store, and announces nothing */
+        if (o->count != command_named("version")->least) return fail("version takes no words", 2);
+        if (o->optioned) return fail("version takes no options", 2);
+        if (reply.on) {
+            json_list *f = fields();
+            json_put_text(f, "version", HELIO_VERSION), json_put_number(f, "wiring", HELIO_WIRING);
+            return 0;
+        }
+        text out = {0};
+        add(&out, "helio "), add(&out, HELIO_VERSION), add(&out, ", wiring "), add_number(&out, HELIO_WIRING, 0), add(&out, "\n");
+        bool good = print(&out);
+        return good ? 0 : fail(OUTPUT_FAILED, 3);
+    }
     /* The selectors of the queue form belong to take alone, and are checked before any command runs. */
     bool take_queue = same(command, "take") && o->count == 1;
     if ((o->kind_flag || o->lane_flag) && !take_queue)
         return fail(same(command, "take") ? "a job id cannot come with --kind or --lane" : "--kind and --lane are only for take", 2);
     if (take_queue && o->kind_flag && !same(o->kind, "request") && !same(o->kind, "handoff")) return fail("--kind is request or handoff: only those are jobs", 2);
     static const char *const structured[] = {"inbox", "log", "check", "show", "take", "release", "done", "refuse", "landed", "hello",
-                                             "init", "working", "archive", "ask", "hand", "tell", "find", "answer", "summary"};
+                                             "init", "working", "archive", "ask", "hand", "tell", "find", "answer", "summary", "version"};
     for (size_t i = 0; i < sizeof structured / sizeof *structured; i++)
         if (same(command, structured[i])) reply.key = NULL;
     if (same(command, "help")) {
@@ -1631,7 +1653,7 @@ static const char *command_word(int count, char **args) {
    the commands with fields of their own none, any other word the plain text. */
 static const char *reply_key_for(const char *command) {
     static const char *const structured[] = {"inbox", "log", "check", "show", "take", "release", "done", "refuse", "landed", "hello",
-                                             "init", "working", "archive", "ask", "hand", "tell", "find", "answer", "summary"};
+                                             "init", "working", "archive", "ask", "hand", "tell", "find", "answer", "summary", "version"};
     if (same(command, "help")) return "help";
     if (same(command, "hook")) return "context";
     for (size_t i = 0; i < sizeof structured / sizeof *structured; i++)

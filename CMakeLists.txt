@@ -5,10 +5,22 @@ include_directories(engine)
 set(STORE engine/base.c engine/store.c engine/archive.c)
 set(CORE ${STORE} engine/json.c engine/place.c engine/watch.c engine/helio.c)
 
+# helio version names the version of app.json and the wiring version helio setup writes (wiring 1 is every folder wired
+# before helio.conf had a wiring line).
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/app.json")
+file(READ "${CMAKE_SOURCE_DIR}/app.json" app_json)
+string(JSON HELIO_VERSION GET "${app_json}" version)
+if(NOT HELIO_VERSION MATCHES "^[0-9A-Za-z.+-]+$")
+    message(FATAL_ERROR "app.json: version must be letters, digits, dots, pluses and dashes, not '${HELIO_VERSION}'")
+endif()
+set(HELIO_WIRING 2)
+set(VERSION_DEFINITIONS "HELIO_VERSION=\"${HELIO_VERSION}\"" "HELIO_WIRING=${HELIO_WIRING}")
+
 impossible_add_program(helio CONSOLE TIER 0 SOURCES src/main.c src/plat_windows.c src/helio.rc ${CORE})
 set_source_files_properties(src/helio.rc PROPERTIES OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/brand/icon.ico")
 impossible_add_program(racer CONSOLE TIER 0 SOURCES tests/racer.c tests/racer_windows.c src/plat_windows.c ${CORE})
-target_compile_definitions(racer PRIVATE HELIO_TEST_HOOKS)
+target_compile_definitions(helio PRIVATE ${VERSION_DEFINITIONS})
+target_compile_definitions(racer PRIVATE HELIO_TEST_HOOKS ${VERSION_DEFINITIONS})
 
 # WSL sessions use the native program, so they never wait for WSL's bridge to Windows.
 if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
@@ -17,6 +29,9 @@ if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
         set(program "${CMAKE_BINARY_DIR}/linux/${name}")
         set(sources)
         set(extra_flags)
+        foreach(definition IN LISTS VERSION_DEFINITIONS)
+            list(APPEND extra_flags "-D${definition}")
+        endforeach()
         if(name STREQUAL "racer")
             list(APPEND extra_flags -DHELIO_TEST_HOOKS)
         endif()

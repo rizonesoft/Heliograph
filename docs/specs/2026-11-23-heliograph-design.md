@@ -84,6 +84,7 @@ helio check                                             a health check of the st
 helio archive                                           move what has expired to its month
 helio init                                              make the store
 helio summary                                           the operator's day snapshot
+helio version                                           the program's version and wiring version
 helio help                                              the command list
 ```
 

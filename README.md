@@ -142,6 +142,7 @@ helio: it is already taken
 | `helio archive` | Moves what has expired to its month |
 | `helio init` | Makes the store |
 | `helio summary` | The operator's command (no lane): the day's saved snapshot, every project |
+| `helio version` | The program's version and the wiring version it writes (`--json`: `version`, `wiring`) |
 | `helio help` | Lists the commands |
 
 | Option | What it does |
