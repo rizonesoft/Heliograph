@@ -920,6 +920,8 @@ Filed 2026-11-30 from the plan review of `§24`: the pinned Impossible SDK's `pa
 
 ## 27. Lock test cleanup and the §26 run record
 
+> **Started:** 2026-11-30T06:47:15Z
+
 Filed 2026-11-30 from reconciliation 2 of `§26` (`docs/reviews/01-heliograph/D01-T01-s26.md`, findings 3 and 4, both P3): in `HeldFolders.test_a_locked_archived_message_is_read_once_released` (`tests/test_helio.py`) a timer whose `start()` failed is still joined in the cleanup, which raises `RuntimeError: cannot join thread before it is started` over the failure that matters; and the phase run file credits `5cced35` with reaping the reader on any exit, which `27038d8` completed.
 
 **Phase:** 3
