@@ -61,8 +61,8 @@ Sections: 13 | Checklist items: 112
 | [x]    | D01 T01 §26 | File reads and moves that outlast a busy Windows host | wsl-windows-interop | 14    |
 | [x]    | D01 T01 §27 | Lock test cleanup and the §26 run record              | wsl-windows-interop | 4     |
 | [x]    | D01 T01 §28 | Lock helper proofs of release order and closed pipes  | wsl-windows-interop | 3     |
-| [ ]    | D01 T01 §29 | Lock helper release bound under repeated interrupts   | wsl-windows-interop | 3     |
+| [x]    | D01 T01 §29 | Lock helper release bound under repeated interrupts   | wsl-windows-interop | 3     |
 
-Progress: 28/29 verified sections, 1 ready to run now.
+Progress: 29/29 verified sections, 0 ready to run now.
 
-Checklist: 214/215 items completed (includes Commit items).
+Checklist: 215/215 items completed (includes Commit items).

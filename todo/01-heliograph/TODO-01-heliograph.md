@@ -2,7 +2,7 @@
 schema_version: 1
 id: heliograph
 domain: 01-heliograph
-status: active
+status: done
 title: "TODO-01 -- Heliograph"
 ---
 
@@ -63,7 +63,7 @@ title: "TODO-01 -- Heliograph"
 | 26 | §26 | File reads and moves that outlast a busy Windows host | §24 | [x] |
 | 27 | §27 | Lock test cleanup and the §26 run record | §26 | [x] |
 | 28 | §28 | Lock helper proofs of release order and closed pipes | §27 | [x] |
-| 29 | §29 | Lock helper release bound under repeated interrupts | §28 | [ ] |
+| 29 | §29 | Lock helper release bound under repeated interrupts | §28 | [x] |
 
 ## 1. Steps that notice an archived job
 
@@ -990,9 +990,12 @@ Filed 2026-11-30 from reconciliation 1 of `§28` (`docs/reviews/01-heliograph/D0
 
 - [x] Make up to five fallback reaps in `locked_show` of `tests/test_helio.py` when the reader is not yet reaped after the cleanup and `Popen`'s exit, each recorded as `fallback`, then record `closed <exited>` and close the descriptor, recorded as `descriptor closed`; say in its docstring that a range still held is released before the reader is seen to exit only after five cut-short reaps. Done when: `test_the_lock_helper_releases_after_five_cut_reaps` (every wait cut) sees five `fallback`, `closed False`, `descriptor closed` and the range free; `test_the_lock_helper_reaps_on_the_fifth_fallback` (four fallbacks cut) sees five `fallback`, `waited`, `closed True`; and `test_a_locked_archived_message_is_read_once_released` (the timed release) still passes. Cheaper substitute: an unbounded loop.
 - [x] Keep an interrupt raised during a fallback reap of `locked_show` until the remaining attempts and the close are done, then raise it. Done when: `test_an_interrupt_during_a_fallback_is_raised_after_the_close` (the first fallback raises `KeyboardInterrupt`) sees it raised, a second `fallback` that reaps, `closed True`, `descriptor closed` and the range free. Cheaper substitute: catching `BaseException` and swallowing the interrupt.
-- [ ] Commit: `test: the lock helper states its release bound and always closes`
+- [x] Commit: `test: the lock helper states its release bound and always closes`
 
 **Test checkpoint:** after `python3 ../SDK/tools/app_build.py . --no-test`, from WSL: `cd /mnt/c/Windows/Temp && IMPOSSIBLE_BUILD="$(wslpath -w ~/impossible/Heliograph/build/linux)" IMPOSSIBLE_SDK_DIR="$(wslpath -w ~/impossible/SDK)" PYTHONPATH="$(wslpath -w ~/impossible/Heliograph/tests)" WSLENV=IMPOSSIBLE_BUILD:IMPOSSIBLE_SDK_DIR:PYTHONPATH python.exe -B -m unittest test_helio.HeldFolders.test_the_lock_helper_releases_after_five_cut_reaps test_helio.HeldFolders.test_the_lock_helper_reaps_on_the_fifth_fallback test_helio.HeldFolders.test_an_interrupt_during_a_fallback_is_raised_after_the_close test_helio.HeldFolders.test_a_locked_archived_message_is_read_once_released` exits 0, and a missing name fails it.
+
+> **Verified:** 2026-11-30 | §29 | 5608abf07fb219028345f26ccf135887b77fc6ed
+> **Review:** `docs/reviews/d01-t01-s29.json`
 
 ## Verification
 

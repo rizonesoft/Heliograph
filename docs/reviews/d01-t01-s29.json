@@ -1,0 +1,87 @@
+{
+  "ref": "D01 T01 \u00a729",
+  "title": "Lock helper release bound under repeated interrupts",
+  "implementation_sha": "5608abf07fb219028345f26ccf135887b77fc6ed",
+  "date": "2026-11-30",
+  "reviews": [
+    {
+      "round": 1,
+      "report": "docs/reviews/01-heliograph/D01-T01-s29.md",
+      "verdict": "fixed"
+    }
+  ],
+  "checks": [
+    "Windows python -m unittest HeldFolders FolderHolds -> Ran 36 tests in 155.371s, OK (skipped=1); controls fail (no handoff mutex, no cleaning check, four reaps, interrupt at once)"
+  ],
+  "completion": {
+    "report": "docs/reviews/01-heliograph/D01-T01-s29.md",
+    "verdict": "reconciled",
+    "candidate": "5608abf07fb219028345f26ccf135887b77fc6ed",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "filed": []
+  },
+  "rounds_spent": 1,
+  "round_cap": 33,
+  "plan": {
+    "report": "docs/reviews/01-heliograph/D01-T01-s29.md",
+    "candidate": "c1ed306cd598a7eca4012f1c5f8ea7b12173acd6",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "effort": "medium",
+    "lenses": [
+      "plan"
+    ]
+  },
+  "schedule_sha": "c1ed306cd598a7eca4012f1c5f8ea7b12173acd6",
+  "schedule": {
+    "policy": "three-pass",
+    "pass_cap": 33,
+    "blocking": [
+      "P1",
+      "P2"
+    ],
+    "plan": {
+      "effort": "medium",
+      "lenses": [
+        "plan"
+      ]
+    },
+    "rounds": [
+      {
+        "effort": "medium",
+        "lenses": [
+          "adversarial",
+          "integration",
+          "source-defect",
+          "consistency",
+          "quality",
+          "optimization",
+          "design"
+        ]
+      }
+    ],
+    "completion": {
+      "effort": "low",
+      "lenses": [
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "reconciliation": {
+      "effort": "low",
+      "lenses": [
+        "adversarial",
+        "integration",
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "lenses": {
+      "thread-safety": "Which state is reached from two threads (UI, worker, callback, timer) without one lock or atomic owning it, and which lock order, wait, cancellation or teardown can deadlock or run after its owner is gone?",
+      "memory-safety": "Which pointer, reference, view, handle or iterator can outlive what it refers to, and which size, index or cast is trusted unchecked?"
+    }
+  },
+  "passes_spent": 6,
+  "pass_cap": 33
+}
