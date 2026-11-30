@@ -617,16 +617,16 @@ static char *inside(const p_dir *dir, const char *name) {
 
 /* Opens a file inside a held folder as itself, without FILE_SHARE_DELETE so its name stays put while it is checked,
    and refuses a reparse point or a folder in its place. */
-static p_result open_inside(const char *path, DWORD access, HANDLE *out) {
+static p_result open_inside(const char *path, DWORD access, HANDLE *out, p_wait *wait) {
     wchar_t *wide = im_wide(path);
     if (!wide) return P_FAILED;
     HANDLE h = INVALID_HANDLE_VALUE;
     DWORD err = 0;
-    for (p_wait wait = {0};;) {
+    for (;;) {
         h = CreateFileW(wide, access, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
         if (h != INVALID_HANDLE_VALUE) break;
         err = GetLastError();
-        if (!passing_win(&wait, err)) break;
+        if (!passing_win(wait, err)) break;
     }
     if (h == INVALID_HANDLE_VALUE) {
         im_free(wide);
@@ -646,15 +646,18 @@ p_result p_dir_read(p_dir *dir, const char *name, size_t most, char **data, size
     char *path = inside(dir, name);
     if (!path) return P_FAILED;
     HANDLE h;
-    p_result r = open_inside(path, GENERIC_READ, &h);
+    p_wait wait = {0}; /* one wait from the open to the end of the read, as the SDK's im_read */
+    p_result r = open_inside(path, GENERIC_READ, &h, &wait);
     im_free(path);
     if (r != P_OK) return r;
     im_text text = {0};
     char part[4096];
     DWORD got = 0;
     for (r = P_OK; r == P_OK;) {
-        if (!ReadFile(h, part, sizeof part, &got, NULL)) r = P_FAILED;
-        else if (!got) break;
+        if (!ReadFile(h, part, sizeof part, &got, NULL)) { /* a range another program locks: read again where it stopped */
+            if (GetLastError() == ERROR_LOCK_VIOLATION && passing_win(&wait, ERROR_LOCK_VIOLATION)) continue;
+            r = P_FAILED;
+        } else if (!got) break;
         else if (got > most - text.length) r = P_TOO_LARGE;
         else if (im_add_bytes(&text, part, got), text.failed) r = P_FAILED;
     }
@@ -692,7 +695,8 @@ p_result p_dir_sync(p_dir *dir, const char *name) {
     char *path = inside(dir, name);
     if (!path) return P_FAILED;
     HANDLE h;
-    p_result r = open_inside(path, GENERIC_WRITE, &h);
+    p_wait wait = {0};
+    p_result r = open_inside(path, GENERIC_WRITE, &h, &wait);
     if (r == P_OK) {
         bool ok = FlushFileBuffers(h) != 0;
         CloseHandle(h);

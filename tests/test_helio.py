@@ -2975,6 +2975,45 @@ class HeldFolders(HoldBase):
         self.release(holder)
         self.assertEqual(self.state(job), ("taken", "os/userland"))
 
+    @unittest.skipUnless(ON_WINDOWS, "a range lock is Windows'")
+    def test_a_locked_archived_message_is_read_once_released(self):
+        # An archived post is read through the held folder's own handle (p_dir_read), not the SDK's im_read: a range
+        # another program locks is read again where it stopped, within the one 2 s wait (D01 T01 §26).
+        import msvcrt
+        import threading
+        old = Archive.make_aged_closed_job(self, created_us=1739577600_000_000, subject="locked")
+        self.assertEqual(self.helio("archive", me=None).returncode, 0)
+        post = self.store / "archive" / self.month(old) / f"{old}.post"
+        clean = {k: v for k, v in os.environ.items() if k not in ("HELIO_AS", "HELIO_STORE", "HELIO_SESSION")}
+        for unlock_after, want in ((1.0, 0), (None, 3)):
+            with self.subTest(unlock_after=unlock_after):
+                fd = os.open(post, os.O_RDWR | os.O_BINARY)
+                done = threading.Event()
+
+                def unlock():
+                    if not done.is_set():
+                        os.lseek(fd, 0, 0)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 16)
+                        done.set()
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 16)
+                    proc = subprocess.Popen([str(PROGRAM), "show", old, "--json", "--store", str(self.store), "--as", "os/userland"],
+                                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.store, env=clean)
+                    timer = threading.Timer(unlock_after, unlock) if unlock_after else None
+                    if timer:
+                        timer.start()
+                    try:
+                        out, err = proc.communicate(timeout=60)
+                    finally:
+                        if timer:
+                            timer.cancel(), timer.join()
+                        unlock()
+                finally:
+                    os.close(fd)
+                self.assertEqual(proc.returncode, want, err)
+                if want == 0:
+                    self.assertEqual(json.loads(out)["subject"], "locked", "read whole once the lock is gone")
+
     @unittest.skipUnless(ON_WINDOWS, "a sharing refusal is Windows'")
     def test_an_existing_copy_unread_is_never_called_different(self):
         old = Archive.make_aged_closed_job(self, created_us=1739577600_000_000, subject="copied")
