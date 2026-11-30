@@ -2805,6 +2805,14 @@ class HeldFolders(HoldBase):
                     r = self.helio("show", job, *(["--json"] if json_mode else []), me="os/userland")
                     self.assertIsNone(holder.poll())
                     self.held_json(r) if json_mode else self.held_text(r)
+                    if job == live:  # its post is readable, its state is not: shown unread, never guessed
+                        if json_mode:
+                            v = json.loads(r.stdout)
+                            self.assertEqual((v["id"], v["state"], v["damaged"]), (live, None, False), v)
+                        else:
+                            row = next(line for line in r.stdout.decode().splitlines() if live in line)
+                            self.assertIn(" unread (store folder held)", row)
+                            self.assertNotIn(" open", row)
                     self.release(holder)
                     self.assertFalse((self.store / "messages" / f"{job}.seen.os+userland").exists(), "never marked seen")
                     self.assertFalse((self.store / "archive" / self.month(job) / f"{job}.seen.os+userland").exists(), "never marked seen")
@@ -2883,7 +2891,9 @@ class HeldFolders(HoldBase):
         r = run_at(self.store, tomorrow + 1_000_000, "inbox", me="os/userland")
         self.assertIn(r.returncode, (0, 1), r)
         self.assertFalse((self.store / "messages" / f"{old}.post").exists(), "the next call moves it")
-        self.assertTrue((self.store / "archive" / self.month(old) / f"{old}.post").exists())
+        moved = sorted(p.name for p in (self.store / "archive" / self.month(old)).glob(f"{old}.*"))
+        self.assertEqual(moved, [f"{old}.link.0000", f"{old}.link.0001", f"{old}.post"], "with its marks")
+        self.assertEqual(list((self.store / "messages").glob(f"{old}.*")), [])
 
     @unittest.skipUnless(ON_WINDOWS, "a sharing refusal is Windows'")
     def test_the_days_snapshot_waits_out_a_hold(self):
@@ -2928,7 +2938,27 @@ class HeldFolders(HoldBase):
         self.assertEqual(r.returncode, 3, r)
         self.assertIn(b", 0 held", r.stderr)
         self.assertNotIn(b"held by another program", r.stdout + r.stderr)
+        self.assertIn(b"archive folder cannot be created", r.stdout + r.stderr, "damage wording")
         self.assertEqual(list((self.store / "elsewhere").iterdir()), [], "nothing written through the junction")
+
+    @unittest.skipUnless(ON_WINDOWS, "a sharing refusal is Windows'")
+    def test_an_output_that_cannot_be_written_outranks_the_hold(self):
+        self.send(subject="unwritten")
+        for json_mode in (False, True):
+            with self.subTest(json=json_mode):
+                holder = self.hold(self.store / "archive", 10000)
+                read_end, write_end = os.pipe()
+                os.close(read_end)  # nothing can be written to its standard output
+                clean = {k: v for k, v in os.environ.items() if k not in ("HELIO_AS", "HELIO_STORE", "HELIO_SESSION")}
+                r = subprocess.run([str(PROGRAM), "inbox", *(["--json"] if json_mode else []), "--store", str(self.store), "--as", "os/userland"],
+                                   stdin=subprocess.DEVNULL, stdout=write_end, stderr=subprocess.PIPE, timeout=60, cwd=self.store, env=clean)
+                os.close(write_end)
+                self.assertIsNone(holder.poll())
+                self.assertEqual(r.returncode, 3, r.stderr)
+                if not json_mode:
+                    self.assertIn(b"the output cannot be written", r.stderr)
+                self.assertNotIn(self.HELD, r.stderr, "nothing else can be read when the output cannot be written")
+                self.release(holder)
 
     @unittest.skipUnless(ON_WINDOWS, "a sharing refusal is Windows'")
     def test_each_call_waits_again(self):
@@ -2949,14 +2979,20 @@ class HeldFolders(HoldBase):
         month = self.month(old)
         (self.store / "archive" / month).mkdir()
         (self.store / "archive" / month / f"{old}.post").write_bytes((self.store / "messages" / f"{old}.post").read_bytes())
-        proc = self.paused("arch-exists", "archive")
-        holder = self.hold(self.store / "archive" / month, 10000)
-        r = self.resume("arch-exists", proc)
-        self.assertIsNone(holder.poll())
-        self.assertEqual(r.returncode, 3, r)
-        self.assertNotIn(b"differs", r.stdout + r.stderr)
-        self.assertIn(self.HELD, r.stderr)
-        self.release(holder)
+        for json_mode in (False, True):
+            with self.subTest(json=json_mode):
+                proc = self.paused("arch-exists", "archive", *(["--json"] if json_mode else []))
+                holder = self.hold(self.store / "archive" / month, 10000)
+                r = self.resume("arch-exists", proc)
+                self.assertIsNone(holder.poll())
+                self.assertEqual(r.returncode, 3, r)
+                self.assertNotIn(b"differs", r.stdout + r.stderr)
+                if json_mode:  # the public reason is the hold; the read that failed is its problem
+                    self.assertEqual(json.loads(r.stdout)["error"], self.HELD.decode())
+                    self.assertIn(b"an archive copy cannot be read", r.stdout)
+                else:
+                    self.assertIn(self.HELD, r.stderr)
+                self.release(holder)
 
 
 class JsonWriter(unittest.TestCase):

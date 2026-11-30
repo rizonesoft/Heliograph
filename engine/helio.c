@@ -105,10 +105,8 @@ static bool output_failed;
 static int fail(const char *why, int code) {
     if (why && same(why, OUTPUT_FAILED)) output_failed = true;
     if (code == 3 && held_now() && !output_failed) {
-        if (!reply.on) {
-            if (held_said) return code; /* said once: every later failure of the call has the same cause to report */
-            held_said = true, why = FOLDER_HELD;
-        } else if (!reply.sent && !reply.error) {
+        if (!reply.on) return code; /* the hold is said once, at the end of the call, unless the output then fails */
+        if (!reply.sent && !reply.error) {
             reply.error = copy(FOLDER_HELD, len(FOLDER_HELD)), reply.code = code; /* the reason below stays a problem */
         }
     }
@@ -312,7 +310,7 @@ static void format_line(text *out, const message *m, const job *now, bool good, 
     if (is_job(m)) {
         static const char *const names[] = {" open", " taken by ", " done by ", " refused by "};
         if (good) add(out, names[now->state]), add(out, now->by);
-        else add(out, held_now() ? " unread (archive folder held)" : " damaged");
+        else add(out, held_now() ? " unread (store folder held)" : " damaged");
         if (good && overdue) add(out, " OVERDUE");
     }
     if (good && silent) add(out, " SILENT");
