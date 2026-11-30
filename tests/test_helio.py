@@ -2999,10 +2999,11 @@ class HeldFolders(HoldBase):
                     msvcrt.locking(fd, msvcrt.LK_NBLCK, 16)
                     proc = subprocess.Popen([str(PROGRAM), "show", old, "--json", "--store", str(self.store), "--as", "os/userland"],
                                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.store, env=clean)
-                    timer = threading.Timer(unlock_after, unlock) if unlock_after else None
-                    if timer:
-                        timer.start()
-                    try:
+                    timer = None
+                    try:  # from the moment the reader exists, whatever fails next
+                        timer = threading.Timer(unlock_after, unlock) if unlock_after else None
+                        if timer:
+                            timer.start()
                         out, err = proc.communicate(timeout=60)
                     finally:
                         if proc.poll() is None:  # never outlives the test: killed and reaped before the lock goes
