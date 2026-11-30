@@ -1,0 +1,89 @@
+{
+  "ref": "D01 T01 \u00a726",
+  "title": "File reads and moves that outlast a busy Windows host",
+  "implementation_sha": "11e212896a4d614ee74b1a976b3adacd44e19fbe",
+  "date": "2026-11-30",
+  "reviews": [
+    {
+      "round": 1,
+      "report": "docs/reviews/01-heliograph/D01-T01-s26.md",
+      "verdict": "fixed"
+    }
+  ],
+  "checks": [
+    "python3 ../SDK/tools/prove.py . -> Ran 317 tests in 595.694s, OK (skipped=42), proved on Windows: Heliograph cdf87b8; SDK 2698a1e HeldFiles and FileWait 11 OK, failing with the 50-try count; race test 5 of 5"
+  ],
+  "completion": {
+    "report": "docs/reviews/01-heliograph/D01-T01-s26.md",
+    "verdict": "filed",
+    "candidate": "11e212896a4d614ee74b1a976b3adacd44e19fbe",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "filed": [
+      "D01 T01 \u00a727"
+    ]
+  },
+  "rounds_spent": 1,
+  "round_cap": 33,
+  "plan": {
+    "report": "docs/reviews/01-heliograph/D01-T01-s26.md",
+    "candidate": "4ae98bd3da205645a231d11215807fc233fe3b0c",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "effort": "medium",
+    "lenses": [
+      "plan"
+    ]
+  },
+  "schedule_sha": "4ae98bd3da205645a231d11215807fc233fe3b0c",
+  "schedule": {
+    "policy": "three-pass",
+    "pass_cap": 33,
+    "blocking": [
+      "P1",
+      "P2"
+    ],
+    "plan": {
+      "effort": "medium",
+      "lenses": [
+        "plan"
+      ]
+    },
+    "rounds": [
+      {
+        "effort": "medium",
+        "lenses": [
+          "adversarial",
+          "integration",
+          "source-defect",
+          "consistency",
+          "quality",
+          "optimization",
+          "design"
+        ]
+      }
+    ],
+    "completion": {
+      "effort": "low",
+      "lenses": [
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "reconciliation": {
+      "effort": "low",
+      "lenses": [
+        "adversarial",
+        "integration",
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "lenses": {
+      "thread-safety": "Which state is reached from two threads (UI, worker, callback, timer) without one lock or atomic owning it, and which lock order, wait, cancellation or teardown can deadlock or run after its owner is gone?",
+      "memory-safety": "Which pointer, reference, view, handle or iterator can outlive what it refers to, and which size, index or cast is trusted unchecked?"
+    }
+  },
+  "passes_spent": 5,
+  "pass_cap": 33
+}

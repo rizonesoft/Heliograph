@@ -60,7 +60,7 @@ title: "TODO-01 -- Heliograph"
 | 23 | §23 | Summary command read from the day's snapshot | §10 | [x] |
 | 24 | §24 | Folder holds that outlast a busy Windows host | -- | [x] |
 | 25 | §25 | A held archive folder named as held | §24 | [x] |
-| 26 | §26 | File reads and moves that outlast a busy Windows host | §24 | [ ] |
+| 26 | §26 | File reads and moves that outlast a busy Windows host | §24 | [x] |
 | 27 | §27 | Lock test cleanup and the §26 run record | §26 | [ ] |
 
 ## 1. Steps that notice an archived job
@@ -909,11 +909,14 @@ Filed 2026-11-30 from the plan review of `§24`: the pinned Impossible SDK's `pa
 - [x] Run the SDK's held-file tests on the pinned SDK commit with Windows' Python (a separate checkout of that commit, built with the SDK's own build), and the 50-try control on a separate rebuild of it. Done when: every held-file test runs without a skip and passes on the pinned commit, recorded with its SHA, and against the 50-try count the long-hold cases of the read and the write fail on their timing.
 - [x] Retry a read refused by a range lock in `p_dir_read` of `src/plat_windows.c`, which reads an archived message through the held folder's own handle and so never reaches the SDK's retry, within one wait shared with `open_inside`. Done when: `helio show --json` of an archived job whose post is locked by another process for 1 s reads it whole, and locked past the wait exits 3; without the retry the 1 s case fails.
   **Corrected 2026-11-30:** added from Round 1: the SDK's retry covers `p_read` and `p_write`, not the folder-held reads Heliograph does itself.
-- [ ] Commit: `sdk: file reads and moves wait out a busy Windows host`
+- [x] Commit: `sdk: file reads and moves wait out a busy Windows host`
 
 **Corrected 2026-11-30 (build):** the SDK change landed as `da77f6b` (seven commits from `cb046c4`, six Codex rounds recorded in the SDK's `docs/reviews/contributions/heliograph-file-wait.md`, the last `OVERALL: approve`). Beside the black-box `HeldFiles`, a second fixture `tests/fixtures/file_wait.c` builds `src/file.c` with a controlled clock, `Sleep`, `CreateFileW`, `ReadFile` and `GetLastError`, so `FileWait` counts every try: 500 tries for a hold through the wait and none after 2 s, 251 opens for one released at 1 s, a simulated range lock refused 250 times and then read whole, one wait across the open and the read. The short-hold elapsed bounds of the black-box tests were dropped for those counts. `im_write`'s temporary file is unchanged: its older problems (a leftover blocking the next write with the same unique part; the name reached again between the close and the rename) were found in review, two fixes for them each brought a new defect and were withdrawn, and they are filed in the SDK's `todo/findings.md`.
 
 **Test checkpoint:** `python3 ../SDK/tools/prove.py .` exits 0 on the new pin, the SDK's held-file tests pass on the pinned SDK commit and fail against the 50-try count, and `Archive.test_windows_and_linux_archive_race_1000_rounds` passes 5 of 5 from WSL on the new pin.
+
+> **Verified:** 2026-11-30 | §26 | 11e212896a4d614ee74b1a976b3adacd44e19fbe
+> **Review:** `docs/reviews/d01-t01-s26.json`
 
 ## 27. Lock test cleanup and the §26 run record
 
