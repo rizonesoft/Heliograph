@@ -3005,6 +3005,9 @@ class HeldFolders(HoldBase):
                     try:
                         out, err = proc.communicate(timeout=60)
                     finally:
+                        if proc.poll() is None:  # never outlives the test: killed and reaped before the lock goes
+                            proc.kill()
+                        proc.wait(timeout=30)
                         if timer:
                             timer.cancel(), timer.join()
                         unlock()
