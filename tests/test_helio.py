@@ -2979,16 +2979,20 @@ class HeldFolders(HoldBase):
         """helio show --json of job while another process locks the first bytes of its archived post, unlocked after
         unlock_after seconds (None: held throughout). Returns (exit code, stdout, stderr). Whatever fails, the cleanup
         kills and reaps a reader still running, then stops a timer that started, then releases a lock still held, all
-        before the descriptor is closed. A range still held when cleanup begins is released before the reader is seen to
-        exit only when five fallback reaps in a row were cut short (recorded "closed False"); an interrupt during one is
-        raised after the remaining reaps and the close. events, when given, records "reaped <exited>", "unlocked <exited>",
+        before the descriptor is closed; once cleanup has begun the timer releases nothing. A range still held when
+        cleanup begins is released before the reader is seen to exit only when five fallback reaps in a row were cut
+        short (recorded "closed False"; "closed no reader" when none was started); an interrupt during one is raised
+        after the remaining reaps and the close. events, when given, records "reaped <exited>", "unlocked <exited>",
         "fallback", "closed <exited>" and "descriptor closed" as they happen."""
         import msvcrt
         import threading
         clean = {k: v for k, v in os.environ.items() if k not in ("HELIO_AS", "HELIO_STORE", "HELIO_SESSION")}
-        fd = os.open(post, os.O_RDWR | os.O_BINARY)
-        done = threading.Event()
+        done, cleaning = threading.Event(), threading.Event()
         proc = None
+
+        def timed_unlock():  # the timer's release, refused once cleanup has begun: cleanup releases in its own order
+            if not cleaning.is_set():
+                unlock()
 
         def unlock():
             if not done.is_set():
@@ -2997,19 +3001,22 @@ class HeldFolders(HoldBase):
                 done.set()
                 if events is not None:  # with whether the reader had exited by then
                     events.append(f"unlocked {proc is not None and proc.returncode is not None}")
-        try:
+        fd = os.open(post, os.O_RDWR | os.O_BINARY)
+        try:  # everything after the open, so the descriptor is closed whatever fails
             msvcrt.locking(fd, msvcrt.LK_NBLCK, 16)
             with subprocess.Popen([str(PROGRAM), "show", job, "--json", "--store", str(self.store), "--as", "os/userland"],
                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.store,
                                   env=clean) as proc:  # its pipes are closed on every exit
                 timer, started = None, False
                 try:  # from the moment the reader exists, whatever fails next
-                    timer = threading.Timer(unlock_after, unlock) if unlock_after else None
+                    timer = threading.Timer(unlock_after, timed_unlock) if unlock_after else None
                     if timer:
                         timer.start()
                         started = True
                     out, err = proc.communicate(timeout=60)
                 finally:
+                    cleaning.set()  # from here the timer releases nothing
+
                     def reap():  # never outlives the test: killed and reaped before a range still held is released
                         if proc.poll() is None:
                             proc.kill()
@@ -3043,7 +3050,7 @@ class HeldFolders(HoldBase):
                     except BaseException as e:  # an interrupt waits for the remaining reaps and the close
                         interrupt = interrupt or e
                 if events is not None and not done.is_set():
-                    events.append(f"closed {proc is not None and proc.returncode is not None}")
+                    events.append("closed no reader" if proc is None else f"closed {proc.returncode is not None}")
             finally:
                 os.close(fd)
                 if events is not None:
@@ -3199,6 +3206,7 @@ class HeldFolders(HoldBase):
                     subprocess.Popen.kill(proc)
                     real_wait(proc, timeout=30)
         self.addCleanup(reap_readers)
+        self.CutShort = CutShort
         patches = (mock.patch.object(subprocess.Popen, "wait", wait),
                    mock.patch.object(subprocess.Popen, "poll", lambda proc: proc.returncode),
                    mock.patch.object(subprocess.Popen, "kill", kill),
@@ -3224,7 +3232,7 @@ class HeldFolders(HoldBase):
         old, post = self.archived_post()
         events, waits, (p1, p2, p3, p4) = self.cut_waits(cut=1000)
         with p1, p2, p3, p4:
-            with self.assertRaises(Exception):
+            with self.assertRaises(self.CutShort):  # the pending error is Popen exit's cut-short wait
                 self.locked_show(post, old, 1.0, events)
         self.assertEqual(events.count("fallback"), 5, events)
         self.assertEqual(events[-2:], ["closed False", "descriptor closed"], "the stated bound, recorded")
@@ -3237,7 +3245,7 @@ class HeldFolders(HoldBase):
         # Cut: the cleanup's wait, its retry, Popen's exit, then four fallbacks; the fifth fallback's wait is real.
         events, waits, (p1, p2, p3, p4) = self.cut_waits(cut=7)
         with p1, p2, p3, p4:
-            with self.assertRaises(Exception):
+            with self.assertRaises(self.CutShort):  # the pending error is Popen exit's cut-short wait
                 self.locked_show(post, old, 1.0, events)
         self.assertEqual(events.count("fallback"), 5, events)
         self.assertEqual(events[-3:], ["waited", "closed True", "descriptor closed"], events)
@@ -3252,6 +3260,47 @@ class HeldFolders(HoldBase):
             with self.assertRaises(KeyboardInterrupt):
                 self.locked_show(post, old, 1.0, events)
         self.assertEqual(events, ["fallback", "fallback", "waited", "closed True", "descriptor closed"], events)
+        self.range_free(post)
+
+    @unittest.skipUnless(ON_WINDOWS, "a range lock is Windows'")
+    def test_a_timer_firing_during_cleanup_releases_nothing(self):
+        import threading
+        from unittest import mock
+        old, post = self.archived_post()
+        events, timers, fired = [], [], []
+        real_poll, real_timer = subprocess.Popen.poll, threading.Timer
+
+        def communicate(proc, *args, **kwargs):
+            raise KeyboardInterrupt("cut short before the unlock")
+
+        def poll(proc):  # the timer's moment comes during the first look of the cleanup
+            if not fired:
+                fired.append(1)
+                timers[0].function()
+            return real_poll(proc)
+
+        def timer(*args, **kwargs):
+            t = real_timer(*args, **kwargs)
+            timers.append(t)
+            return t
+        with mock.patch.object(subprocess.Popen, "communicate", communicate), mock.patch.object(subprocess.Popen, "poll", poll), \
+                mock.patch.object(threading, "Timer", timer):
+            with self.assertRaises(KeyboardInterrupt):
+                self.locked_show(post, old, 30.0, events)
+        self.assertEqual(fired, [1], "the timer's release was tried during cleanup")
+        released = [e for e in events if e.startswith(("unlocked", "closed"))]
+        self.assertEqual(released, ["unlocked True"], f"only cleanup released it, after the reap: {events}")
+        self.range_free(post)
+
+    @unittest.skipUnless(ON_WINDOWS, "a range lock is Windows'")
+    def test_a_reader_that_never_started_is_recorded_as_none(self):
+        from unittest import mock
+        old, post = self.archived_post()
+        events = []
+        with mock.patch.object(subprocess, "Popen", side_effect=OSError("no reader")):
+            with self.assertRaises(OSError):
+                self.locked_show(post, old, 1.0, events)
+        self.assertEqual(events, ["closed no reader", "descriptor closed"])
         self.range_free(post)
 
     @unittest.skipUnless(ON_WINDOWS, "a sharing refusal is Windows'")
