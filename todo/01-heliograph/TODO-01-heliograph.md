@@ -63,6 +63,7 @@ title: "TODO-01 -- Heliograph"
 | 26 | §26 | File reads and moves that outlast a busy Windows host | §24 | [x] |
 | 27 | §27 | Lock test cleanup and the §26 run record | §26 | [x] |
 | 28 | §28 | Lock helper proofs of release order and closed pipes | §27 | [ ] |
+| 29 | §29 | Lock helper release bound under repeated interrupts | §28 | [ ] |
 
 ## 1. Steps that notice an archived job
 
@@ -966,6 +967,25 @@ Filed 2026-11-30 from the completion review of `§27` (`docs/reviews/01-heliogra
 - [ ] Commit: `test: the lock helper releases the range after the reader and closes its pipes`
 
 **Test checkpoint:** `python.exe -B -m unittest discover -s tests -k test_a_locked_archived_message -k test_a_timer_that_never_started -k test_an_interrupted_cleanup_wait` on Windows passes; the pipe check fails with the context manager removed, and the interrupted-wait case fails against the cleanup before this section.
+
+## 29. Lock helper release bound under repeated interrupts
+
+Filed 2026-11-30 from reconciliation 1 of `§28` (`docs/reviews/01-heliograph/D01-T01-s28.md`, both P3): in `locked_show` of `tests/test_helio.py`, (1) when every fallback reap fails the descriptor's close releases the range while the reader may still run, and the regression does not reach that path; (2) a `KeyboardInterrupt` during a fallback wait skips the close, so the test process keeps the descriptor and the lock. No cleanup can promise the order against interrupts without end, so the helper states its bound and keeps its close.
+
+**Phase:** 3
+**Needs:** wsl-windows-interop
+**Surface:** no
+
+**Build order:**
+
+1. State the bound. Done when: the helper's docstring says the range is released only after the reader exited, unless five reaps in a row were cut short, and records which.
+2. Keep the close. Done when: an interrupt during a fallback reap still closes the descriptor and goes on.
+
+- [ ] Record `closed False` and say so in the docstring of `locked_show` in `tests/test_helio.py` when the five fallback reaps were all cut short, the only case the range is released before the reader is seen to exit. Done when: a regression cutting every wait sees `closed False` and the range free, and with fewer cut sees the release only after the exit. Cheaper substitute: an unbounded loop.
+- [ ] Close the descriptor in a `finally` around the fallback reaps of `locked_show`, so a `KeyboardInterrupt` there still closes it and then goes on. Done when: a regression raising `KeyboardInterrupt` from a fallback wait sees it propagate and the range free afterwards. Cheaper substitute: catching `BaseException` and swallowing the interrupt.
+- [ ] Commit: `test: the lock helper states its release bound and always closes`
+
+**Test checkpoint:** `python.exe -B -m unittest discover -s tests -k test_an_interrupted_cleanup_wait -k test_the_lock_helper_bound` on Windows passes.
 
 ## Verification
 

@@ -45,7 +45,7 @@ Sections: 10 | Checklist items: 60
 
 ### Phase 3: Scripts and queues
 
-Sections: 12 | Checklist items: 109
+Sections: 13 | Checklist items: 112
 
 | Status | Reference   | Deliverable                                           | Needs               | Items |
 | ------ | ----------- | ----------------------------------------------------- | ------------------- | ----- |
@@ -61,7 +61,8 @@ Sections: 12 | Checklist items: 109
 | [x]    | D01 T01 §26 | File reads and moves that outlast a busy Windows host | wsl-windows-interop | 14    |
 | [x]    | D01 T01 §27 | Lock test cleanup and the §26 run record              | wsl-windows-interop | 4     |
 | [ ]    | D01 T01 §28 | Lock helper proofs of release order and closed pipes  | wsl-windows-interop | 3     |
+| [ ]    | D01 T01 §29 | Lock helper release bound under repeated interrupts   | wsl-windows-interop | 3     |
 
-Progress: 27/28 verified sections, 1 ready to run now.
+Progress: 27/29 verified sections, 1 ready to run now.
 
-Checklist: 211/212 items completed (includes Commit items).
+Checklist: 211/215 items completed (includes Commit items).
