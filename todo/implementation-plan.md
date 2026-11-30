@@ -45,7 +45,7 @@ Sections: 10 | Checklist items: 60
 
 ### Phase 3: Scripts and queues
 
-Sections: 10 | Checklist items: 102
+Sections: 11 | Checklist items: 105
 
 | Status | Reference   | Deliverable                                           | Needs               | Items |
 | ------ | ----------- | ----------------------------------------------------- | ------------------- | ----- |
@@ -59,7 +59,8 @@ Sections: 10 | Checklist items: 102
 | [x]    | D01 T01 §24 | Folder holds that outlast a busy Windows host         | wsl-windows-interop | 12    |
 | [x]    | D01 T01 §25 | A held archive folder named as held                   | wsl-windows-interop | 19    |
 | [ ]    | D01 T01 §26 | File reads and moves that outlast a busy Windows host | wsl-windows-interop | 14    |
+| [ ]    | D01 T01 §27 | Lock test cleanup and the §26 run record              | wsl-windows-interop | 3     |
 
-Progress: 25/26 verified sections, 1 ready to run now.
+Progress: 25/27 verified sections, 1 ready to run now.
 
-Checklist: 204/205 items completed (includes Commit items).
+Checklist: 204/208 items completed (includes Commit items).

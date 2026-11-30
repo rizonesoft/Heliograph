@@ -61,6 +61,7 @@ title: "TODO-01 -- Heliograph"
 | 24 | §24 | Folder holds that outlast a busy Windows host | -- | [x] |
 | 25 | §25 | A held archive folder named as held | §24 | [x] |
 | 26 | §26 | File reads and moves that outlast a busy Windows host | §24 | [ ] |
+| 27 | §27 | Lock test cleanup and the §26 run record | §26 | [ ] |
 
 ## 1. Steps that notice an archived job
 
@@ -913,6 +914,25 @@ Filed 2026-11-30 from the plan review of `§24`: the pinned Impossible SDK's `pa
 **Corrected 2026-11-30 (build):** the SDK change landed as `da77f6b` (seven commits from `cb046c4`, six Codex rounds recorded in the SDK's `docs/reviews/contributions/heliograph-file-wait.md`, the last `OVERALL: approve`). Beside the black-box `HeldFiles`, a second fixture `tests/fixtures/file_wait.c` builds `src/file.c` with a controlled clock, `Sleep`, `CreateFileW`, `ReadFile` and `GetLastError`, so `FileWait` counts every try: 500 tries for a hold through the wait and none after 2 s, 251 opens for one released at 1 s, a simulated range lock refused 250 times and then read whole, one wait across the open and the read. The short-hold elapsed bounds of the black-box tests were dropped for those counts. `im_write`'s temporary file is unchanged: its older problems (a leftover blocking the next write with the same unique part; the name reached again between the close and the rename) were found in review, two fixes for them each brought a new defect and were withdrawn, and they are filed in the SDK's `todo/findings.md`.
 
 **Test checkpoint:** `python3 ../SDK/tools/prove.py .` exits 0 on the new pin, the SDK's held-file tests pass on the pinned SDK commit and fail against the 50-try count, and `Archive.test_windows_and_linux_archive_race_1000_rounds` passes 5 of 5 from WSL on the new pin.
+
+## 27. Lock test cleanup and the §26 run record
+
+Filed 2026-11-30 from reconciliation 2 of `§26` (`docs/reviews/01-heliograph/D01-T01-s26.md`, findings 3 and 4, both P3): in `HeldFolders.test_a_locked_archived_message_is_read_once_released` (`tests/test_helio.py`) a timer whose `start()` failed is still joined in the cleanup, which raises `RuntimeError: cannot join thread before it is started` over the failure that matters; and the phase run file credits `5cced35` with reaping the reader on any exit, which `27038d8` completed.
+
+**Phase:** 3
+**Needs:** wsl-windows-interop
+**Surface:** no
+
+**Build order:**
+
+1. Join only a started timer. Done when: a timer that never started leaves the test's own failure as the one reported.
+2. Correct the record. Done when: the run file names `27038d8` for the cleanup from the reader's start.
+
+- [ ] Cancel and join the unlock timer in `test_a_locked_archived_message_is_read_once_released` of `tests/test_helio.py` only when it started (`timer.is_alive()` or a started flag). Done when: with `timer.start` made to raise, the test reports that error alone, the reader killed and reaped, and the lock released. Cheaper substitute: catching every exception in the cleanup.
+- [ ] Correct the `§26` completion-gap line of `docs/phase-runs/2026-11-27-phase-3.md` with a dated note that the reader's cleanup from its start came in `27038d8`. Done when: the line and the findings file agree.
+- [ ] Commit: `test: the lock test joins only a started timer; the §26 record names its commits`
+
+**Test checkpoint:** `python.exe -m unittest` of `test_a_locked_archived_message_is_read_once_released` on Windows passes, and with `threading.Timer.start` patched to raise it fails with that error alone.
 
 ## Verification
 
