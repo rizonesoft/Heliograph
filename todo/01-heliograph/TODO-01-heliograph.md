@@ -973,6 +973,8 @@ Filed 2026-11-30 from the completion review of `§27` (`docs/reviews/01-heliogra
 
 ## 29. Lock helper release bound under repeated interrupts
 
+> **Started:** 2026-11-30T07:15:26Z
+
 Filed 2026-11-30 from reconciliation 1 of `§28` (`docs/reviews/01-heliograph/D01-T01-s28.md`, both P3): in `locked_show` of `tests/test_helio.py`, (1) when every fallback reap fails the descriptor's close releases the range while the reader may still run, and the regression does not reach that path; (2) a `KeyboardInterrupt` during a fallback wait skips the close, so the test process keeps the descriptor and the lock. No cleanup can promise the order against interrupts without end, so the helper states its bound and keeps its close.
 
 **Phase:** 3
