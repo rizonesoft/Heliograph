@@ -59,6 +59,7 @@ title: "TODO-01 -- Heliograph"
 | 22 | §22 | JSON for sending, job changes, archive and working | §10, §21 | [x] |
 | 23 | §23 | Summary command read from the day's snapshot | §10 | [x] |
 | 24 | §24 | Folder holds that outlast a busy Windows host | -- | [ ] |
+| 25 | §25 | A held archive folder named as held | §24 | [ ] |
 
 ## 1. Steps that notice an archived job
 
@@ -781,6 +782,8 @@ Filed 2026-11-27 from the `D01 T01 §10` plan review (findings 5 for the overlap
 
 ## 24. Folder holds that outlast a busy Windows host
 
+> **Started:** 2026-11-30T00:35:07Z
+
 Filed 2026-11-27 from the CI status read after `D01 T01 §12`: `Archive.test_archive_folder_created_meanwhile_is_never_damage` in `tests/test_helio.py` failed on `windows-latest` in runs 45968137029 (`ba04e6e`), 45980481541 (`e4d12ba`) and 46056710133 (`ed48458`), about one run in ten, each with `racer: damage in round N, last refused hold error 32`. `passing_win` in `src/plat_windows.c` retries a sharing, lock or access-denied refusal 50 times 4 ms apart, so a folder held a little over 200 ms by another process (the test's renamer, or an indexer or antivirus on a real host) reads as damage. The bound belongs in time, not in a count of tries. Seen again 2026-11-28 in `Archive.test_windows_and_linux_archive_race_1000_rounds` (WSL `app_build.py` of `D01 T01 §23`'s round fixes, load average 13): the Windows archiver got `an archive copy cannot be written` for three jobs while the other archiver's first-call snapshot listed the archive months; it passed 3 of 3 alone.
 
 **Phase:** 3
@@ -793,12 +796,34 @@ Filed 2026-11-27 from the CI status read after `D01 T01 §12`: `Archive.test_arc
 2. Prove it on Windows in `tests/test_helio.py`. Done when: the flaky test passes 20 runs in a row on the Windows prove.
 
 - [ ] Replace the attempt count in `passing_win` of `src/plat_windows.c` with a budget of 2 s measured by `GetTickCount64` from the first refusal, sleeping 4 ms between tries, for `ERROR_SHARING_VIOLATION`, `ERROR_LOCK_VIOLATION` and `ERROR_ACCESS_DENIED` only. Done when: every caller of `passing_win` passes its own start time and no caller loops past 2 s. Cheaper substitute: raising the count.
-- [ ] Add a racer entry point in `tests/racer.c` that holds a folder open without `FILE_SHARE_DELETE` for a given number of milliseconds. Done when: `tests/test_helio.py` holds a store folder 500 ms and a concurrent `helio take` of a live job exits 0, and holds it 3 s and the take exits 3 naming the hold. Cheaper substitute: only rerunning the flaky test.
-- [ ] Print the number of refused tries beside `plat_last_hold_error` in the `--terminal-loop` damage message of `tests/racer.c`. Done when: a failure names both the error and how long it was refused.
-- [ ] Run `Archive.test_archive_folder_created_meanwhile_is_never_damage` 20 times in a row on Windows through `python3 ../SDK/tools/prove.py .`. Done when: 20 of 20 pass, quoted in the commit body.
+- [ ] Add a racer entry point `--hold <folder> <ms>` in `tests/racer.c` that opens a folder with `DELETE` access (as a rename in progress does), so an open that does not share delete is refused, writes `held` beside it once the hold is in place, and closes it after the given milliseconds. Done when: `tests/test_helio.py` holds a store's `archive/` folder 500 ms and a concurrent `helio take` of a live job exits 0, and holds it 3 s and the take exits 3 with the store's `an archived job cannot be read` (`engine/store.c`). Cheaper substitute: only rerunning the flaky test.
+  **Corrected 2026-11-30:** said the 3 s take "exits 3 naming the hold". The take reports any archive read failure as `an archived job cannot be read`, and the archive's own reason for a refused hold is `the archive folder is not a real directory`; naming a held folder as held needs a new platform result carried through `engine/archive.c` and `engine/store.c`, filed as `§25`. A holder opened without `DELETE` access refuses nothing to `hold_folder`, which asks only list and attribute access, so the hold is made with `DELETE` access.
+- [ ] Print the number of refused tries and the milliseconds refused (`plat_last_hold_tries`, `plat_last_hold_ms`, test hooks set by `hold_folder` in `src/plat_windows.c` and `p_dir_open` in `src/plat_linux.c`) beside `plat_last_hold_error` in the `--terminal-loop` damage message of `tests/racer.c`. Done when: a failure names the error, the tries and how long it was refused.
+- [ ] Run `Archive.test_archive_folder_created_meanwhile_is_never_damage` 20 times in a row on Windows against the programs `python3 ../SDK/tools/prove.py .` built and proved, with Windows' Python and the environment `prove.py` gives it (`IMPOSSIBLE_BUILD`, `IMPOSSIBLE_SDK_DIR`). Done when: 20 of 20 pass, quoted in the commit body.
+  **Corrected 2026-11-30:** said "through `prove.py`", which runs the whole suite and takes no test name; twenty whole proofs would take hours, so the one proof is followed by twenty runs of the one test against the same build.
 - [ ] Commit: `plat: a folder hold waits out a busy Windows host`
 
 **Test checkpoint:** `python3 ../SDK/tools/prove.py .` exits 0 and the 500 ms hold test fails when `passing_win` is put back to 50 tries.
+
+## 25. A held archive folder named as held
+
+Filed 2026-11-30 while planning `§24`: when `hold_folder` in `src/plat_windows.c` gives up on a folder another program holds past its time budget, `arch_hold` in `engine/archive.c` reports `the archive folder is not a real directory`, and `helio take` replaces that with `an archived job cannot be read`. Both read as damage to an operator, though nothing is damaged and a retry later succeeds. The reason belongs to the platform layer, which alone knows the refusal was a hold, and the store keeps it on its way to the reply.
+
+**Phase:** 3
+**Needs:** wsl-windows-interop
+**Surface:** no
+
+**Build order:**
+
+1. Return a held result from the platform. Done when: `p_dir_open` gives `P_HELD` for a folder held past the budget and `P_FAILED` for a link or a file in its place.
+2. Carry it to the reply. Done when: a take against a held `archive/` exits 3 naming the hold, and a take against a junction still names damage.
+
+- [ ] Add `P_HELD` to `p_result` in `engine/plat.h` and return it from `hold_folder` in `src/plat_windows.c` when the last refusal past the budget was `ERROR_SHARING_VIOLATION` or `ERROR_LOCK_VIOLATION`. Done when: `racer --dir` on a folder held by `racer --hold` 3 s exits with `P_HELD`, and on a junction exits with `P_FAILED`. Cheaper substitute: matching the error text in the store.
+- [ ] Say `the archive folder is held by another program; try again` in `archive_read_message` of `engine/archive.c` for `P_HELD`. Done when: the archive's reason for a held folder names the hold and a link still reads `not a real directory`. Cheaper substitute: changing the wording of the damage message for every failure.
+- [ ] Keep the archive's reason in the take's reply in `engine/store.c` where an archive check returns `S_DAMAGED` for a held folder. Done when: `tests/test_helio.py` holds `archive/` 3 s and `helio take` of a live job exits 3 with `held by another program` on stderr, and `--json` gives the same reason. Cheaper substitute: a second message only in the text reply.
+- [ ] Commit: `archive: a held archive folder is named as held`
+
+**Test checkpoint:** `python3 ../SDK/tools/prove.py .` exits 0 and the held-folder take test fails when `hold_folder` returns `P_FAILED` for a hold.
 
 ## Verification
 
