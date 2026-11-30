@@ -60,9 +60,9 @@ Sections: 13 | Checklist items: 112
 | [x]    | D01 T01 §25 | A held archive folder named as held                   | wsl-windows-interop | 19    |
 | [x]    | D01 T01 §26 | File reads and moves that outlast a busy Windows host | wsl-windows-interop | 14    |
 | [x]    | D01 T01 §27 | Lock test cleanup and the §26 run record              | wsl-windows-interop | 4     |
-| [ ]    | D01 T01 §28 | Lock helper proofs of release order and closed pipes  | wsl-windows-interop | 3     |
+| [x]    | D01 T01 §28 | Lock helper proofs of release order and closed pipes  | wsl-windows-interop | 3     |
 | [ ]    | D01 T01 §29 | Lock helper release bound under repeated interrupts   | wsl-windows-interop | 3     |
 
-Progress: 27/29 verified sections, 1 ready to run now.
+Progress: 28/29 verified sections, 1 ready to run now.
 
-Checklist: 211/215 items completed (includes Commit items).
+Checklist: 212/215 items completed (includes Commit items).

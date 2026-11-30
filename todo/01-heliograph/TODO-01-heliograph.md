@@ -62,7 +62,7 @@ title: "TODO-01 -- Heliograph"
 | 25 | §25 | A held archive folder named as held | §24 | [x] |
 | 26 | §26 | File reads and moves that outlast a busy Windows host | §24 | [x] |
 | 27 | §27 | Lock test cleanup and the §26 run record | §26 | [x] |
-| 28 | §28 | Lock helper proofs of release order and closed pipes | §27 | [ ] |
+| 28 | §28 | Lock helper proofs of release order and closed pipes | §27 | [x] |
 | 29 | §29 | Lock helper release bound under repeated interrupts | §28 | [ ] |
 
 ## 1. Steps that notice an archived job
@@ -964,9 +964,12 @@ Filed 2026-11-30 from the completion review of `§27` (`docs/reviews/01-heliogra
 - [x] Release a range still held at cleanup in `locked_show` of `tests/test_helio.py` only once the reader has exited, killing and reaping it again when the first cleanup wait was interrupted; the timed release that lets a live reader succeed stays as it is. Done when: a new regression whose first cleanup `wait` raises (the call recorded as reached) sees the reader reaped before the first actual unlock, keeps the timer-start error as the one raised, and fails against the cleanup before this section for unlocking before the reap; the timed (exit 0) and sustained (exit 3) cases still pass. Cheaper substitute: releasing it whatever the reap did.
   **Corrected 2026-11-30 (plan review):** said "only once the reader has exited" for every release, which would break the timed release the read test needs; the rule is for a range still held at cleanup, and the proof is a case that interrupts the cleanup wait.
 - [x] Check in `test_a_timer_that_never_started_leaves_its_own_error` that the reader's standard output and error were closed after the helper raised. Done when: the regression fails with the `Popen` context manager removed.
-- [ ] Commit: `test: the lock helper releases the range after the reader and closes its pipes`
+- [x] Commit: `test: the lock helper releases the range after the reader and closes its pipes`
 
 **Test checkpoint:** `python.exe -B -m unittest discover -s tests -k test_a_locked_archived_message -k test_a_timer_that_never_started -k test_an_interrupted_cleanup_wait` on Windows passes; the pipe check fails with the context manager removed, and the interrupted-wait case fails against the cleanup before this section.
+
+> **Verified:** 2026-11-30 | §28 | a3374978ff2d5c1c7c0230a227b3f6b5567c2246
+> **Review:** `docs/reviews/d01-t01-s28.json`
 
 ## 29. Lock helper release bound under repeated interrupts
 

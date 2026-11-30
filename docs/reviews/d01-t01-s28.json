@@ -1,0 +1,89 @@
+{
+  "ref": "D01 T01 \u00a728",
+  "title": "Lock helper proofs of release order and closed pipes",
+  "implementation_sha": "a3374978ff2d5c1c7c0230a227b3f6b5567c2246",
+  "date": "2026-11-30",
+  "reviews": [
+    {
+      "round": 1,
+      "report": "docs/reviews/01-heliograph/D01-T01-s28.md",
+      "verdict": "fixed"
+    }
+  ],
+  "checks": [
+    "Windows python -m unittest HeldFolders FolderHolds -> Ran 30 tests in 141.721s, OK (skipped=1); controls fail (poll-only retry, no retry wait, no context manager, the cleanup before)"
+  ],
+  "completion": {
+    "report": "docs/reviews/01-heliograph/D01-T01-s28.md",
+    "verdict": "filed",
+    "candidate": "a3374978ff2d5c1c7c0230a227b3f6b5567c2246",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "filed": [
+      "D01 T01 \u00a729"
+    ]
+  },
+  "rounds_spent": 1,
+  "round_cap": 33,
+  "plan": {
+    "report": "docs/reviews/01-heliograph/D01-T01-s28.md",
+    "candidate": "802d5c001137de5a05a6bcb51cc82531226c6d75",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "effort": "medium",
+    "lenses": [
+      "plan"
+    ]
+  },
+  "schedule_sha": "802d5c001137de5a05a6bcb51cc82531226c6d75",
+  "schedule": {
+    "policy": "three-pass",
+    "pass_cap": 33,
+    "blocking": [
+      "P1",
+      "P2"
+    ],
+    "plan": {
+      "effort": "medium",
+      "lenses": [
+        "plan"
+      ]
+    },
+    "rounds": [
+      {
+        "effort": "medium",
+        "lenses": [
+          "adversarial",
+          "integration",
+          "source-defect",
+          "consistency",
+          "quality",
+          "optimization",
+          "design"
+        ]
+      }
+    ],
+    "completion": {
+      "effort": "low",
+      "lenses": [
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "reconciliation": {
+      "effort": "low",
+      "lenses": [
+        "adversarial",
+        "integration",
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "lenses": {
+      "thread-safety": "Which state is reached from two threads (UI, worker, callback, timer) without one lock or atomic owning it, and which lock order, wait, cancellation or teardown can deadlock or run after its owner is gone?",
+      "memory-safety": "Which pointer, reference, view, handle or iterator can outlive what it refers to, and which size, index or cast is trusted unchecked?"
+    }
+  },
+  "passes_spent": 4,
+  "pass_cap": 33
+}
