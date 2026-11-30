@@ -2975,48 +2975,84 @@ class HeldFolders(HoldBase):
         self.release(holder)
         self.assertEqual(self.state(job), ("taken", "os/userland"))
 
+    def locked_show(self, post, job, unlock_after, events=None):
+        """helio show --json of job while another process locks the first bytes of its archived post, unlocked after
+        unlock_after seconds (None: held throughout). Returns (exit code, stdout, stderr). Whatever fails, the reader is
+        killed and reaped before the lock is released, and the timer is joined only if it started. events, when given,
+        records "reaped" and "unlocked" in the order they happen."""
+        import msvcrt
+        import threading
+        clean = {k: v for k, v in os.environ.items() if k not in ("HELIO_AS", "HELIO_STORE", "HELIO_SESSION")}
+        fd = os.open(post, os.O_RDWR | os.O_BINARY)
+        done = threading.Event()
+
+        def unlock():
+            if not done.is_set():
+                os.lseek(fd, 0, 0)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 16)
+                done.set()
+                if events is not None:
+                    events.append("unlocked")
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 16)
+            proc = subprocess.Popen([str(PROGRAM), "show", job, "--json", "--store", str(self.store), "--as", "os/userland"],
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.store, env=clean)
+            timer, started = None, False
+            try:  # from the moment the reader exists, whatever fails next
+                timer = threading.Timer(unlock_after, unlock) if unlock_after else None
+                if timer:
+                    timer.start()
+                    started = True
+                out, err = proc.communicate(timeout=60)
+            finally:
+                if proc.poll() is None:  # never outlives the test: killed and reaped before the lock goes
+                    proc.kill()
+                proc.wait(timeout=30)
+                if events is not None:
+                    events.append("reaped")
+                if started:  # a timer that never started is not joined: its own error stays the one reported
+                    timer.cancel(), timer.join()
+                unlock()
+        finally:
+            os.close(fd)
+        return proc.returncode, out, err
+
     @unittest.skipUnless(ON_WINDOWS, "a range lock is Windows'")
     def test_a_locked_archived_message_is_read_once_released(self):
         # An archived post is read through the held folder's own handle (p_dir_read), not the SDK's im_read: a range
         # another program locks is read again where it stopped, within the one 2 s wait (D01 T01 §26).
-        import msvcrt
-        import threading
         old = Archive.make_aged_closed_job(self, created_us=1739577600_000_000, subject="locked")
         self.assertEqual(self.helio("archive", me=None).returncode, 0)
         post = self.store / "archive" / self.month(old) / f"{old}.post"
-        clean = {k: v for k, v in os.environ.items() if k not in ("HELIO_AS", "HELIO_STORE", "HELIO_SESSION")}
         for unlock_after, want in ((1.0, 0), (None, 3)):
             with self.subTest(unlock_after=unlock_after):
-                fd = os.open(post, os.O_RDWR | os.O_BINARY)
-                done = threading.Event()
-
-                def unlock():
-                    if not done.is_set():
-                        os.lseek(fd, 0, 0)
-                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 16)
-                        done.set()
-                try:
-                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 16)
-                    proc = subprocess.Popen([str(PROGRAM), "show", old, "--json", "--store", str(self.store), "--as", "os/userland"],
-                                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.store, env=clean)
-                    timer = None
-                    try:  # from the moment the reader exists, whatever fails next
-                        timer = threading.Timer(unlock_after, unlock) if unlock_after else None
-                        if timer:
-                            timer.start()
-                        out, err = proc.communicate(timeout=60)
-                    finally:
-                        if proc.poll() is None:  # never outlives the test: killed and reaped before the lock goes
-                            proc.kill()
-                        proc.wait(timeout=30)
-                        if timer:
-                            timer.cancel(), timer.join()
-                        unlock()
-                finally:
-                    os.close(fd)
-                self.assertEqual(proc.returncode, want, err)
+                code, out, err = self.locked_show(post, old, unlock_after)
+                self.assertEqual(code, want, err)
                 if want == 0:
                     self.assertEqual(json.loads(out)["subject"], "locked", "read whole once the lock is gone")
+
+    @unittest.skipUnless(ON_WINDOWS, "a range lock is Windows'")
+    def test_a_timer_that_never_started_leaves_its_own_error(self):
+        import msvcrt
+        import threading
+        from unittest import mock
+        old = Archive.make_aged_closed_job(self, created_us=1739577600_000_000, subject="locked")
+        self.assertEqual(self.helio("archive", me=None).returncode, 0)
+        post = self.store / "archive" / self.month(old) / f"{old}.post"
+
+        class NoThread(Exception):
+            pass
+        events = []
+        with mock.patch.object(threading.Timer, "start", side_effect=NoThread("the unlock thread could not start")):
+            with self.assertRaises(NoThread):  # its own error, not a RuntimeError from joining a thread never started
+                self.locked_show(post, old, 1.0, events)
+        self.assertEqual(events, ["reaped", "unlocked"], "the reader is gone before the lock is released")
+        fd = os.open(post, os.O_RDWR | os.O_BINARY)
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 16)  # the range is free again
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 16)
+        finally:
+            os.close(fd)
 
     @unittest.skipUnless(ON_WINDOWS, "a sharing refusal is Windows'")
     def test_an_existing_copy_unread_is_never_called_different(self):
