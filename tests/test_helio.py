@@ -3006,12 +3006,19 @@ class HeldFolders(HoldBase):
                         started = True
                     out, err = proc.communicate(timeout=60)
                 finally:
-                    try:
-                        if proc.poll() is None:  # never outlives the test: killed and reaped before the lock goes
+                    def reap():  # never outlives the test: killed and reaped before a range still held is released
+                        if proc.poll() is None:
                             proc.kill()
                         proc.wait(timeout=30)
                         if events is not None:
                             events.append(f"reaped {proc.returncode is not None}")
+                    try:
+                        try:
+                            reap()
+                        except BaseException as interrupted:  # the first wait cut short: reap again before the range goes
+                            reap()
+                            if not isinstance(interrupted, Exception):
+                                raise  # an interrupt still goes on; an error of a wait the second one completed is moot
                     finally:
                         if started:  # a timer that never started is not joined: its own error stays the one reported
                             timer.cancel(), timer.join()
@@ -3045,11 +3052,58 @@ class HeldFolders(HoldBase):
 
         class NoThread(Exception):
             pass
-        events = []
-        with mock.patch.object(threading.Timer, "start", side_effect=NoThread("the unlock thread could not start")):
+        events, pipes = [], []
+        real_popen = subprocess.Popen
+
+        def popen(*args, **kwargs):  # the real reader, its pipes kept for the check
+            proc = real_popen(*args, **kwargs)
+            pipes.extend([proc.stdout, proc.stderr])
+            return proc
+        with mock.patch.object(subprocess, "Popen", popen), \
+                mock.patch.object(threading.Timer, "start", side_effect=NoThread("the unlock thread could not start")):
             with self.assertRaises(NoThread):  # its own error, not a RuntimeError from joining a thread never started
                 self.locked_show(post, old, 1.0, events)
         self.assertEqual(events, ["reaped True", "unlocked"], "the reader had exited before the lock was released")
+        self.assertTrue(all(p.closed for p in pipes), "the reader's standard output and error are closed")
+        fd = os.open(post, os.O_RDWR | os.O_BINARY)
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 16)  # the range is free again
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 16)
+        finally:
+            os.close(fd)
+
+    @unittest.skipUnless(ON_WINDOWS, "a range lock is Windows'")
+    def test_an_interrupted_cleanup_wait_reaps_before_the_range_goes(self):
+        import msvcrt
+        import threading
+        from unittest import mock
+        old = Archive.make_aged_closed_job(self, created_us=1739577600_000_000, subject="locked")
+        self.assertEqual(self.helio("archive", me=None).returncode, 0)
+        post = self.store / "archive" / self.month(old) / f"{old}.post"
+
+        class NoThread(Exception):
+            pass
+
+        class CutShort(Exception):
+            pass
+        events, waits = [], []
+        real_wait = subprocess.Popen.wait
+
+        def wait(proc, *args, **kwargs):  # the first cleanup wait is cut short, before it reaps anything
+            waits.append(proc.poll())
+            if len(waits) == 1:
+                raise CutShort("the wait was cut short")
+            return real_wait(proc, *args, **kwargs)
+        with mock.patch.object(subprocess.Popen, "wait", wait), \
+                mock.patch.object(threading.Timer, "start", side_effect=NoThread("the unlock thread could not start")):
+            try:
+                self.locked_show(post, old, 1.0, events)
+                raised = None
+            except Exception as e:
+                raised = e
+        self.assertEqual(events, ["reaped True", "unlocked"], "reaped by the second wait before the range was released")
+        self.assertGreaterEqual(len(waits), 2, "the first cleanup wait was reached, and a second one made")
+        self.assertIsInstance(raised, NoThread, "the timer's error stays the one reported")
         fd = os.open(post, os.O_RDWR | os.O_BINARY)
         try:
             msvcrt.locking(fd, msvcrt.LK_NBLCK, 16)  # the range is free again
