@@ -2987,7 +2987,8 @@ class HeldFolders(HoldBase):
         import msvcrt
         import threading
         clean = {k: v for k, v in os.environ.items() if k not in ("HELIO_AS", "HELIO_STORE", "HELIO_SESSION")}
-        done, cleaning, releasing = threading.Event(), threading.Event(), threading.Lock()
+        done, cleaning = threading.Event(), threading.Event()
+        releasing = getattr(self, "handoff_lock", threading.Lock)()  # a test can watch the handoff
         proc = None
 
         def timed_unlock():  # the timer's release, whole before cleanup begins or not at all: cleanup releases in its order
@@ -3298,36 +3299,54 @@ class HeldFolders(HoldBase):
 
     @unittest.skipUnless(ON_WINDOWS, "a range lock is Windows'")
     def test_a_timer_release_in_flight_ends_before_cleanup_begins(self):
+        import msvcrt
         import threading
         from unittest import mock
         old, post = self.archived_post()
         events, timers = [], []
-        in_flight, interrupt = threading.Event(), threading.Event()
-        real_timer = threading.Timer
-        import msvcrt
-        real_locking = msvcrt.locking
+        in_flight, attempted = threading.Event(), threading.Event()
+        real_timer, real_lock, real_locking = threading.Timer, threading.Lock, msvcrt.locking
 
-        def locking(fd, mode, n):  # the timer's unlock is held mid-way while the main thread is cut short
+        class Handoff:  # the helper's mutex, telling when the main thread (cleanup) tries to take it
+            def __init__(self):
+                self.lock = real_lock()
+
+            def __enter__(self):
+                if threading.current_thread() is threading.main_thread():
+                    attempted.set()
+                self.lock.acquire()
+                return self
+
+            def __exit__(self, *exc):
+                self.lock.release()
+
+        def locking(fd, mode, n):  # the timer's unlock holds until cleanup has tried the handoff
             if mode == msvcrt.LK_UNLCK and threading.current_thread() is not threading.main_thread():
                 in_flight.set()
-                time.sleep(0.5)
+                attempted.wait(10)
             return real_locking(fd, mode, n)
 
+        callbacks = []
+
         def communicate(proc, *args, **kwargs):
-            threading.Thread(target=timers[0].function).start()  # the timer's moment, on its own thread
+            callbacks.append(threading.Thread(target=timers[0].function))  # the timer's moment, on its own thread
+            callbacks[0].start()
             in_flight.wait(10)
             raise KeyboardInterrupt("cut short while the timer's release is in flight")
+        self.addCleanup(lambda: [t.join(15) for t in callbacks])  # the callback thread never outlives the test
 
         def timer(*args, **kwargs):
             t = real_timer(*args, **kwargs)
             timers.append(t)
             return t
+        self.handoff_lock = Handoff
         with mock.patch.object(subprocess.Popen, "communicate", communicate), mock.patch.object(threading, "Timer", timer), \
                 mock.patch.object(msvcrt, "locking", locking):
             with self.assertRaises(KeyboardInterrupt):
                 self.locked_show(post, old, 30.0, events)
-        self.assertLess(events.index([e for e in events if e.startswith("unlocked")][0]), events.index("cleanup"),
-                        f"a release in flight ends before cleanup begins: {events}")
+        self.assertTrue(attempted.is_set(), "cleanup tried the handoff while the release was in flight")
+        first_release = [e for e in events if e.startswith("unlocked")][0]
+        self.assertLess(events.index(first_release), events.index("cleanup"), f"the release in flight ended first: {events}")
         self.range_free(post)
 
     @unittest.skipUnless(ON_WINDOWS, "a range lock is Windows'")
