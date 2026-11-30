@@ -2977,9 +2977,9 @@ class HeldFolders(HoldBase):
 
     def locked_show(self, post, job, unlock_after, events=None):
         """helio show --json of job while another process locks the first bytes of its archived post, unlocked after
-        unlock_after seconds (None: held throughout). Returns (exit code, stdout, stderr). Whatever fails, the reader is
-        killed and reaped before the lock is released, and the timer is joined only if it started. events, when given,
-        records "reaped" and "unlocked" in the order they happen."""
+        unlock_after seconds (None: held throughout). Returns (exit code, stdout, stderr). Whatever fails, the cleanup
+        kills and reaps a reader still running, then stops a timer that started, then releases a lock still held, all
+        before the descriptor is closed. events, when given, records "reaped <exited>" and "unlocked" as they happen."""
         import msvcrt
         import threading
         clean = {k: v for k, v in os.environ.items() if k not in ("HELIO_AS", "HELIO_STORE", "HELIO_SESSION")}
@@ -2995,24 +2995,27 @@ class HeldFolders(HoldBase):
                     events.append("unlocked")
         try:
             msvcrt.locking(fd, msvcrt.LK_NBLCK, 16)
-            proc = subprocess.Popen([str(PROGRAM), "show", job, "--json", "--store", str(self.store), "--as", "os/userland"],
-                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.store, env=clean)
-            timer, started = None, False
-            try:  # from the moment the reader exists, whatever fails next
-                timer = threading.Timer(unlock_after, unlock) if unlock_after else None
-                if timer:
-                    timer.start()
-                    started = True
-                out, err = proc.communicate(timeout=60)
-            finally:
-                if proc.poll() is None:  # never outlives the test: killed and reaped before the lock goes
-                    proc.kill()
-                proc.wait(timeout=30)
-                if events is not None:
-                    events.append("reaped")
-                if started:  # a timer that never started is not joined: its own error stays the one reported
-                    timer.cancel(), timer.join()
-                unlock()
+            with subprocess.Popen([str(PROGRAM), "show", job, "--json", "--store", str(self.store), "--as", "os/userland"],
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.store,
+                                  env=clean) as proc:  # its pipes are closed on every exit
+                timer, started = None, False
+                try:  # from the moment the reader exists, whatever fails next
+                    timer = threading.Timer(unlock_after, unlock) if unlock_after else None
+                    if timer:
+                        timer.start()
+                        started = True
+                    out, err = proc.communicate(timeout=60)
+                finally:
+                    try:
+                        if proc.poll() is None:  # never outlives the test: killed and reaped before the lock goes
+                            proc.kill()
+                        proc.wait(timeout=30)
+                        if events is not None:
+                            events.append(f"reaped {proc.returncode is not None}")
+                    finally:
+                        if started:  # a timer that never started is not joined: its own error stays the one reported
+                            timer.cancel(), timer.join()
+                        unlock()
         finally:
             os.close(fd)
         return proc.returncode, out, err
@@ -3046,7 +3049,7 @@ class HeldFolders(HoldBase):
         with mock.patch.object(threading.Timer, "start", side_effect=NoThread("the unlock thread could not start")):
             with self.assertRaises(NoThread):  # its own error, not a RuntimeError from joining a thread never started
                 self.locked_show(post, old, 1.0, events)
-        self.assertEqual(events, ["reaped", "unlocked"], "the reader is gone before the lock is released")
+        self.assertEqual(events, ["reaped True", "unlocked"], "the reader had exited before the lock was released")
         fd = os.open(post, os.O_RDWR | os.O_BINARY)
         try:
             msvcrt.locking(fd, msvcrt.LK_NBLCK, 16)  # the range is free again
