@@ -57,6 +57,8 @@ title: "TODO-02 -- Console feeds and setup in the engine"
 
 ## 1. Program and wiring version command
 
+> **Started:** 2026-11-30T13:55:00Z
+
 The console shows the program version and compares each folder's wiring with the version the installed program writes, so both must come from the program. Today the version lives only in `app.json`.
 
 **Phase:** 4
@@ -70,7 +72,7 @@ The console shows the program version and compares each folder's wiring with the
 
 - [ ] Read `version` from `app.json` in `CMakeLists.txt` with `file(READ)` and `string(JSON ...)` and pass it as `HELIO_VERSION`, with `HELIO_WIRING=2` beside it (spec "Engine additions": wiring 1 is every folder wired before the line existed). Done when: a build log shows both definitions on `helio`. Cheaper substitute: a version string typed into `engine/helio.c`, which drifts from `app.json`.
 - [ ] Add the `version` row to the command table in `engine/helio.c` and its runner, printing `helio <version>, wiring <n>` and, with `--json`, the reply object with `version` and `wiring`. Done when: `helio version --json` gives `"version": "0.0.0"` and `"wiring": 2`. Cheaper substitute: answering `--version` only, which no `--json` reader can use.
-- [ ] Refuse `--as`, `--store` and every other option on `version` with exit 2, as `help` does. Done when: `helio version --as os/main` exits 2 with the usual refusal. Cheaper substitute: ignoring options, which hides a typo.
+- [ ] Refuse `--as`, `--store` and every other option but `--json` on `version` with exit 2 (`version takes no options`), as `summary` refuses a lane; `HELIO_AS` and `HELIO_STORE` in the environment are ignored, since a version needs neither. Done when: `helio version --as os/main` and `helio version --store <folder>` exit 2 with that refusal, and `version` exits 0 with `HELIO_AS` set. Cheaper substitute: ignoring options, which hides a typo. **Corrected 2026-11-30:** said "as `help` does"; `help` accepts `--as` and `--store` (it announces the session, `run` in `engine/helio.c`), so the refusal follows `summary`'s lane refusal instead, and `DocsMatchProgram.run_signature` runs `version` without the harness's `--store`.
 - [ ] Add `helio version` to the command table of `README.md` and of `docs/specs/2026-11-23-heliograph-design.md`, matching the help line. Done when: `DocsMatchProgram` passes. Cheaper substitute: leaving docs to a later section, which fails this section's full build.
 - [ ] Prove it in `Version.test_version_names_program_and_wiring` of `tests/test_helio.py`, reading the version from `app.json`. Done when: the test passes, and fails when `HELIO_WIRING` is changed to 3 without changing the test.
 - [ ] Commit: `version: helio names its version and the wiring it writes`
