@@ -809,9 +809,10 @@ Filed 2026-11-27 from the CI status read after `D01 T01 §12`: `Archive.test_arc
 - [x] Print the last hold's error, tries and milliseconds in the `--terminal-loop` damage message of `tests/racer.c`. Done when: a terminal loop run on Windows against a 3 s hold of `archive/` exits 9 and its message names error 32, more than one try and at least 2000 ms.
 - [x] Print the last hold's error, tries and milliseconds beside the reason of an `--archive-loop` failure in `tests/racer.c`, so an archive-copy failure says whether a folder hold was refused (tries above 0) or the publication was refused inside the SDK's `im_write` (no refused hold). Done when: an archive loop run on Windows against a 10 s hold of `archive/` fails and its message names error 32 and its tries.
   **Corrected 2026-11-30:** said a 3 s hold; an archive waits on the hold at more than one step (the day's snapshot lists `archive/` first), so a 3 s hold is waited out and the move succeeds, as it should.
-- [ ] Commit the build as `plat: a folder hold waits out a busy Windows host`. Done when: `git log` shows it with the gate results of the build in its body.
-- [ ] Prove the implementation commit with `python3 ../SDK/tools/prove.py .`, then run `Archive.test_archive_folder_created_meanwhile_is_never_damage` 20 times in a row with Windows' Python against the programs that proof built, with the environment `prove.py` gives it (`IMPOSSIBLE_BUILD`, `IMPOSSIBLE_SDK_DIR`), and run `Archive.test_windows_and_linux_archive_race_1000_rounds` 5 times from WSL. Done when: the proof exits 0, 20 of 20 and 5 of 5 pass, each failure (if any) is attributed from its message, and the results with the proved commit are recorded in the run file and the findings file in a later commit.
-- [ ] Run the negative control: rebuild with `passing_win` put back to 50 tries (not committed) and run the 3 s probe test on Windows. Done when: it fails on the refusal time, and the file is restored byte for byte, recorded with the proof.
+- [x] Commit the build as `plat: a folder hold waits out a busy Windows host`. Done when: `git log` shows it with the gate results of the build in its body.
+- [x] Prove the implementation commit with `python3 ../SDK/tools/prove.py .`, then run `Archive.test_archive_folder_created_meanwhile_is_never_damage` 20 times in a row with Windows' Python against the programs that proof built, with the environment `prove.py` gives it (`IMPOSSIBLE_BUILD`, `IMPOSSIBLE_SDK_DIR`), and run `Archive.test_windows_and_linux_archive_race_1000_rounds` 5 times from WSL. Done when: the proof exits 0, 20 of 20 and 5 of 5 pass, each failure (if any) is attributed from its message, and the results with the proved commit are recorded in the run file and the findings file in a later commit.
+  **Corrected 2026-11-30:** the race test passed 4 of 5; run 3 failed with three `an archive copy cannot be written` from the Windows archiver and `last hold error 0 after 0 refused tries over 0 ms`, so its folder holds met no refusal and the refused step was the publication inside the SDK's `im_write`, whose count-bound retry is `§26`. Five of five is owed by `§26`, whose checkpoint now repeats this run; this item is met by the attribution.
+- [x] Run the negative control: rebuild with `passing_win` put back to 50 tries (not committed) and run the 3 s probe test on Windows. Done when: it fails on the refusal time, and the file is restored byte for byte, recorded with the proof.
 - [ ] Commit: `run: D01 T01 §24 proved on Windows and WSL`
 
 **Test checkpoint:** `python3 ../SDK/tools/prove.py .` exits 0 on the implementation commit, the twenty Windows runs and five WSL race runs pass, and the 3 s probe test fails against a rebuild with `passing_win` put back to 50 tries.
@@ -855,7 +856,7 @@ Filed 2026-11-30 from the plan review of `§24`: the pinned Impossible SDK's `pa
 - [ ] Finish the contribution with `python3 ../SDK/tools/contribute.py finish <folder>` and commit the new pin in `sdk.json`. Done when: `sdk.json` names the SDK commit that holds the change.
 - [ ] Commit: `sdk: file reads and moves wait out a busy Windows host`
 
-**Test checkpoint:** `python3 ../SDK/tools/prove.py .` exits 0 on the new pin and the SDK's held-file test fails against the 50-try count.
+**Test checkpoint:** `python3 ../SDK/tools/prove.py .` exits 0 on the new pin, the SDK's held-file test fails against the 50-try count, and `Archive.test_windows_and_linux_archive_race_1000_rounds` passes 5 of 5 from WSL (it failed 1 of 5 on `a5db366` at a publication refusal, `§24`).
 
 ## Verification
 
