@@ -947,6 +947,8 @@ Filed 2026-11-30 from reconciliation 2 of `§26` (`docs/reviews/01-heliograph/D0
 
 ## 28. Lock helper proofs of release order and closed pipes
 
+> **Started:** 2026-11-30T06:58:30Z
+
 Filed 2026-11-30 from the completion review of `§27` (`docs/reviews/01-heliograph/D01-T01-s27.md`, gaps 1 and 2, both P3): in `locked_show` of `tests/test_helio.py`, an interrupted wait for the reader still releases the range (the inner `finally`) before the reader is known to be gone; and the regression does not check that the reader's pipes were closed.
 
 **Phase:** 3
