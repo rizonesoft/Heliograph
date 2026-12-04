@@ -145,3 +145,29 @@ RECONCILIATION: gaps
 
 - Implemented: repaired gap 3 so README.md row 62 explicitly states hello names agent, else inferred from session var within 120 characters, with matching assertion in 40e150c168d100f487fa10ffd0ad8481be3721d4
 - Implemented: repaired gap 5 via redesign in place_hello suppressing inferred writes whenever the session already has an explicit agent in any key, closing the mixed-version refresh class across both readers, in 40e150c168d100f487fa10ffd0ad8481be3721d4
+
+## Reconciliation review: astra (`gpt-6.2-astra` via `codex`)
+
+- Writer: agy
+- Run: 2026-12-04T11:20:33Z
+- Candidate: 48fbded4ae67c331799363277d4e2c13dc088303
+- Effort: low
+- Lenses: adversarial, integration, plan-delivery, record
+- Lines: 15
+- Digest: 9f04dd1a71357f79
+
+1. **Closed.** A legacy explicit agent with `agent-order: 0` retains explicit provenance. The parser recognizes inference from `agent-found: yes`, and the merge ranks an explicit agent above a marked inference. `engine/place.c:352`, `engine/place.c:836`, `docs/reviews/01-heliograph/D01-T01-s30.md:114`.
+2. **Closed.** A bare refresh preserves the existing agent order and naming time. The regression refreshes the earlier of two legacy explicit names and checks that both readers still return the later name. `engine/place.c:644`, `tests/test_helio.py:6637`, `tests/test_helio.py:6641`, `docs/reviews/01-heliograph/D01-T01-s30.md:115`.
+3. **Closed.** Both README rows now say that `hello` names the agent and identify the session variable as the source of inference. The test checks both rows. `README.md:62`, `README.md:138`, `tests/test_helio.py:6655`, `docs/reviews/01-heliograph/D01-T01-s30.md:146`.
+4. **Closed.** Commit `dda2ba32` records the order-only mutation with `use_found` still true, the observed assertion failure `'2' != '0'`, and restoration of the source. The repaired candidate retains the direct order assertion. This was the writer’s recorded run. `tests/test_helio.py:6575`, `docs/reviews/01-heliograph/D01-T01-s30.md:117`.
+5. **Open, P2.** A mixed-version bare refresh can still change the winning explicit agent in an existing store. **Path:** During upgrade or rollback, an older binary runs `inbox` in `beta` where a previous writer already inferred `antigravity`. The same session has an earlier legacy explicit `codex` with zero order in `alpha`. **Evidence: traced.** The new guard only suppresses a fresh inference. An existing `beta` agent survives the refresh at `engine/place.c:643`. The older writer preserves its name, zero order and naming time at `db5b67b^:engine/place.c:628`, then omits the provenance marker at `db5b67b^:engine/place.c:392`. Both records now appear explicit, so the later `beta` naming time wins at `engine/place.c:839`. The replacement test strips the marker only when `alpha` has a current-format `hello` with positive order. Its legacy case leaves the marker intact. Neither exercises the history reported by the previous review. `tests/test_helio.py:6576`, `tests/test_helio.py:6584`, `tests/test_helio.py:6606`, `docs/reviews/01-heliograph/D01-T01-s30.md:135`, `docs/reviews/01-heliograph/D01-T01-s30.md:147`.
+6. **Open, P1, new repair regression.** An ordinary call now writes an empty agent on a supported path where the unchanged contract requires the inferred agent to be persisted. **Path:** Run `hello codex` in `alpha`, then run a bare `inbox` for the same session in a fresh repository under `ANTIGRAVITY_CONVERSATION_ID` alone. **Evidence: traced.** `engine/place.c:744` clears the found agent before publishing the new key. The revised test explicitly expects an empty stored agent at `tests/test_helio.py:6593`. The contract requires a fresh or existing empty key to record the found agent with zero order and `agent-found: yes`, while the merged session continues to report `codex`. The test now accepts the opposite stored result. `todo/01-heliograph/TODO-01-heliograph.md:1026`, `todo/01-heliograph/TODO-01-heliograph.md:1030`.
+
+The section text is unchanged across the repair. The supplied gate reports 332 tests run with 43 skipped and includes the changed empty-agent assertion. I did not rerun the suite.
+
+LENS adversarial: findings  
+LENS integration: findings  
+LENS plan-delivery: findings  
+LENS record: findings  
+HIGHEST: P1  
+RECONCILIATION: gaps
