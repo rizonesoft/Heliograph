@@ -675,6 +675,52 @@ class Messages(Base):
         self.assertEqual(jo_j["code"], 3)
         self.assertNotIn("messages", jo_j)
 
+        # Class-level OOM sweep across EVERY p_alloc inside fill_inbox (including place_silent threshold lookup,
+        # sessionless taker lookup, session classification, gathering, sorting, and deferred JSON):
+        # outside any helio.conf checkout, failing ANY allocation N in 1..45 never emits a partial inbox.
+        st_sweep = self.store / "oom_sweep"
+        st_sweep.mkdir()
+        self.assertEqual(run(st_sweep, "init", me=None).returncode, 0)
+        run_at(st_sweep, t0, "tell", "os/owner", "first ok", me="os/main", body=b"b")
+        run_at(st_sweep, t0 + 1000, "tell", "os/userland", "targeted alert", "--for-session", "s-sw", me="os/main", body=b"b")
+        run_at(st_sweep, t0, "hello", "codex", "--session", "s-sw", me="os/userland")
+        j_taken = run_at(st_sweep, t0 + 2000, "ask", "os/userland", "taken job", me="os/owner", body=b"b").stdout.decode().strip()
+        run_at(st_sweep, t0 + 2500, "take", j_taken, me="os/userland")
+        t_sw = t0 + 10 * 86_400_000_000
+        hit_any = {"inbox": 0, "json": 0, "hook": 0}
+        for n in range(1, 46):
+            r_t = subprocess.run(
+                [str(RACER), "--now", str(t_sw), "--fail-alloc-after-cli", str(n), "inbox", "--as", "os/owner", "--store", str(st_sweep)],
+                capture_output=True, timeout=30, cwd=st_sweep,
+            )
+            if r_t.returncode == 3:
+                hit_any["inbox"] += 1
+                self.assertEqual(r_t.stdout, b"", f"inbox leaked partial output on alloc #{n}")
+            else:
+                self.assertEqual(r_t.returncode, 0, f"unexpected rc on inbox alloc #{n}: {r_t.stderr}")
+            r_j = subprocess.run(
+                [str(RACER), "--now", str(t_sw), "--fail-alloc-after-cli", str(n), "inbox", "--json", "--as", "os/owner", "--store", str(st_sweep)],
+                capture_output=True, timeout=30, cwd=st_sweep,
+            )
+            if r_j.returncode == 3:
+                hit_any["json"] += 1
+                parsed = json.loads(r_j.stdout.decode())
+                self.assertEqual(parsed["code"], 3)
+                self.assertNotIn("messages", parsed, f"inbox --json leaked messages on alloc #{n}")
+            else:
+                self.assertEqual(r_j.returncode, 0, f"unexpected rc on json alloc #{n}: {r_j.stderr}")
+            r_h = subprocess.run(
+                [str(RACER), "--now", str(t_sw), "--fail-alloc-after-cli", str(n), "hook", "claude", "--as", "os/owner", "--store", str(st_sweep)],
+                capture_output=True, timeout=30, cwd=st_sweep,
+            )
+            self.assertEqual(r_h.returncode, 0)
+            if r_h.stdout.decode() == HOOK_DAMAGE + "\n":
+                hit_any["hook"] += 1
+            else:
+                self.assertNotIn(HOOK_DAMAGE, r_h.stdout.decode(), f"hook leaked partial rows + damage on alloc #{n}")
+        for mode, hits in hit_any.items():
+            self.assertGreater(hits, 10, f"OOM sweep should hit many allocations for {mode}, got {hits}")
+
         # 3. Archived-meanwhile (S_REFUSED) inside row_landed (landed-array pause) after an earlier row was already
         #    admitted keeps both earlier and later live rows intact in --json.
         st_ref = self.store / "refused_mid"

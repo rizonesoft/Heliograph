@@ -25,7 +25,34 @@ unsigned long plat_holds_refused = 0, plat_holds_given_up = 0;
 unsigned long plat_given_up_error = 0, plat_given_up_tries = 0, plat_given_up_ms = 0;
 #endif
 
-void *p_alloc(size_t bytes) { return im_alloc(bytes); }
+static bool oom_seen;
+#ifdef HELIO_TEST_HOOKS
+size_t plat_fail_alloc_after;
+static size_t plat_alloc_count;
+static bool plat_alloc_armed;
+#endif
+
+void p_clear_oom(void) {
+    oom_seen = false;
+#ifdef HELIO_TEST_HOOKS
+    plat_alloc_count = 0;
+    plat_alloc_armed = true;
+#endif
+}
+
+bool p_oom(void) { return oom_seen; }
+
+void *p_alloc(size_t bytes) {
+#ifdef HELIO_TEST_HOOKS
+    if (plat_alloc_armed && plat_fail_alloc_after && ++plat_alloc_count == plat_fail_alloc_after) {
+        oom_seen = true;
+        return NULL;
+    }
+#endif
+    void *p = im_alloc(bytes);
+    if (!p) oom_seen = true;
+    return p;
+}
 void p_free(void *memory) { im_free(memory); }
 p_result p_read(const char *path, size_t most, char **data, size_t *length) { return from(im_read(path, most, data, length)); }
 p_result p_write(const char *path, const char *data, size_t length, bool replace, const char *unique) {

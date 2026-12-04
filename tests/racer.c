@@ -29,6 +29,7 @@ extern unsigned long plat_given_up_error, plat_given_up_tries, plat_given_up_ms;
 extern size_t store_max_names;
 extern bool store_fail_seen_oom;
 extern bool watch_fail_session_oom;
+extern size_t plat_fail_alloc_after;
 extern size_t helio_inbox_budget_override;
 extern size_t helio_fail_inbox_append_at;
 extern bool helio_fail_hook_out;
@@ -458,6 +459,12 @@ int racer(int count, char **args) {
     if (count >= 3 && same(args[1], "--fail-session-oom-cli")) {
         watch_fail_session_oom = true;
         return helio(count - 1, args + 1);
+    }
+    if (count >= 4 && same(args[1], "--fail-alloc-after-cli")) {
+        size_t v = 0;
+        for (const char *p = args[2]; *p >= '0' && *p <= '9'; p++) v = v * 10 + (size_t)(*p - '0');
+        plat_fail_alloc_after = v;
+        return helio(count - 2, args + 2);
     }
     if (count >= 4 && same(args[1], "--now")) {
         uint64_t v = 0;

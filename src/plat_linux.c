@@ -14,13 +14,40 @@ static p_result why(void) {
     return errno == ENOENT ? P_MISSING : errno == EEXIST ? P_EXISTS : P_FAILED;
 }
 
-void *p_alloc(size_t bytes) { return calloc(1, bytes ? bytes : 1); }
+static bool oom_seen;
+#ifdef HELIO_TEST_HOOKS
+size_t plat_fail_alloc_after;
+static size_t plat_alloc_count;
+static bool plat_alloc_armed;
+#endif
+
+void p_clear_oom(void) {
+    oom_seen = false;
+#ifdef HELIO_TEST_HOOKS
+    plat_alloc_count = 0;
+    plat_alloc_armed = true;
+#endif
+}
+
+bool p_oom(void) { return oom_seen; }
+
+void *p_alloc(size_t bytes) {
+#ifdef HELIO_TEST_HOOKS
+    if (plat_alloc_armed && plat_fail_alloc_after && ++plat_alloc_count == plat_fail_alloc_after) {
+        oom_seen = true;
+        return NULL;
+    }
+#endif
+    void *p = calloc(1, bytes ? bytes : 1);
+    if (!p) oom_seen = true;
+    return p;
+}
 void p_free(void *memory) { free(memory); }
 
 static p_result all(int file, size_t most, char **data, size_t *length) {
     char *buffer = malloc(most + 2);
     size_t have = 0;
-    if (!buffer) return P_FAILED;
+    if (!buffer) { oom_seen = true; return P_FAILED; }
     for (;;) {
         ssize_t got = read(file, buffer + have, most + 1 - have);
         if (got < 0 && errno == EINTR) continue;

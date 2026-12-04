@@ -484,10 +484,16 @@ static size_t every_named_ex(store *s, bool (*each)(store *s, const message *m, 
         char *id = copy(s->names[i], n - 5);
         message m = {0};
         s_result mr = id ? store_message_live(s, id, &m) : S_DAMAGED;
-        bool is_oom = !id || (mr == S_DAMAGED && same(s->why, "out of memory"));
+        bool is_oom = p_oom() || !id || (mr == S_DAMAGED && same(s->why, "out of memory"));
         bool keep_going = true;
-        if (mr == S_OK) keep_going = each(s, &m, user);
-        else if (is_oom && oom_out) {
+        if (mr == S_OK && !is_oom) {
+            keep_going = each(s, &m, user);
+            if (oom_out && p_oom()) {
+                *oom_out = true;
+                damaged++;
+                keep_going = false;
+            }
+        } else if (is_oom && oom_out) {
             *oom_out = true;
             damaged++;
             keep_going = false;
@@ -760,7 +766,7 @@ static bool into_log_archived(store *s, const message *m, const job *known, cons
 }
 
 static bool inbox_oom(store *s, listing *l) {
-    bool oom = l->sessions.oom || (s && s->why && same(s->why, "out of memory"));
+    bool oom = p_oom() || l->sessions.oom || (s && s->why && same(s->why, "out of memory"));
     if (!oom) return false;
     listing_free_items(l);
     l->out.failed = true;
@@ -931,7 +937,7 @@ static s_result emit_inbox_json_row(store *s, listing *l, const inbox_item *it) 
     }
     bool err = it->have_seen ? it->seen_err : false;
     int row_seen = it->have_seen ? it->seen_val : seen_of(s, &m, l->reader, &err);
-    if (err && s->why && same(s->why, "out of memory")) {
+    if (p_oom() || (err && s->why && same(s->why, "out of memory"))) {
         message_free(&m);
         return S_DAMAGED;
     }
@@ -983,20 +989,21 @@ static int finish(listing *l, size_t damaged) {
 
 static size_t fill_inbox(store *s, listing *l) {
     static const char *const order[] = {"now", "next", "whenever"};
+    p_clear_oom();
     l->clock_now = p_now();
     size_t damaged = 0;
     for (int i = 0; i < 3 && !l->out.failed; i++) {
         l->urgency = order[i];
         bool scan_oom = false;
         damaged += every_named_ex(s, into_inbox, l, NULL, &scan_oom);
-        if (scan_oom) {
+        if (scan_oom || p_oom()) {
             l->out.failed = true;
             l->damaged = true;
             break;
         }
         if (s->pause && i == 0) s->pause(s->pause_user, "after-urgent-pass");
     }
-    if (!l->out.failed && !sort_inbox_items(l->items, l->item_count)) {
+    if (!l->out.failed && (!sort_inbox_items(l->items, l->item_count) || p_oom())) {
         l->out.failed = true;
         l->damaged = true;
     }
@@ -1019,8 +1026,8 @@ static size_t fill_inbox(store *s, listing *l) {
             } else {
                 if (l->json) {
                     s_result jr = emit_inbox_json_row(s, l, it);
-                    if (jr == S_REFUSED) continue;
-                    if (jr != S_OK) {
+                    if (jr == S_REFUSED && !p_oom()) continue;
+                    if (jr != S_OK || p_oom()) {
                         l->out.failed = true;
                         l->damaged = true;
                         break;
@@ -1035,7 +1042,10 @@ static size_t fill_inbox(store *s, listing *l) {
             add(&l->out, MARK_END);
             if (l->held > 0) add_held_trailer(&l->out, l->held, l->held_jobs, l->held_answers, l->held_notes);
         }
-        if (l->out.failed) l->damaged = true;
+        if (l->out.failed || p_oom()) {
+            l->out.failed = true;
+            l->damaged = true;
+        }
     }
     listing_free_items(l);
     return damaged;
