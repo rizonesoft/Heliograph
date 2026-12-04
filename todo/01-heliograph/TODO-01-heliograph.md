@@ -64,7 +64,7 @@ title: "TODO-01 -- Heliograph"
 | 27 | §27 | Lock test cleanup and the §26 run record | §26 | [x] |
 | 28 | §28 | Lock helper proofs of release order and closed pipes | §27 | [x] |
 | 29 | §29 | Lock helper release bound under repeated interrupts | §28 | [x] |
-| 30 | §30 | Agent named by the session variable that names the session | §4 | [ ] |
+| 30 | §30 | Agent named by the session variable that names the session | §4 | [x] |
 | 31 | §31 | Stale work named stale in the inbox | §5 | [ ] |
 | 32 | §32 | Inbox of 99 rows, stale first, then oldest first | §31 | [ ] |
 | 33 | §33 | New inbox installed and proven in every wired project | §32, §17 | [ ] |
@@ -75,6 +75,7 @@ title: "TODO-01 -- Heliograph"
 | 38 | §38 | Archive batches read in time linear in the store | §37 | [ ] |
 | 39 | §39 | Sending refusals that say what is wrong | -- | [ ] |
 | 40 | §40 | Message times that are real calendar dates | -- | [ ] |
+| 41 | §41 | Session-variable README note and legacy inference docs | §30 | [ ] |
 
 ## 1. Steps that notice an archived job
 
@@ -1032,9 +1033,12 @@ Filed 2026-11-30 from an operator question (does Heliograph work completely with
 - [x] Leave the Claude hook and `helio hello` naming their agent as before in `run` of `engine/helio.c`. Done when: the existing `hello` and hook tests in `tests/test_helio.py` pass unchanged, and a new check seeding an inferred `codex` generation then running `helio hook claude` with only `CODEX_THREAD_ID` set verifies that `hook claude` and a subsequent bare refresh leave explicit `claude`, preserve its `agent-order` and `agent-time`, and leave both `found-agent` and `found-agent-time` absent (with its own negative check). Cheaper substitute: none.
 - [x] Correct `docs/specs/2026-11-23-heliograph-design.md`, "How does it find the reader?", with a dated note: a session named by an integration variable is recorded as that agent until `helio hello` or `helio hook claude` names another. Done when: the paragraph names the three variables, their agents, `hook claude` as an explicit naming path, and the precedence. Cheaper substitute: none.
 - [x] Say the same in `README.md` (the `helio hello` row of the command table and the "Silent takers" row, each within 120 chars) and in the `hello` line of the help table in `engine/helio.c`, kept within the test that compares help with the command reference. Done when: `tests/test_helio.py` help comparison passes and asserts the rendered `hello` description, both named README rows, and the design paragraph describe the three variables, explicit `hello`/`hook claude`, and ordinary-call inference. Cheaper substitute: none.
-- [ ] Commit: `sessions: the variable that names a session names its agent`
+- [x] Commit: `sessions: the variable that names a session names its agent`
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0 on the section's commit, and each new test fails with its production change reverted (found agent ignored for the first, `found_agent` overriding explicit `agent` in `merge_record` or `found-agent` written into `agent:` for the second, and keeping `found-agent` on explicit write failing the hook upgrade check).
+
+> **Verified:** 2026-12-04 | §30 | 5b1e16fc32a80c2eb88cda627147770ea954736f
+> **Review:** `docs/reviews/d01-t01-s30.json`
 
 ## 31. Stale work named stale in the inbox
 
@@ -1242,6 +1246,25 @@ Found 2026-12-04 in a bug scan for Derick (low impact: only `helio` writes these
 - [ ] Commit: `base: message times are real calendar dates`
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0.
+
+## 41. Session-variable README note and legacy inference docs
+
+Filed 2026-12-04 from Reconciliation 3 of `§30` (`docs/reviews/01-heliograph/D01-T01-s30.md`, P3 findings 2, 3, and 6): (1) `README.md` rows 62 and 138 stay within the 120-character table-row cap, so a prose note below the command table should state all three integration variables (`CODEX_THREAD_ID`, `ANTIGRAVITY_CONVERSATION_ID`, `CLAUDE_CODE_SESSION_ID`), both explicit naming paths (`helio hello` and `helio hook claude`), and explicit-outranks-inferred precedence, with tightened test assertions covering help precedence wording and README prose; (2) document the legacy `agent-found: yes` zero-time translation limit in `engine/place.c` (un-shipped intermediate format loses inference time if refreshed by that intermediate binary).
+
+**Phase:** 3
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Document the full rule in README prose and tighten test assertions. Done when: `README.md` names all three integration variables, both explicit naming paths, and precedence right below the command table while keeping table rows within 120 characters, and `tests/test_helio.py` asserts both help precedence wording and README prose.
+2. Document the legacy `agent-found: yes` translation limit in `engine/place.c`. Done when: `place_parse_session` carries a concise comment explaining why `agent-found: yes` translates with `found_agent_when = 0`.
+
+- [ ] Add a one-line prose note directly below the command table in `README.md` naming `CODEX_THREAD_ID` (`codex`), `ANTIGRAVITY_CONVERSATION_ID` (`antigravity`), `CLAUDE_CODE_SESSION_ID` (`claude`), `helio hello`, `helio hook claude`, and explicit-outranks-inferred precedence while keeping rows 62 and 138 within 120 characters. Done when: `Sessions.test_help_and_readme_name_agent_found_from_session_variable` asserts the rendered `helio help` precedence wording (`outranks`), the README prose mappings and precedence, and both table rows `<= 120` chars. Cheaper substitute: widening table rows past 120 characters.
+- [ ] Add a concise comment at the `legacy_agent_found` translation in `place_parse_session` of `engine/place.c` explaining that the un-shipped `agent-found: yes` format receives `found_agent_when = 0` because that intermediate writer overwrote `agent-time` on refresh. Done when: the comment is present and `python3 ../SDK/tools/app_build.py . --no-test` compiles cleanly. Cheaper substitute: none.
+- [ ] Commit: `docs: session-variable README note and legacy inference comment`
+
+**Test checkpoint:** `IMPOSSIBLE_BUILD=/home/derickpayne/impossible/Heliograph/build/linux IMPOSSIBLE_SDK_DIR=/home/derickpayne/impossible/SDK python3 -m unittest tests.test_helio.Sessions tests.test_helio.DocsMatchProgram` exits 0 and fails if the README prose note or help precedence wording is removed.
 
 ## Verification
 

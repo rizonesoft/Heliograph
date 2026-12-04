@@ -45,7 +45,7 @@ Sections: 10 | Checklist items: 60
 
 ### Phase 3: Scripts and queues
 
-Sections: 24 | Checklist items: 162
+Sections: 25 | Checklist items: 165
 
 | Status | Reference   | Deliverable                                                | Needs               | Items |
 | ------ | ----------- | ---------------------------------------------------------- | ------------------- | ----- |
@@ -62,7 +62,7 @@ Sections: 24 | Checklist items: 162
 | [x]    | D01 T01 §27 | Lock test cleanup and the §26 run record                   | wsl-windows-interop | 4     |
 | [x]    | D01 T01 §28 | Lock helper proofs of release order and closed pipes       | wsl-windows-interop | 3     |
 | [x]    | D01 T01 §29 | Lock helper release bound under repeated interrupts        | wsl-windows-interop | 3     |
-| [ ]    | D01 T01 §30 | Agent named by the session variable that names the session | none                | 7     |
+| [x]    | D01 T01 §30 | Agent named by the session variable that names the session | none                | 7     |
 | [ ]    | D01 T01 §31 | Stale work named stale in the inbox                        | none                | 5     |
 | [ ]    | D01 T01 §32 | Inbox of 99 rows, stale first, then oldest first           | none                | 9     |
 | [ ]    | D01 T01 §33 | New inbox installed and proven in every wired project      | wsl-windows-interop | 4     |
@@ -73,6 +73,7 @@ Sections: 24 | Checklist items: 162
 | [ ]    | D01 T01 §38 | Archive batches read in time linear in the store           | none                | 3     |
 | [ ]    | D01 T01 §39 | Sending refusals that say what is wrong                    | none                | 4     |
 | [ ]    | D01 T01 §40 | Message times that are real calendar dates                 | none                | 2     |
+| [ ]    | D01 T01 §41 | Session-variable README note and legacy inference docs     | none                | 3     |
 
 ### Phase 4: Console feeds in the engine
 
@@ -168,6 +169,6 @@ Sections: 1 | Checklist items: 3
 | ------ | ----------- | ------------------------------------- | -------- | ----- |
 | [ ]    | D02 T01 §15 | Operator check of drag, snap and tray | operator | 3     |
 
-Progress: 29/99 verified sections, 11 ready to run now.
+Progress: 30/100 verified sections, 11 ready to run now.
 
-Checklist: 228/542 items completed (includes Commit items).
+Checklist: 229/545 items completed (includes Commit items).
