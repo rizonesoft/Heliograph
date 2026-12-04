@@ -1071,7 +1071,9 @@ Filed 2026-12-04 from Derick's order (Rizonetech Cadence, Marcus Steyn's jobs `9
 
 ## 32. Inbox of 99 rows, stale first, then oldest first
 
-Filed 2026-12-04 with §31 (same order from Derick). Today `fill_inbox` in `engine/helio.c` walks the store in three urgency passes and `into_inbox` decides each row at once against `SHOW_MESSAGES = 5` and `SHOW_BYTES = 2000` (`engine/helio.c:489`), so the first five items found, oldest first, fill the list and the trailer says only "and N more: helio --all". Wanted: up to 99 rows, every stale row first (oldest first), then every other row oldest first; a stale row is never held; the trailer names what is held by kind ("and 7 more (2 jobs, 5 answers): helio --all"). The hook (`hook` in `engine/helio.c`) and `--json` read the same list. A 2026-12-04 draft that gathered rows per urgency pass and sorted them before the cap was stopped before review; it is in no commit and is not a base for this section. Mind the hook's cost: 99 rows of about 200 bytes is about 20 KB of context on every prompt; `SHOW_BYTES` rises to fit and the section measures the real size.
+> **Started:** 2026-12-04T14:25Z
+
+Filed 2026-12-04 with §31 (same order from Derick). Today `fill_inbox` in `engine/helio.c` walks the store in three urgency passes and `into_inbox` decides each row at once against `SHOW_MESSAGES = 5` and `SHOW_BYTES = 2000` (`engine/helio.c:501`), so the first five items found, oldest first, fill the list and the trailer says only "and N more: helio --all". Wanted: up to 99 rows, every stale row first (oldest first), then every other row oldest first; a stale row is never held; the trailer names what is held by kind ("and 7 more (2 jobs, 5 answers): helio --all"). The hook (`hook` in `engine/helio.c`) and `--json` read the same list. A 2026-12-04 draft that gathered rows per urgency pass and sorted them before the cap was stopped before review; it is in no commit and is not a base for this section. Mind the hook's cost: 99 rows of about 200 bytes is about 20 KB of context on every prompt; `SHOW_BYTES` rises to fit and the section measures the real size.
 
 **Phase:** 3
 **Needs:** none
