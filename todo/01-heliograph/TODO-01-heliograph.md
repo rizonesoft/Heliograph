@@ -1194,7 +1194,7 @@ Found 2026-12-04 in a bug scan for Derick (reproduced in a scratch store). `secr
 
 ## 36. Daily archive that says why it failed
 
-Found 2026-12-04 in a bug scan for Derick (reproduced with one bad `.post` file). The first inbox of the day runs `archive_daily`; on failure `engine/helio.c` (about lines 1532 to 1535) frees the report `drep` unread and prints only "helio: daily archive failed", and the inbox exits 3. One damaged old message makes every first inbox of the day exit 3 with no cause. §7 keeps foreign ids off stderr, so the reason must name the cause without another project's ids.
+Found 2026-12-04 in a bug scan for Derick (reproduced with one bad `.post` file). The first inbox of the day runs `archive_daily`; on failure `engine/helio.c` (lines 1858 to 1865) frees the report `drep` unread and prints only "helio: daily archive failed", and the inbox exits 3. One damaged old message makes every first inbox of the day exit 3 with no cause. §7 keeps foreign ids off stderr, so the reason must name the cause without another project's ids.
 
 **Phase:** 3
 **Needs:** none
