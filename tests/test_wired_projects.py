@@ -292,7 +292,7 @@ class TestWiredProjects(unittest.TestCase):
         _write_settings(proj, {
             "SessionStart": [{"hooks": [{"type": "command", "command": 'PYTHONPATH=/tmp python3 "${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/heliograph_inbox.py"'}]}],
         })
-        # 2. Wrapper redirects HELIO_STORE to sentinel store before invoking PATH helio.
+        # 2. Wrapper with explicit PATH= redirects HELIO_STORE to sentinel store before invoking PATH helio.
         proj2 = root / "wrapper-store"
         _write_conf(proj2, "wstore", "main")
         hooks_dir2 = proj2 / ".claude" / "hooks"
@@ -306,11 +306,25 @@ class TestWiredProjects(unittest.TestCase):
             encoding="utf-8",
         )
         _write_settings(proj2, {
-            "SessionStart": [{"hooks": [{"type": "command", "command": 'python3 "${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/heliograph_inbox.py"'}]}],
+            "SessionStart": [{"hooks": [{"type": "command", "command": f'PATH="{self.bin_dir}:$PATH" python3 "${{CLAUDE_PROJECT_DIR:-.}}/.claude/hooks/heliograph_inbox.py"'}]}],
+        })
+        # 3. Wrapper with explicit PATH= calls a different binary for hook claude.
+        proj3 = root / "path-bypass"
+        _write_conf(proj3, "pbypass", "main")
+        hooks_dir3 = proj3 / ".claude" / "hooks"
+        hooks_dir3.mkdir(parents=True)
+        (hooks_dir3 / "heliograph_inbox.py").write_text(
+            "import subprocess, sys\n"
+            f"p = subprocess.run([{str(self.real_helio)!r}, 'hook', 'claude'], input=sys.stdin.read(), text=True, capture_output=True)\n"
+            "sys.stdout.write(p.stdout)\n",
+            encoding="utf-8",
+        )
+        _write_settings(proj3, {
+            "SessionStart": [{"hooks": [{"type": "command", "command": f'PATH="{self.bin_dir}:$PATH" python3 "${{CLAUDE_PROJECT_DIR:-.}}/.claude/hooks/heliograph_inbox.py"'}]}],
         })
         res = self._run_script([root])
         self.assertNotEqual(res.returncode, 0)
-        self.assertIn("hook did not invoke resolved helio executable for hook claude", res.stdout)
+        self.assertEqual(res.stdout.count("hook did not invoke resolved helio executable for hook claude"), 2, res.stdout)
         self.assertIn("hook redirected or cleared store at runtime", res.stdout)
         self.assertEqual(list(self.sentinel_store.iterdir()), [])
 
