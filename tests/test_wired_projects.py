@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -53,7 +54,7 @@ class TestWiredProjects(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.real_helio = _helio_bin()
 
-        # Wrapper mimicking ~/.local/bin/helio: supplies a sentinel default store when HELIO_STORE is unset.
+        # Wrapper mimicking ~/.local/bin/helio: sets HELIO_STORE to the sentinel when HELIO_STORE is empty.
         self.sentinel_store = self.tmp / "sentinel-store"
         self.sentinel_store.mkdir()
         self.bin_dir = self.tmp / "bin"
@@ -62,11 +63,16 @@ class TestWiredProjects(unittest.TestCase):
         _make_executable(
             self.wrapper,
             f"#!/bin/sh\n"
-            f'if [ -z "$HELIO_STORE" ]; then export HELIO_DEFAULT_STORE="{self.sentinel_store}"; fi\n'
+            f'if [ -z "$HELIO_STORE" ]; then export HELIO_STORE="{self.sentinel_store}"; fi\n'
             f'exec "{self.real_helio}" "$@"\n',
         )
 
-    def _run_script(self, roots: list[Path], extra_args: list[str] | None = None, env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    def _run_script(
+        self,
+        roots: list[Path],
+        extra_args: list[str] | None = None,
+        env_extra: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
         env["PATH"] = f"{self.bin_dir}:{env.get('PATH', '')}"
         env["HELIO_AS"] = "wrong/inherited"
@@ -75,9 +81,36 @@ class TestWiredProjects(unittest.TestCase):
         cmd = [sys.executable, str(SCRIPT), "--roots", *[str(r) for r in roots], "--helio", str(self.wrapper)]
         if extra_args:
             cmd.extend(extra_args)
-        return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=30)
+        proc = subprocess.Popen(
+            cmd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            stdout, stderr = proc.communicate(timeout=30)
+        except BaseException:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
+            proc.communicate(timeout=5)
+            raise
+        return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
     def test_good_projects_sentinel_store_untouched_and_cadence_deferred(self) -> None:
+        # First verify the sentinel trap actually fires when HELIO_STORE is unset.
+        trap_env = os.environ.copy()
+        trap_env.pop("HELIO_STORE", None)
+        trap_init = subprocess.run([str(self.wrapper), "init"], env=trap_env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(trap_init.returncode, 0, trap_init.stderr)
+        self.assertTrue(list(self.sentinel_store.iterdir()), "sentinel trap did not arm")
+        shutil.rmtree(self.sentinel_store)
+        self.sentinel_store.mkdir()
+
         root = self.tmp / "repos"
         root.mkdir()
         # 1. conf+hook with both SessionStart and UserPromptSubmit
@@ -88,8 +121,8 @@ class TestWiredProjects(unittest.TestCase):
             "SessionStart": [{"hooks": [{"type": "command", "command": hook_cmd}]}],
             "UserPromptSubmit": [{"hooks": [{"type": "command", "command": hook_cmd}]}],
         })
-        # 2. conf-only
-        p2 = root / "beta"
+        # 2. conf-only nested under a grouping directory
+        p2 = root / "group" / "beta"
         _write_conf(p2, "beta", "main")
         # 3. hook-only with settings.env.HELIO_AS (post-s34 Cadence shape) and a sentinel HELIO_STORE in settings.env
         p3 = root / "gamma"
@@ -113,20 +146,22 @@ class TestWiredProjects(unittest.TestCase):
         res = self._run_script([root, cadence_root], ["--report", str(report)])
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn("alpha | wired=conf+hook", res.stdout)
-        self.assertIn("beta | wired=conf", res.stdout)
+        self.assertIn("group/beta | wired=conf", res.stdout)
         self.assertIn("gamma | wired=hook", res.stdout)
         self.assertIn("nadia-khumalo | wired=cadence-hook", res.stdout)
-        self.assertIn("order=deferred-to-s34", res.stdout)
+        self.assertIn("version=null | order=deferred-to-s34", res.stdout)
         # Sentinel store must stay completely untouched!
         self.assertEqual(list(self.sentinel_store.iterdir()), [])
         self.assertTrue(report.is_file())
-        self.assertIn("3 passed, 1 deferred to §34, 0 failed", report.read_text(encoding="utf-8"))
+        report_text = report.read_text(encoding="utf-8")
+        self.assertIn("3 passed, 1 deferred to §34, 0 failed", report_text)
+        self.assertIn("| `null` | deferred-to-s34 |", report_text)
 
-    def test_shadow_binary_wrong_version_fails(self) -> None:
+    def test_shadow_binary_with_spaces_in_path_fails(self) -> None:
         root = self.tmp / "repos"
         proj = root / "shadow"
         _write_conf(proj, "shadow", "main")
-        shadow_dir = self.tmp / "shadow-bin"
+        shadow_dir = self.tmp / "shadow bin with spaces"
         shadow_dir.mkdir()
         shadow_helio = shadow_dir / "helio"
         _make_executable(
@@ -142,16 +177,46 @@ class TestWiredProjects(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("version mismatch", res.stdout)
 
-    def test_old_order_binary_fails(self) -> None:
+    def test_markerless_stale_row_extra_row_and_old_order_fail(self) -> None:
         root = self.tmp / "repos"
-        proj = root / "oldorder"
-        _write_conf(proj, "oldorder", "main")
-        fake_dir = self.tmp / "oldorder-bin"
-        fake_dir.mkdir()
-        fake_helio = fake_dir / "helio"
-        # Emits right version, but reverses message rows so oldest-first appears instead of stale-first.
+        # 1. Strips the `stale` status word while preserving exact ID order.
+        p_nostale = root / "nostale"
+        _write_conf(p_nostale, "nostale", "main")
+        bin_nostale = self.tmp / "nostale-bin"
+        bin_nostale.mkdir()
         _make_executable(
-            fake_helio,
+            bin_nostale / "helio",
+            f"#!/bin/sh\n"
+            f'if [ "$1" = "version" ]; then echo "helio 0.0.0, wiring 2"; exit 0; fi\n'
+            f'"{self.real_helio}" "$@" | python3 -c \'import sys; print(sys.stdin.read().replace(" stale", ""))\'\n',
+        )
+        _write_settings(p_nostale, {
+            "SessionStart": [{"hooks": [{"type": "command", "command": f'PATH="{bin_nostale}:$PATH" helio hook claude'}]}],
+        })
+        # 2. Duplicates a message row (4 rows instead of 3).
+        p_extra = root / "extra"
+        _write_conf(p_extra, "extra", "main")
+        bin_extra = self.tmp / "extra-bin"
+        bin_extra.mkdir()
+        _make_executable(
+            bin_extra / "helio",
+            f"#!/bin/sh\n"
+            f'if [ "$1" = "version" ]; then echo "helio 0.0.0, wiring 2"; exit 0; fi\n'
+            f'"{self.real_helio}" "$@" | python3 -c \'import sys; '
+            f'lines=sys.stdin.read().splitlines(); '
+            f'rows=[l for l in lines if l.startswith("| ")]; '
+            f'print("\\n".join(rows + rows[:1]))\'\n',
+        )
+        _write_settings(p_extra, {
+            "SessionStart": [{"hooks": [{"type": "command", "command": f'PATH="{bin_extra}:$PATH" helio hook claude'}]}],
+        })
+        # 3. Reverses order (oldest-first instead of stale-first).
+        p_old = root / "oldorder"
+        _write_conf(p_old, "oldorder", "main")
+        bin_old = self.tmp / "oldorder-bin"
+        bin_old.mkdir()
+        _make_executable(
+            bin_old / "helio",
             f"#!/bin/sh\n"
             f'if [ "$1" = "version" ]; then echo "helio 0.0.0, wiring 2"; exit 0; fi\n'
             f'"{self.real_helio}" "$@" | python3 -c \'import sys; '
@@ -159,43 +224,66 @@ class TestWiredProjects(unittest.TestCase):
             f'rows=[l for l in lines if l.startswith("| ")]; '
             f'print("\\n".join(reversed(rows)))\'\n',
         )
-        _write_settings(proj, {
-            "SessionStart": [{"hooks": [{"type": "command", "command": f'PATH="{fake_dir}:$PATH" helio hook claude'}]}],
+        _write_settings(p_old, {
+            "SessionStart": [{"hooks": [{"type": "command", "command": f'PATH="{bin_old}:$PATH" helio hook claude'}]}],
         })
         res = self._run_script([root])
         self.assertNotEqual(res.returncode, 0)
-        self.assertIn("wrong order", res.stdout)
+        self.assertIn("missing stale status marker", res.stdout)
+        self.assertIn("expected 3 message rows, got 4", res.stdout)
+        self.assertIn("wrong order or ids", res.stdout)
 
-    def test_broken_second_registration_and_empty_masked_output_fail(self) -> None:
+    def test_malformed_event_partial_cadence_and_broken_second_registration_fail(self) -> None:
         root = self.tmp / "repos"
-        proj = root / "broken2"
-        _write_conf(proj, "broken2", "main")
-        _write_settings(proj, {
+        # 1. Malformed UserPromptSubmit (dict instead of list)
+        p_mal = root / "malformed-ev"
+        _write_conf(p_mal, "mal", "main")
+        _write_settings(p_mal, {
+            "SessionStart": [{"hooks": [{"type": "command", "command": "helio hook claude"}]}],
+            "UserPromptSubmit": {"hooks": [{"type": "command", "command": "helio hook claude"}]},
+        })
+        # 2. Partial Cadence migration (SessionStart helio, UserPromptSubmit cadence)
+        p_partial = root / "partial-cadence"
+        _write_conf(p_partial, "partial", "main")
+        _write_settings(p_partial, {
+            "SessionStart": [{"hooks": [{"type": "command", "command": "helio hook claude"}]}],
+            "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "/home/x/cadence/bin/cadence inbox --hook"}]}],
+        })
+        # 3. Broken second registration masked by || true
+        p_broken = root / "broken2"
+        _write_conf(p_broken, "broken2", "main")
+        _write_settings(p_broken, {
             "SessionStart": [{"hooks": [{"type": "command", "command": "helio hook claude"}]}],
             "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "false && helio hook claude || true"}]}],
         })
         res = self._run_script([root])
         self.assertNotEqual(res.returncode, 0)
+        self.assertIn("malformed hooks.UserPromptSubmit registration", res.stdout)
+        self.assertIn("partial migration: UserPromptSubmit still uses cadence inbox --hook", res.stdout)
         self.assertIn("UserPromptSubmit: empty hook output", res.stdout)
 
-    def test_store_redirect_in_hook_refused(self) -> None:
+    def test_store_tamper_refused_without_leaking_command(self) -> None:
         root = self.tmp / "repos"
         proj = root / "redirect"
         _write_conf(proj, "redirect", "main")
+        secret_marker = "SECRET_TOKEN_DO_NOT_ECHO"
         _write_settings(proj, {
-            "SessionStart": [{"hooks": [{"type": "command", "command": f"HELIO_STORE={self.sentinel_store} helio hook claude"}]}],
+            "SessionStart": [{"hooks": [{"type": "command", "command": f"unset HELIO_STORE; TOKEN={secret_marker} helio hook claude"}]}],
         })
-        res = self._run_script([root])
+        report = self.tmp / "redirect-report.md"
+        res = self._run_script([root], ["--report", str(report)])
         self.assertNotEqual(res.returncode, 0)
-        self.assertIn("redirects store", res.stdout)
+        self.assertIn("redirects or clears store", res.stdout)
+        self.assertNotIn(secret_marker, res.stdout)
+        self.assertNotIn(secret_marker, report.read_text(encoding="utf-8"))
         self.assertEqual(list(self.sentinel_store.iterdir()), [])
 
-    def test_missing_root_malformed_settings_continue_after_failure_and_empty_inventory(self) -> None:
+    def test_missing_root_invalid_utf8_continue_after_failure_and_empty_inventory(self) -> None:
         root = self.tmp / "repos"
-        bad = root / "aaa-bad"
+        bad = root / "aaa-bad-utf8"
         _write_conf(bad, "bad", "main")
         (bad / ".claude").mkdir(parents=True)
-        (bad / ".claude" / "settings.json").write_text("{not valid json", encoding="utf-8")
+        (bad / ".claude" / "settings.json").write_bytes(b"\xff\xfeinvalid")
 
         good = root / "zzz-good"
         _write_conf(good, "good", "main")
@@ -209,14 +297,11 @@ class TestWiredProjects(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("requested root missing", res.stdout)
         self.assertIn("malformed or unreadable settings.json", res.stdout)
-        # Continued scanning after both failures and proved zzz-good!
         self.assertIn("zzz-good | wired=conf+hook", res.stdout)
         self.assertIn("order=ok", res.stdout)
-        # Report was still written on failure!
         self.assertTrue(report.is_file())
         self.assertIn("1 passed, 0 deferred to §34, 2 failed", report.read_text(encoding="utf-8"))
 
-        # Empty inventory fails.
         empty_root = self.tmp / "empty"
         empty_root.mkdir()
         res_empty = self._run_script([empty_root])

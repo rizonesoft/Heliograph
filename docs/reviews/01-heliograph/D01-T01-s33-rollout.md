@@ -3,7 +3,7 @@
 - Installed candidate commit (contains stamped D01 T01 §32): `8014b5e867ccd9667e86c5be371cb0bc61309a35`
 - WSL install (`~/impossible/bin/installed.json`, `tools/install.py --status` = `ok`): `current.commit` = `8014b5e867ccd9667e86c5be371cb0bc61309a35`, `previous.commit` = `a662755532b4a36b4231b87c6e8a8c6e4f3ac673`, `helio version` = `helio 0.0.0, wiring 2`.
 - Windows install (`%LOCALAPPDATA%\Heliograph\installed.win.json`, `tools/install.py --windows --status` = `ok`): `current.commit` = `8014b5e867ccd9667e86c5be371cb0bc61309a35`, `previous.commit` = `a662755532b4a36b4231b87c6e8a8c6e4f3ac673`, `helio version` = `helio 0.0.0, wiring 2`.
-- Scanned roots: `~/impossible`, `~/www`, `~/projects`, `/mnt/d/GitHub`, `~/cadence` (plus `~/cadence/agents/*`). Rows marked `cadence-hook` / `deferred-to-s34` use `cadence inbox --hook` until `D01 T01 §34` switches Cadence back to `helio hook claude`.
+- Scanned roots: `~/impossible`, `~/www`, `~/projects`, `/mnt/d/GitHub`, `~/cadence` (pruned recursive walk to depth 3). Rows marked `cadence-hook` / `deferred-to-s34` use `cadence inbox --hook` until `D01 T01 §34` switches Cadence back to `helio hook claude`.
 - Expected version: `helio 0.0.0, wiring 2`
 - Totals: 91 checked (78 passed, 13 deferred to §34, 0 failed).
 
@@ -60,7 +60,7 @@
 | `~/impossible/impossible-os-split` | conf+hook | SessionStart,UserPromptSubmit | `helio 0.0.0, wiring 2` | ok |
 | `~/www/drjrbeneke-com` | conf+hook | UserPromptSubmit,SessionStart | `helio 0.0.0, wiring 2` | ok |
 | `~/www/gluonwp-com` | conf+hook | UserPromptSubmit,SessionStart | `helio 0.0.0, wiring 2` | ok |
-| `~/www/jmrgroup` | conf+hook | UserPromptSubmit,SessionStart | `helio 0.0.0, wiring 2` | ok |
+| `~/www/jmrgroup-coza` | conf+hook | UserPromptSubmit,SessionStart | `helio 0.0.0, wiring 2` | ok |
 | `~/www/rizone-tech` | conf+hook | UserPromptSubmit,SessionStart | `helio 0.0.0, wiring 2` | ok |
 | `~/www/rizonesoft-com` | conf+hook | UserPromptSubmit,SessionStart | `helio 0.0.0, wiring 2` | ok |
 | `~/www/rizonetech-com` | conf+hook | SessionStart,UserPromptSubmit | `helio 0.0.0, wiring 2` | ok |
@@ -87,16 +87,16 @@
 | `/mnt/d/GitHub/Updates` | conf+hook | UserPromptSubmit,SessionStart | `helio 0.0.0, wiring 2` | ok |
 | `/mnt/d/GitHub/Voxel` | conf+hook | UserPromptSubmit,SessionStart | `helio 0.0.0, wiring 2` | ok |
 | `/mnt/d/GitHub/Wobble` | conf+hook | UserPromptSubmit,SessionStart | `helio 0.0.0, wiring 2` | ok |
-| `~/cadence/agents/charlotte-reed` | cadence-hook | SessionStart,UserPromptSubmit | `-` | deferred-to-s34 |
-| `~/cadence/agents/chloe-adams` | cadence-hook | SessionStart,UserPromptSubmit | `-` | deferred-to-s34 |
-| `~/cadence/agents/emma-collins` | cadence-hook | SessionStart,UserPromptSubmit | `-` | deferred-to-s34 |
-| `~/cadence/agents/ethan-walker` | cadence-hook | SessionStart,UserPromptSubmit | `-` | deferred-to-s34 |
-| `~/cadence/agents/james-carter` | cadence-hook | SessionStart,UserPromptSubmit | `-` | deferred-to-s34 |
-| `~/cadence/agents/lerato-mokoena` | cadence-hook | SessionStart,UserPromptSubmit | `-` | deferred-to-s34 |
-| `~/cadence/agents/marcus-steyn` | cadence-hook | SessionStart,UserPromptSubmit | `-` | deferred-to-s34 |
-| `~/cadence/agents/nadia-khumalo` | cadence-hook | SessionStart,UserPromptSubmit | `-` | deferred-to-s34 |
-| `~/cadence/agents/oliver-grant` | cadence-hook | SessionStart,UserPromptSubmit | `-` | deferred-to-s34 |
-| `~/cadence/agents/pieter-van-wyk` | cadence-hook | SessionStart,UserPromptSubmit | `-` | deferred-to-s34 |
-| `~/cadence/agents/ryan-cooper` | cadence-hook | SessionStart,UserPromptSubmit | `-` | deferred-to-s34 |
-| `~/cadence/agents/sipho-dlamini` | cadence-hook | SessionStart,UserPromptSubmit | `-` | deferred-to-s34 |
-| `~/cadence/agents/zara-patel` | cadence-hook | SessionStart,UserPromptSubmit | `-` | deferred-to-s34 |
+| `~/cadence/agents/charlotte-reed` | cadence-hook | SessionStart,UserPromptSubmit | `null` | deferred-to-s34 |
+| `~/cadence/agents/chloe-adams` | cadence-hook | SessionStart,UserPromptSubmit | `null` | deferred-to-s34 |
+| `~/cadence/agents/emma-collins` | cadence-hook | SessionStart,UserPromptSubmit | `null` | deferred-to-s34 |
+| `~/cadence/agents/ethan-walker` | cadence-hook | SessionStart,UserPromptSubmit | `null` | deferred-to-s34 |
+| `~/cadence/agents/james-carter` | cadence-hook | SessionStart,UserPromptSubmit | `null` | deferred-to-s34 |
+| `~/cadence/agents/lerato-mokoena` | cadence-hook | SessionStart,UserPromptSubmit | `null` | deferred-to-s34 |
+| `~/cadence/agents/marcus-steyn` | cadence-hook | SessionStart,UserPromptSubmit | `null` | deferred-to-s34 |
+| `~/cadence/agents/nadia-khumalo` | cadence-hook | SessionStart,UserPromptSubmit | `null` | deferred-to-s34 |
+| `~/cadence/agents/oliver-grant` | cadence-hook | SessionStart,UserPromptSubmit | `null` | deferred-to-s34 |
+| `~/cadence/agents/pieter-van-wyk` | cadence-hook | SessionStart,UserPromptSubmit | `null` | deferred-to-s34 |
+| `~/cadence/agents/ryan-cooper` | cadence-hook | SessionStart,UserPromptSubmit | `null` | deferred-to-s34 |
+| `~/cadence/agents/sipho-dlamini` | cadence-hook | SessionStart,UserPromptSubmit | `null` | deferred-to-s34 |
+| `~/cadence/agents/zara-patel` | cadence-hook | SessionStart,UserPromptSubmit | `null` | deferred-to-s34 |
