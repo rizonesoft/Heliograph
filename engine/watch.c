@@ -4,6 +4,10 @@
 
 enum { MOST_PATHS = 2000 };
 
+#ifdef HELIO_TEST_HOOKS
+bool watch_fail_session_oom;
+#endif
+
 bool is_overdue(const message *m, const job *now) {
     return m->due && (now->state == OPEN || now->state == TAKEN) && m->due < p_now();
 }
@@ -65,10 +69,13 @@ typedef struct {
 static bool collect_session_cb(void *user, const session_info *info) {
     sess_collect *sc = user;
     session_cache *c = sc->cache;
+#ifdef HELIO_TEST_HOOKS
+    if (watch_fail_session_oom) { sc->oom = true; c->oom = true; return false; }
+#endif
     if (c->count == c->cap) {
         size_t next = c->cap ? c->cap * 2 : 16;
         session_info *grown = p_alloc(next * sizeof *grown);
-        if (!grown) { sc->oom = true; return false; }
+        if (!grown) { sc->oom = true; c->oom = true; return false; }
         for (size_t i = 0; i < c->count; i++) grown[i] = c->items[i];
         p_free(c->items);
         c->items = grown, c->cap = next;
@@ -88,16 +95,19 @@ static bool ensure_session_loaded(store *s, session_cache *c, const char *lane, 
     if (*sess) {
         session_info info = {0};
         s_result sr = *repo ? place_session_repo(s, lane, sess, repo, &info) : place_session(s, lane, sess, &info);
-        if (sr == S_DAMAGED) failed = true;
-        else if (sr == S_OK) {
+        if (sr == S_DAMAGED) {
+            failed = true;
+            if (s->why && same(s->why, "out of memory")) c->oom = true;
+        } else if (sr == S_OK) {
             sess_collect col = {c, false};
             collect_session_cb(&col, &info);
-            if (col.oom) failed = true;
+            if (col.oom) failed = true, c->oom = true, s->why = "out of memory";
         }
     } else {
         sess_collect col = {c, false};
         p_result pr = place_lane_sessions_repo(s, lane, repo, collect_session_cb, &col);
-        if (col.oom || (pr != P_OK && pr != P_MISSING)) failed = true;
+        if (col.oom) failed = true, c->oom = true, s->why = "out of memory";
+        else if (pr != P_OK && pr != P_MISSING) failed = true;
     }
     if (c->query_count == c->query_cap) {
         size_t next = c->query_cap ? c->query_cap * 2 : 8;
@@ -106,6 +116,8 @@ static bool ensure_session_loaded(store *s, session_cache *c, const char *lane, 
             for (size_t i = 0; i < c->query_count; i++) grown[i] = c->queries[i];
             p_free(c->queries);
             c->queries = grown, c->query_cap = next;
+        } else {
+            failed = true, c->oom = true, s->why = "out of memory";
         }
     }
     if (c->query_count < c->query_cap) {

@@ -760,7 +760,8 @@ static bool into_log_archived(store *s, const message *m, const job *known, cons
 }
 
 static bool inbox_oom(store *s, listing *l) {
-    if (!s || !s->why || !same(s->why, "out of memory")) return false;
+    bool oom = l->sessions.oom || (s && s->why && same(s->why, "out of memory"));
+    if (!oom) return false;
     listing_free_items(l);
     l->out.failed = true;
     l->damaged = true;
@@ -803,6 +804,7 @@ static bool into_inbox(store *s, const message *m, void *user) {
             }
             if (target_seen || alert_seen) return true;
             if (!watch_classify_session_silent(s, l->here, m, message_time(m), l->clock_now, &l->sessions, &silent)) {
+                if (inbox_oom(s, l)) return false;
                 l->damaged = true;
                 return true;
             }
@@ -820,8 +822,10 @@ static bool into_inbox(store *s, const message *m, void *user) {
             /* Decide eligibility before loading sessions so a stranger to an os/all taken job never loads sessions/. */
             bool is_taker = mine && now.state == TAKEN && same(now.by, l->me.lane);
             if (now.state == TAKEN && !report_to && !is_taker) return true;
-            if (!watch_classify_job(s, l->here, m, &now, l->clock_now, &l->sessions, &overdue, &silent))
+            if (!watch_classify_job(s, l->here, m, &now, l->clock_now, &l->sessions, &overdue, &silent)) {
+                if (inbox_oom(s, l)) return false;
                 l->damaged = true;
+            }
             bool show_owner_alert = false;
             if (owner_alert && now.state == OPEN) {
                 bool alert_seen = false;
@@ -831,9 +835,10 @@ static bool into_inbox(store *s, const message *m, void *user) {
                 } else if (!alert_seen) {
                     bool sess_silent = false;
                     uint64_t since = now.links > 0 ? now.when : message_time(m);
-                    if (!watch_classify_session_silent(s, l->here, m, since, l->clock_now, &l->sessions, &sess_silent))
+                    if (!watch_classify_session_silent(s, l->here, m, since, l->clock_now, &l->sessions, &sess_silent)) {
+                        if (inbox_oom(s, l)) return false;
                         l->damaged = true;
-                    else if (sess_silent) {
+                    } else if (sess_silent) {
                         silent = true;
                         show_owner_alert = true;
                         alert_for = m->for_session;
@@ -926,6 +931,10 @@ static s_result emit_inbox_json_row(store *s, listing *l, const inbox_item *it) 
     }
     bool err = it->have_seen ? it->seen_err : false;
     int row_seen = it->have_seen ? it->seen_val : seen_of(s, &m, l->reader, &err);
+    if (err && s->why && same(s->why, "out of memory")) {
+        message_free(&m);
+        return S_DAMAGED;
+    }
     row r = {.m = &m, .now = &it->now, .damaged = it->is_job && !it->good, .overdue = it->overdue, .silent = it->silent,
              .stale = it->stale, .cut = cut, .silent_target = it->alert_for, .seen = row_seen, .body_n = body_n};
     s_result lr = row_landed(s, &r, &landed_json);

@@ -637,6 +637,44 @@ class Messages(Base):
         self.assertEqual(r_cb_hook.returncode, 0)
         self.assertEqual(r_cb_hook.stdout.decode(), HOOK_DAMAGE + "\n")
 
+        # Session-classification OOM after gathering an earlier row (registered silent session):
+        # all three readers (inbox, inbox --json, hook claude) suppress the partial list.
+        run_at(st_cb_oom, t0, "hello", "codex", "--session", "s-oom", me="os/userland")
+        r_so_txt = subprocess.run(
+            [str(RACER), "--now", str(t0 + 10 * 86_400_000_000), "--fail-session-oom-cli", "inbox", "--as", "os/owner", "--store", str(st_cb_oom)],
+            capture_output=True, timeout=30,
+        )
+        self.assertEqual(r_so_txt.returncode, 3)
+        self.assertEqual(r_so_txt.stdout, b"")
+        r_so_json = subprocess.run(
+            [str(RACER), "--now", str(t0 + 10 * 86_400_000_000), "--fail-session-oom-cli", "inbox", "--json", "--as", "os/owner", "--store", str(st_cb_oom)],
+            capture_output=True, timeout=30,
+        )
+        self.assertEqual(r_so_json.returncode, 3)
+        so_j = json.loads(r_so_json.stdout.decode())
+        self.assertEqual(so_j["code"], 3)
+        self.assertNotIn("messages", so_j)
+        r_so_hook = subprocess.run(
+            [str(RACER), "--now", str(t0 + 10 * 86_400_000_000), "--fail-session-oom-cli", "hook", "claude", "--as", "os/owner", "--store", str(st_cb_oom)],
+            capture_output=True, timeout=30,
+        )
+        self.assertEqual(r_so_hook.returncode, 0)
+        self.assertEqual(r_so_hook.stdout.decode(), HOOK_DAMAGE + "\n")
+
+        # Deferred JSON seen-lookup OOM on an admitted open job suppresses the JSON messages list.
+        st_job_oom = self.store / "job_seen_oom"
+        st_job_oom.mkdir()
+        self.assertEqual(run(st_job_oom, "init", me=None).returncode, 0)
+        run_at(st_job_oom, t0, "ask", "os/userland", "open job", me="os/main", body=b"b")
+        r_jo = subprocess.run(
+            [str(RACER), "--now", str(t0 + 1000), "--fail-seen-oom-cli", "inbox", "--json", "--session", "s-job", "--as", "os/userland", "--store", str(st_job_oom)],
+            capture_output=True, timeout=30,
+        )
+        self.assertEqual(r_jo.returncode, 3)
+        jo_j = json.loads(r_jo.stdout.decode())
+        self.assertEqual(jo_j["code"], 3)
+        self.assertNotIn("messages", jo_j)
+
         # 3. Archived-meanwhile (S_REFUSED) inside row_landed (landed-array pause) after an earlier row was already
         #    admitted keeps both earlier and later live rows intact in --json.
         st_ref = self.store / "refused_mid"

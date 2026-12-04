@@ -22,6 +22,7 @@ typedef struct session_cache {
     size_t query_count, query_cap;
     silent_cache_entry *thresholds;
     size_t thresh_count, thresh_cap;
+    bool oom;
 } session_cache;
 
 void sessions_cache_free(session_cache *c);
