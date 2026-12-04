@@ -197,7 +197,7 @@ class TestWiredProjects(unittest.TestCase):
             f'"{self.real_helio}" "$@" | python3 -c \'import sys; print(sys.stdin.read().replace(" stale", ""))\'\n',
         )
         _write_settings(p_nostale, {
-            "SessionStart": [{"hooks": [{"type": "command", "command": f'PATH="{bin_nostale}:$PATH" helio hook claude'}]}],
+            "SessionStart": [{"hooks": [{"type": "command", "command": f'"{bin_nostale / "helio"}" hook claude'}]}],
         })
         # 2. Duplicates a message row (4 rows instead of 3).
         p_extra = root / "extra"
@@ -214,7 +214,7 @@ class TestWiredProjects(unittest.TestCase):
             f'print("\\n".join(rows + rows[:1]))\'\n',
         )
         _write_settings(p_extra, {
-            "SessionStart": [{"hooks": [{"type": "command", "command": f'PATH="{bin_extra}:$PATH" helio hook claude'}]}],
+            "SessionStart": [{"hooks": [{"type": "command", "command": f'"{bin_extra / "helio"}" hook claude'}]}],
         })
         # 3. Reverses order (oldest-first instead of stale-first).
         p_old = root / "oldorder"
@@ -231,7 +231,7 @@ class TestWiredProjects(unittest.TestCase):
             f'print("\\n".join(reversed(rows)))\'\n',
         )
         _write_settings(p_old, {
-            "SessionStart": [{"hooks": [{"type": "command", "command": f'PATH="{bin_old}:$PATH" helio hook claude'}]}],
+            "SessionStart": [{"hooks": [{"type": "command", "command": f'"{bin_old / "helio"}" hook claude'}]}],
         })
         res = self._run_script([root])
         self.assertNotEqual(res.returncode, 0)
@@ -292,7 +292,7 @@ class TestWiredProjects(unittest.TestCase):
         _write_settings(proj, {
             "SessionStart": [{"hooks": [{"type": "command", "command": 'PYTHONPATH=/tmp python3 "${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/heliograph_inbox.py"'}]}],
         })
-        # 2. Wrapper with explicit PATH= redirects HELIO_STORE to sentinel store before invoking PATH helio.
+        # 2. Wrapper redirects HELIO_STORE to sentinel store before invoking PATH helio.
         proj2 = root / "wrapper-store"
         _write_conf(proj2, "wstore", "main")
         hooks_dir2 = proj2 / ".claude" / "hooks"
@@ -306,57 +306,26 @@ class TestWiredProjects(unittest.TestCase):
             encoding="utf-8",
         )
         _write_settings(proj2, {
-            "SessionStart": [{"hooks": [{"type": "command", "command": f'PATH="{self.bin_dir}:$PATH" python3 "${{CLAUDE_PROJECT_DIR:-.}}/.claude/hooks/heliograph_inbox.py"'}]}],
+            "SessionStart": [{"hooks": [{"type": "command", "command": 'python3 "${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/heliograph_inbox.py"'}]}],
         })
-        # 3. Wrapper with explicit PATH= calls a different binary for hook claude.
-        proj3 = root / "path-bypass"
-        _write_conf(proj3, "pbypass", "main")
-        hooks_dir3 = proj3 / ".claude" / "hooks"
-        hooks_dir3.mkdir(parents=True)
-        (hooks_dir3 / "heliograph_inbox.py").write_text(
-            "import subprocess, sys\n"
-            f"p = subprocess.run([{str(self.real_helio)!r}, 'hook', 'claude'], input=sys.stdin.read(), text=True, capture_output=True)\n"
-            "sys.stdout.write(p.stdout)\n",
-            encoding="utf-8",
-        )
+        # 3. Any inline PATH= override (quoted, single-quoted, compound, etc.) is refused outright.
+        proj3 = root / "inline-path"
+        _write_conf(proj3, "ipath", "main")
         _write_settings(proj3, {
-            "SessionStart": [{"hooks": [{"type": "command", "command": f'PATH="{self.bin_dir}:$PATH" python3 "${{CLAUDE_PROJECT_DIR:-.}}/.claude/hooks/heliograph_inbox.py"'}]}],
+            "SessionStart": [{"hooks": [{"type": "command", "command": "PATH='$PATH' helio hook claude"}]}],
         })
-        # 4. Compound shell command (including trailing &&) with inline PATH= is refused.
-        proj4 = root / "compound-path"
-        _write_conf(proj4, "cpath", "main")
+        proj4 = root / "newline-hook"
+        _write_conf(proj4, "nlhook", "main")
         _write_settings(proj4, {
-            "SessionStart": [{"hooks": [{"type": "command", "command": f'false && PATH="{self.bin_dir}:$PATH" helio hook claude'}]}],
-        })
-        proj5 = root / "trailing-op-path"
-        _write_conf(proj5, "tpath", "main")
-        _write_settings(proj5, {
-            "SessionStart": [{"hooks": [{"type": "command", "command": f'PATH="{self.bin_dir}:$PATH" helio hook claude &&'}]}],
-        })
-        proj6 = root / "newline-path"
-        _write_conf(proj6, "nlpath", "main")
-        _write_settings(proj6, {
-            "SessionStart": [{"hooks": [{"type": "command", "command": f'PATH="{self.bin_dir}:$PATH" helio\nhook claude'}]}],
-        })
-        proj7 = root / "hash-comment-path"
-        _write_conf(proj7, "hpath", "main")
-        _write_settings(proj7, {
-            "SessionStart": [{"hooks": [{"type": "command", "command": f'PATH="{self.bin_dir}:$PATH" helio hook claude # comment'}]}],
+            "SessionStart": [{"hooks": [{"type": "command", "command": "helio\nhook claude"}]}],
         })
         res = self._run_script([root])
         self.assertNotEqual(res.returncode, 0)
-        self.assertEqual(res.stdout.count("hook did not invoke resolved helio executable for hook claude"), 2, res.stdout)
+        self.assertIn("hook did not invoke resolved helio executable for hook claude", res.stdout)
         self.assertIn("hook redirected or cleared store at runtime", res.stdout)
-        self.assertEqual(res.stdout.count("hook combines inline PATH assignment with compound shell syntax"), 3, res.stdout)
+        self.assertIn("hook overrides PATH", res.stdout)
         self.assertIn("multiline hook command is unsupported", res.stdout)
         self.assertEqual(list(self.sentinel_store.iterdir()), [])
-        # Also verify claude#old is never misparsed as claude by _tokenize_command / resolve_hook_executable.
-        mod = self._load_module()
-        exe, _env, _up, _da, err = mod.resolve_hook_executable(
-            f'PATH="{self.bin_dir}:$PATH" helio hook claude#old', proj7, {"PATH": str(self.bin_dir)},
-        )
-        self.assertIsNone(exe)
-        self.assertIsNotNone(err)
 
     def _load_module(self):
         import importlib.util

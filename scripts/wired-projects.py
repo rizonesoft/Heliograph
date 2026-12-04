@@ -284,32 +284,22 @@ def resolve_hook_executable(
     cmd: str | None,
     project_dir: Path,
     env: dict[str, str],
-) -> tuple[str | None, dict[str, str], bool, list[str] | None, str | None]:
-    """Return (resolved_exe, hook_env, uses_path_lookup, direct_argv_if_path_assigned, error)."""
+) -> tuple[str | None, dict[str, str], bool, str | None]:
+    """Return (resolved_exe, hook_env, uses_path_lookup, error)."""
     probe_env = env.copy()
     if cmd is None:
         exe = shutil.which("helio", path=probe_env.get("PATH"))
-        return exe, probe_env, True, None, (None if exe else "helio executable not found on PATH")
+        return exe, probe_env, True, (None if exe else "helio executable not found on PATH")
 
-    segments, has_operator, tok_err = _tokenize_command(cmd)
+    segments, _has_operator, tok_err = _tokenize_command(cmd)
     if tok_err or segments is None:
-        return None, probe_env, False, None, tok_err
+        return None, probe_env, False, tok_err
     iso_err = check_store_isolation(segments)
     if iso_err:
-        return None, probe_env, False, None, iso_err
+        return None, probe_env, False, iso_err
 
-    assigns_path = any(
-        tok.startswith("PATH=")
-        for seg in segments
-        for tok in seg
-    )
-    cmd_check = cmd.replace("${CLAUDE_PROJECT_DIR:-.}", "").replace("${PATH}", "")
-    if assigns_path and (
-        has_operator
-        or len(segments) != 1
-        or any(ch in cmd_check for ch in ("#", "*", "?", "[", "]", "~", "(", ")", "{", "}", ";", "&", "|", "<", ">"))
-    ):
-        return None, probe_env, False, None, "hook combines inline PATH assignment with compound shell syntax"
+    if any(tok.startswith("PATH=") for seg in segments for tok in seg):
+        return None, probe_env, False, "hook overrides PATH; use default PATH or an explicit helio path"
 
     for seg in segments:
         idx = 0
@@ -329,26 +319,24 @@ def resolve_hook_executable(
         if len(rest) == 3 and rest[1] == "hook" and rest[2] == "claude":
             exe_tok = _expand_vars(rest[0], project_dir, seg_env)
             if os.path.basename(exe_tok) != "helio":
-                return None, seg_env, False, None, "cannot establish helio executable identity"
+                return None, seg_env, False, "cannot establish helio executable identity"
             if "/" in exe_tok:
                 resolved = str((project_dir / exe_tok).resolve()) if not Path(exe_tok).is_absolute() else exe_tok
                 if not Path(resolved).is_file():
-                    return None, seg_env, False, None, f"helio executable missing: {resolved}"
-                return resolved, seg_env, False, None, None
+                    return None, seg_env, False, f"helio executable missing: {resolved}"
+                return resolved, seg_env, False, None
             exe = shutil.which(exe_tok, path=seg_env.get("PATH"))
-            direct = [exe_tok, "hook", "claude"] if assigns_path else None
-            return exe, seg_env, True, direct, (None if exe else "helio executable not found in hook PATH")
+            return exe, seg_env, True, (None if exe else "helio executable not found in hook PATH")
         if len(rest) == 2 and os.path.basename(rest[0]).startswith("python") and rest[1].endswith("heliograph_inbox.py"):
             script_path = Path(_expand_vars(rest[1], project_dir, seg_env))
             if not script_path.is_absolute():
                 script_path = (project_dir / script_path).resolve()
             if not script_path.is_file():
-                return None, seg_env, False, None, "heliograph_inbox.py script missing"
+                return None, seg_env, False, "heliograph_inbox.py script missing"
             exe = shutil.which("helio", path=seg_env.get("PATH"))
-            direct = [rest[0], str(script_path)] if assigns_path else None
-            return exe, seg_env, True, direct, (None if exe else "helio executable not found in hook PATH")
+            return exe, seg_env, True, (None if exe else "helio executable not found in hook PATH")
 
-    return None, probe_env, False, None, "cannot establish helio executable identity"
+    return None, probe_env, False, "cannot establish helio executable identity"
 
 
 def probe_version(exe: str, project_dir: Path, env: dict[str, str]) -> tuple[str, str | None]:
@@ -523,7 +511,7 @@ def probe_project(
         )
         seen_versions: list[str] = []
         for idx, (event, cmd) in enumerate(invocations):
-            exe, hook_env, uses_path, direct_argv, exe_err = resolve_hook_executable(cmd, project_dir, env)
+            exe, hook_env, uses_path, exe_err = resolve_hook_executable(cmd, project_dir, env)
             if exe_err or not exe:
                 return ProjectResult(str(project_dir), wired, event_names, "null", "FAIL", f"{event}: {exe_err}")
             ver, ver_err = probe_version(exe, project_dir, hook_env)
@@ -541,7 +529,7 @@ def probe_project(
                 "session_id": f"wired-probe-{event}",
                 "cwd": str(project_dir),
             })
-            exec_env = hook_env.copy() if direct_argv is not None else env.copy()
+            exec_env = env.copy()
             trace_marker: Path | None = None
             if cmd is not None and uses_path:
                 trace_marker = tmp_path / f"trace-{idx}.txt"
@@ -549,9 +537,7 @@ def probe_project(
                 exec_env["PATH"] = f"{shim_dir}:{exec_env.get('PATH', '')}"
 
             try:
-                if direct_argv is not None:
-                    proc = run_in_pgrp(direct_argv, cwd=project_dir, env=exec_env, input_text=payload, timeout=15.0)
-                elif cmd is not None:
+                if cmd is not None:
                     proc = run_in_pgrp(["sh", "-c", cmd], cwd=project_dir, env=exec_env, input_text=payload, timeout=15.0)
                 else:
                     proc = run_in_pgrp([exe, "hook", "claude"], cwd=project_dir, env=hook_env, input_text=payload, timeout=15.0)
