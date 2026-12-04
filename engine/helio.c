@@ -103,6 +103,7 @@ static struct {
    program held for the whole wait is named as held (FOLDER_HELD), in the text and as the JSON error, once. */
 static unsigned long held_before;
 static bool held_said;
+static const char *daily_held_why;
 static bool held_now(void) { return p_holds_held() != held_before; }
 
 /* One rule for which reason a failed call gives: a failure to write the output comes first (nothing else can be read), then
@@ -135,10 +136,7 @@ static int fail(const char *why, int code) {
         }
         return code;
     }
-    text out = {0};
-    add(&out, "helio: "), add(&out, why ? why : "it failed"), add(&out, "\n");
-    if (!out.failed) p_error(out.data);
-    text_free(&out);
+    p_error("helio: "), p_error(why ? why : "it failed"), p_error("\n");
     return code;
 }
 
@@ -1606,7 +1604,18 @@ static p_result read_snapshot(const char *folder, const char *day, char **data, 
 /* The first call of the UTC day that opens the store saves the day's snapshot, before its own change and before it
    announces itself. A failure to save it is a warning for any command, and for the inbox and the hook (hard) an error
    code too: true then. */
+#ifdef HELIO_TEST_HOOKS
+bool helio_fail_snapshot_hold;
+#endif
+
 static bool first_call_snapshot(store *s, const place *here, bool hard) {
+#ifdef HELIO_TEST_HOOKS
+    if (helio_fail_snapshot_hold) {
+        p_test_note_hold();
+        fail("the summary was deferred: " FOLDER_HELD, 0);
+        return false;
+    }
+#endif
     char day[11];
     s_result sr = watch_summary(s, here, p_now(), day);
     if (sr == S_NOTHING) fail(s->why, 0); /* deferred on transient liveness error; the caller's own command decides its exit code */
@@ -1867,24 +1876,23 @@ static int run(options *o, void (*pause)(void *user, const char *stage), void *p
     else if (which == 8) announce_best_effort(&s, o, "claude");
     bool daily_err = false;
     if (which == 0 && !summary_err) {
-        text drep = {0};
         archive_fail_kind dkind = ARCHIVE_FAIL_NONE;
         unsigned long holds_before_daily = p_holds_held();
-        if (archive_daily_ex(o->folder, &drep, &dkind, pause, pause_user) != S_OK) {
+        if (archive_daily_ex(o->folder, NULL, &dkind, pause, pause_user) != S_OK) {
             if (p_holds_held() != holds_before_daily) dkind = ARCHIVE_FAIL_HELD;
             const char *why = daily_archive_reason(dkind);
             reply.force_problems = true;
             if (dkind == ARCHIVE_FAIL_HELD && !reply.on) {
-                if (!held_said) {
-                    held_said = true;
-                    p_error("helio: "), p_error(why), p_error("\n");
-                }
+                /* Defer emission until the final held-error handler so output_failed precedence holds. */
+                daily_held_why = why;
+            } else if (!reply.on) {
+                /* Emit directly without allocation so an earlier snapshot hold or persistent OOM never suppresses it. */
+                p_error("helio: "), p_error(why), p_error("\n");
             } else {
                 fail(why, 3);
             }
             daily_err = true;
         }
-        text_free(&drep);
     }
     actor me = {.lane = o->me, .session = o->session, .repository = o->here.found ? o->here.repository : ""};
     const char *note = o->count == 3 ? o->words[2] : "";
@@ -2015,7 +2023,7 @@ static const char *reply_key_for(const char *command) {
 int helio_paused(int count, char **args, void (*pause)(void *user, const char *stage), void *user) {
     options o;
     reply = (typeof(reply)){.on = json_flag(count, args), .key = "text"};
-    held_before = p_holds_held(), held_said = false, output_failed = false;
+    held_before = p_holds_held(), held_said = false, daily_held_why = NULL, output_failed = false;
     p_holds_call();
     if (reply.on) reply.key = reply_key_for(command_word(count, args));
     int code = parse(&o, count, args) ? run(&o, pause, user) : fail(o.why, 2);
@@ -2034,7 +2042,8 @@ int helio_paused(int count, char **args, void (*pause)(void *user, const char *s
             p_free(reply.error), reply.error = copy(FOLDER_HELD, len(FOLDER_HELD)), reply.code = 3;
         } else if (!reply.on && !held_said) {
             held_said = true;
-            p_error("helio: " FOLDER_HELD "\n");
+            const char *h = daily_held_why ? daily_held_why : FOLDER_HELD;
+            p_error("helio: "), p_error(h), p_error("\n");
         }
     }
     if (reply.on) {

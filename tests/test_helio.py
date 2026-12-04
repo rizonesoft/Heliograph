@@ -3460,6 +3460,11 @@ class Archive(Base):
         self.assertEqual(data.get("error"), expected_oom)
         self.assertEqual(data.get("problems"), [expected_oom])
         self.assertTrue(any(m["id"] == healthy for m in data["messages"]))
+        # 4b. Persistent OOM through diagnostic emission: zero-allocation text path still emits the OOM reason.
+        r_persist = subprocess.run([str(RACER), "--now", str(day4_us + 3), "--fail-archive-oom-persist-cli",
+                                    "--store", str(self.store), "--as", "os/userland"], capture_output=True, timeout=60)
+        self.assertEqual(r_persist.returncode, 3, r_persist.stderr)
+        self.assertIn(f"helio: {expected_oom}\n".encode(), r_persist.stderr)
 
         # 5. Held archive folder during daily archive: one held diagnostic with both commands in text, FOLDER_HELD error + actionable problems in JSON.
         day5_us = (base_day + 3 * 86400 + 3600) * 1_000_000
@@ -3478,6 +3483,45 @@ class Archive(Base):
         self.assertEqual(data.get("error"), folder_held)
         self.assertEqual(data.get("problems"), [expected_held])
         self.assertTrue(any(m["id"] == healthy for m in data["messages"]))
+        # 5b. Closed stdout pipe with daily hold: output-error precedence wins, zero held wording emitted.
+        if not ON_WINDOWS:
+            r_fd, w_fd = os.pipe()
+            os.close(r_fd)
+            try:
+                r_pipe = subprocess.run([str(RACER), "--now", str(day5_us + 3), "--fail-archive-hold-cli",
+                                         "--store", str(self.store), "--as", "os/userland"],
+                                        stdout=w_fd, stderr=subprocess.PIPE, timeout=60)
+            finally:
+                os.close(w_fd)
+            self.assertEqual(r_pipe.returncode, 3, r_pipe.stderr)
+            self.assertEqual(r_pipe.stderr, b"helio: the output cannot be written\n")
+
+        # 6. Earlier snapshot hold does not suppress an independent daily damaged-message diagnostic in text mode.
+        day6_us = (base_day + 4 * 86400 + 3600) * 1_000_000
+        bad_id = "1700000000000001-bad006"
+        put(self.store / f"messages/{bad_id}.post", "id: broken\n\nno-valid-headers")
+        try:
+            r_snap = subprocess.run([str(RACER), "--now", str(day6_us), "--fail-snapshot-hold-cli",
+                                     "--store", str(self.store), "--as", "os/userland"], capture_output=True, timeout=60)
+            self.assertEqual(r_snap.returncode, 3, r_snap.stderr)
+            self.assertIn(b"helio: daily archive failed: damaged message; run helio archive or helio check\n", r_snap.stderr)
+            self.assertNotIn(bad_id.encode(), r_snap.stderr)
+        finally:
+            (self.store / f"messages/{bad_id}.post").unlink()
+
+        # 7. Invalid filename containing ": out of memory" is classified as damaged message, never OOM.
+        if not ON_WINDOWS:
+            day7_us = (base_day + 5 * 86400 + 3600) * 1_000_000
+            self.assertEqual(run_at(self.store, day7_us, "summary", me=None).returncode, 0)
+            tricky = self.store / "messages/bad: out of memory.post"
+            put(tricky, "not a post")
+            try:
+                r_tricky = run_at(self.store, day7_us + 1, "inbox", me="os/userland")
+                self.assertEqual(r_tricky.returncode, 3, r_tricky.stderr)
+                self.assertIn(b"helio: daily archive failed: damaged message; run helio archive or helio check\n", r_tricky.stderr)
+                self.assertNotIn(b"out of memory", r_tricky.stderr)
+            finally:
+                tricky.unlink()
 
 
 class HoldBase(Base):

@@ -29,7 +29,9 @@ extern unsigned long plat_given_up_error, plat_given_up_tries, plat_given_up_ms;
 extern size_t store_max_names;
 extern bool store_fail_seen_oom;
 extern bool archive_fail_batch_oom;
+extern bool archive_fail_batch_oom_persist;
 extern bool archive_fail_daily_hold;
+extern bool helio_fail_snapshot_hold;
 extern bool watch_fail_session_oom;
 extern size_t plat_fail_alloc_after;
 extern bool plat_fail_alloc_fired;
@@ -468,8 +470,19 @@ int racer(int count, char **args) {
         archive_fail_batch_oom = true;
         return helio(count - 1, args + 1);
     }
+    if (count >= 3 && same(args[1], "--fail-archive-oom-persist-cli")) {
+        archive_fail_batch_oom = true;
+        archive_fail_batch_oom_persist = true;
+        int rc = helio(count - 1, args + 1);
+        plat_fail_alloc_after = 0;
+        return rc;
+    }
     if (count >= 3 && same(args[1], "--fail-archive-hold-cli")) {
         archive_fail_daily_hold = true;
+        return helio(count - 1, args + 1);
+    }
+    if (count >= 3 && same(args[1], "--fail-snapshot-hold-cli")) {
+        helio_fail_snapshot_hold = true;
         return helio(count - 1, args + 1);
     }
     if (count >= 5 && same(args[1], "--fail-alloc-after-cli")) {

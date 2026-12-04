@@ -6,8 +6,16 @@ static const char ARCHIVE_SEEN[] = "seen\n";
 #ifdef HELIO_TEST_HOOKS
 size_t archive_batch_size = 2048;
 bool archive_fail_batch_oom;
+bool archive_fail_batch_oom_persist;
 bool archive_fail_daily_hold;
+extern size_t plat_fail_alloc_after;
 #endif
+
+static void set_fail_kind(archive_fail_kind *out, archive_fail_kind k) {
+    if (!out || k == ARCHIVE_FAIL_NONE) return;
+    if (k == ARCHIVE_FAIL_HELD || *out == ARCHIVE_FAIL_NONE || (k == ARCHIVE_FAIL_OOM && *out != ARCHIVE_FAIL_HELD))
+        *out = k;
+}
 
 bool archive_month(const char *id, char out[8]) {
     if (!id || !*id) return false;
@@ -576,10 +584,12 @@ static bool ensure_archive_month(const char *folder, const char *month) {
 /* Verifies and removes live .seen.* (copying valid late marks first) and live .link.* (last-to-first,
    verifying byte-equality against archive copies before removing). */
 static s_result sweep_item_tail(const char *folder, const batch_item *it,
-                                void (*pause)(void *user, const char *stage), void *pause_user, const char **why) {
+                                void (*pause)(void *user, const char *stage), void *pause_user,
+                                const char **why, archive_fail_kind *kind_out) {
     s_result res = S_OK;
     if (it->non_job && (it->links.count > 0 || it->landed.count > 0)) {
         *why = "a message that is not a job has steps or landed marks";
+        set_fail_kind(kind_out, ARCHIVE_FAIL_DAMAGED);
         return S_DAMAGED;
     }
     for (size_t i = 0; res == S_OK && i < it->seen.count; i++) {
@@ -595,18 +605,26 @@ static s_result sweep_item_tail(const char *folder, const batch_item *it,
             p_free(data);
             if (!valid_seen) {
                 *why = "a seen mark is damaged";
+                set_fail_kind(kind_out, ARCHIVE_FAIL_DAMAGED);
                 res = S_DAMAGED;
             } else {
                 s_result cr = copy_durable(src.data, &dst, why);
-                if (cr == S_DAMAGED) res = S_DAMAGED;
-                else {
+                if (cr == S_DAMAGED) {
+                    set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
+                    res = S_DAMAGED;
+                } else {
                     if (pause) pause(pause_user, "before-remove-seen");
                     p_result rm = p_remove(src.data);
-                    if (rm != P_OK && rm != P_MISSING) *why = "a seen mark could not be removed", res = S_DAMAGED;
+                    if (rm != P_OK && rm != P_MISSING) {
+                        *why = "a seen mark could not be removed";
+                        set_fail_kind(kind_out, ARCHIVE_FAIL_WRITE);
+                        res = S_DAMAGED;
+                    }
                 }
             }
         } else if (sr != P_MISSING) {
             *why = "a seen mark cannot be read";
+            set_fail_kind(kind_out, (src.failed || dst.name.failed || p_oom()) ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
             res = S_DAMAGED;
         }
         text_free(&src), arch_at_free(&dst);
@@ -626,18 +644,26 @@ static s_result sweep_item_tail(const char *folder, const batch_item *it,
             p_free(data);
             if (!valid_landed) {
                 *why = "a landed mark is damaged";
+                set_fail_kind(kind_out, ARCHIVE_FAIL_DAMAGED);
                 res = S_DAMAGED;
             } else {
                 s_result cr = copy_durable_paused(src.data, &dst, why, pause, pause_user, "after-read-landed");
-                if (cr == S_DAMAGED) res = S_DAMAGED;
-                else {
+                if (cr == S_DAMAGED) {
+                    set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
+                    res = S_DAMAGED;
+                } else {
                     if (pause) pause(pause_user, "before-remove-landed");
                     p_result rm = p_remove(src.data);
-                    if (rm != P_OK && rm != P_MISSING) *why = "a landed mark could not be removed", res = S_DAMAGED;
+                    if (rm != P_OK && rm != P_MISSING) {
+                        *why = "a landed mark could not be removed";
+                        set_fail_kind(kind_out, ARCHIVE_FAIL_WRITE);
+                        res = S_DAMAGED;
+                    }
                 }
             }
         } else if (sr != P_MISSING) {
             *why = "a landed mark cannot be read";
+            set_fail_kind(kind_out, (src.failed || dst.name.failed || p_oom()) ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
             res = S_DAMAGED;
         }
         text_free(&src), arch_at_free(&dst);
@@ -657,6 +683,7 @@ static s_result sweep_item_tail(const char *folder, const batch_item *it,
         }
         if (lr != P_OK) {
             *why = "a live step cannot be read";
+            set_fail_kind(kind_out, (src.failed || dst.name.failed || p_oom()) ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
             res = S_DAMAGED;
             text_free(&src), arch_at_free(&dst);
             break;
@@ -666,6 +693,7 @@ static s_result sweep_item_tail(const char *folder, const batch_item *it,
         if (!known_idx) {
             p_free(ldata);
             *why = "a step name is damaged";
+            set_fail_kind(kind_out, ARCHIVE_FAIL_DAMAGED);
             res = S_DAMAGED;
             text_free(&src), arch_at_free(&dst);
             break;
@@ -680,6 +708,7 @@ static s_result sweep_item_tail(const char *folder, const batch_item *it,
             if (!equal) {
                 p_free(ldata);
                 *why = "archive copy differs from live step";
+                set_fail_kind(kind_out, ARCHIVE_FAIL_DAMAGED);
                 res = S_DAMAGED;
                 text_free(&src), arch_at_free(&dst);
                 break;
@@ -687,6 +716,7 @@ static s_result sweep_item_tail(const char *folder, const batch_item *it,
             if (arch_sync(&dst) != P_OK) {
                 p_free(ldata);
                 *why = "an archive copy cannot be flushed";
+                set_fail_kind(kind_out, ARCHIVE_FAIL_WRITE);
                 res = S_DAMAGED;
                 text_free(&src), arch_at_free(&dst);
                 break;
@@ -696,14 +726,22 @@ static s_result sweep_item_tail(const char *folder, const batch_item *it,
         if (pause) pause(pause_user, "before-remove-link");
         p_result rm = p_remove(src.data);
         text_free(&src), arch_at_free(&dst);
-        if (rm != P_OK && rm != P_MISSING) *why = "a step could not be removed", res = S_DAMAGED;
+        if (rm != P_OK && rm != P_MISSING) {
+            *why = "a step could not be removed";
+            set_fail_kind(kind_out, ARCHIVE_FAIL_WRITE);
+            res = S_DAMAGED;
+        }
     }
     for (size_t i = 0; res == S_OK && i < it->rm_parts.count; i++) {
         text src = {0};
         live_path(folder, &src, it->id, it->rm_parts.items[i]);
         p_result rm = src.failed ? P_FAILED : p_remove(src.data);
         text_free(&src);
-        if (rm != P_OK && rm != P_MISSING) *why = "an interrupted removal could not be cleaned up", res = S_DAMAGED;
+        if (rm != P_OK && rm != P_MISSING) {
+            *why = "an interrupted removal could not be cleaned up";
+            set_fail_kind(kind_out, (src.failed || p_oom()) ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
+            res = S_DAMAGED;
+        }
     }
     return res;
 }
@@ -1025,12 +1063,14 @@ static s_result last_decision(store *s, const message *m, const str_list *first,
    decided again from them and the heartbeats on every attempt, then the post and the marks are copied before the
    post is removed. An archived copy beside the live post is an unfinished move and stays while it is held. */
 static s_result move_non_job(const char *folder, batch_item *it, const message *m, const char *post_path, uint64_t now,
-                             text *report, void (*pause)(void *user, const char *stage), void *pause_user) {
+                             text *report, archive_fail_kind *kind_out,
+                             void (*pause)(void *user, const char *stage), void *pause_user) {
     const char *why = NULL;
     /* A young message is decided by its age alone: its marks are not read, so their damage is check's to name. */
     if (archive_expiry(m, NULL, 0, NULL, 0, now) == EXPIRY_NOT_YET) return S_NOTHING;
     if (it->links.count > 0 || it->landed.count > 0) {
         add_report(report, it->id, "a message that is not a job has steps or landed marks");
+        set_fail_kind(kind_out, ARCHIVE_FAIL_DAMAGED);
         return S_DAMAGED;
     }
     str_list present = {0};
@@ -1040,13 +1080,16 @@ static s_result move_non_job(const char *folder, batch_item *it, const message *
         char *sd = NULL;
         size_t sl = 0;
         p_result sr = sp.failed ? P_FAILED : p_read(sp.data, MOST_FILE, &sd, &sl);
+        bool sp_failed = sp.failed;
         text_free(&sp);
         if (sr == P_MISSING) continue;
         bool ok_seen = sr == P_OK && store_valid_seen_event(it->seen.items[i]) && sl == len(ARCHIVE_SEEN) && same(sd, ARCHIVE_SEEN);
         p_free(sd);
         if (!ok_seen || !list_push(&present, it->seen.items[i], len(it->seen.items[i]))) {
             list_free(&present);
+            bool oom = ok_seen || sp_failed || p_oom();
             add_report(report, it->id, ok_seen ? "out of memory" : sr == P_OK ? "a seen mark is damaged" : "a seen mark cannot be read");
+            set_fail_kind(kind_out, oom ? ARCHIVE_FAIL_OOM : sr == P_OK ? ARCHIVE_FAIL_DAMAGED : ARCHIVE_FAIL_READ);
             return S_DAMAGED;
         }
     }
@@ -1057,21 +1100,25 @@ static s_result move_non_job(const char *folder, batch_item *it, const message *
         list_free(&present);
         if (er == S_OK) return S_NOTHING;
         add_report(report, it->id, tmp.why);
+        set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
         return S_DAMAGED;
     }
     if (!ensure_archive_month(folder, it->month)) {
         list_free(&present);
         add_report(report, it->id, "archive folder cannot be created");
+        set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
         return S_DAMAGED;
     }
     arch_at dst_post = {0};
     arch_at_of(&dst_post, folder, it->month, it->id, "post");
     if (pause) pause(pause_user, "before-copy-post");
-    s_result cr = dst_post.name.failed ? (why = "out of memory", S_DAMAGED) : copy_durable(post_path, &dst_post, &why);
+    bool oom_post = dst_post.name.failed;
+    s_result cr = oom_post ? (why = "out of memory", S_DAMAGED) : copy_durable(post_path, &dst_post, &why);
     arch_at_free(&dst_post);
     if (cr == S_DAMAGED) {
         list_free(&present);
         add_report(report, it->id, why);
+        set_fail_kind(kind_out, (oom_post || p_oom()) ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
         return S_DAMAGED;
     }
     if (pause) pause(pause_user, "after-copy-post");
@@ -1082,11 +1129,13 @@ static s_result move_non_job(const char *folder, batch_item *it, const message *
         arch_at_of(&sdst, folder, it->month, it->id, present.items[i]);
         if (pause) pause(pause_user, "before-copy-seen");
         /* A mark that vanished meanwhile was moved by a peer archiver: copy_durable finds its copy (S_NOTHING). */
-        s_result sr = ssrc.failed || sdst.name.failed ? (why = "out of memory", S_DAMAGED) : copy_durable(ssrc.data, &sdst, &why);
+        bool oom_seen = ssrc.failed || sdst.name.failed;
+        s_result sr = oom_seen ? (why = "out of memory", S_DAMAGED) : copy_durable(ssrc.data, &sdst, &why);
         text_free(&ssrc), arch_at_free(&sdst);
         if (sr == S_DAMAGED) {
             list_free(&present);
             add_report(report, it->id, why);
+            set_fail_kind(kind_out, (oom_seen || p_oom()) ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
             return S_DAMAGED;
         }
     }
@@ -1101,6 +1150,7 @@ static s_result move_non_job(const char *folder, batch_item *it, const message *
         list_free(&present);
         if (er == S_OK) return S_NOTHING;
         add_report(report, it->id, tmp.why);
+        set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
         return S_DAMAGED;
     }
     if (pause) pause(pause_user, "before-unlink-post");
@@ -1108,6 +1158,7 @@ static s_result move_non_job(const char *folder, batch_item *it, const message *
     if (rm_post != P_OK && rm_post != P_MISSING) {
         list_free(&present);
         add_report(report, it->id, "the post could not be removed");
+        set_fail_kind(kind_out, ARCHIVE_FAIL_WRITE);
         return S_DAMAGED;
     }
     list_free(&present);
@@ -1122,14 +1173,17 @@ static s_result move_non_job(const char *folder, batch_item *it, const message *
 
 /* Prepares and copies one item (and removes its live .post). Leaves live tail sweep for the single batch pass! */
 static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_t now,
-                                     text *report, void (*pause)(void *user, const char *stage), void *pause_user) {
+                                     text *report, archive_fail_kind *kind_out,
+                                     void (*pause)(void *user, const char *stage), void *pause_user) {
     const char *why = NULL;
     if (!valid_id(it->id)) {
         add_report(report, it->id, "that is not a message id");
+        set_fail_kind(kind_out, ARCHIVE_FAIL_DAMAGED);
         return S_DAMAGED;
     }
     if (!archive_month(it->id, it->month)) {
         add_report(report, it->id, "the message id has no valid date");
+        set_fail_kind(kind_out, ARCHIVE_FAIL_DAMAGED);
         return S_DAMAGED;
     }
     text post_p = {0};
@@ -1150,12 +1204,14 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
                 if (is_rm_part(it->rm_parts.items[i], len(it->rm_parts.items[i]))) has_rm_part = true;
             if (tr == S_DAMAGED || it->links.count > 0 || it->seen.count > 0 || it->landed.count > 0 || has_rm_part) {
                 add_report(report, it->id, tr == S_DAMAGED ? "archived terminal chain is damaged or incomplete" : "orphan event without post");
+                set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_DAMAGED);
                 return S_DAMAGED;
             }
             return S_NOTHING;
         }
         if (!ensure_archive_month(folder, it->month)) {
             add_report(report, it->id, "archive folder cannot be created");
+            set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
             return S_DAMAGED;
         }
         it->arch_links = alinks;
@@ -1165,8 +1221,10 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
         return S_OK;
     }
     if (pr != P_OK) {
+        bool pf = post_p.failed;
         text_free(&post_p);
         add_report(report, it->id, "the message cannot be read");
+        set_fail_kind(kind_out, (pf || p_oom()) ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
         return S_DAMAGED;
     }
     /* If an archived terminal copy ALREADY exists (e.g. a killed keyed retry left a duplicate live post,
@@ -1178,6 +1236,7 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
             p_free(pdata);
             text_free(&post_p);
             add_report(report, it->id, "archive folder cannot be created");
+            set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
             return S_DAMAGED;
         }
         arch_at dst_post = {0};
@@ -1190,13 +1249,16 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
         p_free(adata);
         p_free(pdata);
         if (!equal) {
+            bool df = dst_post.name.failed;
             arch_at_free(&dst_post), text_free(&post_p);
             add_report(report, it->id, "archive copy differs from live file");
+            set_fail_kind(kind_out, (df || p_oom()) ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_DAMAGED);
             return S_DAMAGED;
         }
         if (arch_sync(&dst_post) != P_OK) {
             arch_at_free(&dst_post), text_free(&post_p);
             add_report(report, it->id, "an archive copy cannot be flushed");
+            set_fail_kind(kind_out, ARCHIVE_FAIL_WRITE);
             return S_DAMAGED;
         }
         arch_at_free(&dst_post);
@@ -1206,11 +1268,13 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
             arch_at dst = {0};
             live_path(folder, &src, it->id, it->links.items[i]);
             arch_at_of(&dst, folder, it->month, it->id, it->links.items[i]);
-            s_result cr = (src.failed || dst.name.failed) ? S_DAMAGED : copy_durable(src.data, &dst, &why);
+            bool oom_s = src.failed || dst.name.failed;
+            s_result cr = oom_s ? S_DAMAGED : copy_durable(src.data, &dst, &why);
             text_free(&src), arch_at_free(&dst);
             if (cr == S_DAMAGED) {
                 text_free(&post_p);
                 add_report(report, it->id, why ? why : "an archive step cannot be preserved");
+                set_fail_kind(kind_out, (oom_s || p_oom()) ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
                 return S_DAMAGED;
             }
         }
@@ -1229,16 +1293,20 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
             bool ok_seen = sr == P_OK && store_valid_seen_event(it->seen.items[i]) && sl == len(ARCHIVE_SEEN) && same(sd, ARCHIVE_SEEN);
             p_free(sd);
             if (!ok_seen) {
+                bool sf = src.failed;
                 text_free(&src), text_free(&post_p);
                 add_report(report, it->id, "a seen mark is damaged");
+                set_fail_kind(kind_out, (sf || p_oom()) ? ARCHIVE_FAIL_OOM : sr == P_OK ? ARCHIVE_FAIL_DAMAGED : ARCHIVE_FAIL_READ);
                 return S_DAMAGED;
             }
             arch_at_of(&dst, folder, it->month, it->id, it->seen.items[i]);
-            s_result cr = dst.name.failed ? S_DAMAGED : copy_durable(src.data, &dst, &why);
+            bool oom_d = dst.name.failed;
+            s_result cr = oom_d ? S_DAMAGED : copy_durable(src.data, &dst, &why);
             text_free(&src), arch_at_free(&dst);
             if (cr == S_DAMAGED) {
                 text_free(&post_p);
                 add_report(report, it->id, why ? why : "a seen mark cannot be preserved");
+                set_fail_kind(kind_out, (oom_d || p_oom()) ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
                 return S_DAMAGED;
             }
         }
@@ -1258,16 +1326,20 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
             bool ok_landed = lr == P_OK && store_valid_landed_event(ev) && store_valid_landed_payload(ld, ll, ev + 7);
             p_free(ld);
             if (!ok_landed) {
+                bool sf = src.failed;
                 text_free(&src), text_free(&post_p);
                 add_report(report, it->id, "a landed mark is damaged");
+                set_fail_kind(kind_out, (sf || p_oom()) ? ARCHIVE_FAIL_OOM : lr == P_OK ? ARCHIVE_FAIL_DAMAGED : ARCHIVE_FAIL_READ);
                 return S_DAMAGED;
             }
             arch_at_of(&dst, folder, it->month, it->id, ev);
-            s_result cr = dst.name.failed ? S_DAMAGED : copy_durable(src.data, &dst, &why);
+            bool oom_d = dst.name.failed;
+            s_result cr = oom_d ? S_DAMAGED : copy_durable(src.data, &dst, &why);
             text_free(&src), arch_at_free(&dst);
             if (cr == S_DAMAGED) {
                 text_free(&post_p);
                 add_report(report, it->id, why ? why : "a landed mark cannot be preserved");
+                set_fail_kind(kind_out, (oom_d || p_oom()) ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
                 return S_DAMAGED;
             }
         }
@@ -1275,6 +1347,7 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
         text_free(&post_p);
         if (rm_post != P_OK && rm_post != P_MISSING) {
             add_report(report, it->id, "the post could not be removed");
+            set_fail_kind(kind_out, ARCHIVE_FAIL_WRITE);
             return S_DAMAGED;
         }
         it->peer_moved = (rm_post == P_MISSING);
@@ -1287,10 +1360,11 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
     if (store_parse_post(pdata, plen, it->id, &m, &why) != S_OK) {
         text_free(&post_p);
         add_report(report, it->id, why);
+        set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_DAMAGED);
         return S_DAMAGED;
     }
     if (!is_job(&m)) {
-        s_result nr = move_non_job(folder, it, &m, post_p.data, now, report, pause, pause_user);
+        s_result nr = move_non_job(folder, it, &m, post_p.data, now, report, kind_out, pause, pause_user);
         message_free(&m);
         text_free(&post_p);
         return nr;
@@ -1309,6 +1383,7 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
         message_free(&m);
         text_free(&post_p);
         add_report(report, it->id, "out of memory");
+        set_fail_kind(kind_out, ARCHIVE_FAIL_OOM);
         return S_DAMAGED;
     }
     sort_list(&link_names);
@@ -1326,6 +1401,7 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
         message_free(&m);
         text_free(&post_p);
         add_report(report, it->id, mini.why ? mini.why : "a step of this job is damaged");
+        set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_DAMAGED);
         return S_DAMAGED;
     }
     if ((j.state != DONE && j.state != REFUSED) || j.when > now || now - j.when < ARCHIVE_AGE_US) {
@@ -1341,6 +1417,7 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
         char *sd = NULL;
         size_t sl = 0;
         p_result sr = sp.failed ? P_FAILED : p_read(sp.data, MOST_FILE, &sd, &sl);
+        bool sf = sp.failed;
         text_free(&sp);
         if (sr == P_MISSING) continue;
         bool ok_seen = sr == P_OK && store_valid_seen_event(it->seen.items[i]) && sl == len(ARCHIVE_SEEN) && same(sd, ARCHIVE_SEEN);
@@ -1349,6 +1426,7 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
             message_free(&m);
             text_free(&post_p);
             add_report(report, it->id, "a seen mark is damaged");
+            set_fail_kind(kind_out, (sf || p_oom()) ? ARCHIVE_FAIL_OOM : sr == P_OK ? ARCHIVE_FAIL_DAMAGED : ARCHIVE_FAIL_READ);
             return S_DAMAGED;
         }
     }
@@ -1360,6 +1438,7 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
         char *ld = NULL;
         size_t ll = 0;
         p_result lr = lp.failed ? P_FAILED : p_read(lp.data, MOST_FILE, &ld, &ll);
+        bool lf = lp.failed;
         text_free(&lp);
         if (lr == P_MISSING) continue;
         bool ok_landed = lr == P_OK && store_valid_landed_event(ev) && store_valid_landed_payload(ld, ll, ev + 7);
@@ -1368,6 +1447,7 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
             message_free(&m);
             text_free(&post_p);
             add_report(report, it->id, "a landed mark is damaged");
+            set_fail_kind(kind_out, (lf || p_oom()) ? ARCHIVE_FAIL_OOM : lr == P_OK ? ARCHIVE_FAIL_DAMAGED : ARCHIVE_FAIL_READ);
             return S_DAMAGED;
         }
     }
@@ -1376,6 +1456,7 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
         message_free(&m);
         text_free(&post_p);
         add_report(report, it->id, "archive folder cannot be created");
+        set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
         return S_DAMAGED;
     }
 
@@ -1383,12 +1464,14 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
     arch_at dst_post = {0};
     arch_at_of(&dst_post, folder, it->month, it->id, "post");
     if (pause) pause(pause_user, "before-copy-post");
-    s_result cr = dst_post.name.failed ? (why = "out of memory", S_DAMAGED) : copy_durable(post_p.data, &dst_post, &why);
+    bool oom_dp = dst_post.name.failed;
+    s_result cr = oom_dp ? (why = "out of memory", S_DAMAGED) : copy_durable(post_p.data, &dst_post, &why);
     arch_at_free(&dst_post);
     if (cr == S_DAMAGED) {
         message_free(&m);
         text_free(&post_p);
         add_report(report, it->id, why);
+        set_fail_kind(kind_out, (oom_dp || p_oom()) ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
         return S_DAMAGED;
     }
     if (pause) pause(pause_user, "after-copy-post");
@@ -1402,12 +1485,14 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
             arch_at_of(&ldst, folder, it->month, it->id, lnm.data);
         }
         if (pause) pause(pause_user, "before-copy-link");
-        s_result lr = lnm.failed || lsrc.failed || ldst.name.failed ? (why = "out of memory", S_DAMAGED) : copy_durable(lsrc.data, &ldst, &why);
+        bool oom_l = lnm.failed || lsrc.failed || ldst.name.failed;
+        s_result lr = oom_l ? (why = "out of memory", S_DAMAGED) : copy_durable(lsrc.data, &ldst, &why);
         text_free(&lnm), text_free(&lsrc), arch_at_free(&ldst);
         if (lr == S_DAMAGED) {
             message_free(&m);
             text_free(&post_p);
             add_report(report, it->id, why);
+            set_fail_kind(kind_out, (oom_l || p_oom()) ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
             return S_DAMAGED;
         }
     }
@@ -1419,12 +1504,14 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
         live_path(folder, &ssrc, it->id, it->seen.items[i]);
         arch_at_of(&sdst, folder, it->month, it->id, it->seen.items[i]);
         if (pause) pause(pause_user, "before-copy-seen");
-        s_result sr = ssrc.failed || sdst.name.failed ? (why = "out of memory", S_DAMAGED) : copy_durable(ssrc.data, &sdst, &why);
+        bool oom_s = ssrc.failed || sdst.name.failed;
+        s_result sr = oom_s ? (why = "out of memory", S_DAMAGED) : copy_durable(ssrc.data, &sdst, &why);
         text_free(&ssrc), arch_at_free(&sdst);
         if (sr == S_DAMAGED) {
             message_free(&m);
             text_free(&post_p);
             add_report(report, it->id, why);
+            set_fail_kind(kind_out, (oom_s || p_oom()) ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
             return S_DAMAGED;
         }
     }
@@ -1434,13 +1521,15 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
         live_path(folder, &lsrc, it->id, it->landed.items[i]);
         arch_at_of(&ldst, folder, it->month, it->id, it->landed.items[i]);
         if (pause) pause(pause_user, "before-copy-landed");
-        s_result lr = lsrc.failed || ldst.name.failed ? (why = "out of memory", S_DAMAGED)
+        bool oom_l = lsrc.failed || ldst.name.failed;
+        s_result lr = oom_l ? (why = "out of memory", S_DAMAGED)
                     : copy_durable_paused(lsrc.data, &ldst, &why, pause, pause_user, "after-read-landed");
         text_free(&lsrc), arch_at_free(&ldst);
         if (lr == S_DAMAGED) {
             message_free(&m);
             text_free(&post_p);
             add_report(report, it->id, why);
+            set_fail_kind(kind_out, (oom_l || p_oom()) ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
             return S_DAMAGED;
         }
     }
@@ -1451,6 +1540,7 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
     text_free(&post_p);
     if (rm_post != P_OK && rm_post != P_MISSING) {
         add_report(report, it->id, "the post could not be removed");
+        set_fail_kind(kind_out, ARCHIVE_FAIL_WRITE);
         return S_DAMAGED;
     }
     if (pause) pause(pause_user, "after-remove-post");
@@ -1460,57 +1550,6 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
     it->did_unlink = (rm_post == P_OK);
     it->peer_moved = (rm_post == P_MISSING);
     return S_OK;
-}
-
-static void set_fail_kind(archive_fail_kind *out, archive_fail_kind k) {
-    if (!out || k == ARCHIVE_FAIL_NONE) return;
-    if (k == ARCHIVE_FAIL_HELD || *out == ARCHIVE_FAIL_NONE || (k == ARCHIVE_FAIL_OOM && *out != ARCHIVE_FAIL_HELD))
-        *out = k;
-}
-
-static bool has_sub(const char *hay, size_t hay_len, const char *needle) {
-    size_t n = len(needle);
-    if (!n || n > hay_len) return false;
-    for (size_t i = 0; i + n <= hay_len; i++) {
-        size_t j = 0;
-        while (j < n && hay[i + j] == needle[j]) j++;
-        if (j == n) return true;
-    }
-    return false;
-}
-
-static void classify_report_tail(const text *report, size_t from_len, archive_fail_kind *out) {
-    if (!out) return;
-    if (p_oom() || (report && report->failed)) {
-        set_fail_kind(out, ARCHIVE_FAIL_OOM);
-        return;
-    }
-    if (!report || !report->data || report->length <= from_len) {
-        set_fail_kind(out, ARCHIVE_FAIL_DAMAGED);
-        return;
-    }
-    const char *p = report->data + from_len;
-    const char *end = report->data + report->length;
-    while (p < end) {
-        const char *nl = p;
-        while (nl < end && *nl != '\n') nl++;
-        const char *reason = p;
-        for (const char *c = p; c + 1 < nl; c++) {
-            if (c[0] == ':' && c[1] == ' ') { reason = c + 2; break; }
-        }
-        size_t rlen = (size_t)(nl - reason);
-        if (has_sub(reason, rlen, "out of memory")) set_fail_kind(out, ARCHIVE_FAIL_OOM);
-        else if (has_sub(reason, rlen, "cannot be created")
-                 || has_sub(reason, rlen, "cannot be written")
-                 || has_sub(reason, rlen, "cannot be preserved")
-                 || has_sub(reason, rlen, "cannot be flushed")
-                 || has_sub(reason, rlen, "could not be removed")
-                 || has_sub(reason, rlen, "differs from live file"))
-            set_fail_kind(out, ARCHIVE_FAIL_WRITE);
-        else
-            set_fail_kind(out, ARCHIVE_FAIL_DAMAGED);
-        p = nl < end ? nl + 1 : end;
-    }
 }
 
 static s_result archive_store_ex(const char *folder, size_t limit, size_t *moved, text *report,
@@ -1559,6 +1598,7 @@ static s_result archive_store_ex(const char *folder, size_t limit, size_t *moved
         }
         sort_list(&b.ids);
 #ifdef HELIO_TEST_HOOKS
+        if (archive_fail_batch_oom && archive_fail_batch_oom_persist) plat_fail_alloc_after = 1;
         batch_events be = {.items = archive_fail_batch_oom ? NULL : p_alloc(b.ids.count * sizeof *be.items), .count = b.ids.count};
 #else
         batch_events be = {.items = p_alloc(b.ids.count * sizeof *be.items), .count = b.ids.count};
@@ -1580,12 +1620,8 @@ static s_result archive_store_ex(const char *folder, size_t limit, size_t *moved
         } else {
             size_t batch_post_removed = 0;
             for (size_t i = 0; i < be.count; i++) {
-                size_t rep_before = report ? report->length : 0;
-                s_result r = copy_and_unlink_post(folder, &be.items[i], now, report, pause, pause_user);
-                if (r == S_DAMAGED) {
-                    had_damage = true;
-                    classify_report_tail(report, rep_before, kind_out);
-                }
+                s_result r = copy_and_unlink_post(folder, &be.items[i], now, report, kind_out, pause, pause_user);
+                if (r == S_DAMAGED) had_damage = true;
                 if (be.items[i].post_removed) {
                     batch_post_removed++;
                     if (!be.items[i].peer_moved) {
@@ -1610,13 +1646,11 @@ static s_result archive_store_ex(const char *folder, size_t limit, size_t *moved
                 } else {
                     for (size_t i = 0; i < be.count; i++) {
                         if (!be.items[i].post_removed) continue;
-                        size_t rep_before = report ? report->length : 0;
                         const char *why = NULL;
-                        s_result sw = sweep_item_tail(folder, &be.items[i], pause, pause_user, &why);
+                        s_result sw = sweep_item_tail(folder, &be.items[i], pause, pause_user, &why, kind_out);
                         if (sw != S_OK) {
                             add_report(report, be.items[i].id, why);
                             had_damage = true;
-                            classify_report_tail(report, rep_before, kind_out);
                         }
                     }
                 }
