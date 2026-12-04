@@ -65,6 +65,16 @@ title: "TODO-01 -- Heliograph"
 | 28 | §28 | Lock helper proofs of release order and closed pipes | §27 | [x] |
 | 29 | §29 | Lock helper release bound under repeated interrupts | §28 | [x] |
 | 30 | §30 | Agent named by the session variable that names the session | §4 | [ ] |
+| 31 | §31 | Stale work named stale in the inbox | §5 | [ ] |
+| 32 | §32 | Inbox of 99 rows, stale first, then oldest first | §31 | [ ] |
+| 33 | §33 | New inbox installed and proven in every wired project | §32, §17 | [ ] |
+| 34 | §34 | Cadence back on the Heliograph hook | §33 | [ ] |
+| 35 | §35 | Secret marks matched only at a word start | -- | [ ] |
+| 36 | §36 | Daily archive that says why it failed | -- | [ ] |
+| 37 | §37 | Daily archive slot given back after a failure | §36 | [ ] |
+| 38 | §38 | Archive batches read in time linear in the store | §37 | [ ] |
+| 39 | §39 | Sending refusals that say what is wrong | -- | [ ] |
+| 40 | §40 | Message times that are real calendar dates | -- | [ ] |
 
 ## 1. Steps that notice an archived job
 
@@ -1021,6 +1031,213 @@ Filed 2026-11-30 from an operator question (does Heliograph work completely with
 - [ ] Commit: `sessions: the variable that names a session names its agent`
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0 on the section's commit, and each new test fails with its production change reverted (the found agent never kept for the first, written with the call's order for the second).
+
+## 31. Stale work named stale in the inbox
+
+Filed 2026-12-04 from Derick's order (Rizonetech Cadence, Marcus Steyn's jobs `947cf6`, `09aa7e` and `e2ce9a` in the Cadence Heliograph store). The inbox showed the same items from 29 November all morning and hid four of the day's messages, so work reached nobody for over an hour. Derick, 11:22: "the 5 line limit should be a 99 line limit with stale entries priority first and then oldest first". Heliograph already names two late states, `overdue` (a job past its `--due`, `watch_classify_job` in `engine/watch.c`) and `silent` (a taker gone quiet, §5); it has no "stale". Stale is defined here as: a job past its `--due` (overdue); a job taken more than 7 days ago and not done or refused (`job.when` of the take, `engine/store.h`); an open job or an unopened heads-up, finding or answer sent more than 3 days ago. A stale row is marked `stale` in text and `"stale": true` in `--json`. Nothing about staleness archives or hides anything: archiving still moves only closed jobs and seen messages (§2, §12).
+
+**Phase:** 3
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Decide staleness in one place. Done when: one function in `engine/watch.c` answers stale or not for any inbox row, from the message, its job state and the clock.
+2. Show it. Done when: a stale text row carries the word `stale` and its JSON row carries `"stale": true`.
+3. Say so. Done when: the design, README and help define stale.
+
+- [ ] Add `watch_classify_stale` to `engine/watch.c` and `engine/watch.h`: true for an overdue job, for a `TAKEN` job whose take (`job.when`) is more than 7 days before `clock_now`, and for an `OPEN` job or an unseen non-job message sent (`message_time`) more than 3 days before `clock_now`; the two ages as named constants `STALE_TAKEN_DAYS = 7` and `STALE_UNSEEN_DAYS = 3`. Done when: `Watching.test_stale_is_overdue_long_taken_or_long_unopened` (under `run_at` fixed clocks) sees each of the three cases stale one microsecond past its bound and fresh one microsecond before it, a future-dated message fresh, and a closed job never stale. Cheaper substitute: reusing `overdue` alone, which misses an open job nobody took and an answer nobody opened.
+- [ ] Call it from `into_inbox` in `engine/helio.c` for every row the inbox keeps and carry the answer into `format_line` and the JSON `row` (`append_row`). Done when: `Messages.test_a_stale_row_says_stale` sees ` stale` in the text row of a 4-day-old unseen answer and `"stale": true` in its `--json` row, and neither on a 1-day-old one. Cheaper substitute: none.
+- [ ] Keep staleness out of archiving in `engine/archive.c`. Done when: `Archive.test_stale_does_not_archive` shows an unseen 40-day-old answer stays in `messages/` after `helio archive`, and a seen one still moves as §12 says. Cheaper substitute: none.
+- [ ] Define stale in `docs/specs/2026-11-23-heliograph-design.md` (dated note under the inbox heading), in `README.md` and in the inbox line of the help in `engine/helio.c`. Done when: the help comparison test in `tests/test_helio.py` passes and the README names the three cases and their ages. Cheaper substitute: none.
+- [ ] Commit: `inbox: stale work named stale`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0, and `test_stale_is_overdue_long_taken_or_long_unopened` fails with `watch_classify_stale` returning false.
+
+## 32. Inbox of 99 rows, stale first, then oldest first
+
+Filed 2026-12-04 with §31 (same order from Derick). Today `fill_inbox` in `engine/helio.c` walks the store in three urgency passes and `into_inbox` decides each row at once against `SHOW_MESSAGES = 5` and `SHOW_BYTES = 2000` (`engine/helio.c:489`), so the first five items found, oldest first, fill the list and the trailer says only "and N more: helio --all". Wanted: up to 99 rows, every stale row first (oldest first), then every other row oldest first; a stale row is never held; the trailer names what is held by kind ("and 7 more (2 jobs, 5 answers): helio --all"). The hook (`hook` in `engine/helio.c`) and `--json` read the same list. A 2026-12-04 draft that gathered rows per urgency pass and sorted them before the cap was stopped before review; it is in no commit and is not a base for this section. Mind the hook's cost: 99 rows of about 200 bytes is about 20 KB of context on every prompt; `SHOW_BYTES` rises to fit and the section measures the real size.
+
+**Phase:** 3
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Gather, then order. Done when: `into_inbox` adds each kept row to a list and decides nothing about the cap, and one step orders the list stale first, then oldest first.
+2. Cap and budget. Done when: at most 99 rows are shown within the raised byte budget, stale rows before any other, and a held row is counted by kind.
+3. Trailer and JSON. Done when: the trailer names held jobs, answers and notes, and `--json` gives the same rows, `held` and the per-kind counts.
+4. Docs. Done when: design, README and help describe the order, the cap and the trailer.
+
+- [ ] Make `into_inbox` in `engine/helio.c` append each kept row (text line, JSON row, `message_time`, stale, kind) to a list in `listing` instead of applying `SHOW_MESSAGES` there, freeing every gathered buffer on each path (including the archived-meanwhile `S_REFUSED` path). Done when: the existing inbox tests pass unchanged except those asserting the old order or cap, which this section rewrites. Cheaper substitute: sorting inside each urgency pass only, which keeps a fresh urgent row above a stale ordinary one.
+- [ ] Order the gathered list in `fill_inbox`: stale before fresh, then oldest first by `message_time`, ties by id, with an in-engine sort (the engine calls no system function, so no `qsort`). Done when: `Messages.test_stale_rows_first_then_oldest_first` sends fresh and stale rows of every kind and urgency in shuffled order and reads them back in exactly that order. Cheaper substitute: none.
+- [ ] Set `SHOW_MESSAGES = 99` and raise `SHOW_BYTES` to the measured size of 99 full-width rows plus marks and trailer, and show stale rows even past the count or byte budget. Done when: `Messages.test_the_inbox_shows_99_rows` shows 99 of 120 fresh rows with "and 21 more", and `Messages.test_a_stale_row_is_never_held` shows all 120 when all are stale. Cheaper substitute: none.
+- [ ] Count held rows by kind (job, answer, note for heads-ups and findings) and write the trailer `and N more (J jobs, A answers, K notes): helio --all`, naming only kinds with a count, singular for one; recompute `TRAILER_RESERVE` as the exact upper bound and keep the hook's `_Static_assert` style check. Done when: `Messages.test_the_trailer_names_what_is_held` reads the exact trailer for 1 job held, for 2 answers and 1 note held, and `unframe` in `tests/test_helio.py` accepts the new trailer. Cheaper substitute: the old "and N more" line, which hides what kind of work waits.
+- [ ] Give `--json` the same rows, `held`, and new `held_jobs`, `held_answers`, `held_notes` in `finish`. Done when: `JsonReading.test_the_inbox_keeps_the_text_rows_held_and_cut_bodies` is rewritten to the new order and passes, and the JSON ids equal the text ids for a mixed store. Cheaper substitute: none.
+- [ ] Prove a new answer is never hidden behind older unseen items. Done when: `Messages.test_a_new_answer_shows_behind_ten_older_unseen_items` (10 older unseen answers, then a new one) lists all 11, the new one last. Cheaper substitute: none.
+- [ ] Measure the hook's size at 99 rows and record it. Done when: the section's commit message names the byte size of a full 99-row hook output. Cheaper substitute: none.
+- [ ] Rewrite the order, cap and trailer in `docs/specs/2026-11-23-heliograph-design.md` (dated note), `README.md` (the framed inbox example) and the help. Done when: the help comparison and README example tests pass. Cheaper substitute: none.
+- [ ] Commit: `inbox: 99 rows, stale first, then oldest first`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0; `test_stale_rows_first_then_oldest_first` fails with the order step removed and `test_a_stale_row_is_never_held` fails with stale rows held like any other.
+
+## 33. New inbox installed and proven in every wired project
+
+Filed 2026-12-04 with §31 (Derick: "remember the rollout everywhere"). Every project wires the same program: `helio hook claude` in `.claude/settings.json` (or the Conclave SDK's `command -v helio ... helio hook claude` form) and a `helio.conf`, with `helio` reached through `~/.local/bin/helio`, which runs `~/impossible/bin/helio` (§15, §17). Measured 2026-12-04: 44 Impossible app repositories, 6 in `~/www`, 6 in `~/projects`, the Conclave SDK (`/mnt/d/GitHub/Conclave-SDK`) and Rizonetech Cadence (`~/cadence`, its own store `~/.local/share/cadence/signals`). The Conclave SDK has no Heliograph kit: its todo kit README only says Heliograph installs its own hook per project, so no kit changes. Installing the tested build once reaches all of them; this section installs it and proves each one reads the new order. Found 2026-12-04 (bug scan): the installed `~/impossible/bin/helio` is a 30 November build, older than `main`; `helio version`, which `main` has, answers "there is no such command", so agents run code the repository no longer has until this section installs.
+
+**Phase:** 3
+**Needs:** wsl-windows-interop
+**Surface:** no
+
+**Build order:**
+
+1. Install. Done when: the installed `helio` on WSL and Windows is the §32 commit, by the installer's own record (§17).
+2. Prove each project. Done when: a script lists every project with a `helio.conf` or a Heliograph hook and shows its hook runs the installed version and lists rows oldest first.
+3. Record. Done when: a dated note lists every project and its result.
+
+- [ ] Install the §32 commit with the installer of §15, §16 and §17 on WSL and Windows. Done when: `helio version` on both hosts names the §32 commit and the previous program can be put back by the installer. Cheaper substitute: copying the binary by hand, which §17 exists to prevent.
+- [ ] Write `scripts/wired-projects.py` that finds every folder under `~/impossible`, `~/www`, `~/projects`, `/mnt/d/GitHub` and `~/cadence` with a `helio.conf` or a `.claude/settings.json` naming `helio hook claude`, and runs `helio hook claude` there against a scratch store holding one stale and two fresh messages for that project's lane. Done when: it prints one line per project (path, wired by conf or hook, version run, order seen) and exits non-zero when any project runs another version or shows another order. Cheaper substitute: checking the binary alone, which misses a project whose hook names another `helio`.
+- [ ] Run it and record the result in `docs/reviews/01-heliograph/D01-T01-s33-rollout.md`. Done when: every listed project passes, or each one that does not is named with its cause and filed in `todo/findings.md` with `file:line`. Cheaper substitute: none.
+- [ ] Commit: `install: the new inbox in every wired project`
+
+**Test checkpoint:** `python3 scripts/wired-projects.py` exits 0 after the install.
+
+## 34. Cadence back on the Heliograph hook
+
+Filed 2026-12-04 with §31. While Heliograph's inbox hid new work, Rizonetech Cadence (`~/cadence`, commit `0205a60`) built its own inbox from `helio --all --json` and wired its Claude agents' hook to `cadence inbox --hook` (`cadence/gen.py`, `cadence/handoff.py`, both marked `WORKAROUND: helio lists oldest first, caps at 5, expires nothing (09aa7e)`). Once §33 has installed the new inbox, Cadence goes back to `helio hook claude` and keeps only what is its own: `cadence inbox --wait` printing unhandled work that arrived between two waits (it remembers what it showed in `~/.local/share/cadence/inbox/<slug>.json`), and `cadence show` marking seen through `helio show`. The change is in the Cadence repository and follows its `AGENTS.md`: work on `main`, `bin/cadence gen` regenerates the agents' settings, `.venv/bin/python -m pytest -q` before the commit, and Marcus Steyn reviews it.
+
+**Phase:** 3
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Hook. Done when: Cadence's generated Claude settings run `helio hook claude` again.
+2. Inbox. Done when: `cadence inbox` prints helio's own inbox and Cadence's own list builder is gone.
+3. Wait. Done when: `cadence inbox --wait` still reports work that arrived between waits, reading helio's inbox.
+
+- [ ] Put `helio hook claude` back in `render_claude_settings` of `~/cadence/cadence/gen.py`, drop its `WORKAROUND` comment and run `bin/cadence gen`. Done when: `tests/test_gen.py::test_claude_agents_get_heliograph_hook` asserts `helio hook claude` again and every `agents/*/.claude/settings.json` names it. Cheaper substitute: none.
+- [ ] Make `inbox` in `~/cadence/cadence/handoff.py` return `helio` inbox output again and remove `render`, `line`, `hook` and the `--hook` option with their `WORKAROUND` comments. Done when: `cadence inbox` output equals `helio inbox` for the same lane, and no `WORKAROUND: helio lists oldest first` remains in the Cadence repository. Cheaper substitute: none.
+- [ ] Keep `wait`, `pending`, `announced` and `announce` in `~/cadence/cadence/handoff.py`, now reading the new `helio --all --json` fields (stale included), and keep `tests/test_handoff.py::test_answer_between_two_waits_is_reported_at_the_next_wait`. Done when: the Cadence suite passes and that test fails with `wait` taking a fresh baseline instead of the remembered list. Cheaper substitute: none.
+- [ ] Update `~/cadence/rules/team.md`, `~/cadence/rules/platform-claude.md` and `~/cadence/README.md` to the new order (stale first, then oldest first) and regenerate with `bin/cadence gen`. Done when: no Cadence rule says "newest first". Cheaper substitute: none.
+- [ ] Commit in `~/cadence`: `inbox: back on helio hook claude (Heliograph D01 T01 §32)`, then hand it to Marcus Steyn for review with `cadence hand marcus-steyn`. Done when: `git -C ~/cadence log --oneline -1` shows it and the review job exists.
+- [ ] Commit: `todo: Cadence back on the Heliograph hook`
+
+**Test checkpoint:** `cd ~/cadence && .venv/bin/python -m pytest -q` exits 0 on the Cadence commit.
+
+## 35. Secret marks matched only at a word start
+
+Found 2026-12-04 in a bug scan for Derick (reproduced in a scratch store). `secret` in `engine/store.c` (lines 564 to 583) looks for each mark (`sk-`, `ops_`, `AKIA`, `ghp_` and the rest) at every position, so a mark inside a word counts: `task-management-system-for-everyone` (subject, `store_post`, `store.c:702`) and the done note `finished: ask-the-user-for-confirmation-before-deploy` (`store.c:826`) are refused with "this looks like it contains a secret". Words ending in `sk-` (task, ask, disk, risk, desk, mask) are common in subjects, notes and path slugs; `other_lane` in `engine/watch.c` posts overlap heads-ups through the same check (suspected, not run).
+
+**Phase:** 3
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Match at a word start. Done when: a mark counts only at the start of the text or after a character that is not a letter, digit, `_` or `-`.
+2. Prove both ways. Done when: real-looking keys are still refused and the reported words pass.
+
+- [ ] In `secret` of `engine/store.c`, skip a mark whose preceding character is a letter, digit, `_` or `-` (the `-----BEGIN ` mark keeps its own rule). Done when: `Messages.test_words_ending_in_sk_are_not_secrets` sends the subject `task-management-system-for-everyone` and the done note `finished: ask-the-user-for-confirmation-before-deploy` with exit 0. Cheaper substitute: shortening the mark list, which lets real keys through.
+- [ ] Keep every real-key case refused. Done when: `Messages.test_keys_are_still_refused` refuses `sk-` + 24 characters, `ghp_` + 30, `AKIA` + 16 and a PEM private key at the start of a subject, after a space, after `=` and after `:`, each with exit 2 and the same message as today. Cheaper substitute: none.
+- [ ] Prove `helio working` with a path slug ending in `sk-` posts its overlap heads-up. Done when: `Watching.test_an_overlap_on_a_risk_path_is_sent` passes. Cheaper substitute: none.
+- [ ] Commit: `store: secret marks only at a word start`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0 and `test_words_ending_in_sk_are_not_secrets` fails with the word-start check removed.
+
+## 36. Daily archive that says why it failed
+
+Found 2026-12-04 in a bug scan for Derick (reproduced with one bad `.post` file). The first inbox of the day runs `archive_daily`; on failure `engine/helio.c` (about lines 1532 to 1535) frees the report `drep` unread and prints only "helio: daily archive failed", and the inbox exits 3. One damaged old message makes every first inbox of the day exit 3 with no cause. §7 keeps foreign ids off stderr, so the reason must name the cause without another project's ids.
+
+**Phase:** 3
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Say the cause. Done when: the failure line names the kind of failure (damaged message, held folder, write error) and points at `helio archive` and `helio check` for the detail, with no foreign ids.
+
+- [ ] In the daily archive call of `engine/helio.c`, read `drep` before freeing it and print one line with the failure kind and "run helio check", keeping §7's rule that no other project's id reaches stderr. Done when: `Archive.test_the_daily_archive_says_why_it_failed` (one damaged `.post`) reads the kind and `helio check` in stderr and no foreign id. Cheaper substitute: printing the whole report, which leaks other projects' ids.
+- [ ] Give the same reason in `--json` (`problems` or a `why` field, as §21 and §22 set for the inbox). Done when: the same test reads it from the JSON reply. Cheaper substitute: none.
+- [ ] Commit: `archive: the daily archive says why it failed`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0.
+
+## 37. Daily archive slot given back after a failure
+
+Found 2026-12-04 in a bug scan for Derick (reproduced: three inbox calls left `slot.0`, `slot.1` and `slot.2`). `archive_daily` in `engine/archive.c` (about lines 1630 to 1660) gives a claimed slot back only on a hold failure; a damaged result keeps the slot with no `.done` and stops, so each failing first inbox burns one of the ten 20-job slots and the day's 200-job budget is gone after ten calls. A batch can also run past the 60-second slot staleness (see §38), so a peer may publish `.archived` early (suspected).
+
+**Phase:** 3
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Give the slot back. Done when: a slot whose batch failed is removed so the next call can claim it, and a slot whose batch finished gets its `.done`.
+2. Keep a live slot from going stale. Done when: a slot is not judged stale while its batch is still running.
+
+- [ ] In `archive_daily` of `engine/archive.c`, remove the claimed slot (`p_remove`, as the hold path does) when its batch ends damaged, and keep the day's `.archived` unpublished. Done when: `Archive.test_a_failed_daily_slot_is_given_back` (one damaged message, three inbox calls) finds no slot left behind and `slot.0` claimed again by the next call. Cheaper substitute: none.
+- [ ] Refresh the slot's time while its batch runs, or judge staleness from a heartbeat the batch writes, so a batch longer than 60 seconds is not taken over. Done when: `Archive.test_a_long_batch_keeps_its_slot` (a racer pause past 60 seconds of fixed clock) sees no peer publish `.archived` early. Cheaper substitute: raising the 60 seconds, which only moves the race.
+- [ ] Commit: `archive: a failed daily slot is given back`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0.
+
+## 38. Archive batches read in time linear in the store
+
+Found 2026-12-04 in a bug scan for Derick (measured: 20,000 files 3.3 s, 40,000 files 12.7 s). Each 2048-id batch of `helio archive` re-lists the whole `messages/` folder, and `gather_batch` in `engine/archive.c` (about lines 715 to 757, loop at 1478 to 1481) checks every name against the batch with a linear `list_contains` and a max-scan, so the time grows with the square of the store; a store at its 250,000-name admission limit would take minutes. `archive_daily` and `archive_check` pay the same scan.
+
+**Phase:** 3
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. One listing per run. Done when: `helio archive` lists `messages/` once per run, or keeps a cursor, and membership is not a linear scan.
+2. Measure. Done when: archiving a 40,000-file store takes at most twice the time of a 20,000-file one.
+
+- [ ] Replace `list_contains` and the max-scan in `gather_batch` of `engine/archive.c` with a sorted batch and binary search (in-engine, no `qsort`), and walk `messages/` with a resumable cursor instead of re-listing per batch, keeping the bounded batch of §2. Done when: the existing archive tests pass unchanged. Cheaper substitute: a larger batch, which keeps the square growth.
+- [ ] Add a timing test. Done when: `Archive.test_archive_time_grows_linearly` (20,000 and 40,000 eligible files in scratch stores) finds the second run at most 2.5 times the first. Cheaper substitute: none.
+- [ ] Commit: `archive: batches read in linear time`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0.
+
+## 39. Sending refusals that say what is wrong
+
+Found 2026-12-04 in a bug scan for Derick (each reproduced). Three refusals mislead the sender: `--due` checks `minutes > 1000000` before adding the digit (`engine/helio.c` about lines 1117 to 1121), so `--due 9999999` is accepted and `--due 99999999` is refused with "--due is a number of minutes", which is untrue; a subject that starts with `--` (for example `---`) is read as an option (`starts(args[i], "--")`, about line 249) and refused with "there is no such option", with no `--` to end the options; and the subject limit counts bytes (`len(m->subject) > 120`, `engine/store.c:686`), so a 61-character `é` subject is refused with the generic "the message is too long".
+
+**Phase:** 3
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. `--due`. Done when: the limit is checked after the digit and the refusal names the limit.
+2. `--`. Done when: `--` ends the options, so a later word starting with `--` is a subject or body word.
+3. Subject length. Done when: the refusal says the subject is over 120 bytes.
+
+- [ ] In `engine/helio.c`, check `--due` after adding each digit and refuse over the limit with "--due is at most 1000000 minutes". Done when: `Jobs.test_due_has_one_limit` accepts `--due 1000000`, refuses `--due 1000001` and `--due 99999999` with that message, and still refuses `--due 1x` with "--due is a number of minutes". Cheaper substitute: none.
+- [ ] Accept `--` as the end of options in the argument loop of `engine/helio.c`, and list it in the help and `README.md`. Done when: `Messages.test_a_subject_after_double_dash_may_start_with_dashes` sends `ask p/b -- "---"` with exit 0 and subject `---`, and the help comparison test passes. Cheaper substitute: none.
+- [ ] Refuse a long subject in `engine/store.c` with "the subject is over 120 bytes" (and the same for other byte limits that share the generic message). Done when: `Messages.test_a_long_subject_names_its_limit` reads that message for a 61-character `é` subject. Cheaper substitute: none.
+- [ ] Commit: `send: refusals that say what is wrong`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0.
+
+## 40. Message times that are real calendar dates
+
+Found 2026-12-04 in a bug scan for Derick (low impact: only `helio` writes these files). `read_time` in `engine/base.c` accepts any day up to 31 in any month and seconds up to 60, so `2026-02-31T00:00:00Z` reads as 3 March. It validates message times and job steps in `store_parse_post` and `store_apply_step`, and `helio check` should call such a file damaged.
+
+**Phase:** 3
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Check the day against its month. Done when: `read_time` refuses a day past the month's length, leap years counted.
+
+- [ ] Check the day against the month's length (February 29 only in a leap year) in `read_time` of `engine/base.c`, and keep seconds at most 59 unless the design allows a leap second. Done when: `Damage.test_an_impossible_date_is_damage` makes `helio check` exit 3 on a `.post` whose time is `2026-02-31T00:00:00Z`, and `2028-02-29T00:00:00Z` still reads. Cheaper substitute: none.
+- [ ] Commit: `base: message times are real calendar dates`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0.
 
 ## Verification
 
