@@ -67,7 +67,7 @@ title: "TODO-01 -- Heliograph"
 | 30 | §30 | Agent named by the session variable that names the session | §4 | [x] |
 | 31 | §31 | Stale work named stale in the inbox | §5 | [x] |
 | 32 | §32 | Inbox of 99 rows, stale first, then oldest first | §31 | [x] |
-| 33 | §33 | New inbox installed and proven in every wired project | §32, §17 | [ ] |
+| 33 | §33 | New inbox installed and proven in every wired project | §32, §17 | [x] |
 | 34 | §34 | Cadence back on the Heliograph hook | §33 | [ ] |
 | 35 | §35 | Secret marks matched only at a word start | -- | [ ] |
 | 36 | §36 | Daily archive that says why it failed | -- | [ ] |
@@ -1131,6 +1131,9 @@ Filed 2026-12-04 with §31 (Derick: "remember the rollout everywhere"). Every pr
 - [x] Commit: `install: the new inbox in every wired project`
 
 **Test checkpoint:** `python3 scripts/wired-projects.py` and `python3 -m unittest tests/test_wired_projects.py` exit 0 after the install.
+
+> **Verified:** 2026-12-04 | §33 | a31d518e943af5f46edda7a84ac6546b828f245e
+> **Review:** `docs/reviews/d01-t01-s33.json`
 
 ## 34. Cadence back on the Heliograph hook
 

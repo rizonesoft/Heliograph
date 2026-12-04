@@ -1,0 +1,87 @@
+{
+  "ref": "D01 T01 \u00a733",
+  "title": "New inbox installed and proven in every wired project",
+  "implementation_sha": "a31d518e943af5f46edda7a84ac6546b828f245e",
+  "date": "2026-12-04",
+  "reviews": [
+    {
+      "round": 1,
+      "report": "docs/reviews/01-heliograph/D01-T01-s33.md",
+      "verdict": "fixed"
+    }
+  ],
+  "checks": [
+    "python3 -m unittest tests/test_wired_projects.py (Ran 9 tests in 2.306s, OK); python3 scripts/wired-projects.py --report docs/reviews/01-heliograph/D01-T01-s33-rollout.md --expect-commit 8014b5e867ccd9667e86c5be371cb0bc61309a35 --expect-previous a662755532b4a36b4231b87c6e8a8c6e4f3ac673 (77 passed, 13 deferred to \u00a734, 0 failed); CI build.yml green at https://github.com/rizonesoft/Heliograph/actions/runs/47410200143"
+  ],
+  "completion": {
+    "report": "docs/reviews/01-heliograph/D01-T01-s33.md",
+    "verdict": "reconciled",
+    "candidate": "a31d518e943af5f46edda7a84ac6546b828f245e",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "filed": []
+  },
+  "rounds_spent": 1,
+  "round_cap": 33,
+  "plan": {
+    "report": "docs/reviews/01-heliograph/D01-T01-s33.md",
+    "candidate": "13028ee9ce3cf0661b181b274f98076c18bf57b2",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "effort": "medium",
+    "lenses": [
+      "plan"
+    ]
+  },
+  "schedule_sha": "13028ee9ce3cf0661b181b274f98076c18bf57b2",
+  "schedule": {
+    "policy": "three-pass",
+    "pass_cap": 33,
+    "blocking": [
+      "P1",
+      "P2"
+    ],
+    "plan": {
+      "effort": "medium",
+      "lenses": [
+        "plan"
+      ]
+    },
+    "rounds": [
+      {
+        "effort": "medium",
+        "lenses": [
+          "adversarial",
+          "integration",
+          "source-defect",
+          "consistency",
+          "quality",
+          "optimization",
+          "design"
+        ]
+      }
+    ],
+    "completion": {
+      "effort": "low",
+      "lenses": [
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "reconciliation": {
+      "effort": "low",
+      "lenses": [
+        "adversarial",
+        "integration",
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "lenses": {
+      "thread-safety": "Which state is reached from two threads (UI, worker, callback, timer) without one lock or atomic owning it, and which lock order, wait, cancellation or teardown can deadlock or run after its owner is gone?",
+      "memory-safety": "Which pointer, reference, view, handle or iterator can outlive what it refers to, and which size, index or cast is trusted unchecked?"
+    }
+  },
+  "passes_spent": 13,
+  "pass_cap": 33
+}
