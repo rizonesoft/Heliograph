@@ -86,7 +86,7 @@ class ProjectResult:
         return self.status in ("ok", "deferred-to-s34")
 
 
-def _child_setup(parent_pid: int):
+def _child_setup(parent_pid: int, orig_mask: set[int]):
     def setup() -> None:
         os.setsid()
         try:
@@ -95,6 +95,7 @@ def _child_setup(parent_pid: int):
             pass
         if os.getppid() != parent_pid:
             os._exit(1)
+        signal.pthread_sigmask(signal.SIG_SETMASK, orig_mask)
     return setup
 
 
@@ -107,7 +108,7 @@ def run_in_pgrp(
     timeout: float = 15.0,
 ) -> subprocess.CompletedProcess[str]:
     term_sigs = {signal.SIGTERM, signal.SIGINT}
-    signal.pthread_sigmask(signal.SIG_BLOCK, term_sigs)
+    orig_mask = signal.pthread_sigmask(signal.SIG_BLOCK, term_sigs)
     try:
         proc = subprocess.Popen(
             cmd,
@@ -117,11 +118,11 @@ def run_in_pgrp(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            preexec_fn=_child_setup(os.getpid()),
+            preexec_fn=_child_setup(os.getpid(), orig_mask),
         )
         _ACTIVE_CHILD_PGIDS.add(proc.pid)
     finally:
-        signal.pthread_sigmask(signal.SIG_UNBLOCK, term_sigs)
+        signal.pthread_sigmask(signal.SIG_SETMASK, orig_mask)
     try:
         stdout, stderr = proc.communicate(input=input_text, timeout=timeout)
     except BaseException:
@@ -297,6 +298,8 @@ def resolve_hook_executable(
         for seg in segments
         for tok in seg
     )
+    if assigns_path and len(segments) > 1:
+        return None, probe_env, False, None, "hook combines inline PATH assignment with compound shell operators"
 
     for seg in segments:
         idx = 0
@@ -763,7 +766,9 @@ def build_report(
         if wsl_cur and wsl_prev and wsl_cur == wsl_prev:
             host_errors.append(f"rollback previous commit equals current commit ({wsl_cur})")
         s32_sha = _s32_minimum_sha()
-        if s32_sha and wsl_cur and not _is_ancestor(s32_sha, wsl_cur):
+        if not s32_sha:
+            host_errors.append("cannot read stamped D01 T01 §32 receipt (docs/reviews/d01-t01-s32.json)")
+        elif wsl_cur and not _is_ancestor(s32_sha, wsl_cur):
             host_errors.append(f"installed commit {wsl_cur} does not include stamped D01 T01 §32 ({s32_sha})")
         if expect_commit and (wsl_cur != expect_commit or win_cur != expect_commit):
             host_errors.append(f"installed commit mismatch (wsl={wsl_cur}, win={win_cur}, expected={expect_commit})")

@@ -322,11 +322,34 @@ class TestWiredProjects(unittest.TestCase):
         _write_settings(proj3, {
             "SessionStart": [{"hooks": [{"type": "command", "command": f'PATH="{self.bin_dir}:$PATH" python3 "${{CLAUDE_PROJECT_DIR:-.}}/.claude/hooks/heliograph_inbox.py"'}]}],
         })
+        # 4. Compound shell command with inline PATH= is refused rather than silently dropping the guard.
+        proj4 = root / "compound-path"
+        _write_conf(proj4, "cpath", "main")
+        _write_settings(proj4, {
+            "SessionStart": [{"hooks": [{"type": "command", "command": f'false && PATH="{self.bin_dir}:$PATH" helio hook claude'}]}],
+        })
         res = self._run_script([root])
         self.assertNotEqual(res.returncode, 0)
         self.assertEqual(res.stdout.count("hook did not invoke resolved helio executable for hook claude"), 2, res.stdout)
         self.assertIn("hook redirected or cleared store at runtime", res.stdout)
+        self.assertIn("hook combines inline PATH assignment with compound shell operators", res.stdout)
         self.assertEqual(list(self.sentinel_store.iterdir()), [])
+
+    def test_child_does_not_inherit_blocked_term_signals(self) -> None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("wired_projects", SCRIPT)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["wired_projects"] = mod
+        spec.loader.exec_module(mod)
+        proc = mod.run_in_pgrp(
+            [sys.executable, "-c", "import signal; m = signal.pthread_sigmask(signal.SIG_BLOCK, []); print(sorted(int(s) for s in m))"],
+            timeout=10.0,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        blocked = json.loads(proc.stdout.strip())
+        self.assertNotIn(int(signal.SIGTERM), blocked)
+        self.assertNotIn(int(signal.SIGINT), blocked)
 
     def test_store_tamper_refused_without_leaking_command(self) -> None:
         root = self.tmp / "repos"
