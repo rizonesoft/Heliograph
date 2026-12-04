@@ -32,6 +32,9 @@ extern bool archive_fail_batch_oom;
 extern bool archive_fail_batch_oom_persist;
 extern bool archive_fail_sync_oom;
 extern bool archive_fail_daily_hold;
+extern bool archive_fail_slot_remove;
+extern bool archive_fail_slot_done;
+extern bool archive_fail_slot_beat;
 extern bool helio_fail_snapshot_hold;
 extern bool watch_fail_session_oom;
 extern size_t plat_fail_alloc_after;
@@ -72,6 +75,8 @@ static void on_pause(void *user, const char *stage) {
     add(&paused, ctx->folder), add(&paused, "/paused."), add(&paused, stage);
     add(&resume, ctx->folder), add(&resume, "/resume."), add(&resume, stage);
     if (!paused.failed && !resume.failed) {
+        uint64_t saved_now = plat_now_override, saved_step = plat_now_step;
+        plat_now_override = 0, plat_now_step = 0;
         p_write(paused.data, "x", 1, true, "p");
         for (uint64_t until = p_now() + 30000000;;) {
             char *data = NULL;
@@ -85,6 +90,7 @@ static void on_pause(void *user, const char *stage) {
                 break;
             }
         }
+        plat_now_override = saved_now, plat_now_step = saved_step;
     }
     text_free(&paused);
     text_free(&resume);
@@ -488,6 +494,18 @@ int racer(int count, char **args) {
         archive_fail_daily_hold = true;
         return helio(count - 1, args + 1);
     }
+    if (count >= 3 && same(args[1], "--fail-slot-remove-cli")) {
+        archive_fail_slot_remove = true;
+        return helio(count - 1, args + 1);
+    }
+    if (count >= 3 && same(args[1], "--fail-slot-done-cli")) {
+        archive_fail_slot_done = true;
+        return helio(count - 1, args + 1);
+    }
+    if (count >= 3 && same(args[1], "--fail-slot-beat-cli")) {
+        archive_fail_slot_beat = true;
+        return helio(count - 1, args + 1);
+    }
     if (count >= 3 && same(args[1], "--fail-snapshot-hold-cli")) {
         helio_fail_snapshot_hold = true;
         return helio(count - 1, args + 1);
@@ -518,6 +536,9 @@ int racer(int count, char **args) {
         for (const char *p = args[2]; *p >= '0' && *p <= '9'; p++) v = v * 10 + (uint64_t)(*p - '0');
         for (const char *p = args[3]; *p >= '0' && *p <= '9'; p++) step = step * 10 + (uint64_t)(*p - '0');
         plat_now_override = v, plat_now_step = step;
+        if (same(args[4], "--pause-cli") || same(args[4], "--inbox-budget-cli")
+            || (starts(args[4], "--fail-") && len(args[4]) > 10 && same(args[4] + len(args[4]) - 4, "-cli")))
+            return racer(count - 3, args + 3);
         return helio(count - 3, args + 3);
     }
     if (count >= 4 && same(args[1], "--max-names")) {
