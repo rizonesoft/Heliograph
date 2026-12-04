@@ -70,7 +70,7 @@ title: "TODO-01 -- Heliograph"
 | 33 | §33 | New inbox installed and proven in every wired project | §32, §17 | [x] |
 | 34 | §34 | Cadence back on the Heliograph hook | §33 | [x] |
 | 35 | §35 | Secret marks matched only at a word start | -- | [x] |
-| 36 | §36 | Daily archive that says why it failed | -- | [ ] |
+| 36 | §36 | Daily archive that says why it failed | -- | [x] |
 | 37 | §37 | Daily archive slot given back after a failure | §36 | [ ] |
 | 38 | §38 | Archive batches read in time linear in the store | §37 | [ ] |
 | 39 | §39 | Sending refusals that say what is wrong | -- | [ ] |
@@ -1211,6 +1211,9 @@ Found 2026-12-04 in a bug scan for Derick (reproduced with one bad `.post` file)
 - [x] Commit: `archive: the daily archive says why it failed`
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0.
+
+> **Verified:** 2026-12-05 | §36 | 780cf53460cad9b8a31adefe8ce9030eb22c01f8
+> **Review:** `docs/reviews/d01-t01-s36.json`
 
 ## 37. Daily archive slot given back after a failure
 
