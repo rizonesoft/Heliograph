@@ -560,8 +560,14 @@ static void emit_log_row(listing *l, const text *one) {
    (csv_given; NULL then means they could not be read), else from the store. */
 static void log_row(listing *l, store *s, const message *m, const line_info *info, bool job_ok, bool csv_given, const char *csv) {
     bool err = false;
+    int seen = seen_of(s, m, l->reader, &err);
+    bool stale = false;
+    if (!m->archived) {
+        if (is_job(m)) stale = job_ok && watch_classify_stale(m, &info->now, l->clock_now);
+        else stale = !err && seen == 0 && watch_classify_stale(m, NULL, l->clock_now);
+    }
     row r = {.m = m, .now = &info->now, .damaged = is_job(m) && (!job_ok || info->landed_bad || (csv_given && !csv)), .overdue = job_ok && info->overdue,
-             .silent = job_ok && info->silent, .seen = seen_of(s, m, l->reader, &err), .body_n = len(or_empty(m->body))};
+             .silent = job_ok && info->silent, .stale = stale, .seen = seen, .body_n = len(or_empty(m->body))};
     text landed = {0};
     s_result lr = S_OK;
     if (csv_given && csv && is_job(m) && job_ok) landed_array_of(&landed, csv), r.landed = landed.data;
@@ -627,7 +633,8 @@ static bool into_inbox(store *s, const message *m, void *user) {
     if (!same(m->urgency, l->urgency)) return true;
     if (!may_see(m, l->me.lane)) return true;
     job now = {0};
-    bool good = true, overdue = false, silent = false;
+    bool good = true, overdue = false, silent = false, have_seen = false, seen_err = false;
+    int seen_val = -1;
     bool targeted = m->for_session && *m->for_session;
     bool mine = is_for(m, l->me);
     bool report_to = is_job(m) && (same(m->from, l->me.lane) || owns(l->me.lane, m)); /* overdue or silent jobs go to sender and owner */
@@ -637,9 +644,11 @@ static bool into_inbox(store *s, const message *m, void *user) {
     if (!is_job(m)) {
         if (mine) {
             bool seen = false;
-            s_result sr = store_was_seen(s, m->id, l->me, false, 0, &seen);
+            s_result sr = store_message_seen(s, m, l->me, &seen);
             if (sr == S_OK && seen) return true;
-            if (sr != S_OK) good = false;
+            have_seen = true;
+            if (sr == S_OK) seen_val = 0;
+            else good = false, seen_err = true;
         } else {
             bool target_seen = false, alert_seen = false;
             actor target = {.lane = m->to, .session = m->for_session};
@@ -717,9 +726,10 @@ static bool into_inbox(store *s, const message *m, void *user) {
                 size_t width = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : lead >= 0xC0 ? 2 : 1;
                 if (k < body_n && width > body_n - k) body_n = k;
             }
-            bool err = false;
+            bool err = have_seen ? seen_err : false;
+            int row_seen = have_seen ? seen_val : seen_of(s, m, l->reader, &err);
             row r = {.m = m, .now = &now, .damaged = is_job(m) && !good, .overdue = overdue, .silent = silent, .stale = stale, .cut = cut,
-                     .silent_target = silent ? alert_for : NULL, .seen = seen_of(s, m, l->reader, &err), .body_n = body_n};
+                     .silent_target = silent ? alert_for : NULL, .seen = row_seen, .body_n = body_n};
             s_result lr = row_landed(s, &r, &landed_json);
             if (lr == S_REFUSED) { /* archived meanwhile: no row, as the text path */
                 text_free(&landed_json), text_free(&one);
@@ -914,15 +924,22 @@ static int show(store *s, const char *id, actor me, const place *here, const opt
     if (reply.on) {
         /* The row as it stands before this call's own acknowledgment, with the whole body, and the flags log gives. */
         bool err = false, overdue = lr == S_OK && info.overdue, silent = false;
+        uint64_t show_now = p_now();
         if (lr == S_OK && is_job(&m)) {
             session_cache sc = {0};
-            if (!watch_classify_job(s, here, &m, &info.now, p_now(), &sc, &overdue, &silent)) late_why = "the sessions cannot be read";
+            if (!watch_classify_job(s, here, &m, &info.now, show_now, &sc, &overdue, &silent)) late_why = "the sessions cannot be read";
             sessions_cache_free(&sc);
         }
         const char *target = NULL;
         if (alert_outstanding) silent = true, target = m.for_session;
+        int seen = seen_of(s, &m, me, &err);
+        bool stale = false;
+        if (!m.archived) {
+            if (is_job(&m)) stale = lr == S_OK && watch_classify_stale(&m, &info.now, show_now);
+            else stale = !err && seen == 0 && watch_classify_stale(&m, NULL, show_now);
+        }
         row r = {.m = &m, .now = &info.now, .damaged = is_job(&m) && (lr != S_OK || info.landed_bad), .overdue = overdue,
-                 .silent = silent, .silent_target = target, .seen = seen_of(s, &m, me, &err), .body_n = len(or_empty(m.body))};
+                 .silent = silent, .stale = stale, .silent_target = target, .seen = seen, .body_n = len(or_empty(m.body))};
         if (err && !late_why) late_why = s->why;
         text landed = {0};
         s_result rl = row_landed(s, &r, &landed);
@@ -935,7 +952,7 @@ static int show(store *s, const char *id, actor me, const place *here, const opt
                 return ar == S_DAMAGED ? fail(s->why, 3) : fail("it was archived", S_REFUSED); /* unread is not gone */
             }
             message_free(&m);
-            m = arch, r.m = &m, r.body_n = len(or_empty(m.body)), r.seen = seen_of(s, &m, me, &err);
+            m = arch, r.m = &m, r.stale = false, r.body_n = len(or_empty(m.body)), r.seen = seen_of(s, &m, me, &err);
             text_free(&landed);
             landed = (text){0};
             rl = row_landed(s, &r, &landed);

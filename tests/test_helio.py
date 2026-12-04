@@ -274,9 +274,25 @@ class Messages(Base):
             self.assertIn(mid, hk_by_id)
             self.assertIn(" stale", hk_by_id[mid])
 
-        # Aged targeted message: owner acks owner alert, target still sees stale row, target show omits it.
+        # Cross-command consistency: inbox --json, log --json, and show --json agree on stale for the same job.
+        due_job = at(t0, "ask", "os/userland", "overdue job", "--due", "60").stdout.decode().strip()
+        in_due = {m["id"]: m for m in json.loads(at(t_now, "inbox", "--all", "--json", me="os/userland").stdout.decode())["messages"]}
+        log_due = {m["id"]: m for m in json.loads(at(t_now, "log", "--json", me="os/userland").stdout.decode())["messages"]}
+        show_due = json.loads(at(t_now, "show", due_job, "--json", me="os/userland").stdout.decode())
+        show_fresh = json.loads(at(t_now, "show", fresh_ids["job"], "--json", me="os/userland").stdout.decode())
+        self.assertIs(in_due[due_job]["stale"], True)
+        self.assertIs(log_due[due_job]["stale"], True)
+        self.assertIs(show_due["stale"], True)
+        self.assertIs(log_due[fresh_ids["job"]]["stale"], False)
+        self.assertIs(show_fresh["stale"], False)
+
+        # Aged targeted message: owner sees silent alert, owner show acks it, target still sees stale row, target show omits it.
         targeted = at(t0, "tell", "os/userland", "targeted old", "--for-session", "s-target").stdout.decode().strip()
+        owner_before = json.loads(at(t_now, "inbox", "--all", "--json", me="os/owner").stdout.decode())
+        self.assertIn(targeted, {m["id"] for m in owner_before["messages"]})
         at(t_now, "show", targeted, me="os/owner")
+        owner_after = json.loads(at(t_now, "inbox", "--all", "--json", me="os/owner").stdout.decode())
+        self.assertNotIn(targeted, {m["id"] for m in owner_after["messages"]})
         tgt_json = json.loads(at(t_now, "inbox", "--all", "--json", "--session", "s-target", me="os/userland").stdout.decode())
         tgt_by_id = {m["id"]: m for m in tgt_json["messages"]}
         self.assertIn(targeted, tgt_by_id)
@@ -285,50 +301,81 @@ class Messages(Base):
         tgt_after = json.loads(at(t_now, "inbox", "--all", "--json", "--session", "s-target", me="os/userland").stdout.decode())
         self.assertNotIn(targeted, {m["id"] for m in tgt_after["messages"]})
 
-        # Unconfirmed state: damaged job replay and unreadable seen mark never emit stale on text, JSON, or hook.
-        st_bad = self.store / "bad_store"
-        st_bad.mkdir()
-        self.assertEqual(run(st_bad, "init", me=None).returncode, 0)
-        bad_job = run_at(st_bad, t0, "ask", "os/userland", "bad job", me="os/main", body=b"b").stdout.decode().strip()
-        run_at(st_bad, t0, "take", bad_job, me="os/userland")
-        step_files = [p for p in (st_bad / "messages").iterdir() if p.name.startswith(bad_job + ".") and not p.name.endswith(".post")]
+        # Archive-aware seen check: a live old note whose seen mark lives in archive/ is treated as seen (never seen:true + stale:true).
+        arch_note = at(t0, "tell", "os/userland", "archived seen note").stdout.decode().strip()
+        arch_month = self.store / "archive" / "2027-01"
+        arch_month.mkdir(parents=True, exist_ok=True)
+        put(arch_month / f"{arch_note}.seen.os+userland", "seen\n")
+        arch_inbox = json.loads(at(t_now, "inbox", "--all", "--json", me="os/userland").stdout.decode())
+        self.assertNotIn(arch_note, {m["id"] for m in arch_inbox["messages"]})
+
+        # Unconfirmed state (isolated stores): damaged job replay never emits stale on text, JSON, or hook.
+        st_bad_job = self.store / "bad_job_store"
+        st_bad_job.mkdir()
+        self.assertEqual(run(st_bad_job, "init", me=None).returncode, 0)
+        bad_job = run_at(st_bad_job, t0, "ask", "os/userland", "bad job", me="os/main", body=b"b").stdout.decode().strip()
+        run_at(st_bad_job, t0, "take", bad_job, me="os/userland")
+        step_files = [p for p in (st_bad_job / "messages").iterdir() if p.name.startswith(bad_job + ".") and not p.name.endswith(".post")]
         self.assertTrue(step_files)
         put(step_files[0], "corrupt step\n")
-        bad_note = run_at(st_bad, t0, "tell", "os/userland", "bad seen", me="os/main", body=b"b").stdout.decode().strip()
-        # Make store_was_seen fail by placing a directory at the lane's seen-mark filename.
-        seen_name = f"{bad_note}.seen.os+userland"
-        (st_bad / "messages" / seen_name).mkdir()
+        r_bj_txt = run_at(st_bad_job, t_now, "inbox", "--all", me="os/userland")
+        self.assertEqual(r_bj_txt.returncode, 3)
+        bj_txt_lines = r_bj_txt.stdout.decode().splitlines()
+        self.assertTrue(any(bad_job in line and "damaged" in line and " stale" not in line for line in bj_txt_lines), bj_txt_lines)
+        r_bj_json = run_at(st_bad_job, t_now, "inbox", "--all", "--json", me="os/userland")
+        self.assertEqual(r_bj_json.returncode, 3)
+        bj_j = {m["id"]: m for m in json.loads(r_bj_json.stdout.decode())["messages"]}
+        self.assertIs(bj_j[bad_job]["stale"], False)
+        r_bj_hook = run_at(st_bad_job, t_now, "hook", "claude", me="os/userland")
+        self.assertIn("damaged", r_bj_hook.stdout.decode())
+        self.assertTrue(any(bad_job in line and " stale" not in line for line in r_bj_hook.stdout.decode().splitlines()))
 
-        r_bad_txt = run_at(st_bad, t_now, "inbox", "--all", me="os/userland")
-        self.assertEqual(r_bad_txt.returncode, 3)
-        bad_txt_lines = r_bad_txt.stdout.decode().splitlines()
-        self.assertTrue(any(bad_job in line and "damaged" in line and " stale" not in line for line in bad_txt_lines), bad_txt_lines)
-        self.assertTrue(any(bad_note in line and " stale" not in line for line in bad_txt_lines), bad_txt_lines)
-        r_bad_json = run_at(st_bad, t_now, "inbox", "--all", "--json", me="os/userland")
-        self.assertEqual(r_bad_json.returncode, 3)
-        bad_j = {m["id"]: m for m in json.loads(r_bad_json.stdout.decode())["messages"]}
-        self.assertIs(bad_j[bad_job]["stale"], False)
-        self.assertIs(bad_j[bad_note]["stale"], False)
-        r_bad_hook = run_at(st_bad, t_now, "hook", "claude", me="os/userland")
-        self.assertIn("damaged", r_bad_hook.stdout.decode())
-        for line in r_bad_hook.stdout.decode().splitlines():
-            if bad_job in line or bad_note in line:
-                self.assertNotIn(" stale", line)
+        # Unconfirmed state (isolated store): unreadable seen mark on a note never emits stale on text, JSON, or hook.
+        st_bad_note = self.store / "bad_note_store"
+        st_bad_note.mkdir()
+        self.assertEqual(run(st_bad_note, "init", me=None).returncode, 0)
+        bad_note = run_at(st_bad_note, t0, "tell", "os/userland", "bad seen", me="os/main", body=b"b").stdout.decode().strip()
+        (st_bad_note / "messages" / f"{bad_note}.seen.os+userland").mkdir()
+        r_bn_txt = run_at(st_bad_note, t_now, "inbox", "--all", me="os/userland")
+        self.assertEqual(r_bn_txt.returncode, 0)
+        bn_txt_lines = r_bn_txt.stdout.decode().splitlines()
+        self.assertTrue(any(bad_note in line and " stale" not in line for line in bn_txt_lines), bn_txt_lines)
+        r_bn_json = run_at(st_bad_note, t_now, "inbox", "--all", "--json", me="os/userland")
+        self.assertEqual(r_bn_json.returncode, 3)
+        bn_j = {m["id"]: m for m in json.loads(r_bn_json.stdout.decode())["messages"]}
+        self.assertIsNone(bn_j[bad_note]["seen"])
+        self.assertIs(bn_j[bad_note]["stale"], False)
+        r_bn_hook = run_at(st_bad_note, t_now, "hook", "claude", me="os/userland")
+        bn_hook_lines = r_bn_hook.stdout.decode().splitlines()
+        self.assertTrue(any(bad_note in line and " stale" not in line for line in bn_hook_lines), bn_hook_lines)
 
     def test_stale_is_documented_in_help_readme_and_design(self):
         helped = self.helio("help", me=None).stdout.decode()
         inbox_lines = [line for line in helped.splitlines() if "helio --as <project/lane>" in line]
         self.assertEqual(len(inbox_lines), 1, inbox_lines)
-        for token in ("stale", "overdue", "7d", "3d"):
-            self.assertIn(token, inbox_lines[0])
+        for phrase in ("stale:", "overdue", "taken >7d", "open/unseen >3d"):
+            self.assertIn(phrase, inbox_lines[0])
         root = Path(__file__).resolve().parent.parent
         readme = (root / "README.md").read_text(encoding="utf-8")
-        for token in ("overdue", "7 days", "3 days", '"stale":true'):
-            self.assertIn(token, readme)
+        stale_paras = [p for p in readme.split("\n\n") if '"stale":true' in p]
+        self.assertEqual(len(stale_paras), 1, stale_paras)
+        for phrase in (
+            "overdue job (past `--due`)",
+            "taken job more than 7 days after its take time",
+            "open job or unseen heads-up, finding or answer more than 3 days after it was sent",
+        ):
+            self.assertIn(phrase, stale_paras[0])
         design = (root / "docs/specs/2026-11-23-heliograph-design.md").read_text(encoding="utf-8")
-        reach_sec = design[design.index("## How does it reach the reader?"):design.index("## Commands")]
-        for token in ("overdue", "7 days", "3 days", '"stale":true'):
-            self.assertIn(token, reach_sec)
+        start = design.index("## How does it reach the reader?")
+        end = design.index("\n## ", start + 1)
+        reach_sec = design[start:end]
+        for phrase in (
+            '"stale":true',
+            "overdue job (past `--due`)",
+            "`TAKEN` job more than 7 days after its take time",
+            "`OPEN` job or unseen heads-up, finding or answer more than 3 days after it was sent",
+        ):
+            self.assertIn(phrase, reach_sec)
 
 
 class Jobs(Base):
@@ -2628,6 +2675,7 @@ class Archive(Base):
 
         # Seen 40-day-old answer moved to archive; unseen answer and both stale jobs stay live.
         self.assertFalse((self.store / f"messages/{seen_ans}.post").exists())
+        self.assertTrue(list((self.store / "archive").rglob(f"{seen_ans}.post")))
         for live_id in (unseen_ans, stale_open, stale_taken):
             self.assertTrue((self.store / f"messages/{live_id}.post").exists(), live_id)
 

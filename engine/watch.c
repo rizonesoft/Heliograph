@@ -19,9 +19,6 @@ bool watch_classify_stale(const message *m, const job *now, uint64_t clock_now) 
             uint64_t bound = (uint64_t)STALE_TAKEN_DAYS * day_us;
             return clock_now > now->when && (clock_now - now->when) > bound;
         }
-        uint64_t sent = message_time(m);
-        uint64_t bound = (uint64_t)STALE_UNSEEN_DAYS * day_us;
-        return sent > 0 && clock_now > sent && (clock_now - sent) > bound;
     }
     uint64_t sent = message_time(m);
     uint64_t bound = (uint64_t)STALE_UNSEEN_DAYS * day_us;
