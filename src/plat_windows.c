@@ -54,7 +54,6 @@ void *p_alloc(size_t bytes) {
     return p;
 }
 void p_free(void *memory) { im_free(memory); }
-p_result p_read(const char *path, size_t most, char **data, size_t *length) { return from(im_read(path, most, data, length)); }
 p_result p_write(const char *path, const char *data, size_t length, bool replace, const char *unique) {
 #ifdef HELIO_TEST_HOOKS
     if (plat_fail_sync) return P_FAILED;
@@ -93,6 +92,73 @@ static bool passing_win(p_wait *wait, DWORD error) {
     if (ms_now() - wait->first >= HOLD_BUDGET_MS) return false;
     Sleep(4);
     return ms_now() - wait->first < HOLD_BUDGET_MS; /* a budget that ran out while asleep gets no further try */
+}
+
+static p_result read_handle(HANDLE h, p_wait *wait, size_t most, char **data, size_t *length) {
+    char *buf = NULL;
+    size_t used = 0, cap = 0;
+    char part[4096];
+    DWORD got = 0;
+    p_result r = P_OK;
+    for (;;) {
+        if (!ReadFile(h, part, sizeof part, &got, NULL)) {
+            DWORD error = GetLastError();
+            if (error == ERROR_BROKEN_PIPE) break;
+            if (error == ERROR_LOCK_VIOLATION && passing_win(wait, error)) continue;
+            r = P_FAILED;
+            break;
+        }
+        if (!got) break;
+        if (got > most - used) {
+            r = P_TOO_LARGE;
+            break;
+        }
+        if (used + got + 1 > cap) {
+            size_t next = cap ? cap * 2 : 256;
+            while (next < used + got + 1) next *= 2;
+            char *grown = p_alloc(next);
+            if (!grown) {
+                r = P_FAILED;
+                break;
+            }
+            if (used) memcpy(grown, buf, used);
+            p_free(buf);
+            buf = grown, cap = next;
+        }
+        memcpy(buf + used, part, got);
+        used += got;
+    }
+    if (r == P_OK && !buf) {
+        buf = p_alloc(1);
+        if (!buf) r = P_FAILED;
+    }
+    if (r != P_OK) {
+        p_free(buf);
+        return r;
+    }
+    buf[used] = 0;
+    *data = buf, *length = used;
+    return P_OK;
+}
+
+p_result p_read(const char *path, size_t most, char **data, size_t *length) {
+    wchar_t *wide = im_wide(path);
+    if (!wide) { oom_seen = true; return P_FAILED; }
+    HANDLE file;
+    DWORD error = 0;
+    p_wait wait = {0};
+    for (;;) {
+        file = CreateFileW(wide, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+        if (file != INVALID_HANDLE_VALUE) break;
+        error = GetLastError();
+        if (!passing_win(&wait, error)) break;
+    }
+    im_free(wide);
+    if (file == INVALID_HANDLE_VALUE)
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? P_MISSING : P_FAILED;
+    p_result r = read_handle(file, &wait, most, data, length);
+    CloseHandle(file);
+    return r;
 }
 
 /* A refusal that means another program holds the name (not a permission, which refuses as access denied too). */
@@ -679,32 +745,15 @@ static p_result open_inside(const char *path, DWORD access, HANDLE *out, p_wait 
 
 p_result p_dir_read(p_dir *dir, const char *name, size_t most, char **data, size_t *length) {
     char *path = inside(dir, name);
-    if (!path) return P_FAILED;
+    if (!path) { oom_seen = true; return P_FAILED; }
     HANDLE h;
     p_wait wait = {0}; /* one wait from the open to the end of the read, as the SDK's im_read */
     p_result r = open_inside(path, GENERIC_READ, &h, &wait);
     im_free(path);
     if (r != P_OK) return r;
-    im_text text = {0};
-    char part[4096];
-    DWORD got = 0;
-    for (r = P_OK; r == P_OK;) {
-        if (!ReadFile(h, part, sizeof part, &got, NULL)) { /* a range another program locks: read again where it stopped */
-            if (GetLastError() == ERROR_LOCK_VIOLATION && passing_win(&wait, ERROR_LOCK_VIOLATION)) continue;
-            r = P_FAILED;
-        } else if (!got) break;
-        else if (got > most - text.length) r = P_TOO_LARGE;
-        else if (im_add_bytes(&text, part, got), text.failed) r = P_FAILED;
-    }
+    r = read_handle(h, &wait, most, data, length);
     CloseHandle(h);
-    if (r == P_OK && !text.data) im_add_bytes(&text, "", 0);
-    if (r == P_OK && text.failed) r = P_FAILED;
-    if (r != P_OK) {
-        im_text_free(&text);
-        return r;
-    }
-    *data = text.data, *length = text.length;
-    return P_OK;
+    return r;
 }
 
 p_result p_dir_write(p_dir *dir, const char *name, const char *data, size_t length, bool replace, const char *unique) {

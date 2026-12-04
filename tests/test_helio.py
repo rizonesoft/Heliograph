@@ -687,38 +687,63 @@ class Messages(Base):
         j_taken = run_at(st_sweep, t0 + 2000, "ask", "os/userland", "taken job", me="os/owner", body=b"b").stdout.decode().strip()
         run_at(st_sweep, t0 + 2500, "take", j_taken, me="os/userland")
         t_sw = t0 + 10 * 86_400_000_000
-        hit_any = {"inbox": 0, "json": 0, "hook": 0}
-        for n in range(1, 46):
-            r_t = subprocess.run(
-                [str(RACER), "--now", str(t_sw), "--fail-alloc-after-cli", str(n), "inbox", "--as", "os/owner", "--store", str(st_sweep)],
-                capture_output=True, timeout=30, cwd=st_sweep,
-            )
-            if r_t.returncode == 3:
-                hit_any["inbox"] += 1
-                self.assertEqual(r_t.stdout, b"", f"inbox leaked partial output on alloc #{n}")
-            else:
-                self.assertEqual(r_t.returncode, 0, f"unexpected rc on inbox alloc #{n}: {r_t.stderr}")
-            r_j = subprocess.run(
-                [str(RACER), "--now", str(t_sw), "--fail-alloc-after-cli", str(n), "inbox", "--json", "--as", "os/owner", "--store", str(st_sweep)],
-                capture_output=True, timeout=30, cwd=st_sweep,
-            )
-            if r_j.returncode == 3:
-                hit_any["json"] += 1
-                parsed = json.loads(r_j.stdout.decode())
-                self.assertEqual(parsed["code"], 3)
-                self.assertNotIn("messages", parsed, f"inbox --json leaked messages on alloc #{n}")
-            else:
-                self.assertEqual(r_j.returncode, 0, f"unexpected rc on json alloc #{n}: {r_j.stderr}")
-            r_h = subprocess.run(
-                [str(RACER), "--now", str(t_sw), "--fail-alloc-after-cli", str(n), "hook", "claude", "--as", "os/owner", "--store", str(st_sweep)],
-                capture_output=True, timeout=30, cwd=st_sweep,
-            )
-            self.assertEqual(r_h.returncode, 0)
-            if r_h.stdout.decode() == HOOK_DAMAGE + "\n":
-                hit_any["hook"] += 1
-            else:
-                self.assertNotIn(HOOK_DAMAGE, r_h.stdout.decode(), f"hook leaked partial rows + damage on alloc #{n}")
-        for mode, hits in hit_any.items():
+        # Capture exact complete baselines (no injection): every triggered allocation must fail completely,
+        # and the first unreached allocation must match the exact baseline (no silent partial skips allowed).
+        base_t = subprocess.run(
+            [str(RACER), "--now", str(t_sw), "inbox", "--as", "os/owner", "--store", str(st_sweep)],
+            capture_output=True, timeout=30, cwd=st_sweep,
+        )
+        self.assertEqual(base_t.returncode, 0, base_t.stderr)
+        base_j = subprocess.run(
+            [str(RACER), "--now", str(t_sw), "inbox", "--json", "--as", "os/owner", "--store", str(st_sweep)],
+            capture_output=True, timeout=30, cwd=st_sweep,
+        )
+        self.assertEqual(base_j.returncode, 0, base_j.stderr)
+        base_j_ids = [m["id"] for m in json.loads(base_j.stdout.decode())["messages"]]
+        self.assertEqual(len(base_j_ids), 3)
+        base_h = subprocess.run(
+            [str(RACER), "--now", str(t_sw), "hook", "claude", "--as", "os/owner", "--store", str(st_sweep)],
+            capture_output=True, timeout=30, cwd=st_sweep,
+        )
+        self.assertEqual(base_h.returncode, 0, base_h.stderr)
+
+        for mode, cmd in (("inbox", ["inbox"]), ("json", ["inbox", "--json"]), ("hook", ["hook", "claude"])):
+            hits = 0
+            reached_end = False
+            for n in range(1, 200):
+                r_s = subprocess.run(
+                    [str(RACER), "--now", str(t_sw), "--fail-alloc-after-cli", str(n), *cmd, "--as", "os/owner", "--store", str(st_sweep)],
+                    capture_output=True, timeout=30, cwd=st_sweep,
+                )
+                if mode == "inbox":
+                    if r_s.returncode == 3:
+                        self.assertEqual(r_s.stdout, b"", f"inbox leaked partial output on alloc #{n}")
+                        hits += 1
+                    else:
+                        self.assertEqual((r_s.returncode, r_s.stdout), (0, base_t.stdout), f"inbox partial/corrupt success on alloc #{n}")
+                        reached_end = True
+                        break
+                elif mode == "json":
+                    if r_s.returncode == 3:
+                        if r_s.stdout:
+                            parsed = json.loads(r_s.stdout.decode())
+                            self.assertEqual(parsed["code"], 3)
+                            self.assertNotIn("messages", parsed, f"inbox --json leaked messages on alloc #{n}")
+                        hits += 1
+                    else:
+                        self.assertEqual(r_s.returncode, 0, f"unexpected rc on json alloc #{n}: {r_s.stderr}")
+                        self.assertEqual([m["id"] for m in json.loads(r_s.stdout.decode())["messages"]], base_j_ids, f"json partial success on alloc #{n}")
+                        reached_end = True
+                        break
+                else:
+                    self.assertEqual(r_s.returncode, 0)
+                    if r_s.stdout.decode() == HOOK_DAMAGE + "\n":
+                        hits += 1
+                    else:
+                        self.assertEqual(r_s.stdout, base_h.stdout, f"hook partial/corrupt output on alloc #{n}")
+                        reached_end = True
+                        break
+            self.assertTrue(reached_end, f"OOM sweep never reached end of allocations for {mode}")
             self.assertGreater(hits, 10, f"OOM sweep should hit many allocations for {mode}, got {hits}")
 
         # 3. Archived-meanwhile (S_REFUSED) inside row_landed (landed-array pause) after an earlier row was already
