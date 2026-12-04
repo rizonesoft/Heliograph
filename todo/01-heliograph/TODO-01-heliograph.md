@@ -1169,6 +1169,8 @@ Filed 2026-12-04 with §31. While Heliograph's inbox hid new work, Rizonetech Ca
 
 ## 35. Secret marks matched only at a word start
 
+> **Started:** 2026-12-04T20:31Z
+
 Found 2026-12-04 in a bug scan for Derick (reproduced in a scratch store). `secret` in `engine/store.c` (lines 568 to 585) looks for each mark (`sk-`, `ops_`, `AKIA`, `ghp_` and the rest) at every position, so a mark inside a word counts: `task-management-system-for-everyone` (subject, `store_post`, `store.c:706`) and the done note `finished: ask-the-user-for-confirmation-before-deploy` (`store.c:830`) are refused with "this looks like it contains a secret" / "the note looks like it contains a secret". Words ending in `sk-` (task, ask, disk, risk, desk, mask) are common in subjects, notes and path slugs; `other_lane` in `engine/watch.c` (lines 292 to 325) posts overlap heads-ups through `store_post` and hits the same check.
 
 **Phase:** 3
@@ -1180,8 +1182,8 @@ Found 2026-12-04 in a bug scan for Derick (reproduced in a scratch store). `secr
 1. Match at a word start. Done when: a mark counts only at the start of the text or after a character that is not a letter, digit, `_` or `-`.
 2. Prove both ways. Done when: real-looking keys are still refused and the reported words pass.
 
-- [ ] In `secret` of `engine/store.c`, skip a mark whose preceding character is a letter, digit, `_` or `-` (the `-----BEGIN ` mark keeps its own rule). Done when: `Messages.test_words_ending_in_sk_are_not_secrets` sends the subject `task-management-system-for-everyone` and the done note `finished: ask-the-user-for-confirmation-before-deploy` with exit 0. Cheaper substitute: shortening the mark list, which lets real keys through.
-- [ ] Keep every real-key case refused. Done when: `Messages.test_keys_are_still_refused` refuses `sk-` + 24 characters, `ghp_` + 30, `AKIA` + 16 and a PEM private key at the start of a subject, after a space, after `=` and after `:`, each with exit 2 and the same message as today. Cheaper substitute: none.
+- [ ] In `secret` of `engine/store.c`, skip a mark whose preceding character is a letter, digit, `_` or `-` (the `-----BEGIN ` mark keeps its own rule). Done when: `Messages.test_words_ending_in_sk_are_not_secrets` sends the subject `task-management-system-for-everyone`, the done note `finished: ask-the-user-for-confirmation-before-deploy`, and subjects with `A`, `7`, `_`, and `-` immediately before `sk-` plus 24 tail characters with exit 0, and refuses a subject containing an embedded lookalike followed by a standalone key with exit 2. Cheaper substitute: shortening the mark list, which lets real keys through.
+- [ ] Keep every real-key case refused. Done when: `Messages.test_keys_are_still_refused` refuses `sk-` + 24 characters, `ghp_` + 30, `AKIA` + 16 at the start of a subject, after a space, after `=` and after `:`, refuses a PEM private key after a space, after `=`, after `:`, embedded after a word char (`key-----BEGIN PRIVATE KEY-----`), and at offset 0 of a body (and at offset 0 of a subject directly through `store_post`, with the CLI parser's leading-`--` option refusal asserted separately), each with exit 2 and the exact expected refusal message. Cheaper substitute: none.
 - [ ] Prove `helio working` with a path slug ending in `sk-` posts its overlap heads-up. Done when: `Watching.test_an_overlap_on_a_risk_path_is_sent` passes. Cheaper substitute: none.
 - [ ] Commit: `store: secret marks only at a word start`
 
