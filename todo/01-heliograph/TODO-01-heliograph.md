@@ -66,7 +66,7 @@ title: "TODO-01 -- Heliograph"
 | 29 | §29 | Lock helper release bound under repeated interrupts | §28 | [x] |
 | 30 | §30 | Agent named by the session variable that names the session | §4 | [x] |
 | 31 | §31 | Stale work named stale in the inbox | §5 | [x] |
-| 32 | §32 | Inbox of 99 rows, stale first, then oldest first | §31 | [ ] |
+| 32 | §32 | Inbox of 99 rows, stale first, then oldest first | §31 | [x] |
 | 33 | §33 | New inbox installed and proven in every wired project | §32, §17 | [ ] |
 | 34 | §34 | Cadence back on the Heliograph hook | §33 | [ ] |
 | 35 | §35 | Secret marks matched only at a word start | -- | [ ] |
@@ -1101,6 +1101,9 @@ Filed 2026-12-04 with §31 (same order from Derick). Today `fill_inbox` in `engi
 - [x] Commit: `inbox: 99 rows, stale first, then oldest first`
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0; `test_stale_rows_first_then_oldest_first` fails with the order step removed and `test_a_stale_row_is_never_held` fails with stale rows held like any other.
+
+> **Verified:** 2026-12-04 | §32 | 121d2308f9b64cb2fdbedb34bb8f73cc5d4c59e1
+> **Review:** `docs/reviews/d01-t01-s32.json`
 
 ## 33. New inbox installed and proven in every wired project
 
