@@ -332,7 +332,7 @@ bool place_parse_session(const char *data, size_t length, session_info *out) {
         out->legacy = true;
         return true;
     }
-    bool have_time = false, have_agent = false, have_repo = false, have_session = false, have_end = false;
+    bool have_time = false, have_agent = false, have_agent_order = false, have_repo = false, have_session = false, have_end = false;
     size_t pos = 0;
     while (pos < length) {
         size_t end = pos;
@@ -349,6 +349,7 @@ bool place_parse_session(const char *data, size_t length, session_info *out) {
             if (!parse_u64(line + 12, line_len - 12, &out->agent_when)) return false;
         } else if (line_len >= 13 && starts(line, "agent-order: ")) {
             if (!parse_u64(line + 13, line_len - 13, &out->agent_order)) return false;
+            have_agent_order = true;
         } else if (line_len == 16 && starts(line, "agent-found: yes")) {
             out->agent_found = true;
         } else if (line_len >= 7 && starts(line, "agent: ")) {
@@ -383,6 +384,7 @@ bool place_parse_session(const char *data, size_t length, session_info *out) {
     }
     bool whole = have_time && (have_end || (have_agent && have_repo && have_session && data[length - 1] == '\n'));
     if (whole && !*out->agent) out->agent_found = false;
+    else if (whole && have_agent_order && out->agent_order == 0) out->agent_found = true;
     if (whole && *out->agent && !out->agent_when) out->agent_when = out->when;
     return whole;
 }
@@ -604,11 +606,14 @@ static p_result read_best_generation(const store *s, const char *base, bool *any
 
    Which record is the session's latest is a logical order, never the clock, which can step back:
    a named session's write reads only the order of its other keys and records `order:` one past the
-   highest, and a call that names the agent records `agent-order:` as that order and `agent-time:` as
-   when it was named, while a call that names none keeps its key's agent, agent order and agent time.
-   The clock's `time:` says only when the session was last alive. Readers take the latest repository
-   by order, the agent by agent order then agent time (which only naming an agent changes, so a
-   refresh that names none never decides it), and the liveness time as the newest time of any key.
+   highest, and a call that explicitly names the agent records `agent-order:` as that order (>= 1)
+   and `agent-time:` as when it was named, while a call that names none keeps an existing agent (with
+   its provenance, upgrading a legacy explicit agent with order 0 to 1) or fills an empty agent from
+   `found` with `agent-order: 0`, `agent-time:` as now, and `agent-found: yes`. The clock's `time:`
+   says only when the session was last alive. Readers take the latest repository by order, the agent
+   by explicit provenance first (named before inferred, treating `agent-order: 0` as inferred even if
+   an older binary drops `agent-found: yes` on refresh) then agent order then agent time, and the
+   liveness time as the newest time of any key.
 
    Within one key, each update atomically creates `<base>` (seq 0) or `<base>~<seq+1>` via
    p_create_excl. On P_EXISTS another writer won that slot, so we re-read the latest generation,
@@ -638,7 +643,8 @@ static s_result publish_session_key(store *s, const char *base, const char *ag, 
             use_agent = ag, use_found = false, agent_order = order, agent_when = now;
         } else if (have_existing && *existing.agent) {
             use_agent = existing.agent, use_found = existing.agent_found;
-            agent_order = existing.agent_order, agent_when = existing.agent_when;
+            agent_order = (!existing.agent_found && existing.agent_order == 0) ? 1 : existing.agent_order;
+            agent_when = existing.agent_when;
         } else if (*fd) {
             use_agent = fd, use_found = true, agent_order = 0, agent_when = now;
         }

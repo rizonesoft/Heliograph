@@ -29,7 +29,7 @@ static const command_spec commands[] = {
     {"hand", 3, 3, {"helio hand <to> <subject> [options] < body"}, {"work I pass on"}},
     {"tell", 3, 3, {"helio tell <to> <subject> [options] < body"}, {"a heads-up"}},
     {"find", 3, 3, {"helio find <to> <subject> [options] < body"}, {"something I found"}},
-    {"hello", 2, 2, {"helio hello <agent>"}, {"announce this session (claude, codex, antigravity; found from session variable when not named)"}},
+    {"hello", 2, 2, {"helio hello <agent>"}, {"announce this session (claude, codex, antigravity; ordinary calls infer it from the session variable)"}},
     {"landed", 3, 3, {"helio landed <id> <commit>"}, {"mark a job landed with a commit (7..64 hex)"}},
     {"summary", 1, 1, {"helio summary"}, {"the operator's day summary (no lane): read from the day's saved snapshot"}},
     {"version", 1, 1, {"helio version"}, {"the program's version and the wiring version it writes"}},
@@ -199,13 +199,17 @@ static char *decode_hex_env(const char *hex) {
     return out;
 }
 
-static char *env_nonempty(const char *name) {
-    char *v = p_env(name);
-    if (v && !*v) {
+static p_result env_nonempty(const char *name, char **out) {
+    *out = NULL;
+    char *v = NULL;
+    p_result r = p_env_checked(name, &v);
+    if (r == P_FAILED) return P_FAILED;
+    if (r == P_OK && v && !*v) {
         p_free(v);
-        return NULL;
+        return P_MISSING;
     }
-    return v;
+    *out = v;
+    return v ? P_OK : P_MISSING;
 }
 
 static bool parse(options *o, int count, char **args) {
@@ -258,14 +262,19 @@ static bool parse(options *o, int count, char **args) {
            is set use it verbatim, and if nested integrations set 2+ vars combine them into a
            single deterministic nested-<16-hex> ID so every command in one child agrees while
            sibling children of the same parent remain distinct. */
-        o->session_env = env_nonempty("HELIO_SESSION");
+        p_result hr = env_nonempty("HELIO_SESSION", &o->session_env);
+        if (hr == P_FAILED) return o->why = "out of memory", false;
         if (!o->session_env) {
             static const char *const vars[] = {"CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDE_CODE_SESSION_ID"};
             static const char *const agents[] = {"codex", "antigravity", "claude"};
             char *vals[3] = {NULL, NULL, NULL};
             int nset = 0, only = -1;
             for (int k = 0; k < 3; k++) {
-                vals[k] = env_nonempty(vars[k]);
+                p_result vr = env_nonempty(vars[k], &vals[k]);
+                if (vr == P_FAILED) {
+                    for (int j = 0; j < 3; j++) p_free(vals[j]);
+                    return o->why = "out of memory", false;
+                }
                 if (vals[k]) nset++, only = k;
             }
             if (nset == 1) {

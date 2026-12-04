@@ -6570,6 +6570,7 @@ class Sessions(Base):
         self.assertEqual(r1.returncode, 0, r1.stderr)
         r2 = self.helio("inbox", me=None, cwd=beta, extra_env={"ANTIGRAVITY_CONVERSATION_ID": "a1"})
         self.assertEqual(r2.returncode, 1, r2.stderr)
+        self.assertEqual(self.session_file_fields("os/apps", "a1", "beta")["agent-order"], "0")
         rc, info = self.read_session("os/apps", "a1")
         self.assertEqual((rc, info["agent"]), (0, "codex"))
         listed = [row for row in self.list_sessions() if row["session"] == "a1"]
@@ -6599,18 +6600,39 @@ class Sessions(Base):
         self.assertEqual(len(listed_l2), 1)
         self.assertEqual(listed_l2[0]["agent"], "codex")
 
+        # Mixed-version refresh: an older binary refreshing beta drops agent-found: yes while keeping
+        # agent-order: 0; the legacy explicit codex in alpha must still outrank it.
+        beta_base = f"os+apps+r{legacy_digest}+beta"
+        beta_files = [p for p in sdir.iterdir() if p.name == beta_base or p.name.startswith(beta_base + "~")]
+        self.assertTrue(beta_files)
+        for p in beta_files:
+            stripped = "\n".join(line for line in p.read_text(encoding="utf-8").splitlines() if not line.startswith("agent-found:")) + "\n"
+            put(p, stripped)
+        # Re-seed alpha with a fresh unrefreshed legacy explicit record (no agent-order line) to prove
+        # the older-binary-refreshed beta (agent-order: 0, no agent-found) still loses to it.
+        for p in list(sdir.iterdir()):
+            if p.name == legacy_base or p.name.startswith(legacy_base + "~"):
+                p.unlink()
+        put(sdir / legacy_base, "time: 1000\nagent: codex\nagent-time: 1000\nrepository: alpha\nsession: legacy-1\nend: yes\n")
+        self.assertEqual(self.read_session("os/apps", "legacy-1")[1]["agent"], "codex")
+        listed_l3 = [row for row in self.list_sessions() if row["session"] == "legacy-1"]
+        self.assertEqual(len(listed_l3), 1)
+        self.assertEqual(listed_l3[0]["agent"], "codex")
+
     def test_help_and_readme_name_agent_found_from_session_variable(self):
         helped = self.helio("help", me=None).stdout.decode()
         hello_lines = [line for line in helped.splitlines() if "helio hello <agent>" in line]
         self.assertEqual(len(hello_lines), 1, hello_lines)
-        self.assertIn("found from session variable when not named", hello_lines[0])
+        self.assertIn("ordinary calls infer it from the session variable", hello_lines[0])
         readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
         silent_rows = [line for line in readme.splitlines() if "| Silent takers, messages for one session |" in line]
         hello_rows = [line for line in readme.splitlines() if "| `helio hello <agent>` |" in line]
         self.assertEqual(len(silent_rows), 1, silent_rows)
         self.assertEqual(len(hello_rows), 1, hello_rows)
-        self.assertIn("found from the session variable when not named", silent_rows[0])
-        self.assertIn("found from the session variable when not named", hello_rows[0])
+        self.assertIn("inferred from session var", silent_rows[0])
+        self.assertIn("ordinary calls infer it", hello_rows[0])
+        self.assertLessEqual(len(silent_rows[0]), 120)
+        self.assertLessEqual(len(hello_rows[0]), 120)
 
 
 class SilentTaker(unittest.TestCase):
