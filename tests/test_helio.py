@@ -178,6 +178,7 @@ class Messages(Base):
         self.send("tell", body="disk-usage task-scheduler-cleanup ops_team sk-short")
 
     def test_words_ending_in_sk_are_not_secrets(self):
+        secret_err = b"helio: this looks like it contains a secret, so it was not sent\n"
         tail = "a" * 24
         for subject in (
             "task-management-system-for-everyone",
@@ -185,6 +186,8 @@ class Messages(Base):
             f"7sk-{tail}",
             f"_sk-{tail}",
             f"-sk-{tail}",
+            "docs/påsk-planering-och-bokningsinformation.md",
+            f"pa\u030ask-{tail}",
         ):
             r = self.helio("tell", "os/apps", subject, body="b")
             self.assertEqual(r.returncode, 0, (subject, r.stderr))
@@ -195,31 +198,32 @@ class Messages(Base):
         # An embedded lookalike followed by a standalone key is still refused (scanner does not stop on first skip).
         mixed = self.helio("tell", "os/apps", f"task-management-system-for-everyone sk-{tail}", body="b")
         self.assertEqual(mixed.returncode, 2)
-        self.assertIn(b"this looks like it contains a secret", mixed.stderr)
+        self.assertEqual(mixed.stderr, secret_err)
 
     def test_keys_are_still_refused(self):
+        secret_err = b"helio: this looks like it contains a secret, so it was not sent\n"
         keys = ("sk-" + "a" * 24, "ghp_" + "b" * 30, "AKIA" + "C" * 16)
         for key in keys:
-            for subject in (key, f"note {key}", f"KEY={key}", f"token:{key}"):
+            for subject in (key, f"note {key}", f"KEY={key}", f"token:{key}", f"\u201c{key}\u201d", f"\u00ab{key}\u00bb", f"\uff1a{key}"):
                 r = self.helio("tell", "os/apps", subject, body="b")
                 self.assertEqual(r.returncode, 2, subject)
-                self.assertIn(b"this looks like it contains a secret", r.stderr, subject)
+                self.assertEqual(r.stderr, secret_err, subject)
         pem = "-----BEGIN PRIVATE KEY-----"
         for subject in (f"note {pem}", f"KEY={pem}", f"token:{pem}", f"key{pem}"):
             r = self.helio("tell", "os/apps", subject, body="b")
             self.assertEqual(r.returncode, 2, subject)
-            self.assertIn(b"this looks like it contains a secret", r.stderr, subject)
+            self.assertEqual(r.stderr, secret_err, subject)
         # Offset-0 PEM in body reaches secret() through CLI; offset-0 PEM in subject hits CLI option parser,
         # so prove store_post directly via racer --post-subject as well.
         r_body = self.helio("tell", "os/apps", "pem in body", body=pem)
         self.assertEqual(r_body.returncode, 2)
-        self.assertIn(b"this looks like it contains a secret", r_body.stderr)
+        self.assertEqual(r_body.stderr, secret_err)
         r_cli = self.helio("tell", "os/apps", pem, body="b")
         self.assertEqual(r_cli.returncode, 2)
-        self.assertIn(b"there is no such option: see helio help", r_cli.stderr)
-        r_direct = subprocess.run([str(RACER), "--post-subject", str(self.store), pem], capture_output=True)
+        self.assertEqual(r_cli.stderr, b"helio: there is no such option: see helio help\n")
+        r_direct = subprocess.run([str(RACER), "--post-subject", str(self.store), pem], capture_output=True, timeout=60)
         self.assertEqual(r_direct.returncode, 2)
-        self.assertIn(b"this looks like it contains a secret", r_direct.stderr)
+        self.assertEqual(r_direct.stderr, secret_err)
 
     def test_control_characters_do_not_reach_a_terminal(self):
         sent = self.send("tell", subject="a\x1b[2Jb", body="one\x1b]0;x\x07two‮three\u009b")

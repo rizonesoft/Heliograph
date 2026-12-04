@@ -569,6 +569,40 @@ static bool secret_word_char(char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
 }
 
+static bool secret_prev_word_char(const char *start, const char *at) {
+    if (at <= start) return false;
+    unsigned char last = (unsigned char)at[-1];
+    if (last < 0x80) return secret_word_char((char)last);
+    /* Decode the UTF-8 codepoint ending at at[-1] (walk back over continuation bytes 10xxxxxx). */
+    const unsigned char *p = (const unsigned char *)at - 1;
+    const unsigned char *begin = (const unsigned char *)start;
+    size_t cont = 0;
+    while (p > begin && (*p & 0xC0) == 0x80 && cont < 3) p--, cont++;
+    uint32_t cp = 0;
+    size_t width = 0;
+    if ((p[0] & 0xE0) == 0xC0 && cont == 1) {
+        cp = ((uint32_t)(p[0] & 0x1F) << 6) | (uint32_t)(p[1] & 0x3F);
+        width = cp >= 0x80 ? 2 : 0;
+    } else if ((p[0] & 0xF0) == 0xE0 && cont == 2) {
+        cp = ((uint32_t)(p[0] & 0x0F) << 12) | ((uint32_t)(p[1] & 0x3F) << 6) | (uint32_t)(p[2] & 0x3F);
+        width = (cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF)) ? 3 : 0;
+    } else if ((p[0] & 0xF8) == 0xF0 && cont == 3) {
+        cp = ((uint32_t)(p[0] & 0x07) << 18) | ((uint32_t)(p[1] & 0x3F) << 12) | ((uint32_t)(p[2] & 0x3F) << 6) | (uint32_t)(p[3] & 0x3F);
+        width = (cp >= 0x10000 && cp <= 0x10FFFF) ? 4 : 0;
+    }
+    if (!width) return false;
+    /* Unicode letters, combining marks, and digits (excluding whitespace, punctuation, and symbols). */
+    if (cp >= 0x00C0 && cp <= 0x036F) return cp != 0x00D7 && cp != 0x00F7;
+    if (cp >= 0x0370 && cp <= 0x1FFF)
+        return cp != 0x037E && cp != 0x0387 && cp != 0x0589 && cp != 0x05BE && cp != 0x060C && cp != 0x061B && cp != 0x061F && cp != 0x06D4;
+    if (cp >= 0x2C00 && cp <= 0x2FEF) return !(cp >= 0x2E00 && cp <= 0x2E7F);
+    if (cp >= 0x3040 && cp <= 0xD7FF) return cp != 0x30FB;
+    if (cp >= 0xF900 && cp <= 0xFAFF) return true;
+    if ((cp >= 0xFF10 && cp <= 0xFF19) || (cp >= 0xFF21 && cp <= 0xFF3A) || (cp >= 0xFF41 && cp <= 0xFF5A)) return true;
+    if ((cp >= 0x10000 && cp <= 0x1EFFF) || (cp >= 0x20000 && cp <= 0x3FFFF)) return true;
+    return false;
+}
+
 static bool secret(const char *t) {
     static const char *const marks[] = {"-----BEGIN ", "ghp_", "gho_", "ghs_", "ghr_", "ghu_", "github_pat_", "sk-", "ops_", "AKIA", "xoxb-", "xoxp-"};
     static const int tail[] = {12, 30, 30, 30, 30, 30, 30, 24, 30, 16, 20, 20};
@@ -581,7 +615,7 @@ static bool secret(const char *t) {
                 if (starts(p, "PRIVATE KEY")) return true;
                 continue;
             }
-            if (at > t && secret_word_char(at[-1])) continue;
+            if (secret_prev_word_char(t, at)) continue;
             int n = 0;
             for (const char *p = at + len(marks[i]); secret_word_char(*p); p++) n++;
             if (n >= tail[i]) return true;
