@@ -558,15 +558,20 @@ static void emit_log_row(listing *l, const text *one) {
 
 /* Whether a live non-job message is stale for a non-inbox JSON caller (log --json / show --json):
    if the caller is an eligible recipient, use its already-read seen state; otherwise for a single non-broadcast
-   recipient lane, check that recipient's archive-aware seen state so a sender never sees an opened note as stale. */
-static bool non_job_stale_for_view(store *s, const message *m, actor reader, int reader_seen, bool reader_err, uint64_t clock_now) {
+   recipient lane, check that recipient's archive-aware seen state so a sender never sees an opened note as stale,
+   propagating any read error to *err_out. */
+static bool non_job_stale_for_view(store *s, const message *m, actor reader, int reader_seen, bool reader_err, uint64_t clock_now, bool *err_out) {
     if (m->archived) return false;
     if (is_for(m, reader)) return !reader_err && reader_seen == 0 && watch_classify_stale(m, NULL, clock_now);
     if (m->to && address_ok(m->to, false)) {
         actor target = {.lane = m->to, .session = m->for_session ? m->for_session : ""};
         bool target_seen = false;
-        if (store_message_seen(s, m, target, &target_seen) == S_OK && !target_seen)
-            return watch_classify_stale(m, NULL, clock_now);
+        s_result sr = store_message_seen(s, m, target, &target_seen);
+        if (sr != S_OK) {
+            if (err_out) *err_out = true;
+            return false;
+        }
+        if (!target_seen) return watch_classify_stale(m, NULL, clock_now);
     }
     return false;
 }
@@ -579,7 +584,7 @@ static void log_row(listing *l, store *s, const message *m, const line_info *inf
     bool stale = false;
     if (!m->archived) {
         if (is_job(m)) stale = job_ok && watch_classify_stale(m, &info->now, l->clock_now);
-        else stale = non_job_stale_for_view(s, m, l->reader, seen, err, l->clock_now);
+        else stale = non_job_stale_for_view(s, m, l->reader, seen, err, l->clock_now, &err);
     }
     row r = {.m = m, .now = &info->now, .damaged = is_job(m) && (!job_ok || info->landed_bad || (csv_given && !csv)), .overdue = job_ok && info->overdue,
              .silent = job_ok && info->silent, .stale = stale, .seen = seen, .body_n = len(or_empty(m->body))};
@@ -951,7 +956,7 @@ static int show(store *s, const char *id, actor me, const place *here, const opt
         bool stale = false;
         if (!m.archived) {
             if (is_job(&m)) stale = lr == S_OK && watch_classify_stale(&m, &info.now, show_now);
-            else stale = non_job_stale_for_view(s, &m, me, seen, err, show_now);
+            else stale = non_job_stale_for_view(s, &m, me, seen, err, show_now, &err);
         }
         row r = {.m = &m, .now = &info.now, .damaged = is_job(&m) && (lr != S_OK || info.landed_bad), .overdue = overdue,
                  .silent = silent, .stale = stale, .silent_target = target, .seen = seen, .body_n = len(or_empty(m.body))};

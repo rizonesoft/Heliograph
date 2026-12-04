@@ -360,6 +360,14 @@ class Messages(Base):
         r_bn_hook = run_at(st_bad_note, t_now, "hook", "claude", me="os/userland")
         bn_hook_lines = r_bn_hook.stdout.decode().splitlines()
         self.assertTrue(any(bad_note in line and " stale" not in line for line in bn_hook_lines), bn_hook_lines)
+        # Sender viewing bad_note via log --json or show --json also gets exit 3 and stale:false (never hides read error).
+        r_bn_slog = run_at(st_bad_note, t_now, "log", "--json", me="os/main")
+        self.assertEqual(r_bn_slog.returncode, 3)
+        bn_slog_j = {m["id"]: m for m in json.loads(r_bn_slog.stdout.decode())["messages"]}
+        self.assertIs(bn_slog_j[bad_note]["stale"], False)
+        r_bn_sshow = run_at(st_bad_note, t_now, "show", bad_note, "--json", me="os/main")
+        self.assertEqual(r_bn_sshow.returncode, 3)
+        self.assertIs(json.loads(r_bn_sshow.stdout.decode())["stale"], False)
 
         # Owner alert with failed owner seen lookup never emits seen:null with stale:true.
         st_owner_bad = self.store / "bad_owner_store"
@@ -641,25 +649,32 @@ class Watching(Base):
             self.assertEqual(r.returncode, 0, r.stderr)
             return r.stdout.decode().strip() == "stale=1"
 
-        # 1. Overdue job (--due 10 -> due = t0 + 600s): fresh at due - 1 and exact due, stale at due + 1.
+        # 1. Overdue job (--due 10 -> due = t0 + 600s): fresh at due - 1 and exact due, stale at due + 1 (inbox & direct).
         due_job = at(t0, "ask", "os/userland", "due job", "--due", "10").stdout.decode().strip()
         due_us = t0 + 10 * 60_000_000
         self.assertIs(inbox_stale(due_us - 1, due_job), False)
         self.assertIs(inbox_stale(due_us, due_job), False)
         self.assertIs(inbox_stale(due_us + 1, due_job), True)
+        self.assertIs(direct_stale(due_us, due_job), False)
+        self.assertIs(direct_stale(due_us + 1, due_job), True)
 
-        # 2. Unseen non-job: future-dated fresh, exact 3d fresh, 3d + 1 us stale.
+        # 2. Unseen non-job: future-dated fresh, exact 3d fresh, 3d + 1 us stale (inbox & direct).
         note = at(t0, "tell", "os/userland", "unseen note").stdout.decode().strip()
         self.assertIs(inbox_stale(t0 - 1, note), False)
         self.assertIs(inbox_stale(t0 + 3 * day - 1, note), False)
         self.assertIs(inbox_stale(t0 + 3 * day, note), False)
         self.assertIs(inbox_stale(t0 + 3 * day + 1, note), True)
+        self.assertIs(direct_stale(t0 - 1, note), False)
+        self.assertIs(direct_stale(t0 + 3 * day, note), False)
+        self.assertIs(direct_stale(t0 + 3 * day + 1, note), True)
 
         # 3. Open job (> 3d stale) -> taken at t_take (fresh until t_take + 7d, stale at +7d + 1 us)
         #    -> released (stale again because sent at t0) -> retaken (fresh again).
         job = at(t0, "ask", "os/userland", "lifecycle job").stdout.decode().strip()
         self.assertIs(inbox_stale(t0 + 3 * day, job), False)
         self.assertIs(inbox_stale(t0 + 3 * day + 1, job), True)
+        self.assertIs(direct_stale(t0 + 3 * day, job), False)
+        self.assertIs(direct_stale(t0 + 3 * day + 1, job), True)
 
         t_take = t0 + 4 * day  # whole second; store persists step time to whole seconds
         at(t_take, "take", job, me="os/userland")
@@ -667,6 +682,8 @@ class Watching(Base):
         self.assertIs(inbox_stale(t_take + 7 * day - 1, job), False)
         self.assertIs(inbox_stale(t_take + 7 * day, job), False)
         self.assertIs(inbox_stale(t_take + 7 * day + 1, job), True)
+        self.assertIs(direct_stale(t_take + 7 * day, job), False)
+        self.assertIs(direct_stale(t_take + 7 * day + 1, job), True)
 
         t_rel = t_take + 8 * day
         at(t_rel, "release", job, me="os/userland")
