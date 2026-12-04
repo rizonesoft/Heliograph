@@ -322,26 +322,35 @@ class TestWiredProjects(unittest.TestCase):
         _write_settings(proj3, {
             "SessionStart": [{"hooks": [{"type": "command", "command": f'PATH="{self.bin_dir}:$PATH" python3 "${{CLAUDE_PROJECT_DIR:-.}}/.claude/hooks/heliograph_inbox.py"'}]}],
         })
-        # 4. Compound shell command with inline PATH= is refused rather than silently dropping the guard.
+        # 4. Compound shell command (including trailing &&) with inline PATH= is refused.
         proj4 = root / "compound-path"
         _write_conf(proj4, "cpath", "main")
         _write_settings(proj4, {
             "SessionStart": [{"hooks": [{"type": "command", "command": f'false && PATH="{self.bin_dir}:$PATH" helio hook claude'}]}],
         })
+        proj5 = root / "trailing-op-path"
+        _write_conf(proj5, "tpath", "main")
+        _write_settings(proj5, {
+            "SessionStart": [{"hooks": [{"type": "command", "command": f'PATH="{self.bin_dir}:$PATH" helio hook claude &&'}]}],
+        })
         res = self._run_script([root])
         self.assertNotEqual(res.returncode, 0)
         self.assertEqual(res.stdout.count("hook did not invoke resolved helio executable for hook claude"), 2, res.stdout)
         self.assertIn("hook redirected or cleared store at runtime", res.stdout)
-        self.assertIn("hook combines inline PATH assignment with compound shell operators", res.stdout)
+        self.assertEqual(res.stdout.count("hook combines inline PATH assignment with compound shell operators"), 2, res.stdout)
         self.assertEqual(list(self.sentinel_store.iterdir()), [])
 
-    def test_child_does_not_inherit_blocked_term_signals(self) -> None:
+    def _load_module(self):
         import importlib.util
         spec = importlib.util.spec_from_file_location("wired_projects", SCRIPT)
         assert spec and spec.loader
         mod = importlib.util.module_from_spec(spec)
         sys.modules["wired_projects"] = mod
         spec.loader.exec_module(mod)
+        return mod
+
+    def test_child_does_not_inherit_blocked_term_signals(self) -> None:
+        mod = self._load_module()
         proc = mod.run_in_pgrp(
             [sys.executable, "-c", "import signal; m = signal.pthread_sigmask(signal.SIG_BLOCK, []); print(sorted(int(s) for s in m))"],
             timeout=10.0,
@@ -350,6 +359,26 @@ class TestWiredProjects(unittest.TestCase):
         blocked = json.loads(proc.stdout.strip())
         self.assertNotIn(int(signal.SIGTERM), blocked)
         self.assertNotIn(int(signal.SIGINT), blocked)
+
+    def test_build_report_missing_s32_receipt_fails(self) -> None:
+        from unittest.mock import patch
+        mod = self._load_module()
+        cur_sha = "1" * 40
+        prev_sha = "2" * 40
+        sample = [mod.ProjectResult("/tmp/demo", "conf+hook", "SessionStart", mod.EXPECTED_VERSION, "ok")]
+        with (
+            patch.object(mod, "_read_manifest_commits", return_value=(cur_sha, prev_sha)),
+            patch.object(mod, "probe_version", return_value=(mod.EXPECTED_VERSION, None)),
+            patch.object(mod, "_probe_windows_host", return_value=(cur_sha, prev_sha, mod.EXPECTED_VERSION, None)),
+            patch.object(mod, "_s32_minimum_sha", return_value=None),
+        ):
+            _text, host_errors = mod.build_report(
+                sample, [Path("/tmp")], mod.EXPECTED_VERSION, str(self.wrapper), require_host_evidence=True,
+            )
+        self.assertTrue(
+            any("cannot read stamped D01 T01 §32 receipt" in err for err in host_errors),
+            host_errors,
+        )
 
     def test_store_tamper_refused_without_leaking_command(self) -> None:
         root = self.tmp / "repos"

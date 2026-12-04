@@ -237,20 +237,22 @@ def _expand_vars(token: str, project_dir: Path, env: dict[str, str]) -> str:
     return out
 
 
-def _tokenize_command(cmd: str) -> tuple[list[list[str]] | None, str | None]:
+def _tokenize_command(cmd: str) -> tuple[list[list[str]] | None, bool, str | None]:
     if "`" in cmd or "$(" in cmd:
-        return None, "hook command uses unsupported command substitution"
+        return None, False, "hook command uses unsupported command substitution"
     try:
-        lex = shlex.shlex(cmd, posix=True, punctuation_chars=";&|")
+        lex = shlex.shlex(cmd, posix=True, punctuation_chars=";&|<>")
         lex.whitespace_split = True
         tokens = list(lex)
     except ValueError as exc:
-        return None, f"cannot parse hook command: {exc}"
+        return None, False, f"cannot parse hook command: {exc}"
 
     segments: list[list[str]] = []
     cur: list[str] = []
+    has_operator = False
     for tok in tokens:
-        if tok in (";", "&&", "||", "|"):
+        if tok in (";", "&&", "||", "|", "&", "<", ">", ">>"):
+            has_operator = True
             if cur:
                 segments.append(cur)
                 cur = []
@@ -258,7 +260,7 @@ def _tokenize_command(cmd: str) -> tuple[list[list[str]] | None, str | None]:
             cur.append(tok)
     if cur:
         segments.append(cur)
-    return segments, None
+    return segments, has_operator, None
 
 
 def check_store_isolation(segments: list[list[str]]) -> str | None:
@@ -286,7 +288,7 @@ def resolve_hook_executable(
         exe = shutil.which("helio", path=probe_env.get("PATH"))
         return exe, probe_env, True, None, (None if exe else "helio executable not found on PATH")
 
-    segments, tok_err = _tokenize_command(cmd)
+    segments, has_operator, tok_err = _tokenize_command(cmd)
     if tok_err or segments is None:
         return None, probe_env, False, None, tok_err
     iso_err = check_store_isolation(segments)
@@ -298,7 +300,7 @@ def resolve_hook_executable(
         for seg in segments
         for tok in seg
     )
-    if assigns_path and len(segments) > 1:
+    if assigns_path and (has_operator or len(segments) > 1):
         return None, probe_env, False, None, "hook combines inline PATH assignment with compound shell operators"
 
     for seg in segments:
