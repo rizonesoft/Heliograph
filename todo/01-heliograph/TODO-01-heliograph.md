@@ -68,7 +68,7 @@ title: "TODO-01 -- Heliograph"
 | 31 | §31 | Stale work named stale in the inbox | §5 | [x] |
 | 32 | §32 | Inbox of 99 rows, stale first, then oldest first | §31 | [x] |
 | 33 | §33 | New inbox installed and proven in every wired project | §32, §17 | [x] |
-| 34 | §34 | Cadence back on the Heliograph hook | §33 | [ ] |
+| 34 | §34 | Cadence back on the Heliograph hook | §33 | [x] |
 | 35 | §35 | Secret marks matched only at a word start | -- | [ ] |
 | 36 | §36 | Daily archive that says why it failed | -- | [ ] |
 | 37 | §37 | Daily archive slot given back after a failure | §36 | [ ] |
@@ -1163,6 +1163,9 @@ Filed 2026-12-04 with §31. While Heliograph's inbox hid new work, Rizonetech Ca
 - [x] Commit: `todo: Cadence back on the Heliograph hook`
 
 **Test checkpoint:** `cd ~/cadence && .venv/bin/python -m pytest -q` exits 0 on the Cadence commit, and `python3 scripts/wired-projects.py` exits 0 with all 13 Cadence agents passing and 0 deferred.
+
+> **Verified:** 2026-12-04 | §34 | 7a725d442e2079b6a30ad8a712a4a0bf4e9f37a5
+> **Review:** `docs/reviews/d01-t01-s34.json`
 
 ## 35. Secret marks matched only at a word start
 
