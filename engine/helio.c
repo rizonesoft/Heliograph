@@ -759,6 +759,14 @@ static bool into_log_archived(store *s, const message *m, const job *known, cons
     return !l->write_err;
 }
 
+static bool inbox_oom(store *s, listing *l) {
+    if (!s || !s->why || !same(s->why, "out of memory")) return false;
+    listing_free_items(l);
+    l->out.failed = true;
+    l->damaged = true;
+    return true;
+}
+
 static bool into_inbox(store *s, const message *m, void *user) {
     listing *l = user;
     if (!same(m->urgency, l->urgency)) return true;
@@ -780,6 +788,7 @@ static bool into_inbox(store *s, const message *m, void *user) {
             have_seen = true;
             if (sr == S_OK) seen_val = 0;
             else {
+                if (inbox_oom(s, l)) return false;
                 good = false, seen_err = true;
                 if (l->json) l->damaged = true;
             }
@@ -788,6 +797,7 @@ static bool into_inbox(store *s, const message *m, void *user) {
             actor target = {.lane = m->to, .session = m->for_session};
             if (store_message_seen(s, m, target, &target_seen) != S_OK
                 || store_was_seen(s, m->id, l->me, true, 0, &alert_seen) != S_OK) {
+                if (inbox_oom(s, l)) return false;
                 l->damaged = true;
                 return true;
             }
@@ -803,6 +813,7 @@ static bool into_inbox(store *s, const message *m, void *user) {
         s_result jr = store_job(s, m, &now);
         if (jr == S_REFUSED) return true;
         if (jr != S_OK) {
+            if (inbox_oom(s, l)) return false;
             good = false;
             l->damaged = true; /* shown, so it is not mistaken for nothing */
         } else {
@@ -815,6 +826,7 @@ static bool into_inbox(store *s, const message *m, void *user) {
             if (owner_alert && now.state == OPEN) {
                 bool alert_seen = false;
                 if (store_was_seen(s, m->id, l->me, true, now.links, &alert_seen) != S_OK) {
+                    if (inbox_oom(s, l)) return false;
                     l->damaged = true;
                 } else if (!alert_seen) {
                     bool sess_silent = false;
@@ -851,7 +863,10 @@ static bool into_inbox(store *s, const message *m, void *user) {
     /* Resolve owner-alert seen lookup once before staleness so text, hook, and JSON never disagree. */
     if (!is_job(m) && !have_seen) {
         seen_val = seen_of(s, m, l->reader, &seen_err);
-        if (seen_err) l->damaged = true;
+        if (seen_err) {
+            if (inbox_oom(s, l)) return false;
+            l->damaged = true;
+        }
         have_seen = true;
     }
     bool stale = good && !seen_err && watch_classify_stale(m, is_job(m) ? &now : NULL, l->clock_now);

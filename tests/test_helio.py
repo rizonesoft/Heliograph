@@ -609,6 +609,34 @@ class Messages(Base):
         self.assertEqual(r_hook_out_oom.returncode, 0)
         self.assertEqual(r_hook_out_oom.stdout.decode(), HOOK_DAMAGE + "\n")
 
+        # Callback OOM after gathering an earlier row (owner-alert seen_of/store_was_seen returns "out of memory"):
+        # all three readers (inbox, inbox --json, hook claude) suppress the partial list.
+        st_cb_oom = self.store / "cb_oom_inbox"
+        st_cb_oom.mkdir()
+        self.assertEqual(run(st_cb_oom, "init", me=None).returncode, 0)
+        run_at(st_cb_oom, t0, "tell", "os/owner", "first ok", me="os/main", body=b"b")
+        run_at(st_cb_oom, t0 + 1000, "tell", "os/userland", "targeted alert", "--for-session", "s-oom", me="os/main", body=b"b")
+        r_cb_txt = subprocess.run(
+            [str(RACER), "--now", str(t0 + 10 * 86_400_000_000), "--fail-seen-oom-cli", "inbox", "--as", "os/owner", "--store", str(st_cb_oom)],
+            capture_output=True, timeout=30,
+        )
+        self.assertEqual(r_cb_txt.returncode, 3)
+        self.assertEqual(r_cb_txt.stdout, b"")
+        r_cb_json = subprocess.run(
+            [str(RACER), "--now", str(t0 + 10 * 86_400_000_000), "--fail-seen-oom-cli", "inbox", "--json", "--as", "os/owner", "--store", str(st_cb_oom)],
+            capture_output=True, timeout=30,
+        )
+        self.assertEqual(r_cb_json.returncode, 3)
+        cb_j = json.loads(r_cb_json.stdout.decode())
+        self.assertEqual(cb_j["code"], 3)
+        self.assertNotIn("messages", cb_j)
+        r_cb_hook = subprocess.run(
+            [str(RACER), "--now", str(t0 + 10 * 86_400_000_000), "--fail-seen-oom-cli", "hook", "claude", "--as", "os/owner", "--store", str(st_cb_oom)],
+            capture_output=True, timeout=30,
+        )
+        self.assertEqual(r_cb_hook.returncode, 0)
+        self.assertEqual(r_cb_hook.stdout.decode(), HOOK_DAMAGE + "\n")
+
         # 3. Archived-meanwhile (S_REFUSED) inside row_landed (landed-array pause) after an earlier row was already
         #    admitted keeps both earlier and later live rows intact in --json.
         st_ref = self.store / "refused_mid"

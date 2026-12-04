@@ -3,6 +3,7 @@
 
 #ifdef HELIO_TEST_HOOKS
 size_t store_max_names = MOST_NAMES;
+bool store_fail_seen_oom;
 #else
 #define store_max_names MOST_NAMES
 #endif
@@ -368,6 +369,9 @@ static bool valid_seen_payload(const char *data, size_t length) {
 
 s_result store_was_seen(store *s, const char *id, actor me, bool alert, unsigned alert_links, bool *seen_out) {
     if (seen_out) *seen_out = false;
+#ifdef HELIO_TEST_HOOKS
+    if (store_fail_seen_oom && me.session && *me.session) return say(s, S_DAMAGED, "out of memory");
+#endif
     if (!address_ok(nz(me.lane), false) || (!alert && !session_ok(me.session)))
         return say(s, S_DAMAGED, "invalid seen actor");
     text event = {0};
