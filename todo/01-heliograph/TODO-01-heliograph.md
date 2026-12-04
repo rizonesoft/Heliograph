@@ -1194,6 +1194,8 @@ Found 2026-12-04 in a bug scan for Derick (reproduced in a scratch store). `secr
 
 ## 36. Daily archive that says why it failed
 
+> **Started:** 2026-12-04T21:26Z
+
 Found 2026-12-04 in a bug scan for Derick (reproduced with one bad `.post` file). The first inbox of the day runs `archive_daily`; on failure `engine/helio.c` (lines 1858 to 1865) frees the report `drep` unread and prints only "helio: daily archive failed", and the inbox exits 3. One damaged old message makes every first inbox of the day exit 3 with no cause. §7 keeps foreign ids off stderr, so the reason must name the cause without another project's ids.
 
 **Phase:** 3
@@ -1202,10 +1204,10 @@ Found 2026-12-04 in a bug scan for Derick (reproduced with one bad `.post` file)
 
 **Build order:**
 
-1. Say the cause. Done when: the failure line names the kind of failure (damaged message, held folder, write error) and points at `helio archive` and `helio check` for the detail, with no foreign ids.
+1. Say the cause. Done when: the failure line names the kind of failure (damaged message, held folder, write error, unreadable archive metadata, out of memory) via an allocation-independent `archive_fail_kind` and points at `helio archive` and `helio check` for the detail, with no foreign ids.
 
-- [ ] In the daily archive call of `engine/helio.c`, read `drep` before freeing it and print one line with the failure kind and "run helio check", keeping §7's rule that no other project's id reaches stderr. Done when: `Archive.test_the_daily_archive_says_why_it_failed` (one damaged `.post`) reads the kind and `helio check` in stderr and no foreign id. Cheaper substitute: printing the whole report, which leaks other projects' ids.
-- [ ] Give the same reason in `--json` (`problems` or a `why` field, as §21 and §22 set for the inbox). Done when: the same test reads it from the JSON reply. Cheaper substitute: none.
+- [ ] Carry an allocation-independent `archive_fail_kind` out of `archive_daily` / `archive_store` in `engine/archive.c` and map it in `engine/helio.c` to one fixed, ID-free line naming the failure kind and both `helio archive` and `helio check`, keeping §7's rule that no other project's id reaches stderr; for a hold observed during the daily archive call itself, emit one held line carrying `FOLDER_HELD` and both recovery commands. Done when: `Archive.test_the_daily_archive_says_why_it_failed` covers a damaged foreign `.post`, a lone archive write error (after `helio summary`), an unreadable metadata marker, an allocation failure (OOM), and a held archive folder, reading the exact failure kind, `helio archive`, `helio check`, and no foreign id on stderr. Cheaper substitute: printing the whole report, which leaks other projects' ids.
+- [ ] Give the same reason in `--json` (`problems`, emitted even when the daily archive failure is the lone error, while preserving `error == FOLDER_HELD` on a held folder). Done when: the same test reads it from `problems` in the JSON reply for every failure kind including a lone write failure on an otherwise healthy inbox. Cheaper substitute: none.
 - [ ] Commit: `archive: the daily archive says why it failed`
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0.
