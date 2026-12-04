@@ -3523,6 +3523,31 @@ class Archive(Base):
             finally:
                 tricky.unlink()
 
+        # 8. Interrupted copy whose existing archived .post cannot be read (e.g. blocked by a directory) reports
+        #    unreadable archive metadata (not write error) in both text and --json.
+        day8_us = (base_day + 6 * 86400 + 3600) * 1_000_000
+        retry_us = day8_us - 45 * 86400 * 1_000_000
+        retry_job = run_at(self.store, retry_us, "ask", "os/userland", "Retry job", body=b"b", me="os/main").stdout.decode().strip()
+        self.assertEqual(run_at(self.store, retry_us + 1, "take", retry_job, me="os/userland").returncode, 0)
+        self.assertEqual(run_at(self.store, retry_us + 2, "done", retry_job, "finished", me="os/userland").returncode, 0)
+        self.assertEqual(run_at(self.store, day8_us, "summary", me=None).returncode, 0)
+        retry_month = time.strftime("%Y-%m", time.gmtime(retry_us / 1_000_000))
+        retry_month_dir = self.store / "archive" / retry_month
+        retry_month_dir.mkdir(parents=True, exist_ok=True)
+        unreadable_dst = retry_month_dir / f"{retry_job}.post"
+        unreadable_dst.mkdir()
+        try:
+            r_txt = run_at(self.store, day8_us + 1, "inbox", me="os/userland")
+            self.assertEqual(r_txt.returncode, 3, r_txt.stderr)
+            self.assertEqual(r_txt.stderr, f"helio: {expected_read}\n".encode())
+            r_js = run_at(self.store, day8_us + 2, "inbox", "--json", me="os/userland")
+            self.assertEqual(r_js.returncode, 3, r_js.stdout)
+            data = json.loads(r_js.stdout.decode())
+            self.assertEqual(data.get("error"), expected_read)
+            self.assertEqual(data.get("problems"), [expected_read])
+        finally:
+            unreadable_dst.rmdir()
+
 
 class HoldBase(Base):
     """A second process that holds a store folder, and probes of what the platform met (D01 T01 §24, §25)."""

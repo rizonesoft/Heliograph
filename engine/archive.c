@@ -351,6 +351,7 @@ bool archive_is_clean_remnant(const char *folder, const char *id, const char *ev
 }
 
 static s_result copy_durable_ex(const char *src, const arch_at *dst, const char **why, bool *created,
+                                archive_fail_kind *kind_out,
                                 void (*pause)(void *user, const char *stage), void *pause_user, const char *after_read_stage,
                                 const char *write_stage) {
     if (created) *created = false;
@@ -362,23 +363,32 @@ static s_result copy_durable_ex(const char *src, const arch_at *dst, const char 
         size_t tlen = 0;
         p_result dr = arch_read(dst, MOST_FILE, &there, &tlen);
         p_free(there);
-        if (dr == P_OK) return arch_sync(dst) == P_OK ? S_NOTHING : (*why = "an archive copy cannot be flushed", S_DAMAGED);
+        if (dr == P_OK) {
+            if (arch_sync(dst) == P_OK) return S_NOTHING;
+            *why = "an archive copy cannot be flushed";
+            set_fail_kind(kind_out, ARCHIVE_FAIL_WRITE);
+            return S_DAMAGED;
+        }
         *why = "a live file vanished before its archive copy was present";
+        set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : dr == P_MISSING ? ARCHIVE_FAIL_DAMAGED : ARCHIVE_FAIL_READ);
         return S_DAMAGED;
     }
     if (r != P_OK) {
         *why = "a live file cannot be read";
+        set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
         return S_DAMAGED;
     }
     if (pause && after_read_stage) pause(pause_user, after_read_stage);
     text unique = {0};
     add_number(&unique, p_tick(), 0);
-    p_result w = unique.failed ? P_FAILED : arch_write(dst, data, length, false, unique.data, write_stage);
+    bool ufail = unique.failed;
+    p_result w = ufail ? P_FAILED : arch_write(dst, data, length, false, unique.data, write_stage);
     text_free(&unique);
     if (w == P_OK) {
         p_free(data);
         if (arch_sync(dst) != P_OK) {
             *why = "an archive copy cannot be flushed";
+            set_fail_kind(kind_out, ARCHIVE_FAIL_WRITE);
             return S_DAMAGED;
         }
         if (created) *created = true;
@@ -392,6 +402,7 @@ static s_result copy_durable_ex(const char *src, const arch_at *dst, const char 
         if (dr != P_OK) { /* unread is not different: the copy may be whole */
             p_free(there), p_free(data);
             *why = "an archive copy cannot be read";
+            set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
             return S_DAMAGED;
         }
         bool equal = tlen == length;
@@ -400,26 +411,29 @@ static s_result copy_durable_ex(const char *src, const arch_at *dst, const char 
         p_free(data);
         if (!equal) {
             *why = "archive copy differs from live file";
+            set_fail_kind(kind_out, ARCHIVE_FAIL_DAMAGED);
             return S_DAMAGED;
         }
         if (arch_sync(dst) != P_OK) {
             *why = "an archive copy cannot be flushed";
+            set_fail_kind(kind_out, ARCHIVE_FAIL_WRITE);
             return S_DAMAGED;
         }
         return S_OK;
     }
     p_free(data);
     *why = w == P_UNFLUSHED ? "an archive copy cannot be flushed" : "an archive copy cannot be written";
+    set_fail_kind(kind_out, (ufail || p_oom()) ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
     return S_DAMAGED;
 }
 
-static s_result copy_durable(const char *src, const arch_at *dst, const char **why) {
-    return copy_durable_ex(src, dst, why, NULL, NULL, NULL, NULL, "before-arch-copy");
+static s_result copy_durable(const char *src, const arch_at *dst, const char **why, archive_fail_kind *kind_out) {
+    return copy_durable_ex(src, dst, why, NULL, kind_out, NULL, NULL, NULL, "before-arch-copy");
 }
 
-static s_result copy_durable_paused(const char *src, const arch_at *dst, const char **why,
+static s_result copy_durable_paused(const char *src, const arch_at *dst, const char **why, archive_fail_kind *kind_out,
                                     void (*pause)(void *user, const char *stage), void *pause_user, const char *after_read_stage) {
-    return copy_durable_ex(src, dst, why, NULL, pause, pause_user, after_read_stage, "before-arch-copy");
+    return copy_durable_ex(src, dst, why, NULL, kind_out, pause, pause_user, after_read_stage, "before-arch-copy");
 }
 
 typedef struct {
@@ -608,9 +622,8 @@ static s_result sweep_item_tail(const char *folder, const batch_item *it,
                 set_fail_kind(kind_out, ARCHIVE_FAIL_DAMAGED);
                 res = S_DAMAGED;
             } else {
-                s_result cr = copy_durable(src.data, &dst, why);
+                s_result cr = copy_durable(src.data, &dst, why, kind_out);
                 if (cr == S_DAMAGED) {
-                    set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
                     res = S_DAMAGED;
                 } else {
                     if (pause) pause(pause_user, "before-remove-seen");
@@ -647,9 +660,8 @@ static s_result sweep_item_tail(const char *folder, const batch_item *it,
                 set_fail_kind(kind_out, ARCHIVE_FAIL_DAMAGED);
                 res = S_DAMAGED;
             } else {
-                s_result cr = copy_durable_paused(src.data, &dst, why, pause, pause_user, "after-read-landed");
+                s_result cr = copy_durable_paused(src.data, &dst, why, kind_out, pause, pause_user, "after-read-landed");
                 if (cr == S_DAMAGED) {
-                    set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
                     res = S_DAMAGED;
                 } else {
                     if (pause) pause(pause_user, "before-remove-landed");
@@ -1113,12 +1125,12 @@ static s_result move_non_job(const char *folder, batch_item *it, const message *
     arch_at_of(&dst_post, folder, it->month, it->id, "post");
     if (pause) pause(pause_user, "before-copy-post");
     bool oom_post = dst_post.name.failed;
-    s_result cr = oom_post ? (why = "out of memory", S_DAMAGED) : copy_durable(post_path, &dst_post, &why);
+    s_result cr = oom_post ? (why = "out of memory", set_fail_kind(kind_out, ARCHIVE_FAIL_OOM), S_DAMAGED)
+                           : copy_durable(post_path, &dst_post, &why, kind_out);
     arch_at_free(&dst_post);
     if (cr == S_DAMAGED) {
         list_free(&present);
         add_report(report, it->id, why);
-        set_fail_kind(kind_out, (oom_post || p_oom()) ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
         return S_DAMAGED;
     }
     if (pause) pause(pause_user, "after-copy-post");
@@ -1130,12 +1142,12 @@ static s_result move_non_job(const char *folder, batch_item *it, const message *
         if (pause) pause(pause_user, "before-copy-seen");
         /* A mark that vanished meanwhile was moved by a peer archiver: copy_durable finds its copy (S_NOTHING). */
         bool oom_seen = ssrc.failed || sdst.name.failed;
-        s_result sr = oom_seen ? (why = "out of memory", S_DAMAGED) : copy_durable(ssrc.data, &sdst, &why);
+        s_result sr = oom_seen ? (why = "out of memory", set_fail_kind(kind_out, ARCHIVE_FAIL_OOM), S_DAMAGED)
+                               : copy_durable(ssrc.data, &sdst, &why, kind_out);
         text_free(&ssrc), arch_at_free(&sdst);
         if (sr == S_DAMAGED) {
             list_free(&present);
             add_report(report, it->id, why);
-            set_fail_kind(kind_out, (oom_seen || p_oom()) ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
             return S_DAMAGED;
         }
     }
@@ -1269,12 +1281,12 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
             live_path(folder, &src, it->id, it->links.items[i]);
             arch_at_of(&dst, folder, it->month, it->id, it->links.items[i]);
             bool oom_s = src.failed || dst.name.failed;
-            s_result cr = oom_s ? S_DAMAGED : copy_durable(src.data, &dst, &why);
+            s_result cr = oom_s ? (set_fail_kind(kind_out, ARCHIVE_FAIL_OOM), S_DAMAGED)
+                                : copy_durable(src.data, &dst, &why, kind_out);
             text_free(&src), arch_at_free(&dst);
             if (cr == S_DAMAGED) {
                 text_free(&post_p);
                 add_report(report, it->id, why ? why : "an archive step cannot be preserved");
-                set_fail_kind(kind_out, (oom_s || p_oom()) ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
                 return S_DAMAGED;
             }
         }
@@ -1301,12 +1313,12 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
             }
             arch_at_of(&dst, folder, it->month, it->id, it->seen.items[i]);
             bool oom_d = dst.name.failed;
-            s_result cr = oom_d ? S_DAMAGED : copy_durable(src.data, &dst, &why);
+            s_result cr = oom_d ? (set_fail_kind(kind_out, ARCHIVE_FAIL_OOM), S_DAMAGED)
+                                : copy_durable(src.data, &dst, &why, kind_out);
             text_free(&src), arch_at_free(&dst);
             if (cr == S_DAMAGED) {
                 text_free(&post_p);
                 add_report(report, it->id, why ? why : "a seen mark cannot be preserved");
-                set_fail_kind(kind_out, (oom_d || p_oom()) ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
                 return S_DAMAGED;
             }
         }
@@ -1334,12 +1346,12 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
             }
             arch_at_of(&dst, folder, it->month, it->id, ev);
             bool oom_d = dst.name.failed;
-            s_result cr = oom_d ? S_DAMAGED : copy_durable(src.data, &dst, &why);
+            s_result cr = oom_d ? (set_fail_kind(kind_out, ARCHIVE_FAIL_OOM), S_DAMAGED)
+                                : copy_durable(src.data, &dst, &why, kind_out);
             text_free(&src), arch_at_free(&dst);
             if (cr == S_DAMAGED) {
                 text_free(&post_p);
                 add_report(report, it->id, why ? why : "a landed mark cannot be preserved");
-                set_fail_kind(kind_out, (oom_d || p_oom()) ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
                 return S_DAMAGED;
             }
         }
@@ -1465,13 +1477,13 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
     arch_at_of(&dst_post, folder, it->month, it->id, "post");
     if (pause) pause(pause_user, "before-copy-post");
     bool oom_dp = dst_post.name.failed;
-    s_result cr = oom_dp ? (why = "out of memory", S_DAMAGED) : copy_durable(post_p.data, &dst_post, &why);
+    s_result cr = oom_dp ? (why = "out of memory", set_fail_kind(kind_out, ARCHIVE_FAIL_OOM), S_DAMAGED)
+                         : copy_durable(post_p.data, &dst_post, &why, kind_out);
     arch_at_free(&dst_post);
     if (cr == S_DAMAGED) {
         message_free(&m);
         text_free(&post_p);
         add_report(report, it->id, why);
-        set_fail_kind(kind_out, (oom_dp || p_oom()) ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
         return S_DAMAGED;
     }
     if (pause) pause(pause_user, "after-copy-post");
@@ -1486,13 +1498,13 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
         }
         if (pause) pause(pause_user, "before-copy-link");
         bool oom_l = lnm.failed || lsrc.failed || ldst.name.failed;
-        s_result lr = oom_l ? (why = "out of memory", S_DAMAGED) : copy_durable(lsrc.data, &ldst, &why);
+        s_result lr = oom_l ? (why = "out of memory", set_fail_kind(kind_out, ARCHIVE_FAIL_OOM), S_DAMAGED)
+                            : copy_durable(lsrc.data, &ldst, &why, kind_out);
         text_free(&lnm), text_free(&lsrc), arch_at_free(&ldst);
         if (lr == S_DAMAGED) {
             message_free(&m);
             text_free(&post_p);
             add_report(report, it->id, why);
-            set_fail_kind(kind_out, (oom_l || p_oom()) ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
             return S_DAMAGED;
         }
     }
@@ -1505,13 +1517,13 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
         arch_at_of(&sdst, folder, it->month, it->id, it->seen.items[i]);
         if (pause) pause(pause_user, "before-copy-seen");
         bool oom_s = ssrc.failed || sdst.name.failed;
-        s_result sr = oom_s ? (why = "out of memory", S_DAMAGED) : copy_durable(ssrc.data, &sdst, &why);
+        s_result sr = oom_s ? (why = "out of memory", set_fail_kind(kind_out, ARCHIVE_FAIL_OOM), S_DAMAGED)
+                            : copy_durable(ssrc.data, &sdst, &why, kind_out);
         text_free(&ssrc), arch_at_free(&sdst);
         if (sr == S_DAMAGED) {
             message_free(&m);
             text_free(&post_p);
             add_report(report, it->id, why);
-            set_fail_kind(kind_out, (oom_s || p_oom()) ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
             return S_DAMAGED;
         }
     }
@@ -1522,14 +1534,13 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
         arch_at_of(&ldst, folder, it->month, it->id, it->landed.items[i]);
         if (pause) pause(pause_user, "before-copy-landed");
         bool oom_l = lsrc.failed || ldst.name.failed;
-        s_result lr = oom_l ? (why = "out of memory", S_DAMAGED)
-                    : copy_durable_paused(lsrc.data, &ldst, &why, pause, pause_user, "after-read-landed");
+        s_result lr = oom_l ? (why = "out of memory", set_fail_kind(kind_out, ARCHIVE_FAIL_OOM), S_DAMAGED)
+                            : copy_durable_paused(lsrc.data, &ldst, &why, kind_out, pause, pause_user, "after-read-landed");
         text_free(&lsrc), arch_at_free(&ldst);
         if (lr == S_DAMAGED) {
             message_free(&m);
             text_free(&post_p);
             add_report(report, it->id, why);
-            set_fail_kind(kind_out, (oom_l || p_oom()) ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
             return S_DAMAGED;
         }
     }
@@ -2202,7 +2213,7 @@ s_result archive_promote_landed(const char *folder, const char *id, const char *
     arch_at_of(&dst, folder, month, id, ev.data);
     text_free(&ev);
     const char *cwhy = NULL;
-    s_result cr = (src.failed || dst.name.failed) ? (cwhy = "out of memory", S_DAMAGED) : copy_durable_ex(src.data, &dst, &cwhy, NULL, NULL, NULL, NULL, "before-landed-promote");
+    s_result cr = (src.failed || dst.name.failed) ? (cwhy = "out of memory", S_DAMAGED) : copy_durable_ex(src.data, &dst, &cwhy, NULL, NULL, NULL, NULL, NULL, "before-landed-promote");
     if (cr == S_DAMAGED) {
         text_free(&src), arch_at_free(&dst);
         if (why) *why = cwhy ? cwhy : "an archive copy cannot be written";
