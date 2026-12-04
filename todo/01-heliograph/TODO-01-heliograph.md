@@ -69,7 +69,7 @@ title: "TODO-01 -- Heliograph"
 | 32 | §32 | Inbox of 99 rows, stale first, then oldest first | §31 | [x] |
 | 33 | §33 | New inbox installed and proven in every wired project | §32, §17 | [x] |
 | 34 | §34 | Cadence back on the Heliograph hook | §33 | [x] |
-| 35 | §35 | Secret marks matched only at a word start | -- | [ ] |
+| 35 | §35 | Secret marks matched only at a word start | -- | [x] |
 | 36 | §36 | Daily archive that says why it failed | -- | [ ] |
 | 37 | §37 | Daily archive slot given back after a failure | §36 | [ ] |
 | 38 | §38 | Archive batches read in time linear in the store | §37 | [ ] |
@@ -1188,6 +1188,9 @@ Found 2026-12-04 in a bug scan for Derick (reproduced in a scratch store). `secr
 - [x] Commit: `store: secret marks only at a word start`
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0 and `test_words_ending_in_sk_are_not_secrets` fails with the word-start check removed.
+
+> **Verified:** 2026-12-04 | §35 | 3097545651a02f577618035feb94d3082171472c
+> **Review:** `docs/reviews/d01-t01-s35.json`
 
 ## 36. Daily archive that says why it failed
 

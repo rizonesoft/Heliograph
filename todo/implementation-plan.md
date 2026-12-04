@@ -67,7 +67,7 @@ Sections: 25 | Checklist items: 165
 | [x]    | D01 T01 §32 | Inbox of 99 rows, stale first, then oldest first           | none                | 9     |
 | [x]    | D01 T01 §33 | New inbox installed and proven in every wired project      | wsl-windows-interop | 4     |
 | [x]    | D01 T01 §34 | Cadence back on the Heliograph hook                        | none                | 6     |
-| [ ]    | D01 T01 §35 | Secret marks matched only at a word start                  | none                | 4     |
+| [x]    | D01 T01 §35 | Secret marks matched only at a word start                  | none                | 4     |
 | [ ]    | D01 T01 §36 | Daily archive that says why it failed                      | none                | 3     |
 | [ ]    | D01 T01 §37 | Daily archive slot given back after a failure              | none                | 3     |
 | [ ]    | D01 T01 §38 | Archive batches read in time linear in the store           | none                | 3     |
@@ -169,6 +169,6 @@ Sections: 1 | Checklist items: 3
 | ------ | ----------- | ------------------------------------- | -------- | ----- |
 | [ ]    | D02 T01 §15 | Operator check of drag, snap and tray | operator | 3     |
 
-Progress: 34/100 verified sections, 10 ready to run now.
+Progress: 35/100 verified sections, 9 ready to run now.
 
 Checklist: 257/545 items completed (includes Commit items).
