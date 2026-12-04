@@ -324,6 +324,11 @@ class TestWiredProjects(unittest.TestCase):
         _write_settings(proj5, {
             "SessionStart": [{"hooks": [{"type": "command", "command": f'"{self.wrapper}" hook claude || helio hook claude'}]}],
         })
+        proj6 = root / "command-fallback-hook"
+        _write_conf(proj6, "cfbhook", "main")
+        _write_settings(proj6, {
+            "SessionStart": [{"hooks": [{"type": "command", "command": f'"{self.wrapper}" hook claude || command helio hook claude'}]}],
+        })
         res = self._run_script([root])
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("hook did not invoke resolved helio executable for hook claude", res.stdout)
@@ -331,6 +336,7 @@ class TestWiredProjects(unittest.TestCase):
         self.assertIn("hook overrides PATH", res.stdout)
         self.assertIn("multiline hook command is unsupported", res.stdout)
         self.assertIn("hook contains multiple executable invocations", res.stdout)
+        self.assertIn("hook contains unrecognized compound command", res.stdout)
         self.assertEqual(list(self.sentinel_store.iterdir()), [])
 
     def _load_module(self):

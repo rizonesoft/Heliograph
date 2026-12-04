@@ -343,7 +343,11 @@ def resolve_hook_executable(
             if not exe:
                 return None, seg_env, False, "helio executable not found in hook PATH"
             matches.append((exe, seg_env, True))
-        elif rest[0] in ("command", "true", "false"):
+        elif (
+            (len(rest) >= 3 and rest[0] == "command" and rest[1] == "-v" and rest[2] == "helio")
+            or rest == ["true"]
+            or rest == ["false"]
+        ):
             continue
         else:
             return None, seg_env, False, "hook contains unrecognized compound command"
