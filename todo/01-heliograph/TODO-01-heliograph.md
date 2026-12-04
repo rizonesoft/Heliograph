@@ -1071,7 +1071,7 @@ Filed 2026-12-04 from Derick's order (Rizonetech Cadence, Marcus Steyn's jobs `9
 
 ## 32. Inbox of 99 rows, stale first, then oldest first
 
-> **Started:** 2026-12-04T14:25Z
+> **Started:** 2026-12-04T14:35Z
 
 **Corrected 2026-12-04 (plan review 2, `docs/reviews/01-heliograph/D01-T01-s32.md`):** Folded all six remaining gaps: (1) distinguish byte exhaustion, count exhaustion, and mixed admission by testing <99 stale rows exceeding a controlled budget plus 1 fresh row (fresh held), 98 short stale + 2 short fresh (admits 1st fresh, holds 2nd), and 120 stale + fresh (>99); (2) on OOM after a successful append, set both `l->out.failed` and `l->damaged`, clean up current and gathered allocations, and test via `racer` that CLI exits 3 with no partial list (text/JSON) and hook exits 0 with `HOOK_DAMAGE` and no partial list; (3) size `SHOW_BYTES = 70000` to fit 99 maximum-width fresh rows (32/32 lanes, 64-char session/repo, 2x64-char landed, 120-char subject, `NOW`) plus max hook header, marks, grouped trailer, and `HOOK_DAMAGE`, and port the exact equality/+1 byte boundary test using a controlled `racer` budget; (4) rewrite `Messages.test_the_inbox_is_short_and_urgent_first` (`tests/test_helio.py:206-213`) to assert all 7 rows in chronological order with no trailer while keeping its `--all` check; (5) assert absence of `held`, `held_jobs`, `held_answers`, `held_notes`, and `more` on `log --json` and independent per-kind counts on mixed held inboxes; (6) give the equal-timestamp tie pair the lower ID in the later urgency pass (`whenever` `<ts>-000001` vs `now` `<ts>-ffffff`) to discriminate ID order from gather order.
 
