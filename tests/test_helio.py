@@ -6675,7 +6675,7 @@ class Sessions(Base):
         mk_beta = self.session_file_fields("os/apps", "legacy-marked", "beta")
         self.assertEqual(mk_beta["agent"], "")
         self.assertEqual(mk_beta["found-agent"], "antigravity")
-        self.assertEqual(mk_beta["found-agent-time"], "5000")
+        self.assertEqual(mk_beta["found-agent-time"], "0")
         self.assertNotIn("agent-found", mk_beta)
         self.assertEqual(self.read_session("os/apps", "legacy-marked")[1]["agent"], "codex")
         listed_m2 = [row for row in self.list_sessions() if row["session"] == "legacy-marked"]
@@ -6707,20 +6707,22 @@ class Sessions(Base):
         self.assertEqual(self.read_session("os/apps", "inferred-two")[1]["agent"], "claude")
         listed_i2 = [row for row in self.list_sessions() if row["session"] == "inferred-two"]
         self.assertEqual((len(listed_i2), listed_i2[0]["agent"]), (1, "claude"))
-        # Mixed-version refresh of a legacy agent-found: yes record in beta (time 9000) alongside
-        # native alpha (time 3000): timestamp ordering selects codex both before and after beta refreshes.
+        # Rolling-upgrade refresh of beta by the preceding agent-found: yes writer (at time 9000)
+        # translates with found_agent_when = 0 so native alpha (3000) stays winner both before and
+        # after the current binary refreshes beta to found-agent-time: 0.
         for p in list(sdir.iterdir()):
             if p.name.startswith(f"os+apps+r{inf_digest}+beta"):
                 p.unlink()
         put(sdir / f"os+apps+r{inf_digest}+beta", "time: 9000\norder: 5\nagent: codex\nagent-order: 0\nagent-time: 9000\nagent-found: yes\nrepository: beta\nsession: inferred-two\nend: yes\n")
-        self.assertEqual(self.read_session("os/apps", "inferred-two")[1]["agent"], "codex")
+        self.assertEqual(self.read_session("os/apps", "inferred-two")[1]["agent"], "claude")
         listed_i3 = [row for row in self.list_sessions() if row["session"] == "inferred-two"]
-        self.assertEqual((len(listed_i3), listed_i3[0]["agent"]), (1, "codex"))
+        self.assertEqual((len(listed_i3), listed_i3[0]["agent"]), (1, "claude"))
         r_ib2 = self.helio("inbox", me=None, cwd=beta, extra_env={"CODEX_THREAD_ID": "inferred-two"})
         self.assertEqual(r_ib2.returncode, 1, r_ib2.stderr)
-        self.assertEqual(self.read_session("os/apps", "inferred-two")[1]["agent"], "codex")
+        self.assertEqual(self.session_file_fields("os/apps", "inferred-two", "beta")["found-agent-time"], "0")
+        self.assertEqual(self.read_session("os/apps", "inferred-two")[1]["agent"], "claude")
         listed_i4 = [row for row in self.list_sessions() if row["session"] == "inferred-two"]
-        self.assertEqual((len(listed_i4), listed_i4[0]["agent"]), (1, "codex"))
+        self.assertEqual((len(listed_i4), listed_i4[0]["agent"]), (1, "claude"))
 
         tie_digest = hashlib.sha256(b"inferred-tie").hexdigest()[:32]
         put(sdir / f"os+apps+r{tie_digest}+alpha", "time: 2000\norder: 1\nagent: \nfound-agent: claude\nfound-agent-time: 2000\nrepository: alpha\nsession: inferred-tie\nend: yes\n")

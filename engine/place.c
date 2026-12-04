@@ -332,7 +332,7 @@ bool place_parse_session(const char *data, size_t length, session_info *out) {
         out->legacy = true;
         return true;
     }
-    bool have_time = false, have_agent = false, have_repo = false, have_session = false, have_end = false, legacy_agent_found = false;
+    bool have_time = false, have_agent = false, have_repo = false, have_session = false, have_end = false, legacy_agent_found = false, have_found_time = false;
     size_t pos = 0;
     while (pos < length) {
         size_t end = pos;
@@ -353,6 +353,7 @@ bool place_parse_session(const char *data, size_t length, session_info *out) {
             copy_slice(out->found_agent, sizeof out->found_agent, line + 13, line_len - 13);
         } else if (line_len >= 18 && starts(line, "found-agent-time: ")) {
             if (!parse_u64(line + 18, line_len - 18, &out->found_agent_when)) return false;
+            have_found_time = true;
         } else if (line_len == 16 && starts(line, "agent-found: yes")) {
             legacy_agent_found = true;
         } else if (line_len >= 7 && starts(line, "agent: ")) {
@@ -388,10 +389,10 @@ bool place_parse_session(const char *data, size_t length, session_info *out) {
     bool whole = have_time && (have_end || (have_agent && have_repo && have_session && data[length - 1] == '\n'));
     if (whole && legacy_agent_found && *out->agent) {
         if (!*out->found_agent) copy_str(out->found_agent, sizeof out->found_agent, out->agent);
-        if (!out->found_agent_when) out->found_agent_when = out->agent_when ? out->agent_when : out->when;
+        out->found_agent_when = 0, have_found_time = true;
         out->agent[0] = 0, out->agent_order = 0, out->agent_when = 0;
     }
-    if (whole && *out->found_agent && !out->found_agent_when) out->found_agent_when = out->when;
+    if (whole && *out->found_agent && !have_found_time) out->found_agent_when = out->when;
     if (whole && *out->agent && !out->agent_when) out->agent_when = out->when;
     return whole;
 }
