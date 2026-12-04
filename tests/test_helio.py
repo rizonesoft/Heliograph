@@ -6600,24 +6600,32 @@ class Sessions(Base):
         self.assertEqual(len(listed_l2), 1)
         self.assertEqual(listed_l2[0]["agent"], "codex")
 
-        # Mixed-version refresh: an older binary refreshing beta drops agent-found: yes while keeping
-        # agent-order: 0; the legacy explicit codex in alpha must still outrank it.
-        beta_base = f"os+apps+r{legacy_digest}+beta"
-        beta_files = [p for p in sdir.iterdir() if p.name == beta_base or p.name.startswith(beta_base + "~")]
-        self.assertTrue(beta_files)
-        for p in beta_files:
-            stripped = "\n".join(line for line in p.read_text(encoding="utf-8").splitlines() if not line.startswith("agent-found:")) + "\n"
-            put(p, stripped)
-        # Re-seed alpha with a fresh unrefreshed legacy explicit record (no agent-order line) to prove
-        # the older-binary-refreshed beta (agent-order: 0, no agent-found) still loses to it.
-        for p in list(sdir.iterdir()):
-            if p.name == legacy_base or p.name.startswith(legacy_base + "~"):
-                p.unlink()
-        put(sdir / legacy_base, "time: 1000\nagent: codex\nagent-time: 1000\nrepository: alpha\nsession: legacy-1\nend: yes\n")
-        self.assertEqual(self.read_session("os/apps", "legacy-1")[1]["agent"], "codex")
-        listed_l3 = [row for row in self.list_sessions() if row["session"] == "legacy-1"]
-        self.assertEqual(len(listed_l3), 1)
-        self.assertEqual(listed_l3[0]["agent"], "codex")
+        # Pre-upgrade refreshed legacy explicit record (agent-order: 0, no agent-found: yes) in alpha
+        # must still outrank a newer inferred antigravity in beta, before and after refreshing alpha.
+        ref_digest = hashlib.sha256(b"legacy-ref").hexdigest()[:32]
+        ref_alpha = f"os+apps+r{ref_digest}+alpha"
+        put(sdir / ref_alpha, "time: 1000\norder: 1\nagent: codex\nagent-order: 0\nagent-time: 1000\nrepository: alpha\nsession: legacy-ref\nend: yes\n")
+        r_rb = self.helio("inbox", me=None, cwd=beta, extra_env={"ANTIGRAVITY_CONVERSATION_ID": "legacy-ref"})
+        self.assertEqual(r_rb.returncode, 1, r_rb.stderr)
+        self.assertEqual(self.read_session("os/apps", "legacy-ref")[1]["agent"], "codex")
+        listed_r1 = [row for row in self.list_sessions() if row["session"] == "legacy-ref"]
+        self.assertEqual((len(listed_r1), listed_r1[0]["agent"]), (1, "codex"))
+        r_ra = self.helio("inbox", me=None, cwd=alpha, extra_env={"ANTIGRAVITY_CONVERSATION_ID": "legacy-ref"})
+        self.assertEqual(r_ra.returncode, 1, r_ra.stderr)
+        self.assertEqual(self.read_session("os/apps", "legacy-ref")[1]["agent"], "codex")
+        listed_r2 = [row for row in self.list_sessions() if row["session"] == "legacy-ref"]
+        self.assertEqual((len(listed_r2), listed_r2[0]["agent"]), (1, "codex"))
+
+        # Two legacy explicit records (alpha earlier, beta later, both agent-order: 0): a bare refresh
+        # in alpha must never promote alpha's agent-order above beta's later explicit naming.
+        two_digest = hashlib.sha256(b"legacy-two").hexdigest()[:32]
+        put(sdir / f"os+apps+r{two_digest}+alpha", "time: 1000\norder: 1\nagent: claude\nagent-order: 0\nagent-time: 1000\nrepository: alpha\nsession: legacy-two\nend: yes\n")
+        put(sdir / f"os+apps+r{two_digest}+beta", "time: 2000\norder: 2\nagent: codex\nagent-order: 0\nagent-time: 2000\nrepository: beta\nsession: legacy-two\nend: yes\n")
+        r_t1 = self.helio("inbox", me=None, cwd=alpha, extra_env={"ANTIGRAVITY_CONVERSATION_ID": "legacy-two"})
+        self.assertEqual(r_t1.returncode, 1, r_t1.stderr)
+        self.assertEqual(self.read_session("os/apps", "legacy-two")[1]["agent"], "codex")
+        listed_t1 = [row for row in self.list_sessions() if row["session"] == "legacy-two"]
+        self.assertEqual((len(listed_t1), listed_t1[0]["agent"]), (1, "codex"))
 
     def test_help_and_readme_name_agent_found_from_session_variable(self):
         helped = self.helio("help", me=None).stdout.decode()
@@ -6629,8 +6637,8 @@ class Sessions(Base):
         hello_rows = [line for line in readme.splitlines() if "| `helio hello <agent>` |" in line]
         self.assertEqual(len(silent_rows), 1, silent_rows)
         self.assertEqual(len(hello_rows), 1, hello_rows)
-        self.assertIn("inferred from session var", silent_rows[0])
-        self.assertIn("ordinary calls infer it", hello_rows[0])
+        self.assertIn("`helio hello` (bare calls: session var)", silent_rows[0])
+        self.assertIn("bare calls infer from session var", hello_rows[0])
         self.assertLessEqual(len(silent_rows[0]), 120)
         self.assertLessEqual(len(hello_rows[0]), 120)
 
