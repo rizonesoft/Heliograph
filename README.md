@@ -135,7 +135,7 @@ helio: it is already taken
 | `helio refuse <id> [note]` | Refuses a job |
 | `helio landed <id> <commit>` | Links a commit (7 to 64 hex digits) to a job without closing it |
 | `helio working <paths>` | Says what I touch, and warns when someone else touches it |
-| `helio hello <agent>` | Names agent (`claude`, `codex`, `antigravity`; like `hook claude`, beats inferred var) |
+| `helio hello <agent>` | Names agent; else `CODEX_THREAD_ID`, `ANTIGRAVITY_CONVERSATION_ID`, `CLAUDE_CODE_SESSION_ID` |
 | `helio hook claude` | The Claude Code hook: new messages as session context |
 | `helio log` | Your project's messages (`log --all` outside a repo: all) |
 | `helio check` | Checks the store |

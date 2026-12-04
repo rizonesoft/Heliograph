@@ -29,7 +29,7 @@ static const command_spec commands[] = {
     {"hand", 3, 3, {"helio hand <to> <subject> [options] < body"}, {"work I pass on"}},
     {"tell", 3, 3, {"helio tell <to> <subject> [options] < body"}, {"a heads-up"}},
     {"find", 3, 3, {"helio find <to> <subject> [options] < body"}, {"something I found"}},
-    {"hello", 2, 2, {"helio hello <agent>"}, {"explicitly name this session's agent (claude, codex, antigravity; like hook claude, outranks inferred session variable)"}},
+    {"hello", 2, 2, {"helio hello <agent>"}, {"explicitly name this session's agent (claude, codex, antigravity; like hook claude, outranks CODEX_THREAD_ID, ANTIGRAVITY_CONVERSATION_ID, CLAUDE_CODE_SESSION_ID)"}},
     {"landed", 3, 3, {"helio landed <id> <commit>"}, {"mark a job landed with a commit (7..64 hex)"}},
     {"summary", 1, 1, {"helio summary"}, {"the operator's day summary (no lane): read from the day's saved snapshot"}},
     {"version", 1, 1, {"helio version"}, {"the program's version and the wiring version it writes"}},

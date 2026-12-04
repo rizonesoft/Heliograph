@@ -6707,14 +6707,20 @@ class Sessions(Base):
         self.assertEqual(self.read_session("os/apps", "inferred-two")[1]["agent"], "claude")
         listed_i2 = [row for row in self.list_sessions() if row["session"] == "inferred-two"]
         self.assertEqual((len(listed_i2), listed_i2[0]["agent"]), (1, "claude"))
-        # Simulate preceding agent-found: yes writer refreshing beta at newer time 9000.
+        # Mixed-version refresh of a legacy agent-found: yes record in beta (time 9000) alongside
+        # native alpha (time 3000): timestamp ordering selects codex both before and after beta refreshes.
         for p in list(sdir.iterdir()):
             if p.name.startswith(f"os+apps+r{inf_digest}+beta"):
                 p.unlink()
         put(sdir / f"os+apps+r{inf_digest}+beta", "time: 9000\norder: 5\nagent: codex\nagent-order: 0\nagent-time: 9000\nagent-found: yes\nrepository: beta\nsession: inferred-two\nend: yes\n")
-        self.assertEqual(self.read_session("os/apps", "inferred-two")[1]["agent"], "claude")
+        self.assertEqual(self.read_session("os/apps", "inferred-two")[1]["agent"], "codex")
         listed_i3 = [row for row in self.list_sessions() if row["session"] == "inferred-two"]
-        self.assertEqual((len(listed_i3), listed_i3[0]["agent"]), (1, "claude"))
+        self.assertEqual((len(listed_i3), listed_i3[0]["agent"]), (1, "codex"))
+        r_ib2 = self.helio("inbox", me=None, cwd=beta, extra_env={"CODEX_THREAD_ID": "inferred-two"})
+        self.assertEqual(r_ib2.returncode, 1, r_ib2.stderr)
+        self.assertEqual(self.read_session("os/apps", "inferred-two")[1]["agent"], "codex")
+        listed_i4 = [row for row in self.list_sessions() if row["session"] == "inferred-two"]
+        self.assertEqual((len(listed_i4), listed_i4[0]["agent"]), (1, "codex"))
 
         tie_digest = hashlib.sha256(b"inferred-tie").hexdigest()[:32]
         put(sdir / f"os+apps+r{tie_digest}+alpha", "time: 2000\norder: 1\nagent: \nfound-agent: claude\nfound-agent-time: 2000\nrepository: alpha\nsession: inferred-tie\nend: yes\n")
@@ -6727,7 +6733,8 @@ class Sessions(Base):
         helped = self.helio("help", me=None).stdout.decode()
         hello_lines = [line for line in helped.splitlines() if "helio hello <agent>" in line]
         self.assertEqual(len(hello_lines), 1, hello_lines)
-        self.assertIn("like hook claude, outranks inferred session variable", hello_lines[0])
+        for token in ("hook claude", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDE_CODE_SESSION_ID"):
+            self.assertIn(token, hello_lines[0])
         root = Path(__file__).resolve().parent.parent
         readme = (root / "README.md").read_text(encoding="utf-8")
         silent_rows = [line for line in readme.splitlines() if "| Silent takers, messages for one session |" in line]
@@ -6735,7 +6742,8 @@ class Sessions(Base):
         self.assertEqual(len(silent_rows), 1, silent_rows)
         self.assertEqual(len(hello_rows), 1, hello_rows)
         self.assertIn("`hello`/`hook claude` name agent; bare calls infer", silent_rows[0])
-        self.assertIn("like `hook claude`, beats inferred var", hello_rows[0])
+        for token in ("CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDE_CODE_SESSION_ID"):
+            self.assertIn(token, hello_rows[0])
         self.assertLessEqual(len(silent_rows[0]), 120)
         self.assertLessEqual(len(hello_rows[0]), 120)
         design = (root / "docs/specs/2026-11-23-heliograph-design.md").read_text(encoding="utf-8")
