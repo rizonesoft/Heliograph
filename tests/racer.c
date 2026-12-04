@@ -15,6 +15,7 @@
 #ifdef HELIO_TEST_HOOKS
 extern const char *helio_cwd_override;
 extern bool plat_fail_flush;
+extern const char *plat_fail_env;
 extern bool plat_fail_write_flush;
 extern bool plat_fail_sync;
 extern uint64_t plat_now_override;
@@ -406,6 +407,10 @@ int racer(int count, char **args) {
     if (count >= 3 && same(args[1], "--fail-sync-cli")) {
         plat_fail_sync = true;
         return helio(count - 1, args + 1);
+    }
+    if (count >= 4 && same(args[1], "--fail-env-cli")) {
+        plat_fail_env = args[2];
+        return helio(count - 2, args + 2);
     }
     if (count >= 4 && same(args[1], "--now")) {
         uint64_t v = 0;

@@ -65,6 +65,7 @@ p_result p_input(size_t most, char **data, size_t *length) { return all(0, most,
 /* The name is on the disk too, not only the bytes. */
 #ifdef HELIO_TEST_HOOKS
 bool plat_fail_flush = false;
+const char *plat_fail_env = NULL;
 bool plat_fail_write_flush = false;
 bool plat_fail_sync = false;
 uint64_t plat_now_override = 0;
@@ -398,6 +399,9 @@ char *p_env(const char *name) {
 
 p_result p_env_checked(const char *name, char **value_out) {
     *value_out = NULL;
+#ifdef HELIO_TEST_HOOKS
+    if (plat_fail_env && strcmp(name, plat_fail_env) == 0) return P_FAILED;
+#endif
     const char *value = getenv(name);
     if (!value) return P_MISSING;
     *value_out = strdup(value);

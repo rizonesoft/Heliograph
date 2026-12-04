@@ -6488,22 +6488,23 @@ class Sessions(Base):
             rc, info = self.read_session("os/apps", sid)
             self.assertEqual((rc, info["agent"]), (0, expected))
 
-        # Inspect actual generation file for agent-order: 0, agent-time == time, agent-found: yes,
-        # and verify a second bare call advances time while keeping agent metadata unchanged.
+        # Inspect actual generation file for empty agent:, found-agent: antigravity,
+        # found-agent-time == time, and verify a second bare call advances time while keeping
+        # found-agent metadata unchanged.
         first = self.session_file_fields("os/apps", "agy-only")
-        self.assertEqual(first["agent"], "antigravity")
-        self.assertEqual(first["agent-order"], "0")
-        self.assertEqual(first["agent-time"], first["time"])
-        self.assertEqual(first.get("agent-found"), "yes")
+        self.assertEqual(first["agent"], "")
+        self.assertEqual(first["found-agent"], "antigravity")
+        self.assertEqual(first["found-agent-time"], first["time"])
+        self.assertNotIn("agent-order", first)
+        self.assertNotIn("agent-time", first)
 
         r2 = self.helio("inbox", me="os/apps", extra_env={"ANTIGRAVITY_CONVERSATION_ID": "agy-only"})
         self.assertEqual(r2.returncode, 1, r2.stderr)
         second = self.session_file_fields("os/apps", "agy-only")
         self.assertGreater(int(second["time"]), int(first["time"]))
-        self.assertEqual(second["agent"], "antigravity")
-        self.assertEqual(second["agent-order"], "0")
-        self.assertEqual(second["agent-time"], first["agent-time"])
-        self.assertEqual(second.get("agent-found"), "yes")
+        self.assertEqual(second["agent"], "")
+        self.assertEqual(second["found-agent"], "antigravity")
+        self.assertEqual(second["found-agent-time"], first["found-agent-time"])
 
         # Existing empty-agent key created via --session acquires the inferred agent on a later bare call.
         r_empty = self.helio("inbox", "--session", "existing-empty", me="os/apps")
@@ -6515,8 +6516,9 @@ class Sessions(Base):
         rc_e1, info_e1 = self.read_session("os/apps", "existing-empty")
         self.assertEqual((rc_e1, info_e1["agent"]), (0, "antigravity"))
         filled = self.session_file_fields("os/apps", "existing-empty")
-        self.assertEqual(filled["agent-order"], "0")
-        self.assertEqual(filled.get("agent-found"), "yes")
+        self.assertEqual(filled["agent"], "")
+        self.assertEqual(filled["found-agent"], "antigravity")
+        self.assertEqual(filled["found-agent-time"], filled["time"])
 
         # Competing inputs: HELIO_SESSION and --session win over an integration variable and leave agent empty.
         r_env = self.helio("inbox", me="os/apps", extra_env={"HELIO_SESSION": "explicit-env", "ANTIGRAVITY_CONVERSATION_ID": "agy-comp"})
@@ -6536,7 +6538,19 @@ class Sessions(Base):
         self.assertEqual(len(nested_rows), 1, nested_rows)
         self.assertEqual(nested_rows[0]["agent"], "")
 
-        # Inferred-to-named transition via helio hello codex --json persists across a later bare inbox.
+        # Failed env read under two integration variables refuses with out of memory and publishes no session.
+        clean = {k: v for k, v in os.environ.items() if k not in ("HELIO_AS", "HELIO_STORE", "HELIO_SESSION", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID")}
+        clean["CODEX_THREAD_ID"] = "oom-codex"
+        clean["ANTIGRAVITY_CONVERSATION_ID"] = "oom-agy"
+        r_oom = subprocess.run(
+            [str(RACER), "--fail-env-cli", "CODEX_THREAD_ID", "inbox", "--store", str(self.store), "--as", "os/oomlane"],
+            capture_output=True, timeout=30, env=clean,
+        )
+        self.assertNotEqual(r_oom.returncode, 0)
+        self.assertIn(b"out of memory", r_oom.stderr)
+        self.assertEqual([row for row in self.list_sessions() if row["lane"] == "os/oomlane"], [])
+
+        # Inferred-to-named transition via helio hello codex --json persists and clears found-agent.
         r_up0 = self.helio("inbox", me="os/apps", extra_env={"ANTIGRAVITY_CONVERSATION_ID": "upgrade-1"})
         self.assertEqual(r_up0.returncode, 1, r_up0.stderr)
         self.assertEqual(self.read_session("os/apps", "upgrade-1")[1]["agent"], "antigravity")
@@ -6548,80 +6562,97 @@ class Sessions(Base):
         self.assertEqual(r_up2.returncode, 1, r_up2.stderr)
         self.assertEqual(self.read_session("os/apps", "upgrade-1")[1]["agent"], "codex")
         upgraded = self.session_file_fields("os/apps", "upgrade-1")
-        self.assertNotIn("agent-found", upgraded)
+        self.assertNotIn("found-agent", upgraded)
+        self.assertNotIn("found-agent-time", upgraded)
         self.assertGreater(int(upgraded["agent-order"]), 0)
 
-        # helio hook claude with competing CODEX_THREAD_ID records named claude.
+        # Seed inferred codex, then helio hook claude with CODEX_THREAD_ID upgrades to explicit claude,
+        # clears found-agent and found-agent-time, and preserves agent-order and agent-time on bare refresh.
+        r_hk0 = self.helio("inbox", me="os/apps", extra_env={"CODEX_THREAD_ID": "hook-codex"})
+        self.assertEqual(r_hk0.returncode, 1, r_hk0.stderr)
+        self.assertEqual(self.session_file_fields("os/apps", "hook-codex")["found-agent"], "codex")
         r_hk = self.helio("hook", "claude", me="os/apps", extra_env={"CODEX_THREAD_ID": "hook-codex"})
         self.assertEqual(r_hk.returncode, 0, r_hk.stderr)
         rc_hk, info_hk = self.read_session("os/apps", "hook-codex")
         self.assertEqual((rc_hk, info_hk["agent"]), (0, "claude"))
+        hk_fields = self.session_file_fields("os/apps", "hook-codex")
+        self.assertEqual(hk_fields["agent"], "claude")
+        self.assertGreater(int(hk_fields["agent-order"]), 0)
+        self.assertNotIn("found-agent", hk_fields)
+        self.assertNotIn("found-agent-time", hk_fields)
+        r_hk2 = self.helio("inbox", me="os/apps", extra_env={"CODEX_THREAD_ID": "hook-codex"})
+        self.assertEqual(r_hk2.returncode, 1, r_hk2.stderr)
+        hk_after = self.session_file_fields("os/apps", "hook-codex")
+        self.assertEqual(hk_after["agent"], "claude")
+        self.assertEqual(hk_after["agent-order"], hk_fields["agent-order"])
+        self.assertEqual(hk_after["agent-time"], hk_fields["agent-time"])
+        self.assertNotIn("found-agent", hk_after)
+        self.assertNotIn("found-agent-time", hk_after)
 
     def test_a_named_agent_outranks_a_found_one(self):
         alpha = self.store / "alpha"
         beta = self.store / "beta"
-        gamma = self.store / "gamma"
         alpha.mkdir()
         beta.mkdir()
-        gamma.mkdir()
         put(alpha / "helio.conf", "project: os\nlane: apps\nrepository: alpha\n")
         put(beta / "helio.conf", "project: os\nlane: apps\nrepository: beta\n")
-        put(gamma / "helio.conf", "project: os\nlane: apps\nrepository: gamma\n")
+        sdir = self.store / "sessions"
 
-        # Current-format named codex in alpha outranks inferred antigravity in beta (even if beta
-        # ran first and an older binary later strips agent-found: yes while keeping agent-order: 0).
-        r_b0 = self.helio("inbox", me=None, cwd=beta, extra_env={"ANTIGRAVITY_CONVERSATION_ID": "a1"})
-        self.assertEqual(r_b0.returncode, 1, r_b0.stderr)
-        self.assertEqual(self.session_file_fields("os/apps", "a1", "beta")["agent-order"], "0")
+        # (a) Current-format hello codex in alpha, then bare inbox in beta under ANTIGRAVITY_CONVERSATION_ID:
+        # beta stores agent: "" with found-agent: antigravity and found-agent-time, while lookup and listing return codex.
         r1 = self.helio("hello", "codex", me=None, cwd=alpha, extra_env={"ANTIGRAVITY_CONVERSATION_ID": "a1"})
         self.assertEqual(r1.returncode, 0, r1.stderr)
-        # Simulate an older binary refreshing beta (dropping agent-found: yes, keeping agent-order: 0).
-        sdir = self.store / "sessions"
-        a1_digest = hashlib.sha256(b"a1").hexdigest()[:32]
-        a1_beta = f"os+apps+r{a1_digest}+beta"
-        for p in sdir.iterdir():
-            if p.name == a1_beta or p.name.startswith(a1_beta + "~"):
-                stripped = "\n".join(line for line in p.read_text(encoding="utf-8").splitlines() if not line.startswith("agent-found:")) + "\n"
-                put(p, stripped)
-        rc, info = self.read_session("os/apps", "a1")
-        self.assertEqual((rc, info["agent"]), (0, "codex"))
+        r2 = self.helio("inbox", me=None, cwd=beta, extra_env={"ANTIGRAVITY_CONVERSATION_ID": "a1"})
+        self.assertEqual(r2.returncode, 1, r2.stderr)
+        beta_fields = self.session_file_fields("os/apps", "a1", "beta")
+        self.assertEqual(beta_fields["agent"], "")
+        self.assertEqual(beta_fields["found-agent"], "antigravity")
+        self.assertEqual(beta_fields["found-agent-time"], beta_fields["time"])
+        self.assertEqual(self.read_session("os/apps", "a1")[1]["agent"], "codex")
         listed = [row for row in self.list_sessions() if row["session"] == "a1"]
         self.assertEqual((len(listed), listed[0]["agent"]), (1, "codex"))
-        # A bare call in a new repo gamma after alpha's explicit hello writes no competing inferred agent.
-        r_g = self.helio("inbox", me=None, cwd=gamma, extra_env={"ANTIGRAVITY_CONVERSATION_ID": "a1"})
-        self.assertEqual(r_g.returncode, 1, r_g.stderr)
-        self.assertEqual(self.session_file_fields("os/apps", "a1", "gamma")["agent"], "")
-        self.assertEqual(self.read_session("os/apps", "a1")[1]["agent"], "codex")
         r3 = self.helio("inbox", me=None, cwd=alpha, extra_env={"ANTIGRAVITY_CONVERSATION_ID": "a1"})
         self.assertEqual(r3.returncode, 1, r3.stderr)
         self.assertEqual(self.read_session("os/apps", "a1")[1]["agent"], "codex")
 
-        # Concurrent legacy explicit codex (agent-time with no agent-order) in alpha merged with an
-        # already-written inferred antigravity in beta proves merge_record ranks !agent_found above agent_found.
+        # (b1) Legacy agent-time-only explicit codex in alpha outranks inferred antigravity in beta,
+        # before and after an older binary strips unknown found-agent lines on beta and after refreshing alpha.
         sdir.mkdir(exist_ok=True)
+        legacy_digest = hashlib.sha256(b"legacy-1").hexdigest()[:32]
+        put(sdir / f"os+apps+r{legacy_digest}+alpha", "time: 1000\nagent: codex\nagent-time: 1000\nrepository: alpha\nsession: legacy-1\nend: yes\n")
         r_lb = self.helio("inbox", me=None, cwd=beta, extra_env={"ANTIGRAVITY_CONVERSATION_ID": "legacy-1"})
         self.assertEqual(r_lb.returncode, 1, r_lb.stderr)
-        legacy_digest = hashlib.sha256(b"legacy-1").hexdigest()[:32]
-        legacy_base = f"os+apps+r{legacy_digest}+alpha"
-        put(sdir / legacy_base, "time: 1000\nagent: codex\nagent-time: 1000\nrepository: alpha\nsession: legacy-1\nend: yes\n")
+        self.assertEqual(self.session_file_fields("os/apps", "legacy-1", "beta")["found-agent"], "antigravity")
         self.assertEqual(self.read_session("os/apps", "legacy-1")[1]["agent"], "codex")
         listed_l1 = [row for row in self.list_sessions() if row["session"] == "legacy-1"]
         self.assertEqual((len(listed_l1), listed_l1[0]["agent"]), (1, "codex"))
-        r_a = self.helio("inbox", me=None, cwd=alpha, extra_env={"ANTIGRAVITY_CONVERSATION_ID": "legacy-1"})
-        self.assertEqual(r_a.returncode, 1, r_a.stderr)
+        # Simulate an older binary refreshing beta (strips unknown found-agent/found-agent-time, keeps agent: ).
+        for p in sdir.iterdir():
+            if p.name.startswith(f"os+apps+r{legacy_digest}+beta"):
+                stripped = "\n".join(line for line in p.read_text(encoding="utf-8").splitlines() if not line.startswith("found-agent")) + "\n"
+                put(p, stripped)
         self.assertEqual(self.read_session("os/apps", "legacy-1")[1]["agent"], "codex")
         listed_l2 = [row for row in self.list_sessions() if row["session"] == "legacy-1"]
         self.assertEqual((len(listed_l2), listed_l2[0]["agent"]), (1, "codex"))
+        r_la = self.helio("inbox", me=None, cwd=alpha, extra_env={"ANTIGRAVITY_CONVERSATION_ID": "legacy-1"})
+        self.assertEqual(r_la.returncode, 1, r_la.stderr)
+        self.assertEqual(self.read_session("os/apps", "legacy-1")[1]["agent"], "codex")
+        listed_l3 = [row for row in self.list_sessions() if row["session"] == "legacy-1"]
+        self.assertEqual((len(listed_l3), listed_l3[0]["agent"]), (1, "codex"))
 
-        # Pre-upgrade refreshed legacy explicit record (agent-order: 0, no agent-found: yes) in alpha:
-        # a bare call in beta suppresses inference (writes empty agent) so even an older binary
-        # refreshing beta cannot produce a competing explicit record.
+        # (b2) Pre-upgrade refreshed legacy explicit record (agent-order: 0) in alpha outranks newer
+        # inferred antigravity in beta, even after an older binary strips found-agent lines on beta.
         ref_digest = hashlib.sha256(b"legacy-ref").hexdigest()[:32]
-        ref_alpha = f"os+apps+r{ref_digest}+alpha"
-        put(sdir / ref_alpha, "time: 1000\norder: 1\nagent: codex\nagent-order: 0\nagent-time: 1000\nrepository: alpha\nsession: legacy-ref\nend: yes\n")
+        put(sdir / f"os+apps+r{ref_digest}+alpha", "time: 1000\norder: 1\nagent: codex\nagent-order: 0\nagent-time: 1000\nrepository: alpha\nsession: legacy-ref\nend: yes\n")
         r_rb = self.helio("inbox", me=None, cwd=beta, extra_env={"ANTIGRAVITY_CONVERSATION_ID": "legacy-ref"})
         self.assertEqual(r_rb.returncode, 1, r_rb.stderr)
         self.assertEqual(self.session_file_fields("os/apps", "legacy-ref", "beta")["agent"], "")
+        self.assertEqual(self.session_file_fields("os/apps", "legacy-ref", "beta")["found-agent"], "antigravity")
+        self.assertEqual(self.read_session("os/apps", "legacy-ref")[1]["agent"], "codex")
+        for p in sdir.iterdir():
+            if p.name.startswith(f"os+apps+r{ref_digest}+beta"):
+                stripped = "\n".join(line for line in p.read_text(encoding="utf-8").splitlines() if not line.startswith("found-agent")) + "\n"
+                put(p, stripped)
         self.assertEqual(self.read_session("os/apps", "legacy-ref")[1]["agent"], "codex")
         listed_r1 = [row for row in self.list_sessions() if row["session"] == "legacy-ref"]
         self.assertEqual((len(listed_r1), listed_r1[0]["agent"]), (1, "codex"))
@@ -6631,7 +6662,26 @@ class Sessions(Base):
         listed_r2 = [row for row in self.list_sessions() if row["session"] == "legacy-ref"]
         self.assertEqual((len(listed_r2), listed_r2[0]["agent"]), (1, "codex"))
 
-        # Two legacy explicit records (alpha earlier, beta later, both agent-order: 0): a bare refresh
+        # (b3) Upgrade from still-marked legacy agent-found: yes record in beta: translated to inferred
+        # on read (alpha's legacy codex wins) and rewritten to found-agent: on refresh preserving time.
+        mk_digest = hashlib.sha256(b"legacy-marked").hexdigest()[:32]
+        put(sdir / f"os+apps+r{mk_digest}+alpha", "time: 1000\nagent: codex\nagent-time: 1000\nrepository: alpha\nsession: legacy-marked\nend: yes\n")
+        put(sdir / f"os+apps+r{mk_digest}+beta", "time: 5000\norder: 2\nagent: antigravity\nagent-order: 0\nagent-time: 5000\nagent-found: yes\nrepository: beta\nsession: legacy-marked\nend: yes\n")
+        self.assertEqual(self.read_session("os/apps", "legacy-marked")[1]["agent"], "codex")
+        listed_m1 = [row for row in self.list_sessions() if row["session"] == "legacy-marked"]
+        self.assertEqual((len(listed_m1), listed_m1[0]["agent"]), (1, "codex"))
+        r_mb = self.helio("inbox", me=None, cwd=beta, extra_env={"ANTIGRAVITY_CONVERSATION_ID": "legacy-marked"})
+        self.assertEqual(r_mb.returncode, 1, r_mb.stderr)
+        mk_beta = self.session_file_fields("os/apps", "legacy-marked", "beta")
+        self.assertEqual(mk_beta["agent"], "")
+        self.assertEqual(mk_beta["found-agent"], "antigravity")
+        self.assertEqual(mk_beta["found-agent-time"], "5000")
+        self.assertNotIn("agent-found", mk_beta)
+        self.assertEqual(self.read_session("os/apps", "legacy-marked")[1]["agent"], "codex")
+        listed_m2 = [row for row in self.list_sessions() if row["session"] == "legacy-marked"]
+        self.assertEqual((len(listed_m2), listed_m2[0]["agent"]), (1, "codex"))
+
+        # (c) Two legacy explicit records (alpha earlier, beta later, both agent-order: 0): a bare refresh
         # in alpha must never promote alpha's agent-order above beta's later explicit naming.
         two_digest = hashlib.sha256(b"legacy-two").hexdigest()[:32]
         put(sdir / f"os+apps+r{two_digest}+alpha", "time: 1000\norder: 1\nagent: claude\nagent-order: 0\nagent-time: 1000\nrepository: alpha\nsession: legacy-two\nend: yes\n")
@@ -6642,12 +6692,34 @@ class Sessions(Base):
         listed_t1 = [row for row in self.list_sessions() if row["session"] == "legacy-two"]
         self.assertEqual((len(listed_t1), listed_t1[0]["agent"]), (1, "codex"))
 
+        # (d) Two inferred agents in different repositories: winner follows found-agent-time (with
+        # repository name tie-break), and refreshing the older key does not change the winner.
+        inf_digest = hashlib.sha256(b"inferred-two").hexdigest()[:32]
+        put(sdir / f"os+apps+r{inf_digest}+alpha", "time: 1000\norder: 1\nagent: \nfound-agent: claude\nfound-agent-time: 1000\nrepository: alpha\nsession: inferred-two\nend: yes\n")
+        put(sdir / f"os+apps+r{inf_digest}+beta", "time: 2000\norder: 2\nagent: \nfound-agent: codex\nfound-agent-time: 2000\nrepository: beta\nsession: inferred-two\nend: yes\n")
+        self.assertEqual(self.read_session("os/apps", "inferred-two")[1]["agent"], "codex")
+        listed_i1 = [row for row in self.list_sessions() if row["session"] == "inferred-two"]
+        self.assertEqual((len(listed_i1), listed_i1[0]["agent"]), (1, "codex"))
+        r_ia = self.helio("inbox", me=None, cwd=alpha, extra_env={"CLAUDE_CODE_SESSION_ID": "inferred-two"})
+        self.assertEqual(r_ia.returncode, 1, r_ia.stderr)
+        self.assertEqual(self.read_session("os/apps", "inferred-two")[1]["agent"], "codex")
+        listed_i2 = [row for row in self.list_sessions() if row["session"] == "inferred-two"]
+        self.assertEqual((len(listed_i2), listed_i2[0]["agent"]), (1, "codex"))
+
+        tie_digest = hashlib.sha256(b"inferred-tie").hexdigest()[:32]
+        put(sdir / f"os+apps+r{tie_digest}+alpha", "time: 2000\norder: 1\nagent: \nfound-agent: claude\nfound-agent-time: 2000\nrepository: alpha\nsession: inferred-tie\nend: yes\n")
+        put(sdir / f"os+apps+r{tie_digest}+beta", "time: 2000\norder: 2\nagent: \nfound-agent: codex\nfound-agent-time: 2000\nrepository: beta\nsession: inferred-tie\nend: yes\n")
+        self.assertEqual(self.read_session("os/apps", "inferred-tie")[1]["agent"], "codex")
+        listed_tie = [row for row in self.list_sessions() if row["session"] == "inferred-tie"]
+        self.assertEqual((len(listed_tie), listed_tie[0]["agent"]), (1, "codex"))
+
     def test_help_and_readme_name_agent_found_from_session_variable(self):
         helped = self.helio("help", me=None).stdout.decode()
         hello_lines = [line for line in helped.splitlines() if "helio hello <agent>" in line]
         self.assertEqual(len(hello_lines), 1, hello_lines)
         self.assertIn("ordinary calls infer it from the session variable", hello_lines[0])
-        readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
+        root = Path(__file__).resolve().parent.parent
+        readme = (root / "README.md").read_text(encoding="utf-8")
         silent_rows = [line for line in readme.splitlines() if "| Silent takers, messages for one session |" in line]
         hello_rows = [line for line in readme.splitlines() if "| `helio hello <agent>` |" in line]
         self.assertEqual(len(silent_rows), 1, silent_rows)
@@ -6656,6 +6728,10 @@ class Sessions(Base):
         self.assertIn("bare calls infer from session var", hello_rows[0])
         self.assertLessEqual(len(silent_rows[0]), 120)
         self.assertLessEqual(len(hello_rows[0]), 120)
+        design = (root / "docs/specs/2026-11-23-heliograph-design.md").read_text(encoding="utf-8")
+        reader_sec = design[design.index("## How does it find the reader?"):design.index("## How does it reach the reader?")]
+        for token in ("CODEX_THREAD_ID", "codex", "ANTIGRAVITY_CONVERSATION_ID", "antigravity", "CLAUDE_CODE_SESSION_ID", "claude", "helio hello", "helio hook claude", "outranks"):
+            self.assertIn(token, reader_sec)
 
 
 class SilentTaker(unittest.TestCase):

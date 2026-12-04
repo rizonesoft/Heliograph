@@ -30,9 +30,10 @@ typedef struct session_info {
     uint64_t agent_order; /* the order of the write that last named the agent */
     uint64_t agent_when;  /* when the agent was last named; a record without the line counts its own time */
     uint64_t newest;      /* from place_session: the newest time of any of the session's keys; `when` stays this record's own */
-    bool agent_found;     /* true when agent was inferred from a session env var, not explicitly named */
+    uint64_t found_agent_when; /* when an inferred agent was recorded */
     char lane[72];
     char agent[16];
+    char found_agent[16]; /* inferred from a single integration session variable */
     char repository[36];
     char session[72];
     repo_time legacy_repos[PLACE_LEGACY_REPOS];

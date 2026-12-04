@@ -332,7 +332,7 @@ bool place_parse_session(const char *data, size_t length, session_info *out) {
         out->legacy = true;
         return true;
     }
-    bool have_time = false, have_agent = false, have_repo = false, have_session = false, have_end = false;
+    bool have_time = false, have_agent = false, have_repo = false, have_session = false, have_end = false, legacy_agent_found = false;
     size_t pos = 0;
     while (pos < length) {
         size_t end = pos;
@@ -349,8 +349,12 @@ bool place_parse_session(const char *data, size_t length, session_info *out) {
             if (!parse_u64(line + 12, line_len - 12, &out->agent_when)) return false;
         } else if (line_len >= 13 && starts(line, "agent-order: ")) {
             if (!parse_u64(line + 13, line_len - 13, &out->agent_order)) return false;
+        } else if (line_len >= 13 && starts(line, "found-agent: ")) {
+            copy_slice(out->found_agent, sizeof out->found_agent, line + 13, line_len - 13);
+        } else if (line_len >= 18 && starts(line, "found-agent-time: ")) {
+            if (!parse_u64(line + 18, line_len - 18, &out->found_agent_when)) return false;
         } else if (line_len == 16 && starts(line, "agent-found: yes")) {
-            out->agent_found = true;
+            legacy_agent_found = true;
         } else if (line_len >= 7 && starts(line, "agent: ")) {
             copy_slice(out->agent, sizeof out->agent, line + 7, line_len - 7);
             have_agent = true;
@@ -382,19 +386,26 @@ bool place_parse_session(const char *data, size_t length, session_info *out) {
         pos = end < length ? end + 1 : length;
     }
     bool whole = have_time && (have_end || (have_agent && have_repo && have_session && data[length - 1] == '\n'));
-    if (whole && !*out->agent) out->agent_found = false;
+    if (whole && legacy_agent_found && *out->agent) {
+        if (!*out->found_agent) copy_str(out->found_agent, sizeof out->found_agent, out->agent);
+        if (!out->found_agent_when) out->found_agent_when = out->agent_when ? out->agent_when : out->when;
+        out->agent[0] = 0, out->agent_order = 0, out->agent_when = 0;
+    }
+    if (whole && *out->found_agent && !out->found_agent_when) out->found_agent_when = out->when;
     if (whole && *out->agent && !out->agent_when) out->agent_when = out->when;
     return whole;
 }
 
-static void format_session(text *out, uint64_t when, uint64_t order, const char *agent, bool agent_found, uint64_t agent_order, uint64_t agent_when, const char *repository, const char *session) {
+static void format_session(text *out, uint64_t when, uint64_t order, const char *agent, uint64_t agent_order, uint64_t agent_when, const char *found_agent, uint64_t found_agent_when, const char *repository, const char *session) {
     add(out, "time: "), add_number(out, when, 0), add(out, "\n");
     add(out, "order: "), add_number(out, order, 0), add(out, "\n");
     add(out, "agent: "), add(out, agent ? agent : ""), add(out, "\n");
     if (agent && *agent) {
         add(out, "agent-order: "), add_number(out, agent_order, 0), add(out, "\n");
         add(out, "agent-time: "), add_number(out, agent_when, 0), add(out, "\n");
-        if (agent_found) add(out, "agent-found: yes\n");
+    } else if (found_agent && *found_agent) {
+        add(out, "found-agent: "), add(out, found_agent), add(out, "\n");
+        add(out, "found-agent-time: "), add_number(out, found_agent_when, 0), add(out, "\n");
     }
     add(out, "repository: "), add(out, repository ? repository : ""), add(out, "\n");
     add(out, "session: "), add(out, session ? session : ""), add(out, "\n");
@@ -604,14 +615,16 @@ static p_result read_best_generation(const store *s, const char *base, bool *any
 
    Which record is the session's latest is a logical order, never the clock, which can step back:
    a named session's write reads only the order of its other keys and records `order:` one past the
-   highest, and a call that explicitly names the agent records `agent-order:` as that order (>= 1)
-   and `agent-time:` as when it was named, while a call that names none keeps an existing agent (with
-   its provenance, agent order and agent time unchanged) or fills an empty agent from `found` with
-   `agent-order: 0`, `agent-time:` as now, and `agent-found: yes`. The clock's `time:` says only when
-   the session was last alive. Readers take the latest repository by order, the agent by explicit
-   provenance first (records without `agent-found: yes` are explicit, including legacy records with
-   order 0, and always outrank `agent-found: yes`) then agent order then agent time, and the liveness
-   time as the newest time of any key.
+   highest, and a call that explicitly names the agent records `agent:`, `agent-order:` as that order
+   (>= 1) and `agent-time:` as when it was named, clearing any `found-agent:`. A call that names none
+   keeps an existing explicit `agent:` (with its `agent-order` and `agent-time` unchanged) or keeps an
+   existing `found-agent:` (with its `found-agent-time` unchanged) or fills `found-agent:` and
+   `found-agent-time:` from `found` while leaving `agent:` empty. Older binaries that refresh an
+   inferred key see empty `agent:`, drop unknown `found-agent:` lines, and can never forge a competing
+   explicit agent. Readers take the latest repository by order, any explicit `agent:` first (by agent
+   order then agent time then repository), falling back to `found-agent:` (by `found-agent-time` then
+   repository) only when no key has an explicit `agent:`, and the liveness time as the newest time of
+   any key.
 
    Within one key, each update atomically creates `<base>` (seq 0) or `<base>~<seq+1>` via
    p_create_excl. On P_EXISTS another writer won that slot, so we re-read the latest generation,
@@ -635,20 +648,22 @@ static s_result publish_session_key(store *s, const char *base, const char *ag, 
         uint64_t own = have_existing ? existing.order : 0;
         uint64_t order = (own > order_floor ? own : order_floor) + 1;
         const char *use_agent = "";
-        bool use_found = false;
         uint64_t agent_order = 0, agent_when = 0;
+        const char *use_found = "";
+        uint64_t found_when = 0;
         if (*ag) {
-            use_agent = ag, use_found = false, agent_order = order, agent_when = now;
+            use_agent = ag, agent_order = order, agent_when = now;
         } else if (have_existing && *existing.agent) {
-            use_agent = existing.agent, use_found = existing.agent_found;
-            agent_order = existing.agent_order, agent_when = existing.agent_when;
+            use_agent = existing.agent, agent_order = existing.agent_order, agent_when = existing.agent_when;
+        } else if (have_existing && *existing.found_agent) {
+            use_found = existing.found_agent, found_when = existing.found_agent_when;
         } else if (*fd) {
-            use_agent = fd, use_found = true, agent_order = 0, agent_when = now;
+            use_found = fd, found_when = now;
         }
 
         text next_path = {0}, data = {0};
         session_seq_path(s, &next_path, base, next_seq);
-        format_session(&data, now, order, use_agent, use_found, agent_order, agent_when, rp, ss);
+        format_session(&data, now, order, use_agent, agent_order, agent_when, use_found, found_when, rp, ss);
         if (next_path.failed || data.failed) {
             text_free(&next_path), text_free(&data);
             return s->why = "out of memory", S_DAMAGED;
@@ -739,10 +754,7 @@ s_result place_hello(store *s, const char *lane, const char *agent, const char *
             text_free(&base);
             return s->why = "the session cannot be read, so its agent is not changed", S_DAMAGED;
         }
-        if (nr == S_OK) {
-            order_floor = named.order;
-            if (!*ag && *named.agent && !named.agent_found) fd = "";
-        }
+        if (nr == S_OK) order_floor = named.order;
     }
     s_result r = publish_session_key(s, base.data, ag, fd, order_floor, rp, ss, written);
     if (written && r == S_OK) copy_str(written->lane, sizeof written->lane, lane);
@@ -815,7 +827,8 @@ typedef struct {
     uint64_t newest;     /* the newest time of any record */
     char agent[16], agent_repo[36];
     uint64_t agent_order, agent_when;
-    bool agent_found;
+    char found_agent[16], found_repo[36];
+    uint64_t found_when;
     bool have;
 } session_merge;
 
@@ -831,19 +844,18 @@ static void merge_record(session_merge *m, const session_info *r) {
                                           (r->when == m->latest.when && name_order(r->repository, m->latest.repository) > 0))))
         m->latest = *r;
     if (!m->have || r->when > m->newest) m->newest = r->when;
-    if (*r->agent) {
-        bool take = !*m->agent;
-        if (!take && m->agent_found != r->agent_found) take = !r->agent_found;
-        if (!take && m->agent_found == r->agent_found)
-            take = r->agent_order > m->agent_order ||
-                   (r->agent_order == m->agent_order && (r->agent_when > m->agent_when ||
-                                                         (r->agent_when == m->agent_when && name_order(r->repository, m->agent_repo) > 0)));
-        if (take) {
-            copy_str(m->agent, sizeof m->agent, r->agent);
-            copy_str(m->agent_repo, sizeof m->agent_repo, r->repository);
-            m->agent_order = r->agent_order, m->agent_when = r->agent_when;
-            m->agent_found = r->agent_found;
-        }
+    if (*r->agent && (!*m->agent || r->agent_order > m->agent_order ||
+                      (r->agent_order == m->agent_order && (r->agent_when > m->agent_when ||
+                                                            (r->agent_when == m->agent_when && name_order(r->repository, m->agent_repo) > 0))))) {
+        copy_str(m->agent, sizeof m->agent, r->agent);
+        copy_str(m->agent_repo, sizeof m->agent_repo, r->repository);
+        m->agent_order = r->agent_order, m->agent_when = r->agent_when;
+    }
+    if (*r->found_agent && (!*m->found_agent || r->found_agent_when > m->found_when ||
+                            (r->found_agent_when == m->found_when && name_order(r->repository, m->found_repo) > 0))) {
+        copy_str(m->found_agent, sizeof m->found_agent, r->found_agent);
+        copy_str(m->found_repo, sizeof m->found_repo, r->repository);
+        m->found_when = r->found_agent_when;
     }
     m->have = true;
 }
@@ -863,7 +875,10 @@ s_result place_session(store *s, const char *lane, const char *session, session_
     }
     s_result r = read_session_key(s, lane, base.data, out, true);
     text_free(&base);
-    if (r == S_DAMAGED || !*ss) return r;
+    if (r == S_DAMAGED || !*ss) {
+        if (r == S_OK && !*out->agent && *out->found_agent) copy_str(out->agent, sizeof out->agent, out->found_agent);
+        return r;
+    }
     session_merge m = {0};
     if (r == S_OK) merge_record(&m, out);
 
@@ -902,8 +917,18 @@ s_result place_session(store *s, const char *lane, const char *session, session_
        the newest time of any key is `newest`, read by unscoped liveness alone. */
     *out = m.latest;
     out->newest = m.newest;
-    copy_str(out->agent, sizeof out->agent, m.agent);
-    out->agent_order = m.agent_order, out->agent_when = m.agent_when, out->agent_found = m.agent_found;
+    if (*m.agent) {
+        copy_str(out->agent, sizeof out->agent, m.agent);
+        out->agent_order = m.agent_order, out->agent_when = m.agent_when;
+    } else if (*m.found_agent) {
+        copy_str(out->agent, sizeof out->agent, m.found_agent);
+        out->agent_order = 0, out->agent_when = 0;
+    } else {
+        out->agent[0] = 0;
+        out->agent_order = 0, out->agent_when = 0;
+    }
+    copy_str(out->found_agent, sizeof out->found_agent, m.found_agent);
+    out->found_agent_when = m.found_when;
     return S_OK;
 }
 

@@ -10,6 +10,7 @@ _Static_assert((int)IM_FAILED == (int)P_FAILED && (int)IM_EXISTS == (int)P_EXIST
 
 #ifdef HELIO_TEST_HOOKS
 bool plat_fail_flush = false;
+const char *plat_fail_env = NULL;
 bool plat_fail_write_flush = false;
 bool plat_fail_sync = false;
 uint64_t plat_now_override = 0;
@@ -464,6 +465,13 @@ p_result p_list(const char *path, bool (*each)(void *user, const char *name), vo
 
 p_result p_env_checked(const char *name, char **value_out) {
     *value_out = NULL;
+#ifdef HELIO_TEST_HOOKS
+    if (plat_fail_env) {
+        const char *a = name, *b = plat_fail_env;
+        while (*a && *a == *b) a++, b++;
+        if (!*a && !*b) return P_FAILED;
+    }
+#endif
     wchar_t *wide = im_wide(name);
     if (!wide) return P_FAILED;
     DWORD need = GetEnvironmentVariableW(wide, NULL, 0);
