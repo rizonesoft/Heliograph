@@ -1169,7 +1169,7 @@ Filed 2026-12-04 with §31. While Heliograph's inbox hid new work, Rizonetech Ca
 
 ## 35. Secret marks matched only at a word start
 
-Found 2026-12-04 in a bug scan for Derick (reproduced in a scratch store). `secret` in `engine/store.c` (lines 564 to 583) looks for each mark (`sk-`, `ops_`, `AKIA`, `ghp_` and the rest) at every position, so a mark inside a word counts: `task-management-system-for-everyone` (subject, `store_post`, `store.c:702`) and the done note `finished: ask-the-user-for-confirmation-before-deploy` (`store.c:826`) are refused with "this looks like it contains a secret". Words ending in `sk-` (task, ask, disk, risk, desk, mask) are common in subjects, notes and path slugs; `other_lane` in `engine/watch.c` posts overlap heads-ups through the same check (suspected, not run).
+Found 2026-12-04 in a bug scan for Derick (reproduced in a scratch store). `secret` in `engine/store.c` (lines 568 to 585) looks for each mark (`sk-`, `ops_`, `AKIA`, `ghp_` and the rest) at every position, so a mark inside a word counts: `task-management-system-for-everyone` (subject, `store_post`, `store.c:706`) and the done note `finished: ask-the-user-for-confirmation-before-deploy` (`store.c:830`) are refused with "this looks like it contains a secret" / "the note looks like it contains a secret". Words ending in `sk-` (task, ask, disk, risk, desk, mask) are common in subjects, notes and path slugs; `other_lane` in `engine/watch.c` (lines 292 to 325) posts overlap heads-ups through `store_post` and hits the same check.
 
 **Phase:** 3
 **Needs:** none
