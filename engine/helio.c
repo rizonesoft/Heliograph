@@ -979,6 +979,11 @@ static int finish(listing *l, size_t damaged) {
                 json_put_number(f, "held_notes", (uint64_t)l->held_notes);
                 json_put_bool(f, "more", l->held > 0);
             }
+            if (f->out->failed) {
+                text_free(&reply.fields);
+                reply.members = (json_list){0};
+                good = false;
+            }
         }
         text_free(&l->out), text_free(&l->rows);
         if (!good) return fail("the output cannot be written", 3);
@@ -2002,7 +2007,17 @@ int helio_paused(int count, char **args, void (*pause)(void *user, const char *s
             p_error("helio: " FOLDER_HELD "\n");
         }
     }
-    if (reply.on && !reply_send() && code < 3) code = 3;
+    if (reply.on) {
+#ifdef HELIO_TEST_HOOKS
+        extern bool plat_alloc_in_reply;
+        plat_alloc_in_reply = true;
+#endif
+        bool sent = reply_send();
+#ifdef HELIO_TEST_HOOKS
+        plat_alloc_in_reply = false;
+#endif
+        if (!sent && code < 3) code = 3;
+    }
     text_free(&reply.body), text_free(&reply.warnings), text_free(&reply.problems), text_free(&reply.fields), p_free(reply.error);
     reply = (typeof(reply)){0};
     archive_pauses(NULL, NULL); /* the pause belongs to this call only */

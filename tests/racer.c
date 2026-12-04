@@ -31,6 +31,7 @@ extern bool store_fail_seen_oom;
 extern bool watch_fail_session_oom;
 extern size_t plat_fail_alloc_after;
 extern bool plat_fail_alloc_fired;
+extern bool plat_fail_alloc_in_reply;
 extern size_t helio_inbox_budget_override;
 extern size_t helio_fail_inbox_append_at;
 extern bool helio_fail_hook_out;
@@ -468,7 +469,8 @@ int racer(int count, char **args) {
         plat_fail_alloc_after = v;
         int rc = helio(count - 3, args + 3);
         plat_fail_alloc_after = 0;
-        if (p_write(marker, plat_fail_alloc_fired ? "1\n" : "0\n", 2, true, "m") != P_OK) return 102;
+        const char *tag = !plat_fail_alloc_fired ? "0\n" : plat_fail_alloc_in_reply ? "2\n" : "1\n";
+        if (p_write(marker, tag, 2, true, "m") != P_OK) return 102;
         return rc;
     }
     if (count >= 4 && same(args[1], "--now")) {

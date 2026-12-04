@@ -10,17 +10,20 @@
 #include <unistd.h>
 #include "plat.h"
 
-static p_result why(void) {
-    return errno == ENOENT ? P_MISSING : errno == EEXIST ? P_EXISTS : P_FAILED;
-}
-
 static bool oom_seen;
 #ifdef HELIO_TEST_HOOKS
 size_t plat_fail_alloc_after;
 bool plat_fail_alloc_fired;
+bool plat_alloc_in_reply;
+bool plat_fail_alloc_in_reply;
 static size_t plat_alloc_count;
 static bool plat_alloc_armed;
 #endif
+
+static p_result why(void) {
+    if (errno == ENOMEM) oom_seen = true;
+    return errno == ENOENT ? P_MISSING : errno == EEXIST ? P_EXISTS : P_FAILED;
+}
 
 void p_clear_oom(void) {
     oom_seen = false;
@@ -28,6 +31,8 @@ void p_clear_oom(void) {
     plat_alloc_count = 0;
     plat_alloc_armed = true;
     plat_fail_alloc_fired = false;
+    plat_alloc_in_reply = false;
+    plat_fail_alloc_in_reply = false;
 #endif
 }
 
@@ -38,6 +43,7 @@ void *p_alloc(size_t bytes) {
     if (plat_alloc_armed && plat_fail_alloc_after && ++plat_alloc_count == plat_fail_alloc_after) {
         oom_seen = true;
         plat_fail_alloc_fired = true;
+        plat_fail_alloc_in_reply = plat_alloc_in_reply;
         return NULL;
     }
 #endif
@@ -84,6 +90,7 @@ static p_result read_at(int dir, const char *path, size_t most, char **data, siz
         int err = errno;
         close(file);
         if (result == P_FAILED && passing_linux(attempt, err)) continue;
+        if (result == P_FAILED && err == ENOMEM) oom_seen = true;
         return result;
     }
 }
@@ -298,14 +305,14 @@ p_result p_folder(const char *path) { return folder_at(AT_FDCWD, path); }
 
 p_result p_real_dir(const char *path) {
     struct stat info;
-    if (lstat(path, &info)) return errno == ENOENT ? P_MISSING : P_FAILED;
+    if (lstat(path, &info)) return why();
     return S_ISDIR(info.st_mode) ? P_OK : P_FAILED;
 }
 
 p_result p_cwd(char **path_out) {
     *path_out = NULL;
     char *buf = getcwd(NULL, 0);
-    if (!buf) return P_FAILED;
+    if (!buf) return why();
     *path_out = buf;
     return P_OK;
 }
@@ -323,7 +330,7 @@ static p_result list_at(int dir, const char *path, bool (*each)(void *user, cons
     errno = 0;
     for (struct dirent *entry; (entry = readdir(folder)); errno = 0)
         if (strcmp(entry->d_name, ".") && strcmp(entry->d_name, "..") && !each(user, entry->d_name)) break;
-    p_result result = errno ? P_FAILED : P_OK;
+    p_result result = errno ? why() : P_OK;
     closedir(folder);
     return result;
 }
@@ -368,7 +375,8 @@ p_result p_dir_open(const char *root, const char *rel, p_dir **out) {
 #ifdef HELIO_TEST_HOOKS
             if (err != ENOENT) note_refused_hold(err);
 #endif
-            return err == ENOENT ? P_MISSING : P_FAILED; /* ELOOP or ENOTDIR: a link or not a folder */
+            errno = err;
+            return why(); /* ELOOP or ENOTDIR: a link or not a folder */
         }
         at = next;
         p += n;

@@ -725,7 +725,7 @@ class Messages(Base):
                     capture_output=True, timeout=30, cwd=st_sweep,
                 )
                 fired_text = marker.read_text(encoding="ascii").strip()
-                self.assertIn(fired_text, ("0", "1"), f"unexpected marker {fired_text!r} on {mode} alloc #{n}")
+                self.assertIn(fired_text, ("0", "1", "2"), f"unexpected marker {fired_text!r} on {mode} alloc #{n}")
                 if fired_text == "0":
                     self.assertEqual(
                         (r_s.returncode, r_s.stdout, r_s.stderr),
@@ -744,7 +744,10 @@ class Messages(Base):
                 elif mode == "json":
                     self.assertEqual(r_s.returncode, 3, f"json did not exit 3 on triggered alloc #{n}")
                     self.assertEqual(r_s.stderr, b"", f"unexpected json stderr on alloc #{n}")
-                    if r_s.stdout:
+                    if fired_text == "2":
+                        self.assertEqual(r_s.stdout, b"", f"reply_send OOM should emit no partial json on alloc #{n}")
+                    else:
+                        self.assertTrue(r_s.stdout, f"pre-reply_send json OOM dropped error object on alloc #{n}")
                         self.assertEqual(json.loads(r_s.stdout.decode()), expected_json_err, f"unexpected json error on alloc #{n}")
                 else:
                     self.assertEqual(r_s.returncode, 0, f"hook did not exit 0 on triggered alloc #{n}")

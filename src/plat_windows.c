@@ -29,6 +29,8 @@ static bool oom_seen;
 #ifdef HELIO_TEST_HOOKS
 size_t plat_fail_alloc_after;
 bool plat_fail_alloc_fired;
+bool plat_alloc_in_reply;
+bool plat_fail_alloc_in_reply;
 static size_t plat_alloc_count;
 static bool plat_alloc_armed;
 #endif
@@ -39,6 +41,8 @@ void p_clear_oom(void) {
     plat_alloc_count = 0;
     plat_alloc_armed = true;
     plat_fail_alloc_fired = false;
+    plat_alloc_in_reply = false;
+    plat_fail_alloc_in_reply = false;
 #endif
 }
 
@@ -49,6 +53,7 @@ void *p_alloc(size_t bytes) {
     if (plat_alloc_armed && plat_fail_alloc_after && ++plat_alloc_count == plat_fail_alloc_after) {
         oom_seen = true;
         plat_fail_alloc_fired = true;
+        plat_fail_alloc_in_reply = plat_alloc_in_reply;
         return NULL;
     }
 #endif
