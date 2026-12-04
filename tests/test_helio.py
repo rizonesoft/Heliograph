@@ -188,6 +188,7 @@ class Messages(Base):
             f"-sk-{tail}",
             "docs/påsk-planering-och-bokningsinformation.md",
             f"pa\u030ask-{tail}",
+            f"\uff76sk-{tail}",
         ):
             r = self.helio("tell", "os/apps", subject, body="b")
             self.assertEqual(r.returncode, 0, (subject, r.stderr))
@@ -204,7 +205,7 @@ class Messages(Base):
         secret_err = b"helio: this looks like it contains a secret, so it was not sent\n"
         keys = ("sk-" + "a" * 24, "ghp_" + "b" * 30, "AKIA" + "C" * 16)
         for key in keys:
-            for subject in (key, f"note {key}", f"KEY={key}", f"token:{key}", f"\u201c{key}\u201d", f"\u00ab{key}\u00bb", f"\uff1a{key}"):
+            for subject in (key, f"note {key}", f"KEY={key}", f"token:{key}", f"\u201c{key}\u201d", f"\u00ab{key}\u00bb", f"\uff1a{key}", f"\u1680{key}", f"\u30a0{key}"):
                 r = self.helio("tell", "os/apps", subject, body="b")
                 self.assertEqual(r.returncode, 2, subject)
                 self.assertEqual(r.stderr, secret_err, subject)

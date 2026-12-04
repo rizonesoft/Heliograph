@@ -1,5 +1,6 @@
 #include "archive.h"
 #include "store.h"
+#include "unicode_word.h"
 
 #ifdef HELIO_TEST_HOOKS
 size_t store_max_names = MOST_NAMES;
@@ -591,15 +592,14 @@ static bool secret_prev_word_char(const char *start, const char *at) {
         width = (cp >= 0x10000 && cp <= 0x10FFFF) ? 4 : 0;
     }
     if (!width) return false;
-    /* Unicode letters, combining marks, and digits (excluding whitespace, punctuation, and symbols). */
-    if (cp >= 0x00C0 && cp <= 0x036F) return cp != 0x00D7 && cp != 0x00F7;
-    if (cp >= 0x0370 && cp <= 0x1FFF)
-        return cp != 0x037E && cp != 0x0387 && cp != 0x0589 && cp != 0x05BE && cp != 0x060C && cp != 0x061B && cp != 0x061F && cp != 0x06D4;
-    if (cp >= 0x2C00 && cp <= 0x2FEF) return !(cp >= 0x2E00 && cp <= 0x2E7F);
-    if (cp >= 0x3040 && cp <= 0xD7FF) return cp != 0x30FB;
-    if (cp >= 0xF900 && cp <= 0xFAFF) return true;
-    if ((cp >= 0xFF10 && cp <= 0xFF19) || (cp >= 0xFF21 && cp <= 0xFF3A) || (cp >= 0xFF41 && cp <= 0xFF5A)) return true;
-    if ((cp >= 0x10000 && cp <= 0x1EFFF) || (cp >= 0x20000 && cp <= 0x3FFFF)) return true;
+    /* Binary search exact Unicode General Category L*, M*, N* ranges (excludes Z*, P*, S*, C*). */
+    size_t lo = 0, hi = sizeof UNICODE_WORD_RANGES / sizeof *UNICODE_WORD_RANGES;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (cp < UNICODE_WORD_RANGES[mid].lo) hi = mid;
+        else if (cp > UNICODE_WORD_RANGES[mid].hi) lo = mid + 1;
+        else return true;
+    }
     return false;
 }
 
