@@ -422,7 +422,8 @@ class Messages(Base):
                 self.assertNotIn(fresh_ans, [r.split()[0] for r in rows_e])
                 self.assertEqual(tr_e, "and 1 more (1 answer): helio --all")
 
-        # Case F: Owner alert with unreadable owner seen mark gets stale:false and MUST NOT bypass the 99-row cap.
+        # Case F: Owner alert with unreadable owner seen mark gets stale:false and MUST NOT bypass the 99-row cap
+        # on text, JSON, or hook.
         st_own = self.store / "owner_cap_bad_seen"
         st_own.mkdir()
         self.assertEqual(run(st_own, "init", me=None).returncode, 0)
@@ -431,12 +432,39 @@ class Messages(Base):
             put_post(st_own, mid, f"own stale {i}", to="os/owner")
         alert_id = run_at(st_own, t0 + 200_000, "tell", "os/userland", "aged alert", "--for-session", "s-dead", me="os/main", body=b"b").stdout.decode().strip()
         (st_own / f"messages/{alert_id}.seen.os+owner").mkdir()
+        r_own_txt = run_at(st_own, t_now, "inbox", me="os/owner")
+        self.assertEqual(r_own_txt.returncode, 3)
+        own_rows, own_tr = unframe(self, r_own_txt.stdout.decode())
+        self.assertEqual((len(own_rows), own_tr), (99, "and 1 more (1 note): helio --all"))
+        self.assertNotIn(alert_id, [r.split()[0] for r in own_rows])
         r_own = run_at(st_own, t_now, "inbox", "--json", me="os/owner")
         self.assertEqual(r_own.returncode, 3)
         j_own = json.loads(r_own.stdout.decode())
         self.assertEqual(len(j_own["messages"]), 99)
         self.assertNotIn(alert_id, [m["id"] for m in j_own["messages"]])
         self.assertEqual((j_own["held"], j_own["held_notes"], j_own["more"]), (1, 1, True))
+        r_own_hk = run_at(st_own, t_now, "hook", "claude", me="os/owner")
+        self.assertEqual(r_own_hk.returncode, 0)
+        own_hk_lines = r_own_hk.stdout.decode().splitlines()
+        self.assertEqual(own_hk_lines[-1], HOOK_DAMAGE)
+        own_hk_rows, own_hk_tr = unframe(self, "\n".join(own_hk_lines[1:-1]) + "\n")
+        self.assertEqual((len(own_hk_rows), own_hk_tr), (99, "and 1 more (1 note): helio --all"))
+        self.assertNotIn(alert_id, [r.split()[0] for r in own_hk_rows])
+
+        # Case G: Held direct note with unreadable seen mark still reports damage (exit 3) on inbox --json.
+        st_held_err = self.store / "held_direct_bad_seen"
+        st_held_err.mkdir()
+        self.assertEqual(run(st_held_err, "init", me=None).returncode, 0)
+        for i in range(99):
+            mid = f"{t_now - 200_000 + i * 1000}-{i:06x}"
+            put_post(st_held_err, mid, f"fresh {i}")
+        bad_held = run_at(st_held_err, t_now - 1000, "tell", "os/userland", "held bad seen", me="os/main", body=b"b").stdout.decode().strip()
+        (st_held_err / f"messages/{bad_held}.seen.os+userland").mkdir()
+        r_he = run_at(st_held_err, t_now, "inbox", "--json", me="os/userland")
+        self.assertEqual(r_he.returncode, 3)
+        j_he = json.loads(r_he.stdout.decode())
+        self.assertEqual(len(j_he["messages"]), 99)
+        self.assertEqual((j_he["held"], j_he["held_notes"], j_he["more"]), (1, 1, True))
 
     def test_the_trailer_names_what_is_held(self):
         t0 = 1_800_000_000_000_000
@@ -513,6 +541,8 @@ class Messages(Base):
 
     def test_wide_99_row_hook_fits_show_bytes_and_oom_and_refused_are_clean(self):
         # 1. Production-size proof: 99 maximum-width fresh jobs + 100th held job + damaged post in hook claude.
+        #    Note: store.c:683 makes for-session (71 bytes) and repository (38 bytes) mutually exclusive, so
+        #    for-session is strictly wider and is the maximum jointly supported fresh row.
         st_wide = self.store / "wide_99"
         st_wide.mkdir()
         self.assertEqual(run(st_wide, "init", me=None).returncode, 0)
@@ -520,7 +550,6 @@ class Messages(Base):
         dest = f"{proj}/{'d' * 32}"
         src = f"{proj}/{'s' * 32}"
         sess = "x" * 64
-        repo = "r" * 32
         subj = "S" * 120
         t0 = 1_800_000_000_000_000
         wide_ids = []
