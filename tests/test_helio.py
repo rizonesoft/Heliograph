@@ -3548,6 +3548,23 @@ class Archive(Base):
         finally:
             unreadable_dst.rmdir()
 
+        # 9. OOM inside arch_sync() during copy_durable_ex (both fresh publish and verified-existing-copy retry)
+        #    reports out of memory (not write error) in both text and --json.
+        day9_us = (base_day + 7 * 86400 + 3600) * 1_000_000
+        self.assertEqual(run_at(self.store, day9_us, "summary", me=None).returncode, 0)
+        # First call publishes retry_job.post and hits OOM on arch_sync (newly-written path).
+        r_sync_txt = subprocess.run([str(RACER), "--now", str(day9_us + 1), "--fail-archive-sync-oom-cli",
+                                     "--store", str(self.store), "--as", "os/userland"], capture_output=True, timeout=60)
+        self.assertEqual(r_sync_txt.returncode, 3, r_sync_txt.stderr)
+        self.assertEqual(r_sync_txt.stderr, f"helio: {expected_oom}\n".encode())
+        # Second call sees the already-published retry_job.post, verifies equal bytes, and hits OOM on arch_sync (P_EXISTS path).
+        r_sync_js = subprocess.run([str(RACER), "--now", str(day9_us + 2), "--fail-archive-sync-oom-cli",
+                                    "--json", "--store", str(self.store), "--as", "os/userland"], capture_output=True, timeout=60)
+        self.assertEqual(r_sync_js.returncode, 3, r_sync_js.stdout)
+        data = json.loads(r_sync_js.stdout.decode())
+        self.assertEqual(data.get("error"), expected_oom)
+        self.assertEqual(data.get("problems"), [expected_oom])
+
 
 class HoldBase(Base):
     """A second process that holds a store folder, and probes of what the platform met (D01 T01 §24, §25)."""

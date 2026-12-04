@@ -7,12 +7,14 @@ static const char ARCHIVE_SEEN[] = "seen\n";
 size_t archive_batch_size = 2048;
 bool archive_fail_batch_oom;
 bool archive_fail_batch_oom_persist;
+bool archive_fail_sync_oom;
 bool archive_fail_daily_hold;
 extern size_t plat_fail_alloc_after;
 #endif
 
 static void set_fail_kind(archive_fail_kind *out, archive_fail_kind k) {
     if (!out || k == ARCHIVE_FAIL_NONE) return;
+    if (k != ARCHIVE_FAIL_HELD && p_oom()) k = ARCHIVE_FAIL_OOM;
     if (k == ARCHIVE_FAIL_HELD || *out == ARCHIVE_FAIL_NONE || (k == ARCHIVE_FAIL_OOM && *out != ARCHIVE_FAIL_HELD))
         *out = k;
 }
@@ -350,6 +352,20 @@ bool archive_is_clean_remnant(const char *folder, const char *id, const char *ev
     return equal;
 }
 
+static p_result arch_sync_copy(const arch_at *dst) {
+#ifdef HELIO_TEST_HOOKS
+    if (archive_fail_sync_oom) {
+        archive_fail_sync_oom = false;
+        p_clear_oom();
+        plat_fail_alloc_after = 1;
+        p_result r = arch_sync(dst);
+        plat_fail_alloc_after = 0;
+        return r;
+    }
+#endif
+    return arch_sync(dst);
+}
+
 static s_result copy_durable_ex(const char *src, const arch_at *dst, const char **why, bool *created,
                                 archive_fail_kind *kind_out,
                                 void (*pause)(void *user, const char *stage), void *pause_user, const char *after_read_stage,
@@ -364,9 +380,9 @@ static s_result copy_durable_ex(const char *src, const arch_at *dst, const char 
         p_result dr = arch_read(dst, MOST_FILE, &there, &tlen);
         p_free(there);
         if (dr == P_OK) {
-            if (arch_sync(dst) == P_OK) return S_NOTHING;
-            *why = "an archive copy cannot be flushed";
-            set_fail_kind(kind_out, ARCHIVE_FAIL_WRITE);
+            if (arch_sync_copy(dst) == P_OK) return S_NOTHING;
+            *why = p_oom() ? "out of memory" : "an archive copy cannot be flushed";
+            set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
             return S_DAMAGED;
         }
         *why = "a live file vanished before its archive copy was present";
@@ -386,9 +402,9 @@ static s_result copy_durable_ex(const char *src, const arch_at *dst, const char 
     text_free(&unique);
     if (w == P_OK) {
         p_free(data);
-        if (arch_sync(dst) != P_OK) {
-            *why = "an archive copy cannot be flushed";
-            set_fail_kind(kind_out, ARCHIVE_FAIL_WRITE);
+        if (arch_sync_copy(dst) != P_OK) {
+            *why = p_oom() ? "out of memory" : "an archive copy cannot be flushed";
+            set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
             return S_DAMAGED;
         }
         if (created) *created = true;
@@ -414,9 +430,9 @@ static s_result copy_durable_ex(const char *src, const arch_at *dst, const char 
             set_fail_kind(kind_out, ARCHIVE_FAIL_DAMAGED);
             return S_DAMAGED;
         }
-        if (arch_sync(dst) != P_OK) {
-            *why = "an archive copy cannot be flushed";
-            set_fail_kind(kind_out, ARCHIVE_FAIL_WRITE);
+        if (arch_sync_copy(dst) != P_OK) {
+            *why = p_oom() ? "out of memory" : "an archive copy cannot be flushed";
+            set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
             return S_DAMAGED;
         }
         return S_OK;
