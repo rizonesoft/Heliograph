@@ -1217,7 +1217,7 @@ Found 2026-12-04 in a bug scan for Derick (reproduced with one bad `.post` file)
 
 ## 37. Daily archive slot given back after a failure
 
-Found 2026-12-04 in a bug scan for Derick (reproduced: three inbox calls left `slot.0`, `slot.1` and `slot.2`). `archive_daily` in `engine/archive.c` (about lines 1630 to 1660) gives a claimed slot back only on a hold failure; a damaged result keeps the slot with no `.done` and stops, so each failing first inbox burns one of the ten 20-job slots and the day's 200-job budget is gone after ten calls. A batch can also run past the 60-second slot staleness (see §38), so a peer may publish `.archived` early (suspected).
+Found 2026-12-04 in a bug scan for Derick (reproduced: three inbox calls left `slot.0`, `slot.1` and `slot.2`). `archive_daily` in `engine/archive.c` (about lines 1630 to 1660) gives a claimed slot back only on a hold failure; a damaged result keeps the slot with no `.done` and stops, so each failing first inbox burns one of the ten 20-job slots and the day's 200-job budget is gone after ten calls. A batch can also run past the 60-second slot staleness (see §38), so a peer may publish `.archived` early (suspected). **Corrected 2026-12-05:** after §36, the daily slot claim, release, and 60-second staleness logic lives in `archive_daily_ex` at `engine/archive.c` lines 1793 to 1957 (called by `archive_daily` at line 1962).
 
 **Phase:** 3
 **Needs:** none
@@ -1225,11 +1225,11 @@ Found 2026-12-04 in a bug scan for Derick (reproduced: three inbox calls left `s
 
 **Build order:**
 
-1. Give the slot back. Done when: a slot whose batch failed is removed so the next call can claim it, and a slot whose batch finished gets its `.done`.
-2. Keep a live slot from going stale. Done when: a slot is not judged stale while its batch is still running.
+1. Give the slot back. Done when: a slot whose batch failed is removed so the next call can claim it (keeping the slot path allocated across the batch so removal works even on OOM), and a slot whose batch finished gets its `.done`.
+2. Keep a live slot from going stale. Done when: a slot's timestamp is atomically refreshed via a heartbeat callback while its batch makes progress past 60 seconds, while a genuinely abandoned slot still expires after 60 seconds.
 
-- [ ] In `archive_daily` of `engine/archive.c`, remove the claimed slot (`p_remove`, as the hold path does) when its batch ends damaged, and keep the day's `.archived` unpublished. Done when: `Archive.test_a_failed_daily_slot_is_given_back` (one damaged message, three inbox calls) finds no slot left behind and `slot.0` claimed again by the next call. Cheaper substitute: none.
-- [ ] Refresh the slot's time while its batch runs, or judge staleness from a heartbeat the batch writes, so a batch longer than 60 seconds is not taken over. Done when: `Archive.test_a_long_batch_keeps_its_slot` (a racer pause past 60 seconds of fixed clock) sees no peer publish `.archived` early. Cheaper substitute: raising the 60 seconds, which only moves the race.
+- [ ] In `archive_daily_ex` of `engine/archive.c`, keep the claimed slot path allocated across the batch and remove the claimed slot (`p_remove`, as the hold path does) whenever its batch ends damaged, keeping the day's `.archived` unpublished. Done when: `Archive.test_a_failed_daily_slot_is_given_back` (one damaged message, three inbox calls) finds no slot left behind and `slot.0` claimed again by the next call. Cheaper substitute: none.
+- [ ] Pass a slot-heartbeat callback from `archive_daily_ex` into `archive_store_ex` that atomically refreshes `summary/<YYYY-MM-DD>.slot.<slot>` via `p_write(..., true, ...)` whenever `p_now()` advances at least 15 seconds while the batch runs, so a batch longer than 60 seconds is not judged stale while an abandoned slot still expires at 60 seconds. Done when: `Archive.test_a_long_batch_keeps_its_slot` (a racer pause past 60 seconds of fixed clock) sees no peer publish `.archived` early while the batch is alive, and sees `.archived` published after completion (and for a genuinely abandoned slot past 60 seconds). Cheaper substitute: raising the 60 seconds, which only moves the race.
 - [ ] Commit: `archive: a failed daily slot is given back`
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0.
