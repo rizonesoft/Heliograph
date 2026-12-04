@@ -65,7 +65,7 @@ title: "TODO-01 -- Heliograph"
 | 28 | §28 | Lock helper proofs of release order and closed pipes | §27 | [x] |
 | 29 | §29 | Lock helper release bound under repeated interrupts | §28 | [x] |
 | 30 | §30 | Agent named by the session variable that names the session | §4 | [x] |
-| 31 | §31 | Stale work named stale in the inbox | §5 | [ ] |
+| 31 | §31 | Stale work named stale in the inbox | §5 | [x] |
 | 32 | §32 | Inbox of 99 rows, stale first, then oldest first | §31 | [ ] |
 | 33 | §33 | New inbox installed and proven in every wired project | §32, §17 | [ ] |
 | 34 | §34 | Cadence back on the Heliograph hook | §33 | [ ] |
@@ -1065,6 +1065,9 @@ Filed 2026-12-04 from Derick's order (Rizonetech Cadence, Marcus Steyn's jobs `9
 - [x] Commit: `inbox: stale work named stale`
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0, `test_stale_is_overdue_long_taken_or_long_unopened` fails with `watch_classify_stale` returning false or classifying `DONE`/`REFUSED` stale, and `test_a_stale_row_says_stale` fails if `stale` is omitted on any kind or emitted on a failed read.
+
+> **Verified:** 2026-12-04 | §31 | 16473be89f091a0be01c4b7b7e417f401d294aaf
+> **Review:** `docs/reviews/d01-t01-s31.json`
 
 ## 32. Inbox of 99 rows, stale first, then oldest first
 

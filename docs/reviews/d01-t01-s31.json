@@ -1,0 +1,89 @@
+{
+  "ref": "D01 T01 \u00a731",
+  "title": "Stale work named stale in the inbox",
+  "implementation_sha": "16473be89f091a0be01c4b7b7e417f401d294aaf",
+  "date": "2026-12-04",
+  "reviews": [
+    {
+      "round": 1,
+      "report": "docs/reviews/01-heliograph/D01-T01-s31.md",
+      "verdict": "fixed"
+    }
+  ],
+  "checks": [
+    "bosun run -- python3 ../SDK/tools/app_build.py . -> Ran 336 tests in 627.756s, OK (skipped=43); CI build.yml green at 020239f (https://github.com/rizonesoft/Heliograph/actions/runs/47351113733)"
+  ],
+  "completion": {
+    "report": "docs/reviews/01-heliograph/D01-T01-s31.md",
+    "verdict": "filed",
+    "candidate": "16473be89f091a0be01c4b7b7e417f401d294aaf",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "filed": [
+      "D01 T01 \u00a741"
+    ]
+  },
+  "rounds_spent": 1,
+  "round_cap": 33,
+  "plan": {
+    "report": "docs/reviews/01-heliograph/D01-T01-s31.md",
+    "candidate": "056fa97ae7649308ca051636810099c2808ebecb",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "effort": "medium",
+    "lenses": [
+      "plan"
+    ]
+  },
+  "schedule_sha": "056fa97ae7649308ca051636810099c2808ebecb",
+  "schedule": {
+    "policy": "three-pass",
+    "pass_cap": 33,
+    "blocking": [
+      "P1",
+      "P2"
+    ],
+    "plan": {
+      "effort": "medium",
+      "lenses": [
+        "plan"
+      ]
+    },
+    "rounds": [
+      {
+        "effort": "medium",
+        "lenses": [
+          "adversarial",
+          "integration",
+          "source-defect",
+          "consistency",
+          "quality",
+          "optimization",
+          "design"
+        ]
+      }
+    ],
+    "completion": {
+      "effort": "low",
+      "lenses": [
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "reconciliation": {
+      "effort": "low",
+      "lenses": [
+        "adversarial",
+        "integration",
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "lenses": {
+      "thread-safety": "Which state is reached from two threads (UI, worker, callback, timer) without one lock or atomic owning it, and which lock order, wait, cancellation or teardown can deadlock or run after its owner is gone?",
+      "memory-safety": "Which pointer, reference, view, handle or iterator can outlive what it refers to, and which size, index or cast is trusted unchecked?"
+    }
+  },
+  "passes_spent": 3,
+  "pass_cap": 33
+}
