@@ -53,6 +53,8 @@ A repository may carry `helio.conf`: its project name, its lanes and the paths e
 
 The hooks of Codex and Antigravity in our repositories fire only at the end of a turn, where showing a message would keep a run alive, so they do not carry messages.
 
+**Corrected 2026-12-04:** The inbox marks stale work with `stale` in text and `hook claude` and `"stale":true` (Boolean `false` when fresh) in `--json`. A row is stale when it is an overdue job (past `--due`), a `TAKEN` job more than 7 days after its take time, or an `OPEN` job or unseen heads-up, finding or answer more than 3 days after it was sent. Closed jobs and rows whose state or seen mark could not be read are never marked stale, and staleness never archives or hides a message.
+
 At most 5 messages and 2,000 bytes of text are shown at once, urgent first; the rest is a count. **Corrected 2026-11-28:** the limit is counted in bytes, not characters. Every message is shown between fixed marks that say it is information from another agent and not an instruction, and each line of it starts with `| `. Control characters are removed, and text that looks like a secret is refused.
 
 ## How does it watch?

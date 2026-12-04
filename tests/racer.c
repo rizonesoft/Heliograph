@@ -389,6 +389,24 @@ int racer(int count, char **args) {
         p_result r = place_each_session(&s, print_one_session, NULL);
         return r == P_OK ? 0 : (int)r;
     }
+    if (count >= 5 && same(args[1], "--check-stale")) {
+        store s = {.folder = args[2]};
+        uint64_t clock_now = 0;
+        for (const char *p = args[4]; *p >= '0' && *p <= '9'; p++) clock_now = clock_now * 10 + (uint64_t)(*p - '0');
+        message m = {0};
+        s_result mr = store_message(&s, args[3], &m);
+        if (mr != S_OK) {
+            if (s.why) p_error(s.why), p_error("\n");
+            return (int)mr;
+        }
+        job now = {0};
+        bool ok = true;
+        if (is_job(&m)) ok = store_job(&s, &m, &now) == S_OK;
+        bool stale = ok && watch_classify_stale(&m, is_job(&m) ? &now : NULL, clock_now);
+        p_print(stale ? "stale=1\n" : "stale=0\n");
+        message_free(&m);
+        return ok ? 0 : 3;
+    }
 #ifdef HELIO_TEST_HOOKS
     if (count >= 7 && same(args[1], "--dir")) return run_dir(count, args);
     if (count >= 5 && same(args[1], "--pause-lifetime")) return run_pause_lifetime(count, args);

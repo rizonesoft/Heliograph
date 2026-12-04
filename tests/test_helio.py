@@ -216,6 +216,120 @@ class Messages(Base):
         for bad in ("../../x", "a/b", "..", "0" * 41, "0000000g"):
             self.assertEqual(self.helio("show", bad).returncode, 2, bad)
 
+    def test_a_stale_row_says_stale(self):
+        day = 86_400_000_000
+        t0 = 1_800_000_000_000_000
+        t_fresh = t0 + 3 * day
+        t_now = t0 + 4 * day
+
+        def at(now, *args, me="os/main", body=b"b"):
+            r = run_at(self.store, now, *args, me=me, body=body)
+            self.assertIn(r.returncode, (0, 1), (args, r.returncode, r.stderr))
+            return r
+
+        # Seed a root note so we can send old and fresh answers.
+        root = at(t0, "tell", "os/main", "root", me="os/userland").stdout.decode().strip()
+        at(t0, "show", root, me="os/main")
+
+        stale_ids = {
+            "headsup": at(t0, "tell", "os/userland", "old headsup").stdout.decode().strip(),
+            "finding": at(t0, "find", "os/userland", "old finding").stdout.decode().strip(),
+            "answer": at(t0, "answer", root, "old answer").stdout.decode().strip(),
+            "job": at(t0, "ask", "os/userland", "old open job").stdout.decode().strip(),
+        }
+        fresh_ids = {
+            "headsup": at(t_fresh, "tell", "os/userland", "new headsup").stdout.decode().strip(),
+            "finding": at(t_fresh, "find", "os/userland", "new finding").stdout.decode().strip(),
+            "answer": at(t_fresh, "answer", root, "new answer").stdout.decode().strip(),
+            "job": at(t_fresh, "ask", "os/userland", "new open job").stdout.decode().strip(),
+        }
+
+        text_rows, _ = unframe(self, at(t_now, "inbox", "--all", me="os/userland").stdout.decode())
+        by_id_text = {row.split()[0]: row for row in text_rows}
+        jdata = json.loads(at(t_now, "inbox", "--all", "--json", me="os/userland").stdout.decode())
+        by_id_json = {m["id"]: m for m in jdata["messages"]}
+
+        for kind, mid in stale_ids.items():
+            self.assertIn(" stale", by_id_text[mid], (kind, by_id_text[mid]))
+            self.assertIs(by_id_json[mid]["stale"], True, (kind, by_id_json[mid]))
+        for kind, mid in fresh_ids.items():
+            self.assertNotIn(" stale", by_id_text[mid], (kind, by_id_text[mid]))
+            self.assertIs(by_id_json[mid]["stale"], False, (kind, by_id_json[mid]))
+
+        # Verify hook claude sees stale rows by ID for all 4 stale messages (in a clean store with <=5 rows).
+        st_hook = self.store / "hook_store"
+        st_hook.mkdir()
+        self.assertEqual(run(st_hook, "init", me=None).returncode, 0)
+        hk_root = run_at(st_hook, t0, "tell", "os/main", "r", me="os/userland", body=b"b").stdout.decode().strip()
+        run_at(st_hook, t0, "show", hk_root, me="os/main")
+        hk_stale = [
+            run_at(st_hook, t0, "tell", "os/userland", "h", me="os/main", body=b"b").stdout.decode().strip(),
+            run_at(st_hook, t0, "find", "os/userland", "f", me="os/main", body=b"b").stdout.decode().strip(),
+            run_at(st_hook, t0, "answer", hk_root, "a", me="os/main", body=b"b").stdout.decode().strip(),
+            run_at(st_hook, t0, "ask", "os/userland", "j", me="os/main", body=b"b").stdout.decode().strip(),
+        ]
+        hk_lines = [line[2:] for line in run_at(st_hook, t_now, "hook", "claude", me="os/userland").stdout.decode().splitlines() if line.startswith("| ")]
+        hk_by_id = {row.split()[0]: row for row in hk_lines}
+        for mid in hk_stale:
+            self.assertIn(mid, hk_by_id)
+            self.assertIn(" stale", hk_by_id[mid])
+
+        # Aged targeted message: owner acks owner alert, target still sees stale row, target show omits it.
+        targeted = at(t0, "tell", "os/userland", "targeted old", "--for-session", "s-target").stdout.decode().strip()
+        at(t_now, "show", targeted, me="os/owner")
+        tgt_json = json.loads(at(t_now, "inbox", "--all", "--json", "--session", "s-target", me="os/userland").stdout.decode())
+        tgt_by_id = {m["id"]: m for m in tgt_json["messages"]}
+        self.assertIn(targeted, tgt_by_id)
+        self.assertIs(tgt_by_id[targeted]["stale"], True)
+        at(t_now, "show", targeted, "--session", "s-target", me="os/userland")
+        tgt_after = json.loads(at(t_now, "inbox", "--all", "--json", "--session", "s-target", me="os/userland").stdout.decode())
+        self.assertNotIn(targeted, {m["id"] for m in tgt_after["messages"]})
+
+        # Unconfirmed state: damaged job replay and unreadable seen mark never emit stale on text, JSON, or hook.
+        st_bad = self.store / "bad_store"
+        st_bad.mkdir()
+        self.assertEqual(run(st_bad, "init", me=None).returncode, 0)
+        bad_job = run_at(st_bad, t0, "ask", "os/userland", "bad job", me="os/main", body=b"b").stdout.decode().strip()
+        run_at(st_bad, t0, "take", bad_job, me="os/userland")
+        step_files = [p for p in (st_bad / "messages").iterdir() if p.name.startswith(bad_job + ".") and not p.name.endswith(".post")]
+        self.assertTrue(step_files)
+        put(step_files[0], "corrupt step\n")
+        bad_note = run_at(st_bad, t0, "tell", "os/userland", "bad seen", me="os/main", body=b"b").stdout.decode().strip()
+        # Make store_was_seen fail by placing a directory at the lane's seen-mark filename.
+        seen_name = f"{bad_note}.seen.os+userland"
+        (st_bad / "messages" / seen_name).mkdir()
+
+        r_bad_txt = run_at(st_bad, t_now, "inbox", "--all", me="os/userland")
+        self.assertEqual(r_bad_txt.returncode, 3)
+        bad_txt_lines = r_bad_txt.stdout.decode().splitlines()
+        self.assertTrue(any(bad_job in line and "damaged" in line and " stale" not in line for line in bad_txt_lines), bad_txt_lines)
+        self.assertTrue(any(bad_note in line and " stale" not in line for line in bad_txt_lines), bad_txt_lines)
+        r_bad_json = run_at(st_bad, t_now, "inbox", "--all", "--json", me="os/userland")
+        self.assertEqual(r_bad_json.returncode, 3)
+        bad_j = {m["id"]: m for m in json.loads(r_bad_json.stdout.decode())["messages"]}
+        self.assertIs(bad_j[bad_job]["stale"], False)
+        self.assertIs(bad_j[bad_note]["stale"], False)
+        r_bad_hook = run_at(st_bad, t_now, "hook", "claude", me="os/userland")
+        self.assertIn("damaged", r_bad_hook.stdout.decode())
+        for line in r_bad_hook.stdout.decode().splitlines():
+            if bad_job in line or bad_note in line:
+                self.assertNotIn(" stale", line)
+
+    def test_stale_is_documented_in_help_readme_and_design(self):
+        helped = self.helio("help", me=None).stdout.decode()
+        inbox_lines = [line for line in helped.splitlines() if "helio --as <project/lane>" in line]
+        self.assertEqual(len(inbox_lines), 1, inbox_lines)
+        for token in ("stale", "overdue", "7d", "3d"):
+            self.assertIn(token, inbox_lines[0])
+        root = Path(__file__).resolve().parent.parent
+        readme = (root / "README.md").read_text(encoding="utf-8")
+        for token in ("overdue", "7 days", "3 days", '"stale":true'):
+            self.assertIn(token, readme)
+        design = (root / "docs/specs/2026-11-23-heliograph-design.md").read_text(encoding="utf-8")
+        reach_sec = design[design.index("## How does it reach the reader?"):design.index("## Commands")]
+        for token in ("overdue", "7 days", "3 days", '"stale":true'):
+            self.assertIn(token, reach_sec)
+
 
 class Jobs(Base):
     def test_a_job_from_open_to_done(self):
@@ -435,6 +549,72 @@ class Watching(Base):
         at(next_day + 1, "ask", "os/userland", "five", me="os/main", body=b"b")
         at(next_day + 2, me="os/userland")
         self.assertEqual(summary.read_text(), text)
+
+    def test_stale_is_overdue_long_taken_or_long_unopened(self):
+        day = 86_400_000_000
+        t0 = 1_800_000_000_000_000  # exact whole second
+
+        def at(now, *args, me="os/main", body=b"b"):
+            r = run_at(self.store, now, *args, me=me, body=body)
+            self.assertIn(r.returncode, (0, 1), (args, r.returncode, r.stderr))
+            return r
+
+        def inbox_stale(now, mid, me="os/userland"):
+            data = json.loads(at(now, "inbox", "--all", "--json", me=me).stdout.decode())
+            rows = {m["id"]: m for m in data["messages"]}
+            self.assertIn(mid, rows, (mid, rows.keys()))
+            return rows[mid]["stale"]
+
+        def direct_stale(now, mid):
+            r = subprocess.run([str(RACER), "--check-stale", str(self.store), mid, str(now)], capture_output=True, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout.decode().strip() == "stale=1"
+
+        # 1. Overdue job (--due 10 -> due = t0 + 600s): fresh at due - 1 and exact due, stale at due + 1.
+        due_job = at(t0, "ask", "os/userland", "due job", "--due", "10").stdout.decode().strip()
+        due_us = t0 + 10 * 60_000_000
+        self.assertIs(inbox_stale(due_us - 1, due_job), False)
+        self.assertIs(inbox_stale(due_us, due_job), False)
+        self.assertIs(inbox_stale(due_us + 1, due_job), True)
+
+        # 2. Unseen non-job: future-dated fresh, exact 3d fresh, 3d + 1 us stale.
+        note = at(t0, "tell", "os/userland", "unseen note").stdout.decode().strip()
+        self.assertIs(inbox_stale(t0 - 1, note), False)
+        self.assertIs(inbox_stale(t0 + 3 * day - 1, note), False)
+        self.assertIs(inbox_stale(t0 + 3 * day, note), False)
+        self.assertIs(inbox_stale(t0 + 3 * day + 1, note), True)
+
+        # 3. Open job (> 3d stale) -> taken at t_take (fresh until t_take + 7d, stale at +7d + 1 us)
+        #    -> released (stale again because sent at t0) -> retaken (fresh again).
+        job = at(t0, "ask", "os/userland", "lifecycle job").stdout.decode().strip()
+        self.assertIs(inbox_stale(t0 + 3 * day, job), False)
+        self.assertIs(inbox_stale(t0 + 3 * day + 1, job), True)
+
+        t_take = t0 + 4 * day  # whole second; store persists step time to whole seconds
+        at(t_take, "take", job, me="os/userland")
+        self.assertIs(inbox_stale(t_take + 1, job), False)
+        self.assertIs(inbox_stale(t_take + 7 * day - 1, job), False)
+        self.assertIs(inbox_stale(t_take + 7 * day, job), False)
+        self.assertIs(inbox_stale(t_take + 7 * day + 1, job), True)
+
+        t_rel = t_take + 8 * day
+        at(t_rel, "release", job, me="os/userland")
+        self.assertIs(inbox_stale(t_rel + 1, job), True)
+
+        t_retake = t_rel + 1_000_000
+        at(t_retake, "take", job, me="os/userland")
+        self.assertIs(inbox_stale(t_retake + 1, job), False)
+
+        # 4. Closed jobs (DONE and REFUSED) with expired due and old send time are never stale (direct classifier).
+        done_job = at(t0, "ask", "os/userland", "done job", "--due", "10").stdout.decode().strip()
+        at(t0 + 1_000_000, "take", done_job, me="os/userland")
+        at(t0 + 2_000_000, "done", done_job, me="os/userland")
+        ref_job = at(t0, "ask", "os/userland", "refused job", "--due", "10").stdout.decode().strip()
+        at(t0 + 1_000_000, "refuse", ref_job, me="os/userland")
+        self.assertIs(direct_stale(t0 + 10 * day, done_job), False)
+        self.assertIs(direct_stale(t0 + 10 * day, ref_job), False)
+        # Positive control on direct classifier: due_job is still open and past due at t0 + 10d.
+        self.assertIs(direct_stale(t0 + 10 * day, due_job), True)
 
 class Places(Base):
     def setUp(self):
@@ -2428,6 +2608,35 @@ class Archive(Base):
             if (self.store / f).exists():
                 (self.store / f).unlink()
         self.assertEqual(self.helio("check", me=None).returncode, 0)
+
+    def test_stale_does_not_archive(self):
+        day = 86_400_000_000
+        t0 = 1_800_000_000_000_000
+        t40 = t0 + 40 * day
+
+        root = run_at(self.store, t0, "tell", "os/main", "root", me="os/userland", body=b"b").stdout.decode().strip()
+        run_at(self.store, t0, "show", root, me="os/main")
+        unseen_ans = run_at(self.store, t0, "answer", root, "unseen old ans", me="os/main", body=b"b").stdout.decode().strip()
+        seen_ans = run_at(self.store, t0, "answer", root, "seen old ans", me="os/main", body=b"b").stdout.decode().strip()
+        run_at(self.store, t0, "show", seen_ans, me="os/userland")
+        stale_open = run_at(self.store, t0, "ask", "os/userland", "stale open job", me="os/main", body=b"b").stdout.decode().strip()
+        stale_taken = run_at(self.store, t0, "ask", "os/userland", "stale taken job", me="os/main", body=b"b").stdout.decode().strip()
+        run_at(self.store, t0, "take", stale_taken, me="os/userland")
+
+        r_arch = run_at(self.store, t40, "archive", me=None)
+        self.assertEqual(r_arch.returncode, 0, r_arch.stderr)
+
+        # Seen 40-day-old answer moved to archive; unseen answer and both stale jobs stay live.
+        self.assertFalse((self.store / f"messages/{seen_ans}.post").exists())
+        for live_id in (unseen_ans, stale_open, stale_taken):
+            self.assertTrue((self.store / f"messages/{live_id}.post").exists(), live_id)
+
+        # Eligible recipient still reads all three stale rows in the inbox after archiving.
+        data = json.loads(run_at(self.store, t40, "inbox", "--all", "--json", me="os/userland").stdout.decode())
+        by_id = {m["id"]: m for m in data["messages"]}
+        for live_id in (unseen_ans, stale_open, stale_taken):
+            self.assertIn(live_id, by_id, live_id)
+            self.assertIs(by_id[live_id]["stale"], True, live_id)
 
 
 class HoldBase(Base):

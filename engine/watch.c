@@ -8,6 +8,26 @@ bool is_overdue(const message *m, const job *now) {
     return m->due && (now->state == OPEN || now->state == TAKEN) && m->due < p_now();
 }
 
+bool watch_classify_stale(const message *m, const job *now, uint64_t clock_now) {
+    if (!m) return false;
+    const uint64_t day_us = 86400000000ULL;
+    if (is_job(m)) {
+        if (!now) return false;
+        if (now->state == DONE || now->state == REFUSED) return false;
+        if (m->due && m->due < clock_now) return true;
+        if (now->state == TAKEN) {
+            uint64_t bound = (uint64_t)STALE_TAKEN_DAYS * day_us;
+            return clock_now > now->when && (clock_now - now->when) > bound;
+        }
+        uint64_t sent = message_time(m);
+        uint64_t bound = (uint64_t)STALE_UNSEEN_DAYS * day_us;
+        return sent > 0 && clock_now > sent && (clock_now - sent) > bound;
+    }
+    uint64_t sent = message_time(m);
+    uint64_t bound = (uint64_t)STALE_UNSEEN_DAYS * day_us;
+    return sent > 0 && clock_now > sent && (clock_now - sent) > bound;
+}
+
 bool is_silent(const session_info *sessions, size_t session_count, const job *now, uint64_t clock_now, uint64_t silent_us) {
     if (!now || now->state != TAKEN || !*now->by || !silent_us) return false;
     uint64_t last = now->when;

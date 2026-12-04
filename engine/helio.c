@@ -14,7 +14,7 @@ typedef struct {
 } command_spec;
 
 static const command_spec commands[] = {
-    {"inbox", 0, 1, {"helio --as <project/lane>", "helio inbox"}, {"my inbox: new messages and open jobs", "the same, by name"}},
+    {"inbox", 0, 1, {"helio --as <project/lane>", "helio inbox"}, {"my inbox: new messages and open jobs (stale: overdue, taken >7d, or open/unseen >3d)", "the same, by name"}},
     {"log", 1, 1, {"helio log"}, {"my project's messages (log --all outside a repository: every project)"}},
     {"check", 1, 1, {"helio check"}, {"check the store for damage"}},
     {"show", 2, 2, {"helio show <id>"}, {"one message, marked seen"}},
@@ -322,7 +322,7 @@ static const char HOOK_HELD[] = "Heliograph: a store folder is held by another p
 _Static_assert(sizeof HOOK_HELD <= sizeof HOOK_DAMAGE, "the hook's byte budget reserves the damage notice: the held one must fit in it");
 enum { TRAILER_RESERVE = 32 }; /* exact upper bound for "and 999999999 more: helio --all\n" */
 
-static void format_line(text *out, const message *m, const job *now, bool good, bool overdue, bool silent, const char *landed) {
+static void format_line(text *out, const message *m, const job *now, bool good, bool overdue, bool silent, bool stale, const char *landed) {
     add(out, "| "), add(out, m->id), add(out, "  "), add(out, m->time), add(out, "  "), add(out, m->from), add(out, " to "), add(out, m->to);
     if (m->for_session && *m->for_session) add(out, " (for "), add(out, m->for_session), add(out, ")");
     if (m->repository && *m->repository) add(out, " (in "), add(out, m->repository), add(out, ")");
@@ -334,6 +334,7 @@ static void format_line(text *out, const message *m, const job *now, bool good, 
         if (good && overdue) add(out, " OVERDUE");
     }
     if (good && silent) add(out, " SILENT");
+    if (good && stale) add(out, " stale");
     if (good && landed && *landed) add(out, " landed "), add(out, landed);
     if (same(m->urgency, "now")) add(out, "  NOW");
     add(out, ": "), clean(out, m->subject, true), add(out, "\n");
@@ -370,7 +371,7 @@ static s_result line_silent_ex(text *out, store *s, const message *m, const plac
         }
     }
     if (info) info->now = now, info->overdue = overdue, info->silent = silent;
-    format_line(out, m, &now, jr == S_OK, overdue, silent, landed.data);
+    format_line(out, m, &now, jr == S_OK, overdue, silent, false, landed.data);
     text_free(&landed);
     return jr;
 }
@@ -382,7 +383,7 @@ static const char *const STATE_NAMES[] = {"open", "taken", "done", "refused"}; /
 typedef struct {
     const message *m;
     const job *now;      /* the replayed job, or NULL for a message that is not a job or a job that is damaged */
-    bool damaged, overdue, silent, cut;
+    bool damaged, overdue, silent, stale, cut;
     const char *silent_target;
     int seen;            /* 1 seen, 0 not seen, -1 for no reader (null) */
     const char *landed;  /* a JSON array, or NULL */
@@ -426,7 +427,7 @@ static void json_message(json_list *o, const row *r) {
     }
     json_key(o, "seen");
     add(o->out, r->seen < 0 ? "null" : r->seen ? "true" : "false");
-    json_put_bool(o, "overdue", r->overdue), json_put_bool(o, "silent", r->silent);
+    json_put_bool(o, "overdue", r->overdue), json_put_bool(o, "silent", r->silent), json_put_bool(o, "stale", r->stale);
     json_put_text(o, "silent_target", r->silent_target);
 }
 
@@ -605,7 +606,7 @@ static bool into_log_archived(store *s, const message *m, const job *known, cons
     s_result r = S_OK;
     line_info info = {0};
     if (is_job(m) && known) {
-        format_line(&one, m, known, true, false, false, landed);
+        format_line(&one, m, known, true, false, false, false, landed);
         info.now = *known;
     } else {
         r = line_silent_ex(&one, s, m, l->here, l->clock_now, NULL, NULL, &info);
@@ -636,7 +637,9 @@ static bool into_inbox(store *s, const message *m, void *user) {
     if (!is_job(m)) {
         if (mine) {
             bool seen = false;
-            if (store_was_seen(s, m->id, l->me, false, 0, &seen) == S_OK && seen) return true;
+            s_result sr = store_was_seen(s, m->id, l->me, false, 0, &seen);
+            if (sr == S_OK && seen) return true;
+            if (sr != S_OK) good = false;
         } else {
             bool target_seen = false, alert_seen = false;
             actor target = {.lane = m->to, .session = m->for_session};
@@ -695,8 +698,9 @@ static bool into_inbox(store *s, const message *m, void *user) {
         }
         if (lr != S_OK) l->damaged = true;
     }
+    bool stale = good && watch_classify_stale(m, is_job(m) ? &now : NULL, l->clock_now);
     text one = {0};
-    format_line(&one, m, &now, good, overdue, silent, landed.data);
+    format_line(&one, m, &now, good, overdue, silent, stale, landed.data);
     text_free(&landed);
     size_t extra = (l->shown == 0 ? (sizeof(MARK_BEGIN) - 1) : 0) + (sizeof(MARK_END) - 1) + TRAILER_RESERVE;
     if (!l->all && (l->shown >= SHOW_MESSAGES || one.length + extra > l->budget || l->out.length > l->budget - one.length - extra)) l->held++;
@@ -714,7 +718,7 @@ static bool into_inbox(store *s, const message *m, void *user) {
                 if (k < body_n && width > body_n - k) body_n = k;
             }
             bool err = false;
-            row r = {.m = m, .now = &now, .damaged = is_job(m) && !good, .overdue = overdue, .silent = silent, .cut = cut,
+            row r = {.m = m, .now = &now, .damaged = is_job(m) && !good, .overdue = overdue, .silent = silent, .stale = stale, .cut = cut,
                      .silent_target = silent ? alert_for : NULL, .seen = seen_of(s, m, l->reader, &err), .body_n = body_n};
             s_result lr = row_landed(s, &r, &landed_json);
             if (lr == S_REFUSED) { /* archived meanwhile: no row, as the text path */

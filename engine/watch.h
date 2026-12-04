@@ -39,7 +39,14 @@ typedef struct working_out {
 
 s_result watch_working(store *s, const place *p, const char *me, const char *paths, text *said, working_out *out);
 
+enum { STALE_TAKEN_DAYS = 7, STALE_UNSEEN_DAYS = 3 };
+
 bool is_overdue(const message *m, const job *now);
+
+/* Pure function of a message, its confirmed job state (NULL for non-jobs or unreadable jobs),
+   and clock_now: true when overdue, TAKEN more than STALE_TAKEN_DAYS after job.when, or an OPEN
+   job / unseen non-job sent more than STALE_UNSEEN_DAYS before clock_now. Closed jobs are never stale. */
+bool watch_classify_stale(const message *m, const job *now, uint64_t clock_now);
 
 /* Pure function of the loaded sessions, the job and the clock: true when a TAKEN
    job's taker session (or lane, if no session was named) has shown no sign of life
