@@ -177,6 +177,50 @@ class Messages(Base):
     def test_ordinary_words_are_not_taken_for_secrets(self):
         self.send("tell", body="disk-usage task-scheduler-cleanup ops_team sk-short")
 
+    def test_words_ending_in_sk_are_not_secrets(self):
+        tail = "a" * 24
+        for subject in (
+            "task-management-system-for-everyone",
+            f"Ask-{tail}",
+            f"7sk-{tail}",
+            f"_sk-{tail}",
+            f"-sk-{tail}",
+        ):
+            r = self.helio("tell", "os/apps", subject, body="b")
+            self.assertEqual(r.returncode, 0, (subject, r.stderr))
+        job = self.send()
+        self.helio("take", job, me="os/userland")
+        r = self.helio("done", job, "finished: ask-the-user-for-confirmation-before-deploy", me="os/userland")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # An embedded lookalike followed by a standalone key is still refused (scanner does not stop on first skip).
+        mixed = self.helio("tell", "os/apps", f"task-management-system-for-everyone sk-{tail}", body="b")
+        self.assertEqual(mixed.returncode, 2)
+        self.assertIn(b"this looks like it contains a secret", mixed.stderr)
+
+    def test_keys_are_still_refused(self):
+        keys = ("sk-" + "a" * 24, "ghp_" + "b" * 30, "AKIA" + "C" * 16)
+        for key in keys:
+            for subject in (key, f"note {key}", f"KEY={key}", f"token:{key}"):
+                r = self.helio("tell", "os/apps", subject, body="b")
+                self.assertEqual(r.returncode, 2, subject)
+                self.assertIn(b"this looks like it contains a secret", r.stderr, subject)
+        pem = "-----BEGIN PRIVATE KEY-----"
+        for subject in (f"note {pem}", f"KEY={pem}", f"token:{pem}", f"key{pem}"):
+            r = self.helio("tell", "os/apps", subject, body="b")
+            self.assertEqual(r.returncode, 2, subject)
+            self.assertIn(b"this looks like it contains a secret", r.stderr, subject)
+        # Offset-0 PEM in body reaches secret() through CLI; offset-0 PEM in subject hits CLI option parser,
+        # so prove store_post directly via racer --post-subject as well.
+        r_body = self.helio("tell", "os/apps", "pem in body", body=pem)
+        self.assertEqual(r_body.returncode, 2)
+        self.assertIn(b"this looks like it contains a secret", r_body.stderr)
+        r_cli = self.helio("tell", "os/apps", pem, body="b")
+        self.assertEqual(r_cli.returncode, 2)
+        self.assertIn(b"there is no such option: see helio help", r_cli.stderr)
+        r_direct = subprocess.run([str(RACER), "--post-subject", str(self.store), pem], capture_output=True)
+        self.assertEqual(r_direct.returncode, 2)
+        self.assertIn(b"this looks like it contains a secret", r_direct.stderr)
+
     def test_control_characters_do_not_reach_a_terminal(self):
         sent = self.send("tell", subject="a\x1b[2Jb", body="one\x1b]0;x\x07two‮three\u009b")
         shown = self.helio("show", sent, me="os/userland").stdout.decode()
@@ -1150,6 +1194,20 @@ class Watching(Base):
     def test_a_wrong_due_is_refused(self):
         for due in ("x", "-1", "1.5", "99999999999999999999"):
             self.assertEqual(self.helio("ask", "os/apps", "s", "--due", due, body="b").returncode, 2, due)
+
+    def test_an_overlap_on_a_risk_path_is_sent(self):
+        risk_path = "src/risk-assessment-pipeline-handler-v1.c"
+        self.assertEqual(self.helio("working", risk_path, me="os/apps").returncode, 0)
+        r = self.helio("working", risk_path, me="os/main")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        inbox = self.helio(me="os/apps")
+        self.assertEqual(inbox.returncode, 0, inbox.stderr)
+        rows, _ = unframe(self, inbox.stdout.decode())
+        self.assertEqual(len(rows), 1, rows)
+        msg_id = rows[0].split()[0]
+        shown = self.helio("show", msg_id, me="os/apps")
+        self.assertEqual(shown.returncode, 0, shown.stderr)
+        self.assertIn(risk_path.encode(), shown.stdout)
 
     def working(self, lane, paths):
         result = self.helio("working", paths, me=f"os/{lane}")

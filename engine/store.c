@@ -565,6 +565,10 @@ s_result store_job(store *s, const message *m, job *out) {
     return live_post(s, m->id);
 }
 
+static bool secret_word_char(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+}
+
 static bool secret(const char *t) {
     static const char *const marks[] = {"-----BEGIN ", "ghp_", "gho_", "ghs_", "ghr_", "ghu_", "github_pat_", "sk-", "ops_", "AKIA", "xoxb-", "xoxp-"};
     static const int tail[] = {12, 30, 30, 30, 30, 30, 30, 24, 30, 16, 20, 20};
@@ -577,8 +581,9 @@ static bool secret(const char *t) {
                 if (starts(p, "PRIVATE KEY")) return true;
                 continue;
             }
+            if (at > t && secret_word_char(at[-1])) continue;
             int n = 0;
-            for (const char *p = at + len(marks[i]); (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') || *p == '_' || *p == '-'; p++) n++;
+            for (const char *p = at + len(marks[i]); secret_word_char(*p); p++) n++;
             if (n >= tail[i]) return true;
         }
     return false;

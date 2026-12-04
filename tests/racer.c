@@ -824,6 +824,16 @@ int racer(int count, char **args) {
             took++;
         }
     }
+    if (count >= 4 && same(args[1], "--post-subject")) {
+        store s = {.folder = args[2]};
+        message m = {.from = "os/main", .to = "os/apps", .kind = "headsup", .about = "", .urgency = "next", .re = "", .subject = args[3], .body = "b"};
+        text id = {0};
+        s_result r = store_post(&s, &m, NULL, &id);
+        text_free(&id);
+        if (r == S_OK) return 0;
+        p_error("helio: "), p_error(s.why ? s.why : "(no reason)"), p_error("\n");
+        return r == S_REFUSED ? 2 : 3;
+    }
     if (count >= 2 && same(args[1], "--pause")) return run_pause(count, args);
     if (count >= 4 && same(args[1], "--pause-cli")) {
         pause_ctx ctx = {args[3], args[2], false};
