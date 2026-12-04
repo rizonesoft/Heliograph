@@ -1,10 +1,10 @@
 # D01 T01 §33 rollout verification (2026-12-04)
 
-- Expected version: `helio 0.0.0, wiring 2` (probed `helio 0.0.0, wiring 2`).
-- WSL install (`~/impossible/bin/installed.json`): `current.commit` = `8014b5e867ccd9667e86c5be371cb0bc61309a35`, `previous.commit` = `a662755532b4a36b4231b87c6e8a8c6e4f3ac673`.
-- Windows install (`%LOCALAPPDATA%\Heliograph\installed.win.json`): `current.commit` = `8014b5e867ccd9667e86c5be371cb0bc61309a35`, `previous.commit` = `a662755532b4a36b4231b87c6e8a8c6e4f3ac673`.
+- Expected version: `helio 0.0.0, wiring 2`.
+- WSL install (`~/impossible/bin/installed.json`): `current.commit` = `8014b5e867ccd9667e86c5be371cb0bc61309a35`, `previous.commit` = `a662755532b4a36b4231b87c6e8a8c6e4f3ac673`, `helio version` = `helio 0.0.0, wiring 2`.
+- Windows install (`%LOCALAPPDATA%\Heliograph\installed.win.json`): `current.commit` = `8014b5e867ccd9667e86c5be371cb0bc61309a35`, `previous.commit` = `a662755532b4a36b4231b87c6e8a8c6e4f3ac673`, `helio version` = `helio 0.0.0, wiring 2`.
 - Scanned roots: `~/impossible`, `~/www`, `~/projects`, `/mnt/d/GitHub`, `~/cadence` (pruned recursive walk to depth 3). Rows marked `cadence-hook` / `deferred-to-s34` use `cadence inbox --hook` until `D01 T01 §34` switches Cadence back to `helio hook claude`.
-- Totals: 91 checked (78 passed, 13 deferred to §34, 0 failed).
+- Totals: 90 checked (77 passed, 13 deferred to §34, 0 failed).
 
 | Project | Wired | Events | Version | Result |
 |---|---|---|---|---|
@@ -56,7 +56,6 @@
 | `~/impossible/impossible-os-lane-1` | conf+hook | SessionStart,UserPromptSubmit | `helio 0.0.0, wiring 2` | ok |
 | `~/impossible/impossible-os-lane-2` | conf+hook | SessionStart,UserPromptSubmit | `helio 0.0.0, wiring 2` | ok |
 | `~/impossible/impossible-os-lane-3` | conf+hook | SessionStart,UserPromptSubmit | `helio 0.0.0, wiring 2` | ok |
-| `~/impossible/impossible-os-split` | conf+hook | SessionStart,UserPromptSubmit | `helio 0.0.0, wiring 2` | ok |
 | `~/www/drjrbeneke-com` | conf+hook | UserPromptSubmit,SessionStart | `helio 0.0.0, wiring 2` | ok |
 | `~/www/gluonwp-com` | conf+hook | UserPromptSubmit,SessionStart | `helio 0.0.0, wiring 2` | ok |
 | `~/www/jmrgroup-coza` | conf+hook | UserPromptSubmit,SessionStart | `helio 0.0.0, wiring 2` | ok |

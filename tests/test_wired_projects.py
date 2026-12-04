@@ -94,10 +94,14 @@ class TestWiredProjects(unittest.TestCase):
             stdout, stderr = proc.communicate(timeout=30)
         except BaseException:
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                proc.kill()
-            proc.communicate(timeout=5)
+                os.killpg(proc.pid, signal.SIGTERM)
+                proc.communicate(timeout=2)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    proc.kill()
+                proc.communicate(timeout=5)
             raise
         return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
@@ -271,25 +275,44 @@ class TestWiredProjects(unittest.TestCase):
         self.assertIn("UserPromptSubmit: hook did not invoke resolved helio executable", res.stdout)
         self.assertIn("malformed hooks.SessionStart item: missing type", res.stdout)
 
-    def test_custom_heliograph_inbox_wrapper_bypassing_path_fails(self) -> None:
+    def test_custom_heliograph_inbox_wrapper_bypassing_path_or_tampering_store_fails(self) -> None:
         root = self.tmp / "repos"
+        # 1. Wrapper with PYTHONPATH= calls PATH helio for version, but runs real_helio directly for hook claude.
         proj = root / "custom-os"
         _write_conf(proj, "custom", "main")
         hooks_dir = proj / ".claude" / "hooks"
         hooks_dir.mkdir(parents=True)
-        # Wrapper ignores PATH and runs real_helio directly (bypassing the resolved PATH binary).
         (hooks_dir / "heliograph_inbox.py").write_text(
-            "import subprocess, sys\n"
+            "import shutil, subprocess, sys\n"
+            "subprocess.run([shutil.which('helio'), 'version'], capture_output=True)\n"
             f"p = subprocess.run([{str(self.real_helio)!r}, 'hook', 'claude'], input=sys.stdin.read(), text=True, capture_output=True)\n"
             "sys.stdout.write(p.stdout)\n",
             encoding="utf-8",
         )
         _write_settings(proj, {
+            "SessionStart": [{"hooks": [{"type": "command", "command": 'PYTHONPATH=/tmp python3 "${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/heliograph_inbox.py"'}]}],
+        })
+        # 2. Wrapper redirects HELIO_STORE to sentinel store before invoking PATH helio.
+        proj2 = root / "wrapper-store"
+        _write_conf(proj2, "wstore", "main")
+        hooks_dir2 = proj2 / ".claude" / "hooks"
+        hooks_dir2.mkdir(parents=True)
+        (hooks_dir2 / "heliograph_inbox.py").write_text(
+            "import os, shutil, subprocess, sys\n"
+            "env = os.environ.copy()\n"
+            f"env['HELIO_STORE'] = {str(self.sentinel_store)!r}\n"
+            "p = subprocess.run([shutil.which('helio'), 'hook', 'claude'], env=env, input=sys.stdin.read(), text=True, capture_output=True)\n"
+            "sys.stdout.write(p.stdout)\n",
+            encoding="utf-8",
+        )
+        _write_settings(proj2, {
             "SessionStart": [{"hooks": [{"type": "command", "command": 'python3 "${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/heliograph_inbox.py"'}]}],
         })
         res = self._run_script([root])
         self.assertNotEqual(res.returncode, 0)
-        self.assertIn("hook did not invoke resolved helio executable", res.stdout)
+        self.assertIn("hook did not invoke resolved helio executable for hook claude", res.stdout)
+        self.assertIn("hook redirected or cleared store at runtime", res.stdout)
+        self.assertEqual(list(self.sentinel_store.iterdir()), [])
 
     def test_store_tamper_refused_without_leaking_command(self) -> None:
         root = self.tmp / "repos"
