@@ -12,6 +12,7 @@ bool archive_fail_daily_hold;
 bool archive_fail_slot_remove;
 bool archive_fail_slot_done;
 bool archive_fail_slot_beat;
+size_t archive_fail_slot_beat_after;
 extern size_t plat_fail_alloc_after;
 #endif
 
@@ -20,6 +21,12 @@ static void set_fail_kind(archive_fail_kind *out, archive_fail_kind k) {
     if (k != ARCHIVE_FAIL_HELD && p_oom()) k = ARCHIVE_FAIL_OOM;
     if (k == ARCHIVE_FAIL_HELD || *out == ARCHIVE_FAIL_NONE || (k == ARCHIVE_FAIL_OOM && *out != ARCHIVE_FAIL_HELD))
         *out = k;
+}
+
+static void set_fail_kind_cleanup(archive_fail_kind *out, archive_fail_kind k) {
+    if (!out || k == ARCHIVE_FAIL_NONE) return;
+    if (p_oom()) k = ARCHIVE_FAIL_OOM;
+    if (*out != ARCHIVE_FAIL_HELD && *out != ARCHIVE_FAIL_OOM) *out = k;
 }
 
 bool archive_month(const char *id, char out[8]) {
@@ -1092,12 +1099,20 @@ static s_result last_decision(store *s, const message *m, const str_list *first,
 
 static const uint64_t SLOT_STALE_US = 60ull * 1000000ull;
 static const uint64_t SLOT_BEAT_US = 15ull * 1000000ull;
+static const unsigned SLOT_MAX_GEN = 64;
+
+static void add_slot_gen(text *out, const char *sdir, const char *day, const char *kind, unsigned slot, unsigned gen) {
+    add(out, sdir), add(out, "/"), add(out, day), add(out, kind), add_number(out, slot, 0);
+    if (gen > 0) add(out, "."), add_number(out, gen, 0);
+}
 
 typedef struct {
     const char *slot_path;
+    const char *debit_path;
     const char *unique;
     uint64_t last_beat;
     uint64_t seq;
+    size_t beat_writes;
     bool debited;
     bool expired;
     bool beat_failed;
@@ -1111,9 +1126,12 @@ static bool slot_ctl_write(archive_slot_ctl *ctl, uint64_t now, bool debited) {
     bool fail = body.failed || u.failed;
     p_result wr = fail ? P_FAILED : P_OK;
     if (!fail) {
+        ctl->beat_writes++;
 #ifdef HELIO_TEST_HOOKS
-        if (archive_fail_slot_beat) wr = P_FAILED;
-        else wr = p_write(ctl->slot_path, body.data, body.length, true, u.data);
+        if (archive_fail_slot_beat || (archive_fail_slot_beat_after && ctl->beat_writes >= archive_fail_slot_beat_after))
+            wr = P_FAILED;
+        else
+            wr = p_write(ctl->slot_path, body.data, body.length, true, u.data);
 #else
         wr = p_write(ctl->slot_path, body.data, body.length, true, u.data);
 #endif
@@ -1144,29 +1162,52 @@ static bool slot_ctl_beat(archive_slot_ctl *ctl) {
 
 static bool slot_ctl_before_unlink(archive_slot_ctl *ctl) {
     if (!ctl) return true;
-    if (!slot_ctl_beat(ctl)) return false;
-    if (ctl->debited) return true;
+    if (ctl->expired || ctl->beat_failed) return false;
+    if (ctl->debited) return slot_ctl_beat(ctl);
     uint64_t now = p_now();
     if (now > ctl->last_beat && now - ctl->last_beat >= SLOT_STALE_US) {
         ctl->expired = true;
         return false;
     }
-    if (!slot_ctl_write(ctl, now, true)) return false;
+    /* Atomically claim exclusive spend ownership for this (slot, gen) via O_CREAT|O_EXCL on debit_path:
+       if a peer already fenced this generation with "void\n", P_EXISTS stops us before any unlink. */
+    p_result cr = p_create_excl(ctl->debit_path, "spent\n", 6);
+    if (cr == P_EXISTS) {
+        ctl->expired = true;
+        return false;
+    }
+    if (cr != P_OK) {
+        ctl->beat_failed = true;
+        set_fail_kind(ctl->kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
+        return false;
+    }
     ctl->debited = true;
-    return true;
+    return slot_ctl_write(ctl, now, true);
 }
 
 static bool parse_slot_file(const char *sd, size_t sl, uint64_t *ts_out, bool *zero_debit_out) {
     *ts_out = 0;
     if (zero_debit_out) *zero_debit_out = false;
-    if (!sd || sl == 0 || sd[sl - 1] != '\n') return false;
+    if (!sd || sl < 2 || sd[sl - 1] != '\n') return false;
     uint64_t sts = 0;
-    const char *p = sd;
-    while (*p >= '0' && *p <= '9') sts = sts * 10 + (uint64_t)(*p++ - '0');
-    if (sts == 0) return false;
-    *ts_out = sts;
-    if (zero_debit_out && *p == ' ' && p[1] == '0' && p[2] == '\n') *zero_debit_out = true;
-    return true;
+    size_t i = 0;
+    while (i < sl && sd[i] >= '0' && sd[i] <= '9') {
+        uint64_t d = (uint64_t)(sd[i] - '0');
+        if (sts > (UINT64_MAX - d) / 10) return false;
+        sts = sts * 10 + d;
+        i++;
+    }
+    if (i == 0 || sts == 0) return false;
+    if (i + 1 == sl && sd[i] == '\n') {
+        *ts_out = sts;
+        return true;
+    }
+    if (i + 3 == sl && sd[i] == ' ' && (sd[i + 1] == '0' || sd[i + 1] == '1') && sd[i + 2] == '\n') {
+        *ts_out = sts;
+        if (zero_debit_out && sd[i + 1] == '0') *zero_debit_out = true;
+        return true;
+    }
+    return false;
 }
 
 /* Moves a heads-up, finding or answer that is ready: its seen marks are read and checked, who should see it is
@@ -1770,7 +1811,7 @@ static s_result archive_store_ex(const char *folder, size_t limit, size_t *moved
                 if (limit && (total_moved >= limit || total_removed >= limit)) break;
             }
             /* One single post-unlink scan collects any late .seen.* marks for all moved jobs in this batch! */
-            if (batch_post_removed > 0) {
+            if (batch_post_removed > 0 && slot_ctl_beat(ctl)) {
                 if (!populate_batch_events(folder, &be)) {
                     bool oom = p_oom();
                     had_damage = true;
@@ -1779,8 +1820,8 @@ static s_result archive_store_ex(const char *folder, size_t limit, size_t *moved
                 } else {
                     for (size_t i = 0; i < be.count; i++) {
                         if (!be.items[i].post_removed) continue;
-                        if (ctl && !ctl->expired && !ctl->beat_failed && !slot_ctl_beat(ctl) && ctl->beat_failed) {
-                            had_damage = true;
+                        if (!slot_ctl_beat(ctl)) {
+                            if (ctl && ctl->beat_failed) had_damage = true;
                             break;
                         }
                         const char *why = NULL;
@@ -1791,6 +1832,8 @@ static s_result archive_store_ex(const char *folder, size_t limit, size_t *moved
                         }
                     }
                 }
+            } else if (batch_post_removed > 0 && ctl && ctl->beat_failed) {
+                had_damage = true;
             }
         }
         for (size_t i = 0; i < be.count; i++) {
@@ -1902,30 +1945,64 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
     bool exhausted = false;
     bool owner_expired = false;
     for (unsigned slot = start_slot; slot < 10; slot++) {
-        text sp = {0}, dp = {0}, sbody = {0};
-        uint64_t claim_now = p_now();
-        add(&sp, sdir.data), add(&sp, "/"), add(&sp, day.data), add(&sp, ".slot."), add_number(&sp, slot, 0);
-        add(&dp, sdir.data), add(&dp, "/"), add(&dp, day.data), add(&dp, ".done."), add_number(&dp, slot, 0);
-        add_number(&sbody, claim_now, 0), add(&sbody, " 0\n");
-        if (sp.failed || dp.failed || sbody.failed) {
-            text_free(&sp), text_free(&dp), text_free(&sbody);
-            set_fail_kind(kind_out, ARCHIVE_FAIL_OOM);
-            res = S_DAMAGED;
-            break;
-        }
-        p_result sw = p_create_excl(sp.data, sbody.data, sbody.length);
-        if (sw == P_EXISTS) {
-            /* Reclaim only an expired zero-debit slot (<ts> 0\n with no .done.<slot>); never reclaim a debited or legacy slot. */
+        text sp = {0}, dp = {0}, fp = {0};
+        uint64_t claim_now = 0;
+        bool claimed = false;
+        for (unsigned gen = 0; gen <= SLOT_MAX_GEN; gen++) {
+            text sbody = {0};
+            text_free(&sp), text_free(&dp), text_free(&fp);
+            sp = (text){0}, dp = (text){0}, fp = (text){0};
+            add_slot_gen(&sp, sdir.data, day.data, ".slot.", slot, gen);
+            add_slot_gen(&dp, sdir.data, day.data, ".done.", slot, gen);
+            add_slot_gen(&fp, sdir.data, day.data, ".debit.", slot, gen);
+            claim_now = p_now();
+            add_number(&sbody, claim_now, 0), add(&sbody, " 0\n");
+            if (sp.failed || dp.failed || fp.failed || sbody.failed) {
+                text_free(&sbody);
+                set_fail_kind(kind_out, ARCHIVE_FAIL_OOM);
+                res = S_DAMAGED;
+                break;
+            }
+            p_result sw = p_create_excl(sp.data, sbody.data, sbody.length);
+            if (sw == P_OK) {
+                text_free(&sbody);
+                claimed = true;
+                break;
+            }
+            if (sw != P_EXISTS) {
+                text_free(&sbody);
+                set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
+                res = S_DAMAGED;
+                break;
+            }
+            /* Slot generation already exists: check its atomic debit/void fence first. */
+            char *fd = NULL;
+            size_t fl = 0;
+            p_result fr = p_read(fp.data, 32, &fd, &fl);
+            if (fr == P_OK) {
+                bool is_void = (fl == 5 && same(fd, "void\n"));
+                p_free(fd);
+                text_free(&sbody);
+                if (is_void) continue; /* already fenced void: try gen + 1 */
+                break; /* spent: never reclaim this slot */
+            }
+            p_free(fd);
+            if (fr != P_MISSING) {
+                text_free(&sbody);
+                set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
+                res = S_DAMAGED;
+                break;
+            }
             char *dd = NULL;
             size_t dl = 0;
             p_result dr = p_read(dp.data, 32, &dd, &dl);
             p_free(dd);
             if (dr == P_OK) {
-                text_free(&sp), text_free(&dp), text_free(&sbody);
-                continue;
+                text_free(&sbody);
+                break; /* completed: move to next slot */
             }
             if (dr != P_MISSING) {
-                text_free(&sp), text_free(&dp), text_free(&sbody);
+                text_free(&sbody);
                 set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
                 res = S_DAMAGED;
                 break;
@@ -1936,46 +2013,68 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
             if (sr == P_MISSING) {
                 p_free(sd);
                 sw = p_create_excl(sp.data, sbody.data, sbody.length);
-            } else if (sr == P_OK) {
-                uint64_t sts = 0;
-                bool zero_debit = false;
-                bool parsed = parse_slot_file(sd, sl, &sts, &zero_debit);
-                p_free(sd);
-                if (parsed && zero_debit && claim_now > sts && claim_now - sts >= SLOT_STALE_US) {
-                    p_result rr = p_remove(sp.data);
-                    if (rr == P_OK || rr == P_MISSING) sw = p_create_excl(sp.data, sbody.data, sbody.length);
-                    else {
-                        text_free(&sp), text_free(&dp), text_free(&sbody);
-                        set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
-                        res = S_DAMAGED;
-                        break;
-                    }
+                text_free(&sbody);
+                if (sw == P_OK) {
+                    claimed = true;
+                    break;
                 }
-            } else {
+                if (sw != P_EXISTS) {
+                    set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
+                    res = S_DAMAGED;
+                }
+                break;
+            }
+            if (sr != P_OK) {
                 p_free(sd);
-                text_free(&sp), text_free(&dp), text_free(&sbody);
+                text_free(&sbody);
                 set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
                 res = S_DAMAGED;
                 break;
             }
-        }
-        text_free(&sbody);
-        if (sw == P_EXISTS) {
-            text_free(&sp), text_free(&dp);
-            continue;
-        }
-        if (sw != P_OK) {
-            text_free(&sp), text_free(&dp);
-            set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
-            res = S_DAMAGED;
+            uint64_t sts = 0;
+            bool zero_debit = false;
+            bool parsed = parse_slot_file(sd, sl, &sts, &zero_debit);
+            p_free(sd);
+            text_free(&sbody);
+            if (parsed && zero_debit && claim_now > sts && claim_now - sts >= SLOT_STALE_US && gen < SLOT_MAX_GEN) {
+                /* Atomically fence expired zero-debit generation via O_CREAT|O_EXCL before advancing to gen + 1. */
+                p_result vr = p_create_excl(fp.data, "void\n", 5);
+                if (vr == P_OK) continue;
+                if (vr == P_EXISTS) {
+                    char *vd = NULL;
+                    size_t vl = 0;
+                    p_result vrr = p_read(fp.data, 32, &vd, &vl);
+                    bool is_void = (vrr == P_OK && vl == 5 && same(vd, "void\n"));
+                    p_free(vd);
+                    if (is_void) continue;
+                    if (vrr != P_OK) {
+                        set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
+                        res = S_DAMAGED;
+                    }
+                    break; /* owner won the spend race: never reclaim */
+                }
+                set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
+                res = S_DAMAGED;
+                break;
+            }
             break;
         }
-        /* This process exclusively owns slot `slot` (at most 20 jobs); run its batch with heartbeat/debit control and
-           write .done.<slot> only on non-damaged, non-expired completion. */
+        if (res != S_OK) {
+            text_free(&sp), text_free(&dp), text_free(&fp);
+            break;
+        }
+        if (!claimed) {
+            text_free(&sp), text_free(&dp), text_free(&fp);
+            continue;
+        }
+        if (pause) pause(pause_user, "after-slot-claim");
+        /* This process exclusively owns (slot, gen) for at most 20 jobs; run its batch with heartbeat/debit control
+           and write .done only on non-damaged, non-expired completion. */
         size_t moved = 0;
         unsigned long holds_before = p_holds_held();
         archive_slot_ctl ctl = {
             .slot_path = sp.data,
+            .debit_path = fp.data,
             .unique = unique.data,
             .last_beat = claim_now,
             .kind_out = kind_out,
@@ -1994,22 +2093,26 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
         spent += moved;
         if (ar == S_DAMAGED) {
             if (p_holds_held() != holds_before) set_fail_kind(kind_out, ARCHIVE_FAIL_HELD);
-            if (!ctl.debited) {
+            if (!ctl.debited && !ctl.expired) {
+                uint64_t end_now = p_now();
+                if (!(end_now > ctl.last_beat && end_now - ctl.last_beat >= SLOT_STALE_US)) {
 #ifdef HELIO_TEST_HOOKS
-                p_result rm = archive_fail_slot_remove ? P_FAILED : p_remove(sp.data);
+                    p_result rm = archive_fail_slot_remove ? P_FAILED : p_remove(sp.data);
 #else
-                p_result rm = p_remove(sp.data);
+                    p_result rm = p_remove(sp.data);
 #endif
-                if (rm != P_OK && rm != P_MISSING)
-                    set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
+                    if (rm != P_OK && rm != P_MISSING)
+                        set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
+                }
             }
-            text_free(&sp), text_free(&dp);
+            text_free(&sp), text_free(&dp), text_free(&fp);
             res = S_DAMAGED;
             break;
         }
-        if (ctl.expired) {
-            text_free(&sp), text_free(&dp);
-            owner_expired = true;
+        if (ctl.expired || !slot_ctl_beat(&ctl)) {
+            if (ctl.beat_failed) res = S_DAMAGED;
+            else owner_expired = true;
+            text_free(&sp), text_free(&dp), text_free(&fp);
             break;
         }
 #ifdef HELIO_TEST_HOOKS
@@ -2017,13 +2120,13 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
 #else
         p_result dw = p_write(dp.data, "done\n", 5, false, unique.data);
 #endif
-        text_free(&dp);
+        text_free(&dp), text_free(&fp);
         if (dw != P_OK && dw != P_EXISTS) {
             set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
             if (!ctl.debited) {
                 p_result rm = p_remove(sp.data);
                 if (rm != P_OK && rm != P_MISSING)
-                    set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
+                    set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
             }
             text_free(&sp);
             res = S_DAMAGED;
@@ -2036,83 +2139,113 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
         }
     }
     if (res == S_OK && !owner_expired) {
-        /* Publish .archived only when every claimed slot in [start_slot..9] has either completed (.done.<k>) or been
-           abandoned past SLOT_STALE_US (60s), and (when not exhausted) all slots in [start_slot..9] have been claimed. */
+        /* Publish .archived only when every slot's active generation in [start_slot..9] has either completed (.done)
+           or been abandoned past SLOT_STALE_US (60s), and (when not exhausted) all slots in [start_slot..9] exist. */
         bool all_finished = true;
         uint64_t check_now = p_now();
         for (unsigned slot = start_slot; slot < 10 && all_finished; slot++) {
-            text dp = {0};
-            add(&dp, sdir.data), add(&dp, "/"), add(&dp, day.data), add(&dp, ".done."), add_number(&dp, slot, 0);
-            if (dp.failed) {
+            for (unsigned gen = 0; gen <= SLOT_MAX_GEN; gen++) {
+                text fp = {0};
+                add_slot_gen(&fp, sdir.data, day.data, ".debit.", slot, gen);
+                if (fp.failed) {
+                    text_free(&fp);
+                    set_fail_kind(kind_out, ARCHIVE_FAIL_OOM);
+                    res = S_DAMAGED;
+                    all_finished = false;
+                    break;
+                }
+                char *fd = NULL;
+                size_t fl = 0;
+                p_result fr = p_read(fp.data, 32, &fd, &fl);
+                text_free(&fp);
+                if (fr == P_OK) {
+                    bool is_void = (fl == 5 && same(fd, "void\n"));
+                    p_free(fd);
+                    if (is_void) {
+                        if (gen == SLOT_MAX_GEN) all_finished = false;
+                        continue;
+                    }
+                } else {
+                    p_free(fd);
+                    if (fr != P_MISSING) {
+                        set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
+                        res = S_DAMAGED;
+                        all_finished = false;
+                        break;
+                    }
+                }
+                text dp = {0};
+                add_slot_gen(&dp, sdir.data, day.data, ".done.", slot, gen);
+                if (dp.failed) {
+                    text_free(&dp);
+                    set_fail_kind(kind_out, ARCHIVE_FAIL_OOM);
+                    res = S_DAMAGED;
+                    all_finished = false;
+                    break;
+                }
+                char *dd = NULL;
+                size_t dl = 0;
+                p_result dr = p_read(dp.data, 32, &dd, &dl);
+                p_free(dd);
                 text_free(&dp);
-                set_fail_kind(kind_out, ARCHIVE_FAIL_OOM);
-                res = S_DAMAGED;
-                all_finished = false;
-                break;
-            }
-            char *dd = NULL;
-            size_t dl = 0;
-            p_result dr = p_read(dp.data, 32, &dd, &dl);
-            p_free(dd);
-            text_free(&dp);
-            if (dr == P_OK) continue;
-            if (dr != P_MISSING) {
-                set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
-                res = S_DAMAGED;
-                all_finished = false;
-                break;
-            }
-            text sp = {0};
-            add(&sp, sdir.data), add(&sp, "/"), add(&sp, day.data), add(&sp, ".slot."), add_number(&sp, slot, 0);
-            if (sp.failed) {
-                text_free(&sp);
-                set_fail_kind(kind_out, ARCHIVE_FAIL_OOM);
-                res = S_DAMAGED;
-                all_finished = false;
-                break;
-            }
-            char *sd = NULL;
-            size_t sl = 0;
-            p_result sr = p_read(sp.data, 64, &sd, &sl);
-            if (sr == P_MISSING) {
-                p_free(sd);
-                text_free(&sp);
-                if (exhausted) continue;
-                all_finished = false;
-                break;
-            }
-            if (sr != P_OK) {
-                p_free(sd);
-                text_free(&sp);
-                set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
-                res = S_DAMAGED;
-                all_finished = false;
-                break;
-            }
-            uint64_t sts = 0;
-            bool parsed = parse_slot_file(sd, sl, &sts, NULL);
-            p_free(sd);
-            if (!parsed) {
-                /* Empty or partial slot from an interrupted create: fall back to file mtime so it expires at 60s
-                   without falsely treating a brand-new slot in flight as stale. */
-                uint64_t mt = 0;
-                p_result mr = p_file_mtime(sp.data, &mt);
-                if (mr == P_OK) sts = mt;
-                else if (mr != P_MISSING) {
+                if (dr == P_OK) break;
+                if (dr != P_MISSING) {
+                    set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
+                    res = S_DAMAGED;
+                    all_finished = false;
+                    break;
+                }
+                text sp = {0};
+                add_slot_gen(&sp, sdir.data, day.data, ".slot.", slot, gen);
+                if (sp.failed) {
+                    text_free(&sp);
+                    set_fail_kind(kind_out, ARCHIVE_FAIL_OOM);
+                    res = S_DAMAGED;
+                    all_finished = false;
+                    break;
+                }
+                char *sd = NULL;
+                size_t sl = 0;
+                p_result sr = p_read(sp.data, 64, &sd, &sl);
+                if (sr == P_MISSING) {
+                    p_free(sd);
+                    text_free(&sp);
+                    if (!exhausted) all_finished = false;
+                    break;
+                }
+                if (sr != P_OK) {
+                    p_free(sd);
                     text_free(&sp);
                     set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
                     res = S_DAMAGED;
                     all_finished = false;
                     break;
-                } else {
-                    text_free(&sp);
-                    if (exhausted) continue;
-                    all_finished = false;
-                    break;
                 }
+                uint64_t sts = 0;
+                bool parsed = parse_slot_file(sd, sl, &sts, NULL);
+                p_free(sd);
+                if (!parsed) {
+                    /* Empty or partial slot from an interrupted create: fall back to file mtime so it expires at 60s
+                       without falsely treating a brand-new slot in flight as stale. */
+                    uint64_t mt = 0;
+                    p_result mr = p_file_mtime(sp.data, &mt);
+                    if (mr == P_OK) sts = mt;
+                    else if (mr != P_MISSING) {
+                        text_free(&sp);
+                        set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
+                        res = S_DAMAGED;
+                        all_finished = false;
+                        break;
+                    } else {
+                        text_free(&sp);
+                        if (!exhausted) all_finished = false;
+                        break;
+                    }
+                }
+                text_free(&sp);
+                if (!(sts > 0 && check_now > sts && check_now - sts >= SLOT_STALE_US)) all_finished = false;
+                break;
             }
-            text_free(&sp);
-            if (!(sts > 0 && check_now > sts && check_now - sts >= SLOT_STALE_US)) all_finished = false;
         }
         if (all_finished) {
             text body = {0};

@@ -35,6 +35,7 @@ extern bool archive_fail_daily_hold;
 extern bool archive_fail_slot_remove;
 extern bool archive_fail_slot_done;
 extern bool archive_fail_slot_beat;
+extern size_t archive_fail_slot_beat_after;
 extern bool helio_fail_snapshot_hold;
 extern bool watch_fail_session_oom;
 extern size_t plat_fail_alloc_after;
@@ -81,7 +82,21 @@ static void on_pause(void *user, const char *stage) {
         for (uint64_t until = p_now() + 30000000;;) {
             char *data = NULL;
             size_t length = 0;
-            if (p_read(resume.data, 16, &data, &length) == P_OK) {
+            if (p_read(resume.data, 32, &data, &length) == P_OK) {
+                if (length == 0) {
+                    p_free(data);
+                    continue;
+                }
+                if (saved_now > 0 && data[0] >= '0' && data[0] <= '9') {
+                    if (data[length - 1] != '\n') {
+                        p_free(data);
+                        continue;
+                    }
+                    uint64_t adv = 0;
+                    for (size_t i = 0; i < length && data[i] >= '0' && data[i] <= '9'; i++)
+                        adv = adv * 10 + (uint64_t)(data[i] - '0');
+                    saved_now += adv;
+                }
                 p_free(data);
                 break;
             }
@@ -505,6 +520,12 @@ int racer(int count, char **args) {
     if (count >= 3 && same(args[1], "--fail-slot-beat-cli")) {
         archive_fail_slot_beat = true;
         return helio(count - 1, args + 1);
+    }
+    if (count >= 4 && same(args[1], "--fail-slot-beat-after-cli")) {
+        size_t v = 0;
+        for (const char *p = args[2]; *p >= '0' && *p <= '9'; p++) v = v * 10 + (size_t)(*p - '0');
+        archive_fail_slot_beat_after = v;
+        return helio(count - 2, args + 2);
     }
     if (count >= 3 && same(args[1], "--fail-snapshot-hold-cli")) {
         helio_fail_snapshot_hold = true;
