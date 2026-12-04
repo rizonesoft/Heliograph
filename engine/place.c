@@ -389,6 +389,7 @@ bool place_parse_session(const char *data, size_t length, session_info *out) {
     if (whole && legacy_agent_found && *out->agent) {
         if (!*out->found_agent) copy_str(out->found_agent, sizeof out->found_agent, out->agent);
         if (!out->found_agent_when) out->found_agent_when = out->agent_when ? out->agent_when : out->when;
+        out->found_legacy = true;
         out->agent[0] = 0, out->agent_order = 0, out->agent_when = 0;
     }
     if (whole && *out->found_agent && !out->found_agent_when) out->found_agent_when = out->when;
@@ -829,6 +830,7 @@ typedef struct {
     uint64_t agent_order, agent_when;
     char found_agent[16], found_repo[36];
     uint64_t found_when;
+    bool found_legacy;
     bool have;
 } session_merge;
 
@@ -851,11 +853,18 @@ static void merge_record(session_merge *m, const session_info *r) {
         copy_str(m->agent_repo, sizeof m->agent_repo, r->repository);
         m->agent_order = r->agent_order, m->agent_when = r->agent_when;
     }
-    if (*r->found_agent && (!*m->found_agent || r->found_agent_when > m->found_when ||
-                            (r->found_agent_when == m->found_when && name_order(r->repository, m->found_repo) > 0))) {
-        copy_str(m->found_agent, sizeof m->found_agent, r->found_agent);
-        copy_str(m->found_repo, sizeof m->found_repo, r->repository);
-        m->found_when = r->found_agent_when;
+    if (*r->found_agent) {
+        bool take = !*m->found_agent;
+        if (!take && m->found_legacy != r->found_legacy) take = !r->found_legacy;
+        if (!take && m->found_legacy == r->found_legacy)
+            take = r->found_agent_when > m->found_when ||
+                   (r->found_agent_when == m->found_when && name_order(r->repository, m->found_repo) > 0);
+        if (take) {
+            copy_str(m->found_agent, sizeof m->found_agent, r->found_agent);
+            copy_str(m->found_repo, sizeof m->found_repo, r->repository);
+            m->found_when = r->found_agent_when;
+            m->found_legacy = r->found_legacy;
+        }
     }
     m->have = true;
 }

@@ -31,6 +31,7 @@ typedef struct session_info {
     uint64_t agent_when;  /* when the agent was last named; a record without the line counts its own time */
     uint64_t newest;      /* from place_session: the newest time of any of the session's keys; `when` stays this record's own */
     uint64_t found_agent_when; /* when an inferred agent was recorded */
+    bool found_legacy;         /* true when inferred agent was translated from legacy agent-found: yes */
     char lane[72];
     char agent[16];
     char found_agent[16]; /* inferred from a single integration session variable */

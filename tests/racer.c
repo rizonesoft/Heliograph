@@ -408,7 +408,7 @@ int racer(int count, char **args) {
         plat_fail_sync = true;
         return helio(count - 1, args + 1);
     }
-    if (count >= 4 && same(args[1], "--fail-env-cli")) {
+    if (count >= 4 && (same(args[1], "--fail-env") || same(args[1], "--fail-env-cli"))) {
         plat_fail_env = args[2];
         return helio(count - 2, args + 2);
     }

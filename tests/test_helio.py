@@ -6543,7 +6543,7 @@ class Sessions(Base):
         clean["CODEX_THREAD_ID"] = "oom-codex"
         clean["ANTIGRAVITY_CONVERSATION_ID"] = "oom-agy"
         r_oom = subprocess.run(
-            [str(RACER), "--fail-env-cli", "CODEX_THREAD_ID", "inbox", "--store", str(self.store), "--as", "os/oomlane"],
+            [str(RACER), "--fail-env", "CODEX_THREAD_ID", "inbox", "--store", str(self.store), "--as", "os/oomlane"],
             capture_output=True, timeout=30, env=clean,
         )
         self.assertNotEqual(r_oom.returncode, 0)
@@ -6692,19 +6692,29 @@ class Sessions(Base):
         listed_t1 = [row for row in self.list_sessions() if row["session"] == "legacy-two"]
         self.assertEqual((len(listed_t1), listed_t1[0]["agent"]), (1, "codex"))
 
-        # (d) Two inferred agents in different repositories: winner follows found-agent-time (with
-        # repository name tie-break), and refreshing the older key does not change the winner.
+        # (d) Two inferred agents in different repositories: alpha has the later inference time while
+        # beta sorts greater lexicographically, proving found-agent-time decides unequal times and
+        # refreshing the older key (beta) does not change the winner; also a rolling-upgrade refresh
+        # by the preceding agent-found: yes writer on beta (at time 4000) cannot displace native alpha.
         inf_digest = hashlib.sha256(b"inferred-two").hexdigest()[:32]
-        put(sdir / f"os+apps+r{inf_digest}+alpha", "time: 1000\norder: 1\nagent: \nfound-agent: claude\nfound-agent-time: 1000\nrepository: alpha\nsession: inferred-two\nend: yes\n")
-        put(sdir / f"os+apps+r{inf_digest}+beta", "time: 2000\norder: 2\nagent: \nfound-agent: codex\nfound-agent-time: 2000\nrepository: beta\nsession: inferred-two\nend: yes\n")
-        self.assertEqual(self.read_session("os/apps", "inferred-two")[1]["agent"], "codex")
+        put(sdir / f"os+apps+r{inf_digest}+alpha", "time: 3000\norder: 2\nagent: \nfound-agent: claude\nfound-agent-time: 3000\nrepository: alpha\nsession: inferred-two\nend: yes\n")
+        put(sdir / f"os+apps+r{inf_digest}+beta", "time: 2000\norder: 1\nagent: \nfound-agent: codex\nfound-agent-time: 2000\nrepository: beta\nsession: inferred-two\nend: yes\n")
+        self.assertEqual(self.read_session("os/apps", "inferred-two")[1]["agent"], "claude")
         listed_i1 = [row for row in self.list_sessions() if row["session"] == "inferred-two"]
-        self.assertEqual((len(listed_i1), listed_i1[0]["agent"]), (1, "codex"))
-        r_ia = self.helio("inbox", me=None, cwd=alpha, extra_env={"CLAUDE_CODE_SESSION_ID": "inferred-two"})
-        self.assertEqual(r_ia.returncode, 1, r_ia.stderr)
-        self.assertEqual(self.read_session("os/apps", "inferred-two")[1]["agent"], "codex")
+        self.assertEqual((len(listed_i1), listed_i1[0]["agent"]), (1, "claude"))
+        r_ib = self.helio("inbox", me=None, cwd=beta, extra_env={"CODEX_THREAD_ID": "inferred-two"})
+        self.assertEqual(r_ib.returncode, 1, r_ib.stderr)
+        self.assertEqual(self.read_session("os/apps", "inferred-two")[1]["agent"], "claude")
         listed_i2 = [row for row in self.list_sessions() if row["session"] == "inferred-two"]
-        self.assertEqual((len(listed_i2), listed_i2[0]["agent"]), (1, "codex"))
+        self.assertEqual((len(listed_i2), listed_i2[0]["agent"]), (1, "claude"))
+        # Simulate preceding agent-found: yes writer refreshing beta at newer time 9000.
+        for p in list(sdir.iterdir()):
+            if p.name.startswith(f"os+apps+r{inf_digest}+beta"):
+                p.unlink()
+        put(sdir / f"os+apps+r{inf_digest}+beta", "time: 9000\norder: 5\nagent: codex\nagent-order: 0\nagent-time: 9000\nagent-found: yes\nrepository: beta\nsession: inferred-two\nend: yes\n")
+        self.assertEqual(self.read_session("os/apps", "inferred-two")[1]["agent"], "claude")
+        listed_i3 = [row for row in self.list_sessions() if row["session"] == "inferred-two"]
+        self.assertEqual((len(listed_i3), listed_i3[0]["agent"]), (1, "claude"))
 
         tie_digest = hashlib.sha256(b"inferred-tie").hexdigest()[:32]
         put(sdir / f"os+apps+r{tie_digest}+alpha", "time: 2000\norder: 1\nagent: \nfound-agent: claude\nfound-agent-time: 2000\nrepository: alpha\nsession: inferred-tie\nend: yes\n")
@@ -6717,21 +6727,27 @@ class Sessions(Base):
         helped = self.helio("help", me=None).stdout.decode()
         hello_lines = [line for line in helped.splitlines() if "helio hello <agent>" in line]
         self.assertEqual(len(hello_lines), 1, hello_lines)
-        self.assertIn("ordinary calls infer it from the session variable", hello_lines[0])
+        self.assertIn("like hook claude, outranks inferred session variable", hello_lines[0])
         root = Path(__file__).resolve().parent.parent
         readme = (root / "README.md").read_text(encoding="utf-8")
         silent_rows = [line for line in readme.splitlines() if "| Silent takers, messages for one session |" in line]
         hello_rows = [line for line in readme.splitlines() if "| `helio hello <agent>` |" in line]
         self.assertEqual(len(silent_rows), 1, silent_rows)
         self.assertEqual(len(hello_rows), 1, hello_rows)
-        self.assertIn("`hello` names agent, else inferred from session var", silent_rows[0])
-        self.assertIn("bare calls infer from session var", hello_rows[0])
+        self.assertIn("`hello`/`hook claude` name agent; bare calls infer", silent_rows[0])
+        self.assertIn("like `hook claude`, beats inferred var", hello_rows[0])
         self.assertLessEqual(len(silent_rows[0]), 120)
         self.assertLessEqual(len(hello_rows[0]), 120)
         design = (root / "docs/specs/2026-11-23-heliograph-design.md").read_text(encoding="utf-8")
         reader_sec = design[design.index("## How does it find the reader?"):design.index("## How does it reach the reader?")]
-        for token in ("CODEX_THREAD_ID", "codex", "ANTIGRAVITY_CONVERSATION_ID", "antigravity", "CLAUDE_CODE_SESSION_ID", "claude", "helio hello", "helio hook claude", "outranks"):
-            self.assertIn(token, reader_sec)
+        for phrase in (
+            "`CODEX_THREAD_ID` for `codex`",
+            "`ANTIGRAVITY_CONVERSATION_ID` for `antigravity`",
+            "`CLAUDE_CODE_SESSION_ID` for `claude`",
+            "until `helio hello` or `helio hook claude` explicitly names one",
+            "an explicitly named agent always outranks an inferred one across repositories",
+        ):
+            self.assertIn(phrase, reader_sec)
 
 
 class SilentTaker(unittest.TestCase):
