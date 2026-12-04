@@ -50,10 +50,12 @@ bool p_oom(void) { return oom_seen; }
 
 void *p_alloc(size_t bytes) {
 #ifdef HELIO_TEST_HOOKS
-    if (plat_alloc_armed && plat_fail_alloc_after && ++plat_alloc_count == plat_fail_alloc_after) {
+    if (plat_alloc_armed && plat_fail_alloc_after && ++plat_alloc_count >= plat_fail_alloc_after) {
         oom_seen = true;
-        plat_fail_alloc_fired = true;
-        plat_fail_alloc_in_reply = plat_alloc_in_reply;
+        if (!plat_fail_alloc_fired) {
+            plat_fail_alloc_fired = true;
+            plat_fail_alloc_in_reply = plat_alloc_in_reply;
+        }
         return NULL;
     }
 #endif

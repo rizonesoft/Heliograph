@@ -110,7 +110,13 @@ static const char OUTPUT_FAILED[] = "the output cannot be written";
 static bool output_failed;
 
 static int fail(const char *why, int code) {
-    if (why && same(why, OUTPUT_FAILED)) output_failed = true;
+    if (why && same(why, OUTPUT_FAILED)) {
+        output_failed = true;
+        if (!reply.on) {
+            p_error("helio: the output cannot be written\n");
+            return code;
+        }
+    }
     if (code == 3 && held_now() && !output_failed) {
         if (!reply.on) return code; /* the hold is said once, at the end of the call, unless the output then fails */
         if (!reply.sent && !reply.error) {
@@ -158,6 +164,8 @@ static bool print(text *out) {
 static bool reply_send(void) {
     if (!reply.on || reply.sent) return true;
     reply.sent = true;
+    bool hook = reply.key && same(reply.key, "context"); /* the hook never fails a session: a problem is damage, never an error code */
+    if (output_failed && !hook) return p_print("{\"error\":\"the output cannot be written\",\"code\":3}\n");
     text out = {0};
     if (reply.queue_empty && !reply.error && !reply.warnings.length) { /* an empty queue is a bare null */
         bool good = p_print("null\n");
@@ -169,7 +177,6 @@ static bool reply_send(void) {
         if (reply.fields.length) add(&out, reply.fields.data), o.first = false;
     } else if (reply.has_body && reply.body.length) json_put_bytes(&o, reply.key, reply.body.data, reply.body.length);
     else json_put_null(&o, reply.key);
-    bool hook = reply.key && same(reply.key, "context"); /* the hook never fails a session: a problem is damage, never an error code */
     if (reply.damaged || (hook && reply.error)) json_put_bool(&o, held_now() ? "held" : "damaged", true);
     if (reply.warnings.length) json_key(&o, "warnings"), add(&out, "["), add(&out, reply.warnings.data), add(&out, "]");
     if (reply.error && !hook) json_put_text(&o, "error", reply.error), json_put_number(&o, "code", (uint64_t)reply.code);
