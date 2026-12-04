@@ -739,7 +739,10 @@ s_result place_hello(store *s, const char *lane, const char *agent, const char *
             text_free(&base);
             return s->why = "the session cannot be read, so its agent is not changed", S_DAMAGED;
         }
-        if (nr == S_OK) order_floor = named.order;
+        if (nr == S_OK) {
+            order_floor = named.order;
+            if (!*ag && *named.agent && !named.agent_found) fd = "";
+        }
     }
     s_result r = publish_session_key(s, base.data, ag, fd, order_floor, rp, ss, written);
     if (written && r == S_OK) copy_str(written->lane, sizeof written->lane, lane);

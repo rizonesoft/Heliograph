@@ -59,7 +59,7 @@ Legend: ✅ works · 📋 planned
 | Due times, overlap warnings | ✅ | Shown by the inbox and by `helio working` |
 | Daily summary | ✅ | Saved by the first call of the day; `helio summary` reads it |
 | Archive by month, expiry | ✅ | Closed jobs and seen notes move after 30 days; unseen ones stay, counted daily |
-| Silent takers, messages for one session | ✅ | `helio hello` (bare calls: session var), `silent:`, `--for-session` |
+| Silent takers, messages for one session | ✅ | `hello` names agent, else inferred from session var, `--for-session` |
 | Projects kept apart in log and show | ✅ | `may_see` scopes `log`, `show`, `answer`, and job commands to your project |
 | Mark for landed work | ✅ | `helio landed <id> <commit>` links a commit without closing the job |
 | Fixed marks around shown messages | ✅ | `inbox`, `log`, `show` and `hook` put each line between fixed marks |
