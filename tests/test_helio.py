@@ -32,7 +32,7 @@ def unframe(case, text):
     case.assertGreaterEqual(len(lines), 2, text)
     case.assertEqual(lines[0], MARK_BEGIN, text)
     trailer = None
-    if re.match(r"^and \d+ more(?: \([^)]+\))?: helio --all$", lines[-1]):
+    if re.match(r"^and \d+ more \([^)]+\): helio --all$", lines[-1]):
         trailer = lines.pop()
     case.assertEqual(lines[-1], MARK_END, text)
     inner = lines[1:-1]
@@ -54,6 +54,11 @@ def put_post(store, mid, subject, *, sender="os/main", to="os/userland", kind="h
         f"length: {len(body_bytes)}\nsubject: {subject}\n\n"
     ).encode("utf-8")
     (store / f"messages/{mid}.post").write_bytes(header + body_bytes)
+
+
+def put_landed(store, mid, commit, *, by="os/main", session="", time_iso="2027-01-15T08:00:00Z"):
+    put(store / f"messages/{mid}.landed.{commit}",
+        f"by: {by}\ntime: {time_iso}\nsession: {session}\ncommit: {commit}\nend: yes\n")
 
 
 def run(folder, *arguments, me="os/main", body="", cwd=None, extra_env=None):
@@ -215,7 +220,7 @@ class Messages(Base):
         rows, trailer = unframe(self, self.helio(me="os/userland").stdout.decode())
         self.assertEqual((len(rows), trailer), (1, None))
 
-    def test_the_inbox_is_short_and_urgent_first(self):
+    def test_the_inbox_shows_all_seven_oldest_first(self):
         for n in range(6):
             self.send("tell", "os/userland", "os/main", f"later {n}", "b", "--whenever")
         self.send("tell", "os/userland", "os/main", "urgent", "b", "--now")
@@ -381,6 +386,58 @@ class Messages(Base):
         self.assertNotIn(f2, ids_d)
         self.assertEqual(tr_d, "and 1 more (1 note): helio --all")
 
+        # Case E: Production combined overflow (>99 rows AND >70,000 bytes of wide stale rows) + 1 fresh answer.
+        st_prod = self.store / "stale_prod_over_70k"
+        st_prod.mkdir()
+        self.assertEqual(run(st_prod, "init", me=None).returncode, 0)
+        proj = "p" * 32
+        dest, src, sess, subj = f"{proj}/{'d'*32}", f"{proj}/{'s'*32}", "x" * 64, "S" * 120
+        root_p = run_at(st_prod, t_now - 2000, "tell", src, "root", me=dest, body=b"b").stdout.decode().strip()
+        run_at(st_prod, t_now - 1500, "show", root_p, me=src)
+        prod_stale = []
+        for i in range(125):
+            mid = f"{t0 + i * 1000}-{i:06x}"
+            put_post(st_prod, mid, f"{i:03d}{subj[3:]}", sender=src, to=dest, kind="request", urgency="now", for_session=sess)
+            put(st_prod / f"messages/{mid}.link.0000",
+                f"by: {dest}\ntime: 2027-01-15T08:00:00Z\nsession: {sess}\nstate: taken\nnote: \nend: yes\n")
+            c1, c2 = f"{i:064x}", f"{i + 1000:064x}"
+            put_landed(st_prod, mid, c1, by=src, session=sess)
+            put_landed(st_prod, mid, c2, by=src, session=sess)
+            prod_stale.append(mid)
+        fresh_ans = run_at(st_prod, t_now - 500, "answer", root_p, "fresh ans", me=src, body=b"b").stdout.decode().strip()
+        for cmd in (["inbox"], ["inbox", "--json"], ["hook", "claude"]):
+            r_e = run_at(st_prod, t_now, *cmd, "--session", sess, me=dest)
+            self.assertEqual(r_e.returncode, 0, (cmd, r_e.stderr))
+            if "--json" in cmd:
+                je = json.loads(r_e.stdout.decode())
+                self.assertEqual([m["id"] for m in je["messages"]], prod_stale)
+                self.assertEqual((je["held"], je["held_answers"], je["more"]), (1, 1, True))
+            else:
+                self.assertGreater(len(r_e.stdout), 70000, (cmd, len(r_e.stdout)))
+                out_e = r_e.stdout.decode()
+                if cmd[0] == "hook":
+                    out_e = "\n".join(out_e.splitlines()[1:]) + "\n"
+                rows_e, tr_e = unframe(self, out_e)
+                self.assertEqual([r.split()[0] for r in rows_e], prod_stale)
+                self.assertNotIn(fresh_ans, [r.split()[0] for r in rows_e])
+                self.assertEqual(tr_e, "and 1 more (1 answer): helio --all")
+
+        # Case F: Owner alert with unreadable owner seen mark gets stale:false and MUST NOT bypass the 99-row cap.
+        st_own = self.store / "owner_cap_bad_seen"
+        st_own.mkdir()
+        self.assertEqual(run(st_own, "init", me=None).returncode, 0)
+        for i in range(99):
+            mid = f"{t0 + i * 1000}-{i:06x}"
+            put_post(st_own, mid, f"own stale {i}", to="os/owner")
+        alert_id = run_at(st_own, t0 + 200_000, "tell", "os/userland", "aged alert", "--for-session", "s-dead", me="os/main", body=b"b").stdout.decode().strip()
+        (st_own / f"messages/{alert_id}.seen.os+owner").mkdir()
+        r_own = run_at(st_own, t_now, "inbox", "--json", me="os/owner")
+        self.assertEqual(r_own.returncode, 3)
+        j_own = json.loads(r_own.stdout.decode())
+        self.assertEqual(len(j_own["messages"]), 99)
+        self.assertNotIn(alert_id, [m["id"] for m in j_own["messages"]])
+        self.assertEqual((j_own["held"], j_own["held_notes"], j_own["more"]), (1, 1, True))
+
     def test_the_trailer_names_what_is_held(self):
         t0 = 1_800_000_000_000_000
         t_now = t0 + 1_000_000
@@ -473,9 +530,9 @@ class Messages(Base):
             put(st_wide / f"messages/{mid}.link.0000",
                 f"by: {dest}\ntime: 2027-01-15T08:00:00Z\nsession: {sess}\nstate: taken\nnote: \nend: yes\n")
             c1, c2 = f"{i:064x}", f"{i + 1000:064x}"
-            put(st_wide / f"messages/{mid}.landed.{c1}", f"{c1}\n")
-            put(st_wide / f"messages/{mid}.landed.{c2}", f"{c2}\n")
-            wide_ids.append(mid)
+            put_landed(st_wide, mid, c1, by=src, session=sess)
+            put_landed(st_wide, mid, c2, by=src, session=sess)
+            wide_ids.append((mid, c1, c2))
         put(st_wide / "messages/0000000000000001-bad000.post", "corrupt\n")
         r_wide = run_at(st_wide, t0 + 1_000_000, "hook", "claude", "--session", sess, me=dest)
         self.assertEqual(r_wide.returncode, 0)
@@ -483,10 +540,13 @@ class Messages(Base):
         wlines = r_wide.stdout.decode().splitlines()
         self.assertEqual(wlines[-1], HOOK_DAMAGE)
         wrows, wtr = unframe(self, "\n".join(wlines[1:-1]) + "\n")
-        self.assertEqual([r.split()[0] for r in wrows], wide_ids[:99])
+        self.assertEqual([r.split()[0] for r in wrows], [w[0] for w in wide_ids[:99]])
+        for row_txt, (_, c1, c2) in zip(wrows, wide_ids[:99]):
+            self.assertIn(f" landed {c1},{c2}", row_txt)
         self.assertEqual(wtr, "and 1 more (1 job): helio --all")
 
-        # 2. OOM after 1st successful append: CLI exits 3 with no partial list (text & JSON), hook exits 0 with HOOK_DAMAGE.
+        # 2. OOM after 1st successful append AND final hook output allocation failure:
+        #    CLI exits 3 with no partial list (text & JSON), hook exits 0 with HOOK_DAMAGE and no partial list.
         st_oom = self.store / "oom_inbox"
         st_oom.mkdir()
         self.assertEqual(run(st_oom, "init", me=None).returncode, 0)
@@ -513,32 +573,41 @@ class Messages(Base):
         )
         self.assertEqual(r_oom_hook.returncode, 0)
         self.assertEqual(r_oom_hook.stdout.decode(), HOOK_DAMAGE + "\n")
+        r_hook_out_oom = subprocess.run(
+            [str(RACER), "--fail-hook-out-cli", "hook", "claude", "--as", "os/userland", "--store", str(st_oom)],
+            capture_output=True, timeout=30,
+        )
+        self.assertEqual(r_hook_out_oom.returncode, 0)
+        self.assertEqual(r_hook_out_oom.stdout.decode(), HOOK_DAMAGE + "\n")
 
-        # 3. Archived-meanwhile (S_REFUSED) on a middle job after an earlier row was already gathered keeps earlier & later rows.
+        # 3. Archived-meanwhile (S_REFUSED) inside row_landed (landed-array pause) after an earlier row was already
+        #    admitted keeps both earlier and later live rows intact in --json.
         st_ref = self.store / "refused_mid"
         st_ref.mkdir()
         self.assertEqual(run(st_ref, "init", me=None).returncode, 0)
-        j_first = run_at(st_ref, t0, "ask", "os/userland", "first", "--now", me="os/main", body=b"b").stdout.decode().strip()
+        j_first = run_at(st_ref, t0, "tell", "os/userland", "first", "--now", me="os/main", body=b"b").stdout.decode().strip()
         j_mid = run_at(st_ref, t0 + 1000, "ask", "os/userland", "mid", me="os/main", body=b"b").stdout.decode().strip()
-        j_last = run_at(st_ref, t0 + 2000, "ask", "os/userland", "last", "--whenever", me="os/main", body=b"b").stdout.decode().strip()
+        self.assertEqual(run_at(st_ref, t0 + 1500, "landed", j_mid, "a" * 40, me="os/main").returncode, 0)
+        j_last = run_at(st_ref, t0 + 2000, "tell", "os/userland", "last", "--whenever", me="os/main", body=b"b").stdout.decode().strip()
         self.assertTrue(j_first and j_mid and j_last)
         p = subprocess.Popen(
-            [str(RACER), "--pause-cli", "after-urgent-pass", str(st_ref), "inbox", "--as", "os/userland", "--store", str(st_ref)],
+            [str(RACER), "--pause-cli", "landed-array", str(st_ref), "inbox", "--json", "--as", "os/userland", "--store", str(st_ref)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
         try:
             for _ in range(200):
-                if (st_ref / "paused.after-urgent-pass").exists():
+                if (st_ref / "paused.landed-array").exists():
                     break
                 time.sleep(0.02)
-            self.assertTrue((st_ref / "paused.after-urgent-pass").exists())
-            (st_ref / f"messages/{j_mid}.post").unlink()
-            put(st_ref / "resume.after-urgent-pass", "x")
+            self.assertTrue((st_ref / "paused.landed-array").exists())
+            for f in (st_ref / "messages").glob(f"{j_mid}.*"):
+                f.unlink()
+            put(st_ref / "resume.landed-array", "x")
             out_r, err_r = p.communicate(timeout=30)
             self.assertEqual(p.returncode, 0, err_r)
-            ref_rows, ref_tr = unframe(self, out_r.decode())
-            self.assertIsNone(ref_tr)
-            self.assertEqual([r.split()[0] for r in ref_rows], [j_first, j_last])
+            ref_j = json.loads(out_r.decode())
+            self.assertEqual([m["id"] for m in ref_j["messages"]], [j_first, j_last])
+            self.assertEqual((ref_j["held"], ref_j["more"]), (0, False))
         finally:
             if p.poll() is None:
                 p.kill()
@@ -720,7 +789,7 @@ class Messages(Base):
         helped = self.helio("help", me=None).stdout.decode()
         inbox_lines = [line for line in helped.splitlines() if "helio --as <project/lane>" in line]
         self.assertEqual(len(inbox_lines), 1, inbox_lines)
-        for phrase in ("stale first", "oldest first", "99 fresh rows", "stale:", "overdue", "taken >7d", "sent >3d open/unseen"):
+        for phrase in ("stale first (always shown)", "oldest first", "99 fresh rows", "held grouped by kind", "stale:", "overdue", "taken >7d", "sent >3d open/unseen"):
             self.assertIn(phrase, inbox_lines[0])
         root = Path(__file__).resolve().parent.parent
         readme = (root / "README.md").read_text(encoding="utf-8")

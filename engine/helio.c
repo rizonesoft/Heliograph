@@ -14,7 +14,7 @@ typedef struct {
 } command_spec;
 
 static const command_spec commands[] = {
-    {"inbox", 0, 1, {"helio --as <project/lane>", "helio inbox"}, {"my inbox: stale first, then oldest first, up to 99 fresh rows (stale: overdue, taken >7d, or sent >3d open/unseen)", "the same, by name"}},
+    {"inbox", 0, 1, {"helio --as <project/lane>", "helio inbox"}, {"my inbox: stale first (always shown), then oldest first up to 99 fresh rows (held grouped by kind; stale: overdue, taken >7d, or sent >3d open/unseen)", "the same, by name"}},
     {"log", 1, 1, {"helio log"}, {"my project's messages (log --all outside a repository: every project)"}},
     {"check", 1, 1, {"helio check"}, {"check the store for damage"}},
     {"show", 2, 2, {"helio show <id>"}, {"one message, marked seen"}},
@@ -505,16 +505,19 @@ enum { SHOW_MESSAGES = 99, SHOW_BYTES = 70000, JSON_BODY_BYTES = 2000 };
 #ifdef HELIO_TEST_HOOKS
 size_t helio_inbox_budget_override;
 size_t helio_fail_inbox_append_at;
+bool helio_fail_hook_out;
 #endif
 
 typedef enum { HELD_JOB = 0, HELD_ANSWER = 1, HELD_NOTE = 2 } held_kind;
 
 typedef struct {
     text line;
-    text json;          /* built only when l->json is true */
-    char *id;           /* owned copy of m->id for tie-breaking */
+    char *id;           /* owned copy of m->id for tie-breaking and deferred JSON reload */
+    char *alert_for;    /* owned copy of m->for_session when silent owner alert, else NULL */
+    job now;            /* replayed job state when is_job */
     uint64_t when;      /* message_time(m) */
-    bool stale;
+    bool stale, is_job, good, overdue, silent, have_seen, seen_err;
+    int seen_val;
     unsigned char kind; /* held_kind */
 } inbox_item;
 
@@ -539,8 +542,8 @@ typedef struct {
 
 static void inbox_item_free(inbox_item *it) {
     text_free(&it->line);
-    text_free(&it->json);
     p_free(it->id);
+    p_free(it->alert_for);
     *it = (inbox_item){0};
 }
 
@@ -823,41 +826,41 @@ static bool into_inbox(store *s, const message *m, void *user) {
             text_free(&landed);
             return true;
         }
+        if (landed.failed || (lr != S_OK && same(s->why, "out of memory"))) {
+            text_free(&landed);
+            listing_free_items(l);
+            l->out.failed = true;
+            l->damaged = true;
+            return false;
+        }
         if (lr != S_OK) l->damaged = true;
     }
-    bool stale = good && watch_classify_stale(m, is_job(m) ? &now : NULL, l->clock_now);
-    inbox_item item = {.when = message_time(m), .stale = stale,
-                       .kind = (unsigned char)(is_job(m) ? HELD_JOB : same(m->kind, "answer") ? HELD_ANSWER : HELD_NOTE)};
+    /* Resolve owner-alert seen lookup once before staleness so sorting, admission, and JSON never disagree. */
+    if (!is_job(m) && !have_seen && l->json) {
+        seen_val = seen_of(s, m, l->reader, &seen_err);
+        if (seen_err) l->damaged = true;
+        have_seen = true;
+    }
+    bool stale = good && !seen_err && watch_classify_stale(m, is_job(m) ? &now : NULL, l->clock_now);
+    inbox_item item = {
+        .now = now,
+        .when = message_time(m),
+        .stale = stale,
+        .is_job = is_job(m),
+        .good = good,
+        .overdue = overdue,
+        .silent = silent,
+        .have_seen = have_seen,
+        .seen_err = seen_err,
+        .seen_val = seen_val,
+        .kind = (unsigned char)(is_job(m) ? HELD_JOB : same(m->kind, "answer") ? HELD_ANSWER : HELD_NOTE),
+    };
     format_line(&item.line, m, &now, good, overdue, silent, stale, landed.data);
     text_free(&landed);
-    if (l->json) {
-        text landed_json = {0};
-        size_t body_n = len(or_empty(m->body));
-        bool cut = !l->all && body_n > JSON_BODY_BYTES;
-        if (cut) {
-            /* Back over a character that began before the cut, never over stray continuation bytes. */
-            size_t k = body_n = JSON_BODY_BYTES;
-            while (k && body_n - k < 3 && ((unsigned char)m->body[k] & 0xC0) == 0x80) k--;
-            unsigned char lead = (unsigned char)m->body[k];
-            size_t width = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : lead >= 0xC0 ? 2 : 1;
-            if (k < body_n && width > body_n - k) body_n = k;
-        }
-        bool err = have_seen ? seen_err : false;
-        int row_seen = have_seen ? seen_val : seen_of(s, m, l->reader, &err);
-        row r = {.m = m, .now = &now, .damaged = is_job(m) && !good, .overdue = overdue, .silent = silent, .stale = stale && !err, .cut = cut,
-                 .silent_target = silent ? alert_for : NULL, .seen = row_seen, .body_n = body_n};
-        s_result lr = row_landed(s, &r, &landed_json);
-        if (lr == S_REFUSED) { /* archived meanwhile: discard only this candidate, keep gathered items */
-            text_free(&landed_json);
-            inbox_item_free(&item);
-            return true;
-        }
-        if (err || r.damaged) l->damaged = true;
-        append_row(&item.json, &r);
-        text_free(&landed_json);
-    }
     item.id = copy(m->id, len(m->id));
-    if (item.line.failed || (l->json && item.json.failed) || !item.id || !listing_push_item(l, &item)) {
+    if (silent && alert_for && *alert_for) item.alert_for = copy(alert_for, len(alert_for));
+    bool alert_oom = (silent && alert_for && *alert_for && !item.alert_for);
+    if (item.line.failed || !item.id || alert_oom || !listing_push_item(l, &item)) {
         inbox_item_free(&item);
         listing_free_items(l);
         l->out.failed = true;
@@ -867,8 +870,59 @@ static bool into_inbox(store *s, const message *m, void *user) {
     return true;
 }
 
+/* Build deferred JSON row for an admitted inbox item only (never for held rows).
+   Returns S_OK (appended), S_REFUSED (archived meanwhile: omit row), or S_DAMAGED (fatal OOM). */
+static s_result emit_inbox_json_row(store *s, listing *l, const inbox_item *it) {
+    message m = {0};
+    s_result mr = store_message_live(s, it->id, &m);
+    if (mr == S_REFUSED) {
+        message_free(&m);
+        return S_REFUSED;
+    }
+    if (mr != S_OK) {
+        message_free(&m);
+        l->damaged = true;
+        if (same(s->why, "out of memory")) return S_DAMAGED;
+        return S_REFUSED;
+    }
+    text row_json = {0}, landed_json = {0};
+    size_t body_n = len(or_empty(m.body));
+    bool cut = !l->all && body_n > JSON_BODY_BYTES;
+    if (cut) {
+        /* Back over a character that began before the cut, never over stray continuation bytes. */
+        size_t k = body_n = JSON_BODY_BYTES;
+        while (k && body_n - k < 3 && ((unsigned char)m.body[k] & 0xC0) == 0x80) k--;
+        unsigned char lead = (unsigned char)m.body[k];
+        size_t width = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : lead >= 0xC0 ? 2 : 1;
+        if (k < body_n && width > body_n - k) body_n = k;
+    }
+    bool err = it->have_seen ? it->seen_err : false;
+    int row_seen = it->have_seen ? it->seen_val : seen_of(s, &m, l->reader, &err);
+    row r = {.m = &m, .now = &it->now, .damaged = it->is_job && !it->good, .overdue = it->overdue, .silent = it->silent,
+             .stale = it->stale, .cut = cut, .silent_target = it->alert_for, .seen = row_seen, .body_n = body_n};
+    s_result lr = row_landed(s, &r, &landed_json);
+    if (lr == S_REFUSED) { /* archived meanwhile: discard only this candidate, keep gathered items */
+        text_free(&landed_json), text_free(&row_json), message_free(&m);
+        return S_REFUSED;
+    }
+    if (landed_json.failed || (lr != S_OK && same(s->why, "out of memory"))) {
+        text_free(&landed_json), text_free(&row_json), message_free(&m);
+        return S_DAMAGED;
+    }
+    if (err || r.damaged) l->damaged = true;
+    append_row(&row_json, &r);
+    if (row_json.failed) {
+        text_free(&landed_json), text_free(&row_json), message_free(&m);
+        return S_DAMAGED;
+    }
+    if (l->rows.length) add(&l->rows, ",");
+    add(&l->rows, row_json.data ? row_json.data : "");
+    bool failed = l->rows.failed;
+    text_free(&landed_json), text_free(&row_json), message_free(&m);
+    return failed ? S_DAMAGED : S_OK;
+}
+
 static int finish(listing *l, size_t damaged) {
-    listing_free_items(l);
     sessions_cache_free(&l->sessions);
     if (l->json) {
         bool good = !l->out.failed && !l->rows.failed && !l->write_err;
@@ -904,7 +958,7 @@ static size_t fill_inbox(store *s, listing *l) {
         l->damaged = true;
     }
     if (!l->out.failed) {
-        for (size_t i = 0; i < l->item_count; i++) {
+        for (size_t i = 0; i < l->item_count && !l->out.failed; i++) {
             const inbox_item *it = &l->items[i];
             size_t extra = (l->shown == 0 ? (sizeof(MARK_BEGIN) - 1) : 0) + (sizeof(MARK_END) - 1) + TRAILER_RESERVE;
             bool emit_row = l->all || it->stale;
@@ -920,14 +974,18 @@ static size_t fill_inbox(store *s, listing *l) {
                 else if (it->kind == HELD_ANSWER) l->held_answers++;
                 else l->held_notes++;
             } else {
+                if (l->json) {
+                    s_result jr = emit_inbox_json_row(s, l, it);
+                    if (jr == S_REFUSED) continue;
+                    if (jr != S_OK) {
+                        l->out.failed = true;
+                        l->damaged = true;
+                        break;
+                    }
+                }
                 if (l->shown == 0) add(&l->out, MARK_BEGIN);
                 add(&l->out, it->line.data ? it->line.data : "");
                 l->shown++;
-                if (l->json) {
-                    if (l->rows.length) add(&l->rows, ",");
-                    add(&l->rows, it->json.data ? it->json.data : "");
-                    if (l->rows.failed) l->out.failed = true;
-                }
             }
         }
         if (l->shown > 0 && !l->out.failed) {
@@ -1357,13 +1415,21 @@ static int hook(store *s, options *o, actor me) {
     size_t limit = inbox_byte_limit();
     listing l = {.me = me, .here = &o->here, .budget = limit > overhead ? limit - overhead : 0};
     size_t damaged = fill_inbox(s, &l);
-    listing_free_items(&l);
     sessions_cache_free(&l.sessions);
+    if (hdr.failed) l.damaged = true;
     if (l.shown && !l.out.failed && !hdr.failed) {
         text out = {0};
         add(&out, hdr.data);
         add(&out, l.out.data ? l.out.data : "");
-        print(&out);
+#ifdef HELIO_TEST_HOOKS
+        if (helio_fail_hook_out) out.failed = true;
+#endif
+        if (out.failed) {
+            text_free(&out);
+            l.damaged = true;
+        } else {
+            print(&out);
+        }
     }
     text_free(&hdr);
     text_free(&l.out);

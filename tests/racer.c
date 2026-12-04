@@ -29,6 +29,7 @@ extern unsigned long plat_given_up_error, plat_given_up_tries, plat_given_up_ms;
 extern size_t store_max_names;
 extern size_t helio_inbox_budget_override;
 extern size_t helio_fail_inbox_append_at;
+extern bool helio_fail_hook_out;
 #endif
 
 typedef struct {
@@ -443,6 +444,10 @@ int racer(int count, char **args) {
         for (const char *p = args[2]; *p >= '0' && *p <= '9'; p++) v = v * 10 + (size_t)(*p - '0');
         helio_fail_inbox_append_at = v;
         return helio(count - 2, args + 2);
+    }
+    if (count >= 3 && same(args[1], "--fail-hook-out-cli")) {
+        helio_fail_hook_out = true;
+        return helio(count - 1, args + 1);
     }
     if (count >= 4 && same(args[1], "--now")) {
         uint64_t v = 0;
