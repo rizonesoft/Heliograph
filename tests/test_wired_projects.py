@@ -338,13 +338,25 @@ class TestWiredProjects(unittest.TestCase):
         _write_settings(proj6, {
             "SessionStart": [{"hooks": [{"type": "command", "command": f'PATH="{self.bin_dir}:$PATH" helio\nhook claude'}]}],
         })
+        proj7 = root / "hash-comment-path"
+        _write_conf(proj7, "hpath", "main")
+        _write_settings(proj7, {
+            "SessionStart": [{"hooks": [{"type": "command", "command": f'PATH="{self.bin_dir}:$PATH" helio hook claude # comment'}]}],
+        })
         res = self._run_script([root])
         self.assertNotEqual(res.returncode, 0)
         self.assertEqual(res.stdout.count("hook did not invoke resolved helio executable for hook claude"), 2, res.stdout)
         self.assertIn("hook redirected or cleared store at runtime", res.stdout)
-        self.assertEqual(res.stdout.count("hook combines inline PATH assignment with compound shell operators"), 2, res.stdout)
+        self.assertEqual(res.stdout.count("hook combines inline PATH assignment with compound shell syntax"), 3, res.stdout)
         self.assertIn("multiline hook command is unsupported", res.stdout)
         self.assertEqual(list(self.sentinel_store.iterdir()), [])
+        # Also verify claude#old is never misparsed as claude by _tokenize_command / resolve_hook_executable.
+        mod = self._load_module()
+        exe, _env, _up, _da, err = mod.resolve_hook_executable(
+            f'PATH="{self.bin_dir}:$PATH" helio hook claude#old', proj7, {"PATH": str(self.bin_dir)},
+        )
+        self.assertIsNone(exe)
+        self.assertIsNotNone(err)
 
     def _load_module(self):
         import importlib.util

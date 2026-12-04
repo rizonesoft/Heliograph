@@ -244,6 +244,7 @@ def _tokenize_command(cmd: str) -> tuple[list[list[str]] | None, bool, str | Non
         return None, True, "hook command uses unsupported command substitution"
     try:
         lex = shlex.shlex(cmd, posix=True, punctuation_chars=";&|<>()")
+        lex.commenters = ""
         lex.whitespace_split = True
         tokens = list(lex)
     except ValueError as exc:
@@ -302,8 +303,13 @@ def resolve_hook_executable(
         for seg in segments
         for tok in seg
     )
-    if assigns_path and (has_operator or len(segments) != 1):
-        return None, probe_env, False, None, "hook combines inline PATH assignment with compound shell operators"
+    cmd_check = cmd.replace("${CLAUDE_PROJECT_DIR:-.}", "").replace("${PATH}", "")
+    if assigns_path and (
+        has_operator
+        or len(segments) != 1
+        or any(ch in cmd_check for ch in ("#", "*", "?", "[", "]", "~", "(", ")", "{", "}", ";", "&", "|", "<", ">"))
+    ):
+        return None, probe_env, False, None, "hook combines inline PATH assignment with compound shell syntax"
 
     for seg in segments:
         idx = 0
@@ -320,7 +326,7 @@ def resolve_hook_executable(
             continue
         if rest[0] == "timeout" and len(rest) >= 3:
             rest = rest[2:]
-        if len(rest) >= 3 and rest[1] == "hook" and rest[2] == "claude":
+        if len(rest) == 3 and rest[1] == "hook" and rest[2] == "claude":
             exe_tok = _expand_vars(rest[0], project_dir, seg_env)
             if os.path.basename(exe_tok) != "helio":
                 return None, seg_env, False, None, "cannot establish helio executable identity"
@@ -330,16 +336,16 @@ def resolve_hook_executable(
                     return None, seg_env, False, None, f"helio executable missing: {resolved}"
                 return resolved, seg_env, False, None, None
             exe = shutil.which(exe_tok, path=seg_env.get("PATH"))
-            direct = [exe_tok, *rest[1:]] if assigns_path else None
+            direct = [exe_tok, "hook", "claude"] if assigns_path else None
             return exe, seg_env, True, direct, (None if exe else "helio executable not found in hook PATH")
-        if len(rest) >= 2 and os.path.basename(rest[0]).startswith("python") and rest[1].endswith("heliograph_inbox.py"):
+        if len(rest) == 2 and os.path.basename(rest[0]).startswith("python") and rest[1].endswith("heliograph_inbox.py"):
             script_path = Path(_expand_vars(rest[1], project_dir, seg_env))
             if not script_path.is_absolute():
                 script_path = (project_dir / script_path).resolve()
             if not script_path.is_file():
                 return None, seg_env, False, None, "heliograph_inbox.py script missing"
             exe = shutil.which("helio", path=seg_env.get("PATH"))
-            direct = [rest[0], str(script_path), *rest[2:]] if assigns_path else None
+            direct = [rest[0], str(script_path)] if assigns_path else None
             return exe, seg_env, True, direct, (None if exe else "helio executable not found in hook PATH")
 
     return None, probe_env, False, None, "cannot establish helio executable identity"
