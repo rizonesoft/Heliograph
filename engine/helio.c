@@ -14,7 +14,7 @@ typedef struct {
 } command_spec;
 
 static const command_spec commands[] = {
-    {"inbox", 0, 1, {"helio --as <project/lane>", "helio inbox"}, {"my inbox: new messages and open jobs (stale: overdue, taken >7d, or open/unseen >3d)", "the same, by name"}},
+    {"inbox", 0, 1, {"helio --as <project/lane>", "helio inbox"}, {"my inbox: new messages and open jobs (stale: overdue, taken >7d, or sent >3d open/unseen)", "the same, by name"}},
     {"log", 1, 1, {"helio log"}, {"my project's messages (log --all outside a repository: every project)"}},
     {"check", 1, 1, {"helio check"}, {"check the store for damage"}},
     {"show", 2, 2, {"helio show <id>"}, {"one message, marked seen"}},
@@ -556,6 +556,21 @@ static void emit_log_row(listing *l, const text *one) {
     l->shown++;
 }
 
+/* Whether a live non-job message is stale for a non-inbox JSON caller (log --json / show --json):
+   if the caller is an eligible recipient, use its already-read seen state; otherwise for a single non-broadcast
+   recipient lane, check that recipient's archive-aware seen state so a sender never sees an opened note as stale. */
+static bool non_job_stale_for_view(store *s, const message *m, actor reader, int reader_seen, bool reader_err, uint64_t clock_now) {
+    if (m->archived) return false;
+    if (is_for(m, reader)) return !reader_err && reader_seen == 0 && watch_classify_stale(m, NULL, clock_now);
+    if (m->to && address_ok(m->to, false)) {
+        actor target = {.lane = m->to, .session = m->for_session ? m->for_session : ""};
+        bool target_seen = false;
+        if (store_message_seen(s, m, target, &target_seen) == S_OK && !target_seen)
+            return watch_classify_stale(m, NULL, clock_now);
+    }
+    return false;
+}
+
 /* A log row for --json, whole body and all its landed commits: from csv when the archive listing already read them
    (csv_given; NULL then means they could not be read), else from the store. */
 static void log_row(listing *l, store *s, const message *m, const line_info *info, bool job_ok, bool csv_given, const char *csv) {
@@ -564,7 +579,7 @@ static void log_row(listing *l, store *s, const message *m, const line_info *inf
     bool stale = false;
     if (!m->archived) {
         if (is_job(m)) stale = job_ok && watch_classify_stale(m, &info->now, l->clock_now);
-        else stale = !err && seen == 0 && watch_classify_stale(m, NULL, l->clock_now);
+        else stale = non_job_stale_for_view(s, m, l->reader, seen, err, l->clock_now);
     }
     row r = {.m = m, .now = &info->now, .damaged = is_job(m) && (!job_ok || info->landed_bad || (csv_given && !csv)), .overdue = job_ok && info->overdue,
              .silent = job_ok && info->silent, .stale = stale, .seen = seen, .body_n = len(or_empty(m->body))};
@@ -652,7 +667,7 @@ static bool into_inbox(store *s, const message *m, void *user) {
         } else {
             bool target_seen = false, alert_seen = false;
             actor target = {.lane = m->to, .session = m->for_session};
-            if (store_was_seen(s, m->id, target, false, 0, &target_seen) != S_OK
+            if (store_message_seen(s, m, target, &target_seen) != S_OK
                 || store_was_seen(s, m->id, l->me, true, 0, &alert_seen) != S_OK) {
                 l->damaged = true;
                 return true;
@@ -728,7 +743,7 @@ static bool into_inbox(store *s, const message *m, void *user) {
             }
             bool err = have_seen ? seen_err : false;
             int row_seen = have_seen ? seen_val : seen_of(s, m, l->reader, &err);
-            row r = {.m = m, .now = &now, .damaged = is_job(m) && !good, .overdue = overdue, .silent = silent, .stale = stale, .cut = cut,
+            row r = {.m = m, .now = &now, .damaged = is_job(m) && !good, .overdue = overdue, .silent = silent, .stale = stale && !err, .cut = cut,
                      .silent_target = silent ? alert_for : NULL, .seen = row_seen, .body_n = body_n};
             s_result lr = row_landed(s, &r, &landed_json);
             if (lr == S_REFUSED) { /* archived meanwhile: no row, as the text path */
@@ -936,7 +951,7 @@ static int show(store *s, const char *id, actor me, const place *here, const opt
         bool stale = false;
         if (!m.archived) {
             if (is_job(&m)) stale = lr == S_OK && watch_classify_stale(&m, &info.now, show_now);
-            else stale = !err && seen == 0 && watch_classify_stale(&m, NULL, show_now);
+            else stale = non_job_stale_for_view(s, &m, me, seen, err, show_now);
         }
         row r = {.m = &m, .now = &info.now, .damaged = is_job(&m) && (lr != S_OK || info.landed_bad), .overdue = overdue,
                  .silent = silent, .stale = stale, .silent_target = target, .seen = seen, .body_n = len(or_empty(m.body))};

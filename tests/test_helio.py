@@ -274,7 +274,8 @@ class Messages(Base):
             self.assertIn(mid, hk_by_id)
             self.assertIn(" stale", hk_by_id[mid])
 
-        # Cross-command consistency: inbox --json, log --json, and show --json agree on stale for the same job.
+        # Cross-command consistency: inbox --json, log --json, and show --json agree on stale for the same job,
+        # and a sender viewing an aged heads-up via log/show --json sees stale flip false once the recipient opens it.
         due_job = at(t0, "ask", "os/userland", "overdue job", "--due", "60").stdout.decode().strip()
         in_due = {m["id"]: m for m in json.loads(at(t_now, "inbox", "--all", "--json", me="os/userland").stdout.decode())["messages"]}
         log_due = {m["id"]: m for m in json.loads(at(t_now, "log", "--json", me="os/userland").stdout.decode())["messages"]}
@@ -285,6 +286,17 @@ class Messages(Base):
         self.assertIs(show_due["stale"], True)
         self.assertIs(log_due[fresh_ids["job"]]["stale"], False)
         self.assertIs(show_fresh["stale"], False)
+
+        sender_note = at(t0, "tell", "os/userland", "sender view note").stdout.decode().strip()
+        s_log_before = {m["id"]: m for m in json.loads(at(t_now, "log", "--json", me="os/main").stdout.decode())["messages"]}
+        s_show_before = json.loads(at(t_now, "show", sender_note, "--json", me="os/main").stdout.decode())
+        self.assertIs(s_log_before[sender_note]["stale"], True)
+        self.assertIs(s_show_before["stale"], True)
+        at(t_now, "show", sender_note, me="os/userland")
+        s_log_after = {m["id"]: m for m in json.loads(at(t_now, "log", "--json", me="os/main").stdout.decode())["messages"]}
+        s_show_after = json.loads(at(t_now, "show", sender_note, "--json", me="os/main").stdout.decode())
+        self.assertIs(s_log_after[sender_note]["stale"], False)
+        self.assertIs(s_show_after["stale"], False)
 
         # Aged targeted message: owner sees silent alert, owner show acks it, target still sees stale row, target show omits it.
         targeted = at(t0, "tell", "os/userland", "targeted old", "--for-session", "s-target").stdout.decode().strip()
@@ -349,11 +361,23 @@ class Messages(Base):
         bn_hook_lines = r_bn_hook.stdout.decode().splitlines()
         self.assertTrue(any(bad_note in line and " stale" not in line for line in bn_hook_lines), bn_hook_lines)
 
+        # Owner alert with failed owner seen lookup never emits seen:null with stale:true.
+        st_owner_bad = self.store / "bad_owner_store"
+        st_owner_bad.mkdir()
+        self.assertEqual(run(st_owner_bad, "init", me=None).returncode, 0)
+        owner_targeted = run_at(st_owner_bad, t0, "tell", "os/userland", "owner bad seen", "--for-session", "s-bad", me="os/main", body=b"b").stdout.decode().strip()
+        (st_owner_bad / "messages" / f"{owner_targeted}.seen.os+owner").mkdir()
+        r_ob_json = run_at(st_owner_bad, t_now, "inbox", "--all", "--json", me="os/owner")
+        self.assertEqual(r_ob_json.returncode, 3)
+        ob_j = {m["id"]: m for m in json.loads(r_ob_json.stdout.decode())["messages"]}
+        self.assertIsNone(ob_j[owner_targeted]["seen"])
+        self.assertIs(ob_j[owner_targeted]["stale"], False)
+
     def test_stale_is_documented_in_help_readme_and_design(self):
         helped = self.helio("help", me=None).stdout.decode()
         inbox_lines = [line for line in helped.splitlines() if "helio --as <project/lane>" in line]
         self.assertEqual(len(inbox_lines), 1, inbox_lines)
-        for phrase in ("stale:", "overdue", "taken >7d", "open/unseen >3d"):
+        for phrase in ("stale:", "overdue", "taken >7d", "sent >3d open/unseen"):
             self.assertIn(phrase, inbox_lines[0])
         root = Path(__file__).resolve().parent.parent
         readme = (root / "README.md").read_text(encoding="utf-8")
@@ -2668,7 +2692,7 @@ class Archive(Base):
         run_at(self.store, t0, "show", seen_ans, me="os/userland")
         stale_open = run_at(self.store, t0, "ask", "os/userland", "stale open job", me="os/main", body=b"b").stdout.decode().strip()
         stale_taken = run_at(self.store, t0, "ask", "os/userland", "stale taken job", me="os/main", body=b"b").stdout.decode().strip()
-        run_at(self.store, t0, "take", stale_taken, me="os/userland")
+        self.assertEqual(run_at(self.store, t0, "take", stale_taken, me="os/userland").returncode, 0)
 
         r_arch = run_at(self.store, t40, "archive", me=None)
         self.assertEqual(r_arch.returncode, 0, r_arch.stderr)
@@ -2679,12 +2703,14 @@ class Archive(Base):
         for live_id in (unseen_ans, stale_open, stale_taken):
             self.assertTrue((self.store / f"messages/{live_id}.post").exists(), live_id)
 
-        # Eligible recipient still reads all three stale rows in the inbox after archiving.
+        # Eligible recipient still reads all three stale rows in the inbox after archiving, with job states intact.
         data = json.loads(run_at(self.store, t40, "inbox", "--all", "--json", me="os/userland").stdout.decode())
         by_id = {m["id"]: m for m in data["messages"]}
         for live_id in (unseen_ans, stale_open, stale_taken):
             self.assertIn(live_id, by_id, live_id)
             self.assertIs(by_id[live_id]["stale"], True, live_id)
+        self.assertEqual(by_id[stale_open]["state"], "open")
+        self.assertEqual(by_id[stale_taken]["state"], "taken")
 
 
 class HoldBase(Base):
