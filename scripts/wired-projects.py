@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
+import datetime
 import json
 import os
 import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -42,11 +45,9 @@ PRUNE_DIRS = {
     "lost+found",
 }
 MAX_WALK_DEPTH = 3
+PR_SET_PDEATHSIG = 1
 
-STORE_TAMPER_RE = re.compile(
-    r"(?:^|[\s;&|])(?:HELIO_STORE=|HELIO_DEFAULT_STORE=|--store(?:=|\s)|unset\s+[^;&|]*HELIO_(?:DEFAULT_)?STORE\b|env\s+[^;&|]*-u\s+HELIO_(?:DEFAULT_)?STORE\b)"
-)
-HELIO_HOOK_RE = re.compile(r"""helio["']?\s+hook\s+claude(?:\s|$|[;&|])""")
+HELIO_HOOK_RE = re.compile(r"""helio["']?\s+(?:[^;&|]*\s+)?hook\s+claude(?:\s|$|[;&|])""")
 
 
 @dataclass
@@ -69,6 +70,18 @@ class ProjectResult:
         return self.status in ("ok", "deferred-to-s34")
 
 
+def _child_setup(parent_pid: int):
+    def setup() -> None:
+        os.setsid()
+        try:
+            ctypes.CDLL(None, use_errno=True).prctl(PR_SET_PDEATHSIG, signal.SIGKILL)
+        except (OSError, AttributeError):
+            pass
+        if os.getppid() != parent_pid:
+            os._exit(1)
+    return setup
+
+
 def run_in_pgrp(
     cmd: list[str],
     *,
@@ -85,7 +98,7 @@ def run_in_pgrp(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        start_new_session=True,
+        preexec_fn=_child_setup(os.getpid()),
     )
     try:
         stdout, stderr = proc.communicate(input=input_text, timeout=timeout)
@@ -160,15 +173,19 @@ def extract_hooks(settings_path: Path) -> tuple[list[HookRegistration], list[Hoo
             for item in subhooks:
                 if not isinstance(item, dict):
                     return [], [], settings_env, f"malformed hooks.{event} item: expected object"
+                hook_type = item.get("type")
                 cmd = item.get("command")
-                if item.get("type") == "command" and not isinstance(cmd, str):
-                    return [], [], settings_env, f"malformed hooks.{event} command: expected string"
-                if not isinstance(cmd, str):
-                    continue
-                if HELIO_HOOK_RE.search(cmd) or "heliograph_inbox.py" in cmd:
-                    helio_hooks.append(HookRegistration(event=str(event), command=cmd))
-                elif "cadence inbox --hook" in cmd:
-                    cadence_hooks.append(HookRegistration(event=str(event), command=cmd))
+                if not isinstance(hook_type, str) or not hook_type:
+                    return [], [], settings_env, f"malformed hooks.{event} item: missing type"
+                if "command" in item and hook_type != "command":
+                    return [], [], settings_env, f"malformed hooks.{event} item: command requires type=command"
+                if hook_type == "command":
+                    if not isinstance(cmd, str) or not cmd.strip():
+                        return [], [], settings_env, f"malformed hooks.{event} command: expected non-empty string"
+                    if HELIO_HOOK_RE.search(cmd) or "heliograph_inbox.py" in cmd:
+                        helio_hooks.append(HookRegistration(event=str(event), command=cmd))
+                    elif "cadence inbox --hook" in cmd:
+                        cadence_hooks.append(HookRegistration(event=str(event), command=cmd))
     return helio_hooks, cadence_hooks, settings_env, None
 
 
@@ -195,18 +212,15 @@ def _expand_vars(token: str, project_dir: Path, env: dict[str, str]) -> str:
     return out
 
 
-def resolve_hook_executable(cmd: str | None, project_dir: Path, env: dict[str, str]) -> tuple[str | None, dict[str, str], str | None]:
-    probe_env = env.copy()
-    if cmd is None:
-        exe = shutil.which("helio", path=probe_env.get("PATH"))
-        return exe, probe_env, (None if exe else "helio executable not found on PATH")
-
+def _tokenize_command(cmd: str) -> tuple[list[list[str]] | None, str | None]:
+    if "`" in cmd or "$(" in cmd:
+        return None, "hook command uses unsupported command substitution"
     try:
         lex = shlex.shlex(cmd, posix=True, punctuation_chars=";&|")
         lex.whitespace_split = True
         tokens = list(lex)
     except ValueError as exc:
-        return None, probe_env, f"cannot parse hook command: {exc}"
+        return None, f"cannot parse hook command: {exc}"
 
     segments: list[list[str]] = []
     cur: list[str] = []
@@ -219,6 +233,40 @@ def resolve_hook_executable(cmd: str | None, project_dir: Path, env: dict[str, s
             cur.append(tok)
     if cur:
         segments.append(cur)
+    return segments, None
+
+
+def check_store_isolation(segments: list[list[str]]) -> str | None:
+    for seg in segments:
+        if seg and seg[0] in ("eval", "sh", "bash", "dash", "zsh"):
+            return "hook uses nested shell or eval"
+        for tok in seg:
+            if tok == "--store" or tok.startswith("--store="):
+                return "hook redirects or clears store"
+            if tok in ("HELIO_STORE", "HELIO_DEFAULT_STORE"):
+                return "hook redirects or clears store"
+            if tok.startswith("HELIO_STORE=") or tok.startswith("HELIO_DEFAULT_STORE="):
+                return "hook redirects or clears store"
+    return None
+
+
+def resolve_hook_executable(
+    cmd: str | None,
+    project_dir: Path,
+    env: dict[str, str],
+) -> tuple[str | None, dict[str, str], bool, str | None]:
+    """Return (resolved_exe, hook_env, uses_path_lookup, error)."""
+    probe_env = env.copy()
+    if cmd is None:
+        exe = shutil.which("helio", path=probe_env.get("PATH"))
+        return exe, probe_env, True, (None if exe else "helio executable not found on PATH")
+
+    segments, tok_err = _tokenize_command(cmd)
+    if tok_err or segments is None:
+        return None, probe_env, False, tok_err
+    iso_err = check_store_isolation(segments)
+    if iso_err:
+        return None, probe_env, False, iso_err
 
     for seg in segments:
         idx = 0
@@ -238,24 +286,24 @@ def resolve_hook_executable(cmd: str | None, project_dir: Path, env: dict[str, s
         if len(rest) >= 3 and rest[1] == "hook" and rest[2] == "claude":
             exe_tok = _expand_vars(rest[0], project_dir, seg_env)
             if os.path.basename(exe_tok) != "helio":
-                return None, seg_env, "cannot establish helio executable identity"
+                return None, seg_env, False, "cannot establish helio executable identity"
             if "/" in exe_tok:
                 resolved = str((project_dir / exe_tok).resolve()) if not Path(exe_tok).is_absolute() else exe_tok
                 if not Path(resolved).is_file():
-                    return None, seg_env, f"helio executable missing: {resolved}"
-                return resolved, seg_env, None
+                    return None, seg_env, False, f"helio executable missing: {resolved}"
+                return resolved, seg_env, False, None
             exe = shutil.which(exe_tok, path=seg_env.get("PATH"))
-            return exe, seg_env, (None if exe else "helio executable not found in hook PATH")
+            return exe, seg_env, True, (None if exe else "helio executable not found in hook PATH")
         if len(rest) >= 2 and os.path.basename(rest[0]).startswith("python") and rest[1].endswith("heliograph_inbox.py"):
             script_path = Path(_expand_vars(rest[1], project_dir, seg_env))
             if not script_path.is_absolute():
                 script_path = (project_dir / script_path).resolve()
             if not script_path.is_file():
-                return None, seg_env, "heliograph_inbox.py script missing"
+                return None, seg_env, False, "heliograph_inbox.py script missing"
             exe = shutil.which("helio", path=seg_env.get("PATH"))
-            return exe, seg_env, (None if exe else "helio executable not found in hook PATH")
+            return exe, seg_env, True, (None if exe else "helio executable not found in hook PATH")
 
-    return None, probe_env, "cannot establish helio executable identity"
+    return None, probe_env, False, "cannot establish helio executable identity"
 
 
 def probe_version(exe: str, project_dir: Path, env: dict[str, str]) -> tuple[str, str | None]:
@@ -351,6 +399,20 @@ def verify_hook_output(stdout: str, fresh1: str, stale: str, fresh2: str) -> str
     return None
 
 
+def _make_trace_shim(tmp_dir: Path, real_exe: str, marker: Path) -> Path:
+    shim_dir = tmp_dir / "trace-bin"
+    shim_dir.mkdir(exist_ok=True)
+    shim = shim_dir / "helio"
+    shim.write_text(
+        "#!/bin/sh\n"
+        f"printf '%s\\n' {shlex.quote(real_exe)} > {shlex.quote(str(marker))}\n"
+        f"exec {shlex.quote(real_exe)} \"$@\"\n",
+        encoding="utf-8",
+    )
+    shim.chmod(shim.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return shim_dir
+
+
 def probe_project(
     project_dir: Path,
     has_conf: bool,
@@ -381,15 +443,9 @@ def probe_project(
     else:
         return ProjectResult(str(project_dir), wired, event_names, "null", "FAIL", "hook without helio.conf or env.HELIO_AS")
 
-    for reg in helio_hooks:
-        if STORE_TAMPER_RE.search(reg.command):
-            return ProjectResult(
-                str(project_dir), wired, event_names, "null", "FAIL",
-                f"hook {reg.event} redirects or clears store",
-            )
-
     with tempfile.TemporaryDirectory(prefix="helio-wired-probe-") as tmp:
-        store_dir = Path(tmp) / "store"
+        tmp_path = Path(tmp)
+        store_dir = tmp_path / "store"
         store_dir.mkdir()
         env = clean_probe_env(store_dir, project_dir)
         for k, v in settings_env.items():
@@ -409,8 +465,8 @@ def probe_project(
             else [("SessionStart", None)]
         )
         seen_versions: list[str] = []
-        for event, cmd in invocations:
-            exe, hook_env, exe_err = resolve_hook_executable(cmd, project_dir, env)
+        for idx, (event, cmd) in enumerate(invocations):
+            exe, hook_env, uses_path, exe_err = resolve_hook_executable(cmd, project_dir, env)
             if exe_err or not exe:
                 return ProjectResult(str(project_dir), wired, event_names, "null", "FAIL", f"{event}: {exe_err}")
             ver, ver_err = probe_version(exe, project_dir, hook_env)
@@ -428,9 +484,16 @@ def probe_project(
                 "session_id": f"wired-probe-{event}",
                 "cwd": str(project_dir),
             })
+            exec_env = env.copy()
+            trace_marker: Path | None = None
+            if cmd is not None and uses_path and "PATH=" not in cmd:
+                trace_marker = tmp_path / f"trace-{idx}.txt"
+                shim_dir = _make_trace_shim(tmp_path, exe, trace_marker)
+                exec_env["PATH"] = f"{shim_dir}:{exec_env.get('PATH', '')}"
+
             try:
                 if cmd is not None:
-                    proc = run_in_pgrp(["sh", "-c", cmd], cwd=project_dir, env=env, input_text=payload, timeout=15.0)
+                    proc = run_in_pgrp(["sh", "-c", cmd], cwd=project_dir, env=exec_env, input_text=payload, timeout=15.0)
                 else:
                     proc = run_in_pgrp([exe, "hook", "claude"], cwd=project_dir, env=hook_env, input_text=payload, timeout=15.0)
             except subprocess.TimeoutExpired:
@@ -442,6 +505,12 @@ def probe_project(
                     str(project_dir), wired, event_names, ver, "FAIL",
                     f"{event}: hook exited {proc.returncode}: {proc.stderr.strip()}",
                 )
+            if trace_marker is not None:
+                if not trace_marker.is_file() or trace_marker.read_text(encoding="utf-8").strip() != exe:
+                    return ProjectResult(
+                        str(project_dir), wired, event_names, ver, "FAIL",
+                        f"{event}: hook did not invoke resolved helio executable",
+                    )
             order_err = verify_hook_output(proc.stdout, fresh1, stale, fresh2)
             if order_err:
                 return ProjectResult(str(project_dir), wired, event_names, ver, "FAIL", f"{event}: {order_err}")
@@ -512,6 +581,71 @@ def discover_and_probe(roots: list[Path], seed_helio: str, expected_version: str
     return results, root_errors
 
 
+def _read_manifest_commits(path: Path) -> tuple[str | None, str | None]:
+    if not path.is_file():
+        return None, None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None, None
+    cur = data.get("current", {}).get("commit") if isinstance(data.get("current"), dict) else None
+    prev = data.get("previous", {}).get("commit") if isinstance(data.get("previous"), dict) else None
+    return (cur if isinstance(cur, str) else None), (prev if isinstance(prev, str) else None)
+
+
+def _find_windows_manifest() -> Path | None:
+    users_root = Path("/mnt/c/Users")
+    if not users_root.is_dir():
+        return None
+    for entry in sorted(users_root.iterdir()):
+        candidate = entry / "AppData" / "Local" / "Heliograph" / "installed.win.json"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def build_report(
+    results: list[ProjectResult],
+    roots: list[Path],
+    expected_version: str,
+    seed_helio: str,
+) -> str:
+    active = [r for r in results if r.status == "ok"]
+    deferred = [r for r in results if r.status == "deferred-to-s34"]
+    failed = [r for r in results if not r.ok]
+    home_str = str(Path.home())
+    today = datetime.date.today().isoformat()
+
+    wsl_manifest = Path.home() / "impossible" / "bin" / "installed.json"
+    wsl_cur, wsl_prev = _read_manifest_commits(wsl_manifest)
+    win_manifest = _find_windows_manifest()
+    win_cur, win_prev = _read_manifest_commits(win_manifest) if win_manifest else (None, None)
+
+    ver_out, _ = probe_version(seed_helio, Path.cwd(), os.environ.copy())
+    root_labels = [
+        "~" + str(r)[len(home_str):] if str(r).startswith(home_str + "/") else str(r)
+        for r in roots
+    ]
+
+    lines = [
+        f"# D01 T01 §33 rollout verification ({today})",
+        "",
+        f"- Expected version: `{expected_version}` (probed `{ver_out or 'null'}`).",
+        f"- WSL install (`~/impossible/bin/installed.json`): `current.commit` = `{wsl_cur or 'null'}`, `previous.commit` = `{wsl_prev or 'null'}`.",
+        f"- Windows install (`%LOCALAPPDATA%\\Heliograph\\installed.win.json`): `current.commit` = `{win_cur or 'null'}`, `previous.commit` = `{win_prev or 'null'}`.",
+        f"- Scanned roots: {', '.join(f'`{label}`' for label in root_labels)} (pruned recursive walk to depth {MAX_WALK_DEPTH}). Rows marked `cadence-hook` / `deferred-to-s34` use `cadence inbox --hook` until `D01 T01 §34` switches Cadence back to `helio hook claude`.",
+        f"- Totals: {len(results)} checked ({len(active)} passed, {len(deferred)} deferred to §34, {len(failed)} failed).",
+        "",
+        "| Project | Wired | Events | Version | Result |",
+        "|---|---|---|---|---|",
+    ]
+    for r in results:
+        disp = "~" + r.path[len(home_str):] if r.path.startswith(home_str + "/") else r.path
+        res = r.status if not r.detail else f"{r.status}: {r.detail}"
+        lines.append(f"| `{disp}` | {r.wired} | {r.events} | `{r.version}` | {res} |")
+    return "\n".join(lines) + "\n"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--roots", nargs="+", type=Path, default=DEFAULT_ROOTS, help="Root folders to scan")
@@ -527,7 +661,6 @@ def main(argv: list[str] | None = None) -> int:
 
     results, _ = discover_and_probe(args.roots, seed_helio, args.expected_version)
     active = [r for r in results if r.status == "ok"]
-    deferred = [r for r in results if r.status == "deferred-to-s34"]
     failed = [r for r in results if not r.ok]
 
     for r in results:
@@ -535,22 +668,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{r.path} | wired={r.wired} | events={r.events} | version={r.version} | order={r.status}{suffix}")
 
     if args.report:
-        home_str = str(Path.home())
-        lines = [
-            "# Wired projects rollout verification",
-            "",
-            f"- Expected version: `{args.expected_version}`",
-            f"- Totals: {len(results)} checked ({len(active)} passed, {len(deferred)} deferred to §34, {len(failed)} failed).",
-            "",
-            "| Project | Wired | Events | Version | Result |",
-            "|---|---|---|---|---|",
-        ]
-        for r in results:
-            disp = "~" + r.path[len(home_str):] if r.path.startswith(home_str + "/") else r.path
-            res = r.status if not r.detail else f"{r.status}: {r.detail}"
-            lines.append(f"| `{disp}` | {r.wired} | {r.events} | `{r.version}` | {res} |")
         args.report.parent.mkdir(parents=True, exist_ok=True)
-        args.report.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        args.report.write_text(build_report(results, args.roots, args.expected_version, seed_helio), encoding="utf-8")
 
     if not active and not failed:
         print("wired-projects: no active wired projects discovered", file=sys.stderr)

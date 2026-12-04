@@ -1,10 +1,9 @@
 # D01 T01 §33 rollout verification (2026-12-04)
 
-- Installed candidate commit (contains stamped D01 T01 §32): `8014b5e867ccd9667e86c5be371cb0bc61309a35`
-- WSL install (`~/impossible/bin/installed.json`, `tools/install.py --status` = `ok`): `current.commit` = `8014b5e867ccd9667e86c5be371cb0bc61309a35`, `previous.commit` = `a662755532b4a36b4231b87c6e8a8c6e4f3ac673`, `helio version` = `helio 0.0.0, wiring 2`.
-- Windows install (`%LOCALAPPDATA%\Heliograph\installed.win.json`, `tools/install.py --windows --status` = `ok`): `current.commit` = `8014b5e867ccd9667e86c5be371cb0bc61309a35`, `previous.commit` = `a662755532b4a36b4231b87c6e8a8c6e4f3ac673`, `helio version` = `helio 0.0.0, wiring 2`.
+- Expected version: `helio 0.0.0, wiring 2` (probed `helio 0.0.0, wiring 2`).
+- WSL install (`~/impossible/bin/installed.json`): `current.commit` = `8014b5e867ccd9667e86c5be371cb0bc61309a35`, `previous.commit` = `a662755532b4a36b4231b87c6e8a8c6e4f3ac673`.
+- Windows install (`%LOCALAPPDATA%\Heliograph\installed.win.json`): `current.commit` = `8014b5e867ccd9667e86c5be371cb0bc61309a35`, `previous.commit` = `a662755532b4a36b4231b87c6e8a8c6e4f3ac673`.
 - Scanned roots: `~/impossible`, `~/www`, `~/projects`, `/mnt/d/GitHub`, `~/cadence` (pruned recursive walk to depth 3). Rows marked `cadence-hook` / `deferred-to-s34` use `cadence inbox --hook` until `D01 T01 §34` switches Cadence back to `helio hook claude`.
-- Expected version: `helio 0.0.0, wiring 2`
 - Totals: 91 checked (78 passed, 13 deferred to §34, 0 failed).
 
 | Project | Wired | Events | Version | Result |

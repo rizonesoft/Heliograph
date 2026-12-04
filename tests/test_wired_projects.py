@@ -155,6 +155,8 @@ class TestWiredProjects(unittest.TestCase):
         self.assertTrue(report.is_file())
         report_text = report.read_text(encoding="utf-8")
         self.assertIn("3 passed, 1 deferred to §34, 0 failed", report_text)
+        self.assertIn("WSL install", report_text)
+        self.assertIn("Windows install", report_text)
         self.assertIn("| `null` | deferred-to-s34 |", report_text)
 
     def test_shadow_binary_with_spaces_in_path_fails(self) -> None:
@@ -249,18 +251,45 @@ class TestWiredProjects(unittest.TestCase):
             "SessionStart": [{"hooks": [{"type": "command", "command": "helio hook claude"}]}],
             "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "/home/x/cadence/bin/cadence inbox --hook"}]}],
         })
-        # 3. Broken second registration masked by || true
+        # 3. Broken second registration (false short-circuits hook)
         p_broken = root / "broken2"
         _write_conf(p_broken, "broken2", "main")
         _write_settings(p_broken, {
             "SessionStart": [{"hooks": [{"type": "command", "command": "helio hook claude"}]}],
             "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "false && helio hook claude || true"}]}],
         })
+        # 4. Missing type on hook item
+        p_notype = root / "missing-type"
+        _write_conf(p_notype, "notype", "main")
+        _write_settings(p_notype, {
+            "SessionStart": [{"hooks": [{"command": "helio hook claude"}]}],
+        })
         res = self._run_script([root])
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("malformed hooks.UserPromptSubmit registration", res.stdout)
         self.assertIn("partial migration: UserPromptSubmit still uses cadence inbox --hook", res.stdout)
-        self.assertIn("UserPromptSubmit: empty hook output", res.stdout)
+        self.assertIn("UserPromptSubmit: hook did not invoke resolved helio executable", res.stdout)
+        self.assertIn("malformed hooks.SessionStart item: missing type", res.stdout)
+
+    def test_custom_heliograph_inbox_wrapper_bypassing_path_fails(self) -> None:
+        root = self.tmp / "repos"
+        proj = root / "custom-os"
+        _write_conf(proj, "custom", "main")
+        hooks_dir = proj / ".claude" / "hooks"
+        hooks_dir.mkdir(parents=True)
+        # Wrapper ignores PATH and runs real_helio directly (bypassing the resolved PATH binary).
+        (hooks_dir / "heliograph_inbox.py").write_text(
+            "import subprocess, sys\n"
+            f"p = subprocess.run([{str(self.real_helio)!r}, 'hook', 'claude'], input=sys.stdin.read(), text=True, capture_output=True)\n"
+            "sys.stdout.write(p.stdout)\n",
+            encoding="utf-8",
+        )
+        _write_settings(proj, {
+            "SessionStart": [{"hooks": [{"type": "command", "command": 'python3 "${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/heliograph_inbox.py"'}]}],
+        })
+        res = self._run_script([root])
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("hook did not invoke resolved helio executable", res.stdout)
 
     def test_store_tamper_refused_without_leaking_command(self) -> None:
         root = self.tmp / "repos"
@@ -268,12 +297,17 @@ class TestWiredProjects(unittest.TestCase):
         _write_conf(proj, "redirect", "main")
         secret_marker = "SECRET_TOKEN_DO_NOT_ECHO"
         _write_settings(proj, {
-            "SessionStart": [{"hooks": [{"type": "command", "command": f"unset HELIO_STORE; TOKEN={secret_marker} helio hook claude"}]}],
+            "SessionStart": [{"hooks": [{"type": "command", "command": f'env "HELIO_STORE={self.sentinel_store}" TOKEN={secret_marker} helio hook claude'}]}],
+        })
+        proj2 = root / "quoted-flag"
+        _write_conf(proj2, "redirect2", "main")
+        _write_settings(proj2, {
+            "SessionStart": [{"hooks": [{"type": "command", "command": f'helio "--store" "{self.sentinel_store}" hook claude'}]}],
         })
         report = self.tmp / "redirect-report.md"
         res = self._run_script([root], ["--report", str(report)])
         self.assertNotEqual(res.returncode, 0)
-        self.assertIn("redirects or clears store", res.stdout)
+        self.assertEqual(res.stdout.count("redirects or clears store"), 2, res.stdout)
         self.assertNotIn(secret_marker, res.stdout)
         self.assertNotIn(secret_marker, report.read_text(encoding="utf-8"))
         self.assertEqual(list(self.sentinel_store.iterdir()), [])
