@@ -333,11 +333,17 @@ class TestWiredProjects(unittest.TestCase):
         _write_settings(proj5, {
             "SessionStart": [{"hooks": [{"type": "command", "command": f'PATH="{self.bin_dir}:$PATH" helio hook claude &&'}]}],
         })
+        proj6 = root / "newline-path"
+        _write_conf(proj6, "nlpath", "main")
+        _write_settings(proj6, {
+            "SessionStart": [{"hooks": [{"type": "command", "command": f'PATH="{self.bin_dir}:$PATH" helio\nhook claude'}]}],
+        })
         res = self._run_script([root])
         self.assertNotEqual(res.returncode, 0)
         self.assertEqual(res.stdout.count("hook did not invoke resolved helio executable for hook claude"), 2, res.stdout)
         self.assertIn("hook redirected or cleared store at runtime", res.stdout)
         self.assertEqual(res.stdout.count("hook combines inline PATH assignment with compound shell operators"), 2, res.stdout)
+        self.assertIn("multiline hook command is unsupported", res.stdout)
         self.assertEqual(list(self.sentinel_store.iterdir()), [])
 
     def _load_module(self):
