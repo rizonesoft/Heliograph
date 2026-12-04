@@ -30,6 +30,7 @@ typedef struct session_info {
     uint64_t agent_order; /* the order of the write that last named the agent */
     uint64_t agent_when;  /* when the agent was last named; a record without the line counts its own time */
     uint64_t newest;      /* from place_session: the newest time of any of the session's keys; `when` stays this record's own */
+    bool agent_found;     /* true when agent was inferred from a session env var, not explicitly named */
     char lane[72];
     char agent[16];
     char repository[36];
@@ -55,7 +56,7 @@ void place_owner(const place *p, const char *path, text *to);
 
 bool place_parse_session(const char *data, size_t length, session_info *out);
 /* written, when given, is the record this call wrote (as read back from disk when it was verified). */
-s_result place_hello(store *s, const char *lane, const char *agent, const char *repository, const char *session, session_info *written);
+s_result place_hello(store *s, const char *lane, const char *agent, const char *found, const char *repository, const char *session, session_info *written);
 s_result place_session(store *s, const char *lane, const char *session, session_info *out);
 s_result place_session_repo(store *s, const char *lane, const char *session, const char *repository, session_info *out);
 /* The session's last sign of life in one repository, or in any when repository is empty. */

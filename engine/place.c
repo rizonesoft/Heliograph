@@ -349,6 +349,8 @@ bool place_parse_session(const char *data, size_t length, session_info *out) {
             if (!parse_u64(line + 12, line_len - 12, &out->agent_when)) return false;
         } else if (line_len >= 13 && starts(line, "agent-order: ")) {
             if (!parse_u64(line + 13, line_len - 13, &out->agent_order)) return false;
+        } else if (line_len == 16 && starts(line, "agent-found: yes")) {
+            out->agent_found = true;
         } else if (line_len >= 7 && starts(line, "agent: ")) {
             copy_slice(out->agent, sizeof out->agent, line + 7, line_len - 7);
             have_agent = true;
@@ -380,17 +382,19 @@ bool place_parse_session(const char *data, size_t length, session_info *out) {
         pos = end < length ? end + 1 : length;
     }
     bool whole = have_time && (have_end || (have_agent && have_repo && have_session && data[length - 1] == '\n'));
+    if (whole && !*out->agent) out->agent_found = false;
     if (whole && *out->agent && !out->agent_when) out->agent_when = out->when;
     return whole;
 }
 
-static void format_session(text *out, uint64_t when, uint64_t order, const char *agent, uint64_t agent_order, uint64_t agent_when, const char *repository, const char *session) {
+static void format_session(text *out, uint64_t when, uint64_t order, const char *agent, bool agent_found, uint64_t agent_order, uint64_t agent_when, const char *repository, const char *session) {
     add(out, "time: "), add_number(out, when, 0), add(out, "\n");
     add(out, "order: "), add_number(out, order, 0), add(out, "\n");
     add(out, "agent: "), add(out, agent ? agent : ""), add(out, "\n");
     if (agent && *agent) {
         add(out, "agent-order: "), add_number(out, agent_order, 0), add(out, "\n");
         add(out, "agent-time: "), add_number(out, agent_when, 0), add(out, "\n");
+        if (agent_found) add(out, "agent-found: yes\n");
     }
     add(out, "repository: "), add(out, repository ? repository : ""), add(out, "\n");
     add(out, "session: "), add(out, session ? session : ""), add(out, "\n");
@@ -610,7 +614,7 @@ static p_result read_best_generation(const store *s, const char *base, bool *any
    p_create_excl. On P_EXISTS another writer won that slot, so we re-read the latest generation,
    merge monotonically, and retry. After publishing, the superseded generation is removed
    best-effort. */
-static s_result publish_session_key(store *s, const char *base, const char *ag, uint64_t order_floor, const char *rp, const char *ss, session_info *written) {
+static s_result publish_session_key(store *s, const char *base, const char *ag, const char *fd, uint64_t order_floor, const char *rp, const char *ss, session_info *written) {
     if (s->pause) s->pause(s->pause_user, "hello-write");
 
     for (int attempt = 0; attempt < MOST_CAS_ATTEMPTS; attempt++) {
@@ -625,15 +629,23 @@ static s_result publish_session_key(store *s, const char *base, const char *ag, 
         uint64_t next_seq = any_found ? max_seq + 1 : 0;
         uint64_t now = p_now();
         if (have_existing && now <= existing.when) now = existing.when + 1;
-        const char *use_agent = *ag ? ag : (have_existing ? existing.agent : "");
         uint64_t own = have_existing ? existing.order : 0;
         uint64_t order = (own > order_floor ? own : order_floor) + 1;
-        uint64_t agent_order = *ag ? order : (have_existing ? existing.agent_order : 0);
-        uint64_t agent_when = *ag ? now : (have_existing ? existing.agent_when : 0);
+        const char *use_agent = "";
+        bool use_found = false;
+        uint64_t agent_order = 0, agent_when = 0;
+        if (*ag) {
+            use_agent = ag, use_found = false, agent_order = order, agent_when = now;
+        } else if (have_existing && *existing.agent) {
+            use_agent = existing.agent, use_found = existing.agent_found;
+            agent_order = existing.agent_order, agent_when = existing.agent_when;
+        } else if (*fd) {
+            use_agent = fd, use_found = true, agent_order = 0, agent_when = now;
+        }
 
         text next_path = {0}, data = {0};
         session_seq_path(s, &next_path, base, next_seq);
-        format_session(&data, now, order, use_agent, agent_order, agent_when, rp, ss);
+        format_session(&data, now, order, use_agent, use_found, agent_order, agent_when, rp, ss);
         if (next_path.failed || data.failed) {
             text_free(&next_path), text_free(&data);
             return s->why = "out of memory", S_DAMAGED;
@@ -691,12 +703,13 @@ static s_result publish_session_key(store *s, const char *base, const char *ag, 
     return s->why = "the session cannot be announced", S_DAMAGED;
 }
 
-s_result place_hello(store *s, const char *lane, const char *agent, const char *repository, const char *session, session_info *written) {
+s_result place_hello(store *s, const char *lane, const char *agent, const char *found, const char *repository, const char *session, session_info *written) {
     if (written) *written = (session_info){0};
     if (!lane || !address_ok(lane, false)) return s->why = "say who you are: --as project/lane or HELIO_AS", S_REFUSED;
     if (!session_ok(session)) return s->why = "the session name is invalid or too long", S_REFUSED;
     if (repository && *repository && !repo_ok(repository)) return s->why = "the repository name is invalid or too long", S_REFUSED;
     const char *ag = agent ? agent : "";
+    const char *fd = found ? found : "";
     const char *rp = repository ? repository : "";
     const char *ss = session ? session : "";
 
@@ -725,7 +738,7 @@ s_result place_hello(store *s, const char *lane, const char *agent, const char *
         }
         if (nr == S_OK) order_floor = named.order;
     }
-    s_result r = publish_session_key(s, base.data, ag, order_floor, rp, ss, written);
+    s_result r = publish_session_key(s, base.data, ag, fd, order_floor, rp, ss, written);
     if (written && r == S_OK) copy_str(written->lane, sizeof written->lane, lane);
     text_free(&base);
     return r;
@@ -796,6 +809,7 @@ typedef struct {
     uint64_t newest;     /* the newest time of any record */
     char agent[16], agent_repo[36];
     uint64_t agent_order, agent_when;
+    bool agent_found;
     bool have;
 } session_merge;
 
@@ -811,12 +825,19 @@ static void merge_record(session_merge *m, const session_info *r) {
                                           (r->when == m->latest.when && name_order(r->repository, m->latest.repository) > 0))))
         m->latest = *r;
     if (!m->have || r->when > m->newest) m->newest = r->when;
-    if (*r->agent && (!*m->agent || r->agent_order > m->agent_order ||
-                      (r->agent_order == m->agent_order && (r->agent_when > m->agent_when ||
-                                                            (r->agent_when == m->agent_when && name_order(r->repository, m->agent_repo) > 0))))) {
-        copy_str(m->agent, sizeof m->agent, r->agent);
-        copy_str(m->agent_repo, sizeof m->agent_repo, r->repository);
-        m->agent_order = r->agent_order, m->agent_when = r->agent_when;
+    if (*r->agent) {
+        bool take = !*m->agent;
+        if (!take && m->agent_found != r->agent_found) take = !r->agent_found;
+        if (!take && m->agent_found == r->agent_found)
+            take = r->agent_order > m->agent_order ||
+                   (r->agent_order == m->agent_order && (r->agent_when > m->agent_when ||
+                                                         (r->agent_when == m->agent_when && name_order(r->repository, m->agent_repo) > 0)));
+        if (take) {
+            copy_str(m->agent, sizeof m->agent, r->agent);
+            copy_str(m->agent_repo, sizeof m->agent_repo, r->repository);
+            m->agent_order = r->agent_order, m->agent_when = r->agent_when;
+            m->agent_found = r->agent_found;
+        }
     }
     m->have = true;
 }
@@ -876,7 +897,7 @@ s_result place_session(store *s, const char *lane, const char *session, session_
     *out = m.latest;
     out->newest = m.newest;
     copy_str(out->agent, sizeof out->agent, m.agent);
-    out->agent_order = m.agent_order, out->agent_when = m.agent_when;
+    out->agent_order = m.agent_order, out->agent_when = m.agent_when, out->agent_found = m.agent_found;
     return S_OK;
 }
 

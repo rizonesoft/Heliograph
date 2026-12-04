@@ -29,7 +29,7 @@ static const command_spec commands[] = {
     {"hand", 3, 3, {"helio hand <to> <subject> [options] < body"}, {"work I pass on"}},
     {"tell", 3, 3, {"helio tell <to> <subject> [options] < body"}, {"a heads-up"}},
     {"find", 3, 3, {"helio find <to> <subject> [options] < body"}, {"something I found"}},
-    {"hello", 2, 2, {"helio hello <agent>"}, {"announce this session (claude, codex, antigravity)"}},
+    {"hello", 2, 2, {"helio hello <agent>"}, {"announce this session (claude, codex, antigravity; found from session variable when not named)"}},
     {"landed", 3, 3, {"helio landed <id> <commit>"}, {"mark a job landed with a commit (7..64 hex)"}},
     {"summary", 1, 1, {"helio summary"}, {"the operator's day summary (no lane): read from the day's saved snapshot"}},
     {"version", 1, 1, {"helio version"}, {"the program's version and the wiring version it writes"}},
@@ -73,7 +73,7 @@ static void help_text(text *out) {
 }
 
 typedef struct options {
-    const char *me, *about, *urgency, *folder, *session, *for_session, *key, *due, *kind, *lane_word;
+    const char *me, *about, *urgency, *folder, *session, *found_agent, *for_session, *key, *due, *kind, *lane_word;
     bool all, from_default, me_flag, session_flag, for_session_flag, kind_flag, lane_flag;
     bool optioned; /* any option but --json was given */
     char *words[4]; /* the command and what follows it */
@@ -209,7 +209,7 @@ static char *env_nonempty(const char *name) {
 }
 
 static bool parse(options *o, int count, char **args) {
-    *o = (options){.about = "", .urgency = "next", .for_session = "", .key = "", .due = "", .kind = "", .lane_word = "", .why = NULL};
+    *o = (options){.about = "", .urgency = "next", .found_agent = "", .for_session = "", .key = "", .due = "", .kind = "", .lane_word = "", .why = NULL};
     if (p_env_checked("HELIO_AS", &o->me_env) == P_FAILED) return o->why = "out of memory", false;
     o->folder_env = p_env("HELIO_STORE"), o->default_env = p_env("HELIO_DEFAULT_STORE");
     if (!o->default_env || !*o->default_env) {
@@ -261,6 +261,7 @@ static bool parse(options *o, int count, char **args) {
         o->session_env = env_nonempty("HELIO_SESSION");
         if (!o->session_env) {
             static const char *const vars[] = {"CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDE_CODE_SESSION_ID"};
+            static const char *const agents[] = {"codex", "antigravity", "claude"};
             char *vals[3] = {NULL, NULL, NULL};
             int nset = 0, only = -1;
             for (int k = 0; k < 3; k++) {
@@ -269,6 +270,7 @@ static bool parse(options *o, int count, char **args) {
             }
             if (nset == 1) {
                 o->session_env = vals[only];
+                o->found_agent = agents[only];
                 vals[only] = NULL;
             } else if (nset >= 2) {
                 uint64_t h = 14695981039346656037ull;
@@ -1144,7 +1146,7 @@ static bool agent_ok(const char *agent) {
 
 static s_result announce_session(store *s, const options *o, const char *agent) {
     const char *repo = o->here.found ? o->here.repository : "";
-    return place_hello(s, o->me, agent, repo, o->session, NULL);
+    return place_hello(s, o->me, agent, o->found_agent, repo, o->session, NULL);
 }
 
 static void announce_best_effort(store *s, const options *o, const char *agent) {
@@ -1592,7 +1594,7 @@ static int run(options *o, void (*pause)(void *user, const char *stage), void *p
     case 15: {
         /* With --json the reply is the record this call wrote, as the write verified it, never a concurrent writer's. */
         session_info record = {0};
-        result = place_hello(&s, o->me, o->words[1], o->here.found ? o->here.repository : "", o->session, reply.on ? &record : NULL);
+        result = place_hello(&s, o->me, o->words[1], "", o->here.found ? o->here.repository : "", o->session, reply.on ? &record : NULL);
         if (s.pause) s.pause(s.pause_user, "after-hello"); /* test pause: a peer may announce now; the reply must stay this call's */
         if (result == S_OK && reply.on) {
             json_list *f = fields();

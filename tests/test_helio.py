@@ -6454,6 +6454,164 @@ class Sessions(Base):
         self.assertEqual(self.helio("hello", "claude", "--session", s64_utf8, me="os/apps").returncode, 0)
         self.assertEqual(self.helio("hello", "claude", "--session", s65_utf8, me="os/apps").returncode, 2)
 
+    def session_file_fields(self, lane, session, repository=""):
+        sdir = self.store / "sessions"
+        prefix = lane.replace("/", "+")
+        if session:
+            digest = hashlib.sha256(session.encode()).hexdigest()[:32]
+            base = f"{prefix}+r{digest}+{repository}" if repository else f"{prefix}+o{digest}"
+        else:
+            base = prefix
+        matches = []
+        for p in sdir.iterdir():
+            if p.name == base:
+                matches.append((0, p))
+            elif p.name.startswith(base + "~"):
+                matches.append((int(p.name.split("~", 1)[1]), p))
+        self.assertTrue(matches, (base, [p.name for p in sdir.iterdir()]))
+        _, newest = max(matches, key=lambda item: item[0])
+        fields = {}
+        for line in newest.read_text(encoding="utf-8").splitlines():
+            k, _, v = line.partition(": ")
+            fields[k] = v
+        return fields
+
+    def test_a_session_named_by_its_variable_records_its_agent(self):
+        # Each integration variable alone records its agent on a bare inbox call.
+        for var, expected, sid in (
+            ("ANTIGRAVITY_CONVERSATION_ID", "antigravity", "agy-only"),
+            ("CODEX_THREAD_ID", "codex", "codex-only"),
+            ("CLAUDE_CODE_SESSION_ID", "claude", "claude-only"),
+        ):
+            r = self.helio("inbox", me="os/apps", extra_env={var: sid})
+            self.assertEqual(r.returncode, 1, r.stderr)
+            rc, info = self.read_session("os/apps", sid)
+            self.assertEqual((rc, info["agent"]), (0, expected))
+
+        # Inspect actual generation file for agent-order: 0, agent-time == time, agent-found: yes,
+        # and verify a second bare call advances time while keeping agent metadata unchanged.
+        first = self.session_file_fields("os/apps", "agy-only")
+        self.assertEqual(first["agent"], "antigravity")
+        self.assertEqual(first["agent-order"], "0")
+        self.assertEqual(first["agent-time"], first["time"])
+        self.assertEqual(first.get("agent-found"), "yes")
+
+        r2 = self.helio("inbox", me="os/apps", extra_env={"ANTIGRAVITY_CONVERSATION_ID": "agy-only"})
+        self.assertEqual(r2.returncode, 1, r2.stderr)
+        second = self.session_file_fields("os/apps", "agy-only")
+        self.assertGreater(int(second["time"]), int(first["time"]))
+        self.assertEqual(second["agent"], "antigravity")
+        self.assertEqual(second["agent-order"], "0")
+        self.assertEqual(second["agent-time"], first["agent-time"])
+        self.assertEqual(second.get("agent-found"), "yes")
+
+        # Existing empty-agent key created via --session acquires the inferred agent on a later bare call.
+        r_empty = self.helio("inbox", "--session", "existing-empty", me="os/apps")
+        self.assertEqual(r_empty.returncode, 1, r_empty.stderr)
+        rc_e0, info_e0 = self.read_session("os/apps", "existing-empty")
+        self.assertEqual((rc_e0, info_e0["agent"]), (0, ""))
+        r_fill = self.helio("inbox", me="os/apps", extra_env={"ANTIGRAVITY_CONVERSATION_ID": "existing-empty"})
+        self.assertEqual(r_fill.returncode, 1, r_fill.stderr)
+        rc_e1, info_e1 = self.read_session("os/apps", "existing-empty")
+        self.assertEqual((rc_e1, info_e1["agent"]), (0, "antigravity"))
+        filled = self.session_file_fields("os/apps", "existing-empty")
+        self.assertEqual(filled["agent-order"], "0")
+        self.assertEqual(filled.get("agent-found"), "yes")
+
+        # Competing inputs: HELIO_SESSION and --session win over an integration variable and leave agent empty.
+        r_env = self.helio("inbox", me="os/apps", extra_env={"HELIO_SESSION": "explicit-env", "ANTIGRAVITY_CONVERSATION_ID": "agy-comp"})
+        self.assertEqual(r_env.returncode, 1, r_env.stderr)
+        rc_env, info_env = self.read_session("os/apps", "explicit-env")
+        self.assertEqual((rc_env, info_env["session"], info_env["agent"]), (0, "explicit-env", ""))
+
+        r_flag = self.helio("inbox", "--session", "explicit-flag", me="os/apps", extra_env={"CODEX_THREAD_ID": "codex-comp"})
+        self.assertEqual(r_flag.returncode, 1, r_flag.stderr)
+        rc_flag, info_flag = self.read_session("os/apps", "explicit-flag")
+        self.assertEqual((rc_flag, info_flag["session"], info_flag["agent"]), (0, "explicit-flag", ""))
+
+        # Two integration variables set -> nested session with empty agent.
+        r_two = self.helio("inbox", me="os/apps", extra_env={"ANTIGRAVITY_CONVERSATION_ID": "agy-two", "CODEX_THREAD_ID": "codex-two"})
+        self.assertEqual(r_two.returncode, 1, r_two.stderr)
+        nested_rows = [row for row in self.list_sessions() if row["session"].startswith("nested-")]
+        self.assertEqual(len(nested_rows), 1, nested_rows)
+        self.assertEqual(nested_rows[0]["agent"], "")
+
+        # Inferred-to-named transition via helio hello codex --json persists across a later bare inbox.
+        r_up0 = self.helio("inbox", me="os/apps", extra_env={"ANTIGRAVITY_CONVERSATION_ID": "upgrade-1"})
+        self.assertEqual(r_up0.returncode, 1, r_up0.stderr)
+        self.assertEqual(self.read_session("os/apps", "upgrade-1")[1]["agent"], "antigravity")
+        r_up1 = self.helio("hello", "codex", "--json", me="os/apps", extra_env={"ANTIGRAVITY_CONVERSATION_ID": "upgrade-1"})
+        self.assertEqual(r_up1.returncode, 0, r_up1.stderr)
+        payload = json.loads(r_up1.stdout.decode())
+        self.assertEqual(payload["agent"], "codex")
+        r_up2 = self.helio("inbox", me="os/apps", extra_env={"ANTIGRAVITY_CONVERSATION_ID": "upgrade-1"})
+        self.assertEqual(r_up2.returncode, 1, r_up2.stderr)
+        self.assertEqual(self.read_session("os/apps", "upgrade-1")[1]["agent"], "codex")
+        upgraded = self.session_file_fields("os/apps", "upgrade-1")
+        self.assertNotIn("agent-found", upgraded)
+        self.assertGreater(int(upgraded["agent-order"]), 0)
+
+        # helio hook claude with competing CODEX_THREAD_ID records named claude.
+        r_hk = self.helio("hook", "claude", me="os/apps", extra_env={"CODEX_THREAD_ID": "hook-codex"})
+        self.assertEqual(r_hk.returncode, 0, r_hk.stderr)
+        rc_hk, info_hk = self.read_session("os/apps", "hook-codex")
+        self.assertEqual((rc_hk, info_hk["agent"]), (0, "claude"))
+
+    def test_a_named_agent_outranks_a_found_one(self):
+        alpha = self.store / "alpha"
+        beta = self.store / "beta"
+        alpha.mkdir()
+        beta.mkdir()
+        put(alpha / "helio.conf", "project: os\nlane: apps\nrepository: alpha\n")
+        put(beta / "helio.conf", "project: os\nlane: apps\nrepository: beta\n")
+
+        # Current-format named codex in alpha outranks inferred antigravity in beta.
+        r1 = self.helio("hello", "codex", me=None, cwd=alpha, extra_env={"ANTIGRAVITY_CONVERSATION_ID": "a1"})
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        r2 = self.helio("inbox", me=None, cwd=beta, extra_env={"ANTIGRAVITY_CONVERSATION_ID": "a1"})
+        self.assertEqual(r2.returncode, 1, r2.stderr)
+        rc, info = self.read_session("os/apps", "a1")
+        self.assertEqual((rc, info["agent"]), (0, "codex"))
+        listed = [row for row in self.list_sessions() if row["session"] == "a1"]
+        self.assertEqual(len(listed), 1)
+        self.assertEqual(listed[0]["agent"], "codex")
+        r3 = self.helio("inbox", me=None, cwd=alpha, extra_env={"ANTIGRAVITY_CONVERSATION_ID": "a1"})
+        self.assertEqual(r3.returncode, 1, r3.stderr)
+        self.assertEqual(self.read_session("os/apps", "a1")[1]["agent"], "codex")
+
+        # Older shipped-format named codex (agent-time with no agent-order) in alpha outranks
+        # a newer inferred antigravity in beta, both before and after refreshing alpha.
+        sdir = self.store / "sessions"
+        sdir.mkdir(exist_ok=True)
+        legacy_digest = hashlib.sha256(b"legacy-1").hexdigest()[:32]
+        legacy_base = f"os+apps+r{legacy_digest}+alpha"
+        put(sdir / legacy_base, "time: 1000\nagent: codex\nagent-time: 1000\nrepository: alpha\nsession: legacy-1\nend: yes\n")
+        r_b = self.helio("inbox", me=None, cwd=beta, extra_env={"ANTIGRAVITY_CONVERSATION_ID": "legacy-1"})
+        self.assertEqual(r_b.returncode, 1, r_b.stderr)
+        self.assertEqual(self.read_session("os/apps", "legacy-1")[1]["agent"], "codex")
+        listed_l1 = [row for row in self.list_sessions() if row["session"] == "legacy-1"]
+        self.assertEqual(len(listed_l1), 1)
+        self.assertEqual(listed_l1[0]["agent"], "codex")
+        r_a = self.helio("inbox", me=None, cwd=alpha, extra_env={"ANTIGRAVITY_CONVERSATION_ID": "legacy-1"})
+        self.assertEqual(r_a.returncode, 1, r_a.stderr)
+        self.assertEqual(self.read_session("os/apps", "legacy-1")[1]["agent"], "codex")
+        listed_l2 = [row for row in self.list_sessions() if row["session"] == "legacy-1"]
+        self.assertEqual(len(listed_l2), 1)
+        self.assertEqual(listed_l2[0]["agent"], "codex")
+
+    def test_help_and_readme_name_agent_found_from_session_variable(self):
+        helped = self.helio("help", me=None).stdout.decode()
+        hello_lines = [line for line in helped.splitlines() if "helio hello <agent>" in line]
+        self.assertEqual(len(hello_lines), 1, hello_lines)
+        self.assertIn("found from session variable when not named", hello_lines[0])
+        readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
+        silent_rows = [line for line in readme.splitlines() if "| Silent takers, messages for one session |" in line]
+        hello_rows = [line for line in readme.splitlines() if "| `helio hello <agent>` |" in line]
+        self.assertEqual(len(silent_rows), 1, silent_rows)
+        self.assertEqual(len(hello_rows), 1, hello_rows)
+        self.assertIn("found from the session variable when not named", silent_rows[0])
+        self.assertIn("found from the session variable when not named", hello_rows[0])
+
 
 class SilentTaker(unittest.TestCase):
     """D01 T01 §5: silent taker reporting in inbox, hook, log, summary, and helio.conf."""

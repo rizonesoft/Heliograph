@@ -59,7 +59,7 @@ Legend: ✅ works · 📋 planned
 | Due times, overlap warnings | ✅ | Shown by the inbox and by `helio working` |
 | Daily summary | ✅ | Saved by the first call of the day; `helio summary` reads it |
 | Archive by month, expiry | ✅ | Closed jobs and seen notes move after 30 days; unseen ones stay, counted daily |
-| Silent takers, messages for one session | ✅ | `helio hello`, `silent:` reporting, and `--for-session` targeting |
+| Silent takers, messages for one session | ✅ | `helio hello` (or agent found from the session variable when not named), `silent:` reporting, and `--for-session` targeting |
 | Projects kept apart in log and show | ✅ | `may_see` scopes `log`, `show`, `answer`, and job commands to your project |
 | Mark for landed work | ✅ | `helio landed <id> <commit>` links a commit without closing the job |
 | Fixed marks around shown messages | ✅ | `inbox`, `log`, `show` and `hook` put each line between fixed marks |
@@ -135,7 +135,7 @@ helio: it is already taken
 | `helio refuse <id> [note]` | Refuses a job |
 | `helio landed <id> <commit>` | Links a commit (7 to 64 hex digits) to a job without closing it |
 | `helio working <paths>` | Says what I touch, and warns when someone else touches it |
-| `helio hello <agent>` | Announces this session (`claude`, `codex` or `antigravity`) |
+| `helio hello <agent>` | Announces this session (`claude`, `codex` or `antigravity`; found from the session variable when not named) |
 | `helio hook claude` | The Claude Code hook: new messages as session context |
 | `helio log` | Your project's messages (`log --all` outside a repo: all) |
 | `helio check` | Checks the store |
