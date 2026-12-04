@@ -319,12 +319,18 @@ class TestWiredProjects(unittest.TestCase):
         _write_settings(proj4, {
             "SessionStart": [{"hooks": [{"type": "command", "command": "helio\nhook claude"}]}],
         })
+        proj5 = root / "fallback-hook"
+        _write_conf(proj5, "fbhook", "main")
+        _write_settings(proj5, {
+            "SessionStart": [{"hooks": [{"type": "command", "command": f'"{self.wrapper}" hook claude || helio hook claude'}]}],
+        })
         res = self._run_script([root])
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("hook did not invoke resolved helio executable for hook claude", res.stdout)
         self.assertIn("hook redirected or cleared store at runtime", res.stdout)
         self.assertIn("hook overrides PATH", res.stdout)
         self.assertIn("multiline hook command is unsupported", res.stdout)
+        self.assertIn("hook contains multiple executable invocations", res.stdout)
         self.assertEqual(list(self.sentinel_store.iterdir()), [])
 
     def _load_module(self):

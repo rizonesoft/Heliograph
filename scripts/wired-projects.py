@@ -254,12 +254,14 @@ def _tokenize_command(cmd: str) -> tuple[list[list[str]] | None, bool, str | Non
     cur: list[str] = []
     has_operator = False
     for tok in tokens:
-        if tok in (";", "&&", "||", "|", "&", "<", ">", ">>", "(", ")", "{", "}") or tok.startswith("#"):
+        if tok in (";", "&&", "||", "|"):
             has_operator = True
             if cur:
                 segments.append(cur)
                 cur = []
         else:
+            if tok in ("&", "<", ">", ">>", "(", ")", "{", "}") or tok.startswith("#"):
+                has_operator = True
             cur.append(tok)
     if cur:
         segments.append(cur)
@@ -301,6 +303,7 @@ def resolve_hook_executable(
     if any(tok.startswith("PATH=") for seg in segments for tok in seg):
         return None, probe_env, False, "hook overrides PATH; use default PATH or an explicit helio path"
 
+    matches: list[tuple[str, dict[str, str], bool]] = []
     for seg in segments:
         idx = 0
         seg_env = probe_env.copy()
@@ -324,19 +327,32 @@ def resolve_hook_executable(
                 resolved = str((project_dir / exe_tok).resolve()) if not Path(exe_tok).is_absolute() else exe_tok
                 if not Path(resolved).is_file():
                     return None, seg_env, False, f"helio executable missing: {resolved}"
-                return resolved, seg_env, False, None
-            exe = shutil.which(exe_tok, path=seg_env.get("PATH"))
-            return exe, seg_env, True, (None if exe else "helio executable not found in hook PATH")
-        if len(rest) == 2 and os.path.basename(rest[0]).startswith("python") and rest[1].endswith("heliograph_inbox.py"):
+                matches.append((resolved, seg_env, False))
+            else:
+                exe = shutil.which(exe_tok, path=seg_env.get("PATH"))
+                if not exe:
+                    return None, seg_env, False, "helio executable not found in hook PATH"
+                matches.append((exe, seg_env, True))
+        elif len(rest) == 2 and os.path.basename(rest[0]).startswith("python") and rest[1].endswith("heliograph_inbox.py"):
             script_path = Path(_expand_vars(rest[1], project_dir, seg_env))
             if not script_path.is_absolute():
                 script_path = (project_dir / script_path).resolve()
             if not script_path.is_file():
                 return None, seg_env, False, "heliograph_inbox.py script missing"
             exe = shutil.which("helio", path=seg_env.get("PATH"))
-            return exe, seg_env, True, (None if exe else "helio executable not found in hook PATH")
+            if not exe:
+                return None, seg_env, False, "helio executable not found in hook PATH"
+            matches.append((exe, seg_env, True))
+        elif rest[0] in ("command", "true", "false"):
+            continue
+        else:
+            return None, seg_env, False, "hook contains unrecognized compound command"
 
-    return None, probe_env, False, "cannot establish helio executable identity"
+    if len(matches) != 1:
+        err = "hook contains multiple executable invocations" if len(matches) > 1 else "cannot establish helio executable identity"
+        return None, probe_env, False, err
+    exe, seg_env, uses_path = matches[0]
+    return exe, seg_env, uses_path, None
 
 
 def probe_version(exe: str, project_dir: Path, env: dict[str, str]) -> tuple[str, str | None]:
