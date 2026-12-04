@@ -17,6 +17,7 @@ static p_result why(void) {
 static bool oom_seen;
 #ifdef HELIO_TEST_HOOKS
 size_t plat_fail_alloc_after;
+bool plat_fail_alloc_fired;
 static size_t plat_alloc_count;
 static bool plat_alloc_armed;
 #endif
@@ -26,6 +27,7 @@ void p_clear_oom(void) {
 #ifdef HELIO_TEST_HOOKS
     plat_alloc_count = 0;
     plat_alloc_armed = true;
+    plat_fail_alloc_fired = false;
 #endif
 }
 
@@ -35,6 +37,7 @@ void *p_alloc(size_t bytes) {
 #ifdef HELIO_TEST_HOOKS
     if (plat_alloc_armed && plat_fail_alloc_after && ++plat_alloc_count == plat_fail_alloc_after) {
         oom_seen = true;
+        plat_fail_alloc_fired = true;
         return NULL;
     }
 #endif
@@ -421,7 +424,11 @@ uint64_t p_tick(void) {
 
 char *p_env(const char *name) {
     const char *value = getenv(name);
-    return value ? strdup(value) : NULL;
+    if (!value) return NULL;
+    size_t n = strlen(value);
+    char *copy = p_alloc(n + 1);
+    if (copy) memcpy(copy, value, n + 1);
+    return copy;
 }
 
 p_result p_env_checked(const char *name, char **value_out) {
@@ -431,8 +438,12 @@ p_result p_env_checked(const char *name, char **value_out) {
 #endif
     const char *value = getenv(name);
     if (!value) return P_MISSING;
-    *value_out = strdup(value);
-    return *value_out ? P_OK : P_FAILED;
+    size_t n = strlen(value);
+    char *copy = p_alloc(n + 1);
+    if (!copy) return P_FAILED;
+    memcpy(copy, value, n + 1);
+    *value_out = copy;
+    return P_OK;
 }
 
 bool p_print(const char *text) { return fputs(text, stdout) >= 0 && !fflush(stdout); }

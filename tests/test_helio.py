@@ -699,50 +699,57 @@ class Messages(Base):
             capture_output=True, timeout=30, cwd=st_sweep,
         )
         self.assertEqual(base_j.returncode, 0, base_j.stderr)
-        base_j_ids = [m["id"] for m in json.loads(base_j.stdout.decode())["messages"]]
-        self.assertEqual(len(base_j_ids), 3)
+        base_j_obj = json.loads(base_j.stdout.decode())
+        self.assertEqual(len(base_j_obj["messages"]), 3)
         base_h = subprocess.run(
             [str(RACER), "--now", str(t_sw), "hook", "claude", "--as", "os/owner", "--store", str(st_sweep)],
             capture_output=True, timeout=30, cwd=st_sweep,
         )
         self.assertEqual(base_h.returncode, 0, base_h.stderr)
 
+        expected_json_err = {
+            "error": "the output cannot be written",
+            "code": 3,
+        }
+        bases = {"inbox": base_t, "json": base_j, "hook": base_h}
         for mode, cmd in (("inbox", ["inbox"]), ("json", ["inbox", "--json"]), ("hook", ["hook", "claude"])):
             hits = 0
             reached_end = False
+            base = bases[mode]
             for n in range(1, 200):
+                marker = st_sweep / f"alloc_fired_{mode}_{n}.txt"
+                if marker.exists():
+                    marker.unlink()
                 r_s = subprocess.run(
-                    [str(RACER), "--now", str(t_sw), "--fail-alloc-after-cli", str(n), *cmd, "--as", "os/owner", "--store", str(st_sweep)],
+                    [str(RACER), "--now", str(t_sw), "--fail-alloc-after-cli", str(n), str(marker), *cmd, "--as", "os/owner", "--store", str(st_sweep)],
                     capture_output=True, timeout=30, cwd=st_sweep,
                 )
+                fired_text = marker.read_text(encoding="ascii").strip()
+                self.assertIn(fired_text, ("0", "1"), f"unexpected marker {fired_text!r} on {mode} alloc #{n}")
+                if fired_text == "0":
+                    self.assertEqual(
+                        (r_s.returncode, r_s.stdout, r_s.stderr),
+                        (0, base.stdout, base.stderr),
+                        f"{mode} diverged from exact baseline at unreached alloc #{n}",
+                    )
+                    if mode == "json":
+                        self.assertEqual(json.loads(r_s.stdout.decode()), base_j_obj)
+                    reached_end = True
+                    break
+                hits += 1
                 if mode == "inbox":
-                    if r_s.returncode == 3:
-                        self.assertEqual(r_s.stdout, b"", f"inbox leaked partial output on alloc #{n}")
-                        hits += 1
-                    else:
-                        self.assertEqual((r_s.returncode, r_s.stdout), (0, base_t.stdout), f"inbox partial/corrupt success on alloc #{n}")
-                        reached_end = True
-                        break
+                    self.assertEqual(r_s.returncode, 3, f"inbox did not exit 3 on triggered alloc #{n}")
+                    self.assertEqual(r_s.stdout, b"", f"inbox leaked partial output on triggered alloc #{n}")
+                    self.assertEqual(r_s.stderr, b"helio: the output cannot be written\n", f"unexpected inbox stderr on alloc #{n}")
                 elif mode == "json":
-                    if r_s.returncode == 3:
-                        if r_s.stdout:
-                            parsed = json.loads(r_s.stdout.decode())
-                            self.assertEqual(parsed["code"], 3)
-                            self.assertNotIn("messages", parsed, f"inbox --json leaked messages on alloc #{n}")
-                        hits += 1
-                    else:
-                        self.assertEqual(r_s.returncode, 0, f"unexpected rc on json alloc #{n}: {r_s.stderr}")
-                        self.assertEqual([m["id"] for m in json.loads(r_s.stdout.decode())["messages"]], base_j_ids, f"json partial success on alloc #{n}")
-                        reached_end = True
-                        break
+                    self.assertEqual(r_s.returncode, 3, f"json did not exit 3 on triggered alloc #{n}")
+                    self.assertEqual(r_s.stderr, b"", f"unexpected json stderr on alloc #{n}")
+                    if r_s.stdout:
+                        self.assertEqual(json.loads(r_s.stdout.decode()), expected_json_err, f"unexpected json error on alloc #{n}")
                 else:
-                    self.assertEqual(r_s.returncode, 0)
-                    if r_s.stdout.decode() == HOOK_DAMAGE + "\n":
-                        hits += 1
-                    else:
-                        self.assertEqual(r_s.stdout, base_h.stdout, f"hook partial/corrupt output on alloc #{n}")
-                        reached_end = True
-                        break
+                    self.assertEqual(r_s.returncode, 0, f"hook did not exit 0 on triggered alloc #{n}")
+                    self.assertEqual(r_s.stdout, (HOOK_DAMAGE + "\n").encode(), f"hook leaked partial output on triggered alloc #{n}")
+                    self.assertEqual(r_s.stderr, b"", f"unexpected hook stderr on alloc #{n}")
             self.assertTrue(reached_end, f"OOM sweep never reached end of allocations for {mode}")
             self.assertGreater(hits, 10, f"OOM sweep should hit many allocations for {mode}, got {hits}")
 

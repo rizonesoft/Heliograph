@@ -28,6 +28,7 @@ unsigned long plat_given_up_error = 0, plat_given_up_tries = 0, plat_given_up_ms
 static bool oom_seen;
 #ifdef HELIO_TEST_HOOKS
 size_t plat_fail_alloc_after;
+bool plat_fail_alloc_fired;
 static size_t plat_alloc_count;
 static bool plat_alloc_armed;
 #endif
@@ -37,6 +38,7 @@ void p_clear_oom(void) {
 #ifdef HELIO_TEST_HOOKS
     plat_alloc_count = 0;
     plat_alloc_armed = true;
+    plat_fail_alloc_fired = false;
 #endif
 }
 
@@ -46,6 +48,7 @@ void *p_alloc(size_t bytes) {
 #ifdef HELIO_TEST_HOOKS
     if (plat_alloc_armed && plat_fail_alloc_after && ++plat_alloc_count == plat_fail_alloc_after) {
         oom_seen = true;
+        plat_fail_alloc_fired = true;
         return NULL;
     }
 #endif
@@ -54,6 +57,18 @@ void *p_alloc(size_t bytes) {
     return p;
 }
 void p_free(void *memory) { im_free(memory); }
+
+static wchar_t *wide_alloc(const char *s) {
+    wchar_t *w = im_wide(s);
+    if (!w) oom_seen = true;
+    return w;
+}
+
+static char *utf8_alloc(const wchar_t *w) {
+    char *s = im_utf8(w);
+    if (!s) oom_seen = true;
+    return s;
+}
 p_result p_write(const char *path, const char *data, size_t length, bool replace, const char *unique) {
 #ifdef HELIO_TEST_HOOKS
     if (plat_fail_sync) return P_FAILED;
@@ -142,8 +157,8 @@ static p_result read_handle(HANDLE h, p_wait *wait, size_t most, char **data, si
 }
 
 p_result p_read(const char *path, size_t most, char **data, size_t *length) {
-    wchar_t *wide = im_wide(path);
-    if (!wide) { oom_seen = true; return P_FAILED; }
+    wchar_t *wide = wide_alloc(path);
+    if (!wide) return P_FAILED;
     HANDLE file;
     DWORD error = 0;
     p_wait wait = {0};
@@ -499,7 +514,7 @@ p_result p_folder(const char *path) {
 }
 
 p_result p_real_dir(const char *path) {
-    wchar_t *wide = im_wide(path);
+    wchar_t *wide = wide_alloc(path);
     if (!wide) return P_FAILED;
     DWORD attrs = GetFileAttributesW(wide);
     DWORD err = attrs == INVALID_FILE_ATTRIBUTES ? GetLastError() : 0;
@@ -512,15 +527,15 @@ p_result p_cwd(char **path_out) {
     *path_out = NULL;
     DWORD need = GetCurrentDirectoryW(0, NULL);
     if (!need) return P_FAILED;
-    wchar_t *wide = im_alloc((size_t)need * sizeof *wide);
+    wchar_t *wide = p_alloc((size_t)need * sizeof *wide);
     if (!wide) return P_FAILED;
     DWORD got = GetCurrentDirectoryW(need, wide);
     if (!got || got >= need) {
-        im_free(wide);
+        p_free(wide);
         return P_FAILED;
     }
-    *path_out = im_utf8(wide);
-    im_free(wide);
+    *path_out = utf8_alloc(wide);
+    p_free(wide);
     return *path_out ? P_OK : P_FAILED;
 }
 p_result p_input(size_t most, char **data, size_t *length) { return from(im_read_input(most, data, length)); }
@@ -545,15 +560,44 @@ uint64_t p_tick(void) {
     return mixed;
 }
 
-typedef struct { bool (*each)(void *, const char *); void *user; } listing;
-static bool entry(void *user, const char *name, bool folder) {
-    listing *l = user;
-    (void)folder; /* reported like a file, as on Linux: what cannot be read is damage */
-    return l->each(l->user, name);
-}
 p_result p_list(const char *path, bool (*each)(void *user, const char *name), void *user) {
-    listing l = {each, user};
-    return from(im_list(path, entry, &l));
+    im_text pattern = {0};
+    im_add(&pattern, path), im_add(&pattern, "\\*");
+    if (pattern.failed) {
+        oom_seen = true;
+        im_text_free(&pattern);
+        return P_FAILED;
+    }
+    wchar_t *wide = wide_alloc(pattern.data);
+    im_text_free(&pattern);
+    if (!wide) return P_FAILED;
+    WIN32_FIND_DATAW found;
+    HANDLE search = FindFirstFileW(wide, &found);
+    DWORD err = search == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+    im_free(wide);
+    if (search == INVALID_HANDLE_VALUE)
+        return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND ? P_MISSING : P_FAILED;
+    p_result result = P_OK;
+    bool more = true;
+    while (more) {
+        const wchar_t *n = found.cFileName;
+        if (!(n[0] == L'.' && (!n[1] || (n[1] == L'.' && !n[2])))) {
+            char *name = utf8_alloc(n);
+            if (!name) {
+                result = P_FAILED;
+                break;
+            }
+            more = each(user, name);
+            im_free(name);
+            if (!more) break;
+        }
+        if (!FindNextFileW(search, &found)) {
+            if (GetLastError() != ERROR_NO_MORE_FILES) result = P_FAILED;
+            break;
+        }
+    }
+    FindClose(search);
+    return result;
 }
 
 p_result p_env_checked(const char *name, char **value_out) {
@@ -565,7 +609,7 @@ p_result p_env_checked(const char *name, char **value_out) {
         if (!*a && !*b) return P_FAILED;
     }
 #endif
-    wchar_t *wide = im_wide(name);
+    wchar_t *wide = wide_alloc(name);
     if (!wide) return P_FAILED;
     DWORD need = GetEnvironmentVariableW(wide, NULL, 0);
     if (!need) {
@@ -573,17 +617,17 @@ p_result p_env_checked(const char *name, char **value_out) {
         im_free(wide);
         return err == ERROR_ENVVAR_NOT_FOUND ? P_MISSING : P_FAILED;
     }
-    wchar_t *text = im_alloc((size_t)need * sizeof *text);
+    wchar_t *text = p_alloc((size_t)need * sizeof *text);
     if (!text) {
         im_free(wide);
         return P_FAILED;
     }
     p_result r = P_FAILED;
     if (GetEnvironmentVariableW(wide, text, need) < need) {
-        *value_out = im_utf8(text);
+        *value_out = utf8_alloc(text);
         if (*value_out) r = P_OK;
     }
-    im_free(text);
+    p_free(text);
     im_free(wide);
     return r;
 }
@@ -612,7 +656,7 @@ struct p_dir {
 };
 
 static p_result hold_folder(const char *path, HANDLE *out) {
-    wchar_t *wide = im_wide(path);
+    wchar_t *wide = wide_alloc(path);
     if (!wide) return P_FAILED;
     HANDLE h = INVALID_HANDLE_VALUE;
     DWORD err = 0;
@@ -666,11 +710,12 @@ p_result p_dir_open(const char *root, const char *rel, p_dir **out) {
 #ifdef HELIO_TEST_HOOKS
     plat_last_hold_error = 0, plat_last_hold_tries = 0, plat_last_hold_ms = 0;
 #endif
-    p_dir *dir = im_alloc(sizeof *dir);
+    p_dir *dir = p_alloc(sizeof *dir);
     if (!dir) return P_FAILED;
     im_text path = {0};
     im_add(&path, root);
-    p_result r = path.failed ? P_FAILED : P_OK;
+    p_result r = P_OK;
+    if (path.failed) oom_seen = true, r = P_FAILED;
     for (const char *p = rel; r == P_OK && *p;) {
         size_t n = 0;
         while (p[n] && p[n] != '/' && p[n] != '\\') n++;
@@ -680,6 +725,7 @@ p_result p_dir_open(const char *root, const char *rel, p_dir **out) {
         }
         im_add(&path, "/"), im_add_bytes(&path, p, n);
         if (path.failed) {
+            oom_seen = true;
             r = P_FAILED;
             break;
         }
@@ -710,6 +756,7 @@ static char *inside(const p_dir *dir, const char *name) {
     im_text t = {0};
     im_add(&t, dir->path), im_add(&t, "/"), im_add(&t, name);
     if (t.failed) {
+        oom_seen = true;
         im_text_free(&t);
         return NULL;
     }
@@ -719,7 +766,7 @@ static char *inside(const p_dir *dir, const char *name) {
 /* Opens a file inside a held folder as itself, without FILE_SHARE_DELETE so its name stays put while it is checked,
    and refuses a reparse point or a folder in its place. */
 static p_result open_inside(const char *path, DWORD access, HANDLE *out, p_wait *wait) {
-    wchar_t *wide = im_wide(path);
+    wchar_t *wide = wide_alloc(path);
     if (!wide) return P_FAILED;
     HANDLE h = INVALID_HANDLE_VALUE;
     DWORD err = 0;
@@ -745,7 +792,7 @@ static p_result open_inside(const char *path, DWORD access, HANDLE *out, p_wait 
 
 p_result p_dir_read(p_dir *dir, const char *name, size_t most, char **data, size_t *length) {
     char *path = inside(dir, name);
-    if (!path) { oom_seen = true; return P_FAILED; }
+    if (!path) return P_FAILED;
     HANDLE h;
     p_wait wait = {0}; /* one wait from the open to the end of the read, as the SDK's im_read */
     p_result r = open_inside(path, GENERIC_READ, &h, &wait);
