@@ -5,6 +5,8 @@ static const uint64_t ARCHIVE_AGE_US = 30ull * 86400ull * 1000000ull;
 static const char ARCHIVE_SEEN[] = "seen\n";
 #ifdef HELIO_TEST_HOOKS
 size_t archive_batch_size = 2048;
+bool archive_fail_batch_oom;
+bool archive_fail_daily_hold;
 #endif
 
 bool archive_month(const char *id, char out[8]) {
@@ -1460,14 +1462,69 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
     return S_OK;
 }
 
-s_result archive_store(const char *folder, size_t limit, size_t *moved, text *report,
-                       void (*pause)(void *user, const char *stage), void *pause_user) {
+static void set_fail_kind(archive_fail_kind *out, archive_fail_kind k) {
+    if (!out || k == ARCHIVE_FAIL_NONE) return;
+    if (k == ARCHIVE_FAIL_HELD || *out == ARCHIVE_FAIL_NONE || (k == ARCHIVE_FAIL_OOM && *out != ARCHIVE_FAIL_HELD))
+        *out = k;
+}
+
+static bool has_sub(const char *hay, size_t hay_len, const char *needle) {
+    size_t n = len(needle);
+    if (!n || n > hay_len) return false;
+    for (size_t i = 0; i + n <= hay_len; i++) {
+        size_t j = 0;
+        while (j < n && hay[i + j] == needle[j]) j++;
+        if (j == n) return true;
+    }
+    return false;
+}
+
+static void classify_report_tail(const text *report, size_t from_len, archive_fail_kind *out) {
+    if (!out) return;
+    if (p_oom() || (report && report->failed)) {
+        set_fail_kind(out, ARCHIVE_FAIL_OOM);
+        return;
+    }
+    if (!report || !report->data || report->length <= from_len) {
+        set_fail_kind(out, ARCHIVE_FAIL_DAMAGED);
+        return;
+    }
+    const char *p = report->data + from_len;
+    const char *end = report->data + report->length;
+    while (p < end) {
+        const char *nl = p;
+        while (nl < end && *nl != '\n') nl++;
+        const char *reason = p;
+        for (const char *c = p; c + 1 < nl; c++) {
+            if (c[0] == ':' && c[1] == ' ') { reason = c + 2; break; }
+        }
+        size_t rlen = (size_t)(nl - reason);
+        if (has_sub(reason, rlen, "out of memory")) set_fail_kind(out, ARCHIVE_FAIL_OOM);
+        else if (has_sub(reason, rlen, "cannot be created")
+                 || has_sub(reason, rlen, "cannot be written")
+                 || has_sub(reason, rlen, "cannot be preserved")
+                 || has_sub(reason, rlen, "cannot be flushed")
+                 || has_sub(reason, rlen, "could not be removed")
+                 || has_sub(reason, rlen, "differs from live file"))
+            set_fail_kind(out, ARCHIVE_FAIL_WRITE);
+        else
+            set_fail_kind(out, ARCHIVE_FAIL_DAMAGED);
+        p = nl < end ? nl + 1 : end;
+    }
+}
+
+static s_result archive_store_ex(const char *folder, size_t limit, size_t *moved, text *report,
+                                 archive_fail_kind *kind_out,
+                                 void (*pause)(void *user, const char *stage), void *pause_user) {
     if (moved) *moved = 0;
     size_t total_moved = 0, total_peer = 0, total_removed = 0;
     bool had_damage = false;
     text msg_dir = {0};
     add(&msg_dir, folder), add(&msg_dir, "/messages");
-    if (msg_dir.failed) return S_DAMAGED;
+    if (msg_dir.failed) {
+        set_fail_kind(kind_out, ARCHIVE_FAIL_OOM);
+        return S_DAMAGED;
+    }
 
     uint64_t now = p_now();
     char *cursor = NULL;
@@ -1484,13 +1541,16 @@ s_result archive_store(const char *folder, size_t limit, size_t *moved, text *re
             p_free(cursor);
             text_free(&msg_dir);
             if (report) add(report, "there is no store here: run helio init\n");
+            set_fail_kind(kind_out, ARCHIVE_FAIL_READ);
             return S_DAMAGED;
         }
         if (lr != P_OK || b.ids.failed) {
+            bool oom = b.ids.failed || p_oom();
             list_free(&b.ids);
             p_free(cursor);
             text_free(&msg_dir);
-            if (report) add(report, "the store cannot be read\n");
+            if (report) add(report, oom ? "out of memory\n" : "the store cannot be read\n");
+            set_fail_kind(kind_out, oom ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
             return S_DAMAGED;
         }
         if (b.ids.count == 0) {
@@ -1498,9 +1558,14 @@ s_result archive_store(const char *folder, size_t limit, size_t *moved, text *re
             break;
         }
         sort_list(&b.ids);
+#ifdef HELIO_TEST_HOOKS
+        batch_events be = {.items = archive_fail_batch_oom ? NULL : p_alloc(b.ids.count * sizeof *be.items), .count = b.ids.count};
+#else
         batch_events be = {.items = p_alloc(b.ids.count * sizeof *be.items), .count = b.ids.count};
+#endif
         if (!be.items) {
             list_free(&b.ids);
+            set_fail_kind(kind_out, ARCHIVE_FAIL_OOM);
             had_damage = true;
             break;
         }
@@ -1508,13 +1573,19 @@ s_result archive_store(const char *folder, size_t limit, size_t *moved, text *re
 
         /* One directory pass collects all .link.* and .seen.* for the entire batch! */
         if (!populate_batch_events(folder, &be)) {
+            bool oom = p_oom();
             had_damage = true;
-            if (report) add(report, "the store cannot be read\n");
+            set_fail_kind(kind_out, oom ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
+            if (report) add(report, oom ? "out of memory\n" : "the store cannot be read\n");
         } else {
             size_t batch_post_removed = 0;
             for (size_t i = 0; i < be.count; i++) {
+                size_t rep_before = report ? report->length : 0;
                 s_result r = copy_and_unlink_post(folder, &be.items[i], now, report, pause, pause_user);
-                if (r == S_DAMAGED) had_damage = true;
+                if (r == S_DAMAGED) {
+                    had_damage = true;
+                    classify_report_tail(report, rep_before, kind_out);
+                }
                 if (be.items[i].post_removed) {
                     batch_post_removed++;
                     if (!be.items[i].peer_moved) {
@@ -1532,16 +1603,20 @@ s_result archive_store(const char *folder, size_t limit, size_t *moved, text *re
             /* One single post-unlink scan collects any late .seen.* marks for all moved jobs in this batch! */
             if (batch_post_removed > 0) {
                 if (!populate_batch_events(folder, &be)) {
+                    bool oom = p_oom();
                     had_damage = true;
-                    if (report) add(report, "the store cannot be read\n");
+                    set_fail_kind(kind_out, oom ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
+                    if (report) add(report, oom ? "out of memory\n" : "the store cannot be read\n");
                 } else {
                     for (size_t i = 0; i < be.count; i++) {
                         if (!be.items[i].post_removed) continue;
+                        size_t rep_before = report ? report->length : 0;
                         const char *why = NULL;
                         s_result sw = sweep_item_tail(folder, &be.items[i], pause, pause_user, &why);
                         if (sw != S_OK) {
                             add_report(report, be.items[i].id, why);
                             had_damage = true;
+                            classify_report_tail(report, rep_before, kind_out);
                         }
                     }
                 }
@@ -1564,6 +1639,7 @@ s_result archive_store(const char *folder, size_t limit, size_t *moved, text *re
         p_free(cursor);
         cursor = next_cursor;
         if (!cursor) {
+            set_fail_kind(kind_out, ARCHIVE_FAIL_OOM);
             had_damage = true;
             break;
         }
@@ -1575,7 +1651,14 @@ s_result archive_store(const char *folder, size_t limit, size_t *moved, text *re
     return (total_moved > 0 || total_peer > 0) ? S_OK : S_NOTHING;
 }
 
-s_result archive_daily(const char *folder, text *report, void (*pause)(void *user, const char *stage), void *pause_user) {
+s_result archive_store(const char *folder, size_t limit, size_t *moved, text *report,
+                       void (*pause)(void *user, const char *stage), void *pause_user) {
+    return archive_store_ex(folder, limit, moved, report, NULL, pause, pause_user);
+}
+
+s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *kind_out,
+                          void (*pause)(void *user, const char *stage), void *pause_user) {
+    if (kind_out) *kind_out = ARCHIVE_FAIL_NONE;
     uint64_t now = p_now();
     text day = {0}, sdir = {0}, mark = {0}, unique = {0};
     add_time(&day, now);
@@ -1584,19 +1667,26 @@ s_result archive_daily(const char *folder, text *report, void (*pause)(void *use
     add(&mark, sdir.data ? sdir.data : ""), add(&mark, "/"), add(&mark, day.data ? day.data : ""), add(&mark, ".archived");
     add_number(&unique, p_tick(), 0);
     bool full = day.failed || sdir.failed || mark.failed || unique.failed;
+    if (full) {
+        set_fail_kind(kind_out, ARCHIVE_FAIL_OOM);
+        text_free(&day), text_free(&sdir), text_free(&mark), text_free(&unique);
+        return S_DAMAGED;
+    }
     char *there = NULL;
     size_t tlen = 0;
-    p_result got = full ? P_FAILED : p_read(mark.data, 64, &there, &tlen);
+    p_result got = p_read(mark.data, 64, &there, &tlen);
     p_free(there);
     if (got == P_OK) {
         text_free(&day), text_free(&sdir), text_free(&mark), text_free(&unique);
         return S_OK;
     }
     if (got != P_MISSING) {
+        set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
         text_free(&day), text_free(&sdir), text_free(&mark), text_free(&unique);
         return S_DAMAGED;
     }
     if (p_folder(sdir.data) != P_OK) {
+        set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
         text_free(&day), text_free(&sdir), text_free(&mark), text_free(&unique);
         return S_DAMAGED;
     }
@@ -1608,9 +1698,15 @@ s_result archive_daily(const char *folder, text *report, void (*pause)(void *use
     unsigned start_slot = 0;
     text legacy = {0};
     add(&legacy, sdir.data), add(&legacy, "/"), add(&legacy, day.data), add(&legacy, ".claiming");
+    if (legacy.failed) {
+        text_free(&legacy);
+        set_fail_kind(kind_out, ARCHIVE_FAIL_OOM);
+        text_free(&day), text_free(&sdir), text_free(&mark), text_free(&unique);
+        return S_DAMAGED;
+    }
     char *ldata = NULL;
     size_t llen = 0;
-    p_result lgot = legacy.failed ? P_FAILED : p_read(legacy.data, 128, &ldata, &llen);
+    p_result lgot = p_read(legacy.data, 128, &ldata, &llen);
     text_free(&legacy);
     if (lgot == P_OK) {
         const char *p = ldata;
@@ -1625,6 +1721,7 @@ s_result archive_daily(const char *folder, text *report, void (*pause)(void *use
         if (start_slot > 10) start_slot = 10;
     } else if (lgot != P_MISSING) {
         p_free(ldata);
+        set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
         text_free(&day), text_free(&sdir), text_free(&mark), text_free(&unique);
         return S_DAMAGED;
     }
@@ -1636,10 +1733,17 @@ s_result archive_daily(const char *folder, text *report, void (*pause)(void *use
         text sp = {0}, sbody = {0};
         add(&sp, sdir.data), add(&sp, "/"), add(&sp, day.data), add(&sp, ".slot."), add_number(&sp, slot, 0);
         add_number(&sbody, p_now(), 0), add(&sbody, "\n");
-        p_result sw = (sp.failed || sbody.failed) ? P_FAILED : p_create_excl(sp.data, sbody.data, sbody.length);
+        if (sp.failed || sbody.failed) {
+            text_free(&sp), text_free(&sbody);
+            set_fail_kind(kind_out, ARCHIVE_FAIL_OOM);
+            res = S_DAMAGED;
+            break;
+        }
+        p_result sw = p_create_excl(sp.data, sbody.data, sbody.length);
         text_free(&sp), text_free(&sbody);
         if (sw == P_EXISTS) continue;
         if (sw != P_OK) {
+            set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
             res = S_DAMAGED;
             break;
         }
@@ -1647,10 +1751,21 @@ s_result archive_daily(const char *folder, text *report, void (*pause)(void *use
            only on non-damaged completion so concurrent peers never publish .archived while a live slot runs. */
         size_t moved = 0;
         unsigned long holds_before = p_holds_held();
-        s_result ar = archive_store(folder, 20, &moved, report, pause, pause_user);
+#ifdef HELIO_TEST_HOOKS
+        s_result ar;
+        if (archive_fail_daily_hold) {
+            p_test_note_hold();
+            ar = S_DAMAGED;
+        } else {
+            ar = archive_store_ex(folder, 20, &moved, report, kind_out, pause, pause_user);
+        }
+#else
+        s_result ar = archive_store_ex(folder, 20, &moved, report, kind_out, pause, pause_user);
+#endif
         spent += moved;
         if (ar == S_DAMAGED) {
             if (p_holds_held() != holds_before) { /* a held folder stopped it: give the slot back for a later call */
+                set_fail_kind(kind_out, ARCHIVE_FAIL_HELD);
                 text back = {0};
                 add(&back, sdir.data), add(&back, "/"), add(&back, day.data), add(&back, ".slot."), add_number(&back, slot, 0);
                 if (!back.failed) p_remove(back.data);
@@ -1661,9 +1776,16 @@ s_result archive_daily(const char *folder, text *report, void (*pause)(void *use
         }
         text dp = {0};
         add(&dp, sdir.data), add(&dp, "/"), add(&dp, day.data), add(&dp, ".done."), add_number(&dp, slot, 0);
-        p_result dw = dp.failed ? P_FAILED : p_write(dp.data, "done\n", 5, false, unique.data);
+        if (dp.failed) {
+            text_free(&dp);
+            set_fail_kind(kind_out, ARCHIVE_FAIL_OOM);
+            res = S_DAMAGED;
+            break;
+        }
+        p_result dw = p_write(dp.data, "done\n", 5, false, unique.data);
         text_free(&dp);
         if (dw != P_OK && dw != P_EXISTS) {
+            set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
             res = S_DAMAGED;
             break;
         }
@@ -1683,22 +1805,37 @@ s_result archive_daily(const char *folder, text *report, void (*pause)(void *use
             for (unsigned slot = start_slot; slot < 10 && all_finished; slot++) {
                 text dp = {0};
                 add(&dp, sdir.data), add(&dp, "/"), add(&dp, day.data), add(&dp, ".done."), add_number(&dp, slot, 0);
+                if (dp.failed) {
+                    text_free(&dp);
+                    set_fail_kind(kind_out, ARCHIVE_FAIL_OOM);
+                    res = S_DAMAGED;
+                    all_finished = false;
+                    break;
+                }
                 char *dd = NULL;
                 size_t dl = 0;
-                p_result dr = dp.failed ? P_FAILED : p_read(dp.data, 32, &dd, &dl);
+                p_result dr = p_read(dp.data, 32, &dd, &dl);
                 p_free(dd);
                 text_free(&dp);
                 if (dr == P_OK) continue;
                 if (dr != P_MISSING) {
+                    set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
                     res = S_DAMAGED;
                     all_finished = false;
                     break;
                 }
                 text sp = {0};
                 add(&sp, sdir.data), add(&sp, "/"), add(&sp, day.data), add(&sp, ".slot."), add_number(&sp, slot, 0);
+                if (sp.failed) {
+                    text_free(&sp);
+                    set_fail_kind(kind_out, ARCHIVE_FAIL_OOM);
+                    res = S_DAMAGED;
+                    all_finished = false;
+                    break;
+                }
                 char *sd = NULL;
                 size_t sl = 0;
-                p_result sr = sp.failed ? P_FAILED : p_read(sp.data, 64, &sd, &sl);
+                p_result sr = p_read(sp.data, 64, &sd, &sl);
                 if (sr == P_MISSING) {
                     p_free(sd);
                     text_free(&sp);
@@ -1708,6 +1845,7 @@ s_result archive_daily(const char *folder, text *report, void (*pause)(void *use
                 if (sr != P_OK) {
                     p_free(sd);
                     text_free(&sp);
+                    set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
                     res = S_DAMAGED;
                     all_finished = false;
                     break;
@@ -1725,6 +1863,7 @@ s_result archive_daily(const char *folder, text *report, void (*pause)(void *use
                     if (mr == P_OK) sts = mt;
                     else if (mr != P_MISSING) {
                         text_free(&sp);
+                        set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
                         res = S_DAMAGED;
                         all_finished = false;
                         break;
@@ -1741,13 +1880,26 @@ s_result archive_daily(const char *folder, text *report, void (*pause)(void *use
         if (all_finished) {
             text body = {0};
             add_number(&body, (uint64_t)spent, 0), add(&body, "\n");
-            p_result wr = body.failed ? P_FAILED : p_write(mark.data, body.data, body.length, false, unique.data);
-            text_free(&body);
-            if (wr != P_OK && wr != P_EXISTS) res = S_DAMAGED;
+            if (body.failed) {
+                text_free(&body);
+                set_fail_kind(kind_out, ARCHIVE_FAIL_OOM);
+                res = S_DAMAGED;
+            } else {
+                p_result wr = p_write(mark.data, body.data, body.length, false, unique.data);
+                text_free(&body);
+                if (wr != P_OK && wr != P_EXISTS) {
+                    set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
+                    res = S_DAMAGED;
+                }
+            }
         }
     }
     text_free(&day), text_free(&sdir), text_free(&mark), text_free(&unique);
     return res;
+}
+
+s_result archive_daily(const char *folder, text *report, void (*pause)(void *user, const char *stage), void *pause_user) {
+    return archive_daily_ex(folder, report, NULL, pause, pause_user);
 }
 
 typedef struct {

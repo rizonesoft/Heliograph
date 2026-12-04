@@ -3372,6 +3372,113 @@ class Archive(Base):
         self.assertEqual(by_id[stale_open]["state"], "open")
         self.assertEqual(by_id[stale_taken]["state"], "taken")
 
+    def test_the_daily_archive_says_why_it_failed(self):
+        # 1. Damaged foreign-project .post: stderr and --json problems name damaged message + both commands, never foreign id.
+        healthy = self.send("tell", "os/userland", "os/main", "Healthy note", "body")
+        foreign_id = "1700000000000000-f0e1aa"
+        put(self.store / f"messages/{foreign_id}.post", "id: broken\n\nno-valid-headers")
+        for use_json in (False, True):
+            args = ("--json",) if use_json else ()
+            r = self.helio(*args, me="os/userland")
+            self.assertEqual(r.returncode, 3, (use_json, r.stdout, r.stderr))
+            self.assertNotIn(foreign_id.encode(), r.stdout)
+            self.assertNotIn(foreign_id.encode(), r.stderr)
+            expected = "daily archive failed: damaged message; run helio archive or helio check"
+            if use_json:
+                data = json.loads(r.stdout.decode())
+                self.assertIn(expected, data.get("problems", []), data)
+                self.assertTrue(any(m["id"] == healthy for m in data["messages"]))
+            else:
+                self.assertIn(f"helio: {expected}\n".encode(), r.stderr)
+                self.assertIn(healthy.encode(), r.stdout)
+        (self.store / f"messages/{foreign_id}.post").unlink()
+
+        # Use distinct future UTC days (each with its summary snapshot pre-created via `helio summary`) so
+        # first_call_snapshot succeeds and archive_daily runs against an otherwise healthy inbox.
+        base_day = (int(time.time()) // 86400 + 2) * 86400
+
+        # 2. Lone write error on an otherwise healthy inbox: an eligible closed job exists in an older month,
+        #    and that month's archive folder is blocked by a regular file so inbox() itself stays 100% healthy.
+        day2_us = (base_day + 0 * 86400 + 3600) * 1_000_000
+        old_us = day2_us - 45 * 86400 * 1_000_000
+        old_job = run_at(self.store, old_us, "ask", "os/userland", "Old job", body=b"b", me="os/main").stdout.decode().strip()
+        self.assertEqual(run_at(self.store, old_us + 1, "take", old_job, me="os/userland").returncode, 0)
+        self.assertEqual(run_at(self.store, old_us + 2, "done", old_job, "finished", me="os/userland").returncode, 0)
+        self.assertEqual(run_at(self.store, day2_us, "summary", me=None).returncode, 0)
+        old_month = time.strftime("%Y-%m", time.gmtime(old_us / 1_000_000))
+        arch_dir = self.store / "archive"
+        arch_dir.mkdir(exist_ok=True)
+        month_blocker = arch_dir / old_month
+        if month_blocker.is_dir():
+            shutil.rmtree(month_blocker)
+        month_blocker.write_text("blocker")
+        try:
+            expected_write = "daily archive failed: write error; run helio archive or helio check"
+            r_txt = run_at(self.store, day2_us + 1, "inbox", me="os/userland")
+            self.assertEqual(r_txt.returncode, 3, r_txt.stderr)
+            self.assertEqual(r_txt.stderr, f"helio: {expected_write}\n".encode())
+            self.assertIn(healthy.encode(), r_txt.stdout)
+            r_js = run_at(self.store, day2_us + 2, "inbox", "--json", me="os/userland")
+            self.assertEqual(r_js.returncode, 3, r_js.stdout)
+            data = json.loads(r_js.stdout.decode())
+            self.assertEqual(data.get("error"), expected_write)
+            self.assertEqual(data.get("problems"), [expected_write])
+            self.assertTrue(any(m["id"] == healthy for m in data["messages"]))
+        finally:
+            month_blocker.unlink()
+
+        # 3. Unreadable archive metadata on an otherwise healthy inbox (summary/<day>.archived is a directory).
+        day3_us = (base_day + 1 * 86400 + 3600) * 1_000_000
+        day3 = time.strftime("%Y-%m-%d", time.gmtime(day3_us / 1_000_000))
+        self.assertEqual(run_at(self.store, day3_us, "summary", me=None).returncode, 0)
+        (self.store / f"summary/{day3}.archived").mkdir(parents=True, exist_ok=True)
+        expected_read = "daily archive failed: unreadable archive metadata; run helio archive or helio check"
+        r_txt = run_at(self.store, day3_us + 1, "inbox", me="os/userland")
+        self.assertEqual(r_txt.returncode, 3, r_txt.stderr)
+        self.assertEqual(r_txt.stderr, f"helio: {expected_read}\n".encode())
+        self.assertIn(healthy.encode(), r_txt.stdout)
+        r_js = run_at(self.store, day3_us + 2, "inbox", "--json", me="os/userland")
+        self.assertEqual(r_js.returncode, 3, r_js.stdout)
+        data = json.loads(r_js.stdout.decode())
+        self.assertEqual(data.get("error"), expected_read)
+        self.assertEqual(data.get("problems"), [expected_read])
+        self.assertTrue(any(m["id"] == healthy for m in data["messages"]))
+
+        # 4. Out-of-memory failure in archive_daily on a healthy store.
+        day4_us = (base_day + 2 * 86400 + 3600) * 1_000_000
+        self.assertEqual(run_at(self.store, day4_us, "summary", me=None).returncode, 0)
+        expected_oom = "daily archive failed: out of memory; run helio archive or helio check"
+        r_txt = subprocess.run([str(RACER), "--now", str(day4_us + 1), "--fail-archive-oom-cli",
+                                "--store", str(self.store), "--as", "os/userland"], capture_output=True, timeout=60)
+        self.assertEqual(r_txt.returncode, 3, r_txt.stderr)
+        self.assertEqual(r_txt.stderr, f"helio: {expected_oom}\n".encode())
+        self.assertIn(healthy.encode(), r_txt.stdout)
+        r_js = subprocess.run([str(RACER), "--now", str(day4_us + 2), "--fail-archive-oom-cli",
+                               "--json", "--store", str(self.store), "--as", "os/userland"], capture_output=True, timeout=60)
+        self.assertEqual(r_js.returncode, 3, r_js.stdout)
+        data = json.loads(r_js.stdout.decode())
+        self.assertEqual(data.get("error"), expected_oom)
+        self.assertEqual(data.get("problems"), [expected_oom])
+        self.assertTrue(any(m["id"] == healthy for m in data["messages"]))
+
+        # 5. Held archive folder during daily archive: one held diagnostic with both commands in text, FOLDER_HELD error + actionable problems in JSON.
+        day5_us = (base_day + 3 * 86400 + 3600) * 1_000_000
+        self.assertEqual(run_at(self.store, day5_us, "summary", me=None).returncode, 0)
+        folder_held = "a store folder is held by another program; try again"
+        expected_held = f"daily archive failed: {folder_held}; run helio archive or helio check"
+        r_txt = subprocess.run([str(RACER), "--now", str(day5_us + 1), "--fail-archive-hold-cli",
+                                "--store", str(self.store), "--as", "os/userland"], capture_output=True, timeout=60)
+        self.assertEqual(r_txt.returncode, 3, r_txt.stderr)
+        self.assertEqual(r_txt.stderr, f"helio: {expected_held}\n".encode())
+        self.assertIn(healthy.encode(), r_txt.stdout)
+        r_js = subprocess.run([str(RACER), "--now", str(day5_us + 2), "--fail-archive-hold-cli",
+                               "--json", "--store", str(self.store), "--as", "os/userland"], capture_output=True, timeout=60)
+        self.assertEqual(r_js.returncode, 3, r_js.stdout)
+        data = json.loads(r_js.stdout.decode())
+        self.assertEqual(data.get("error"), folder_held)
+        self.assertEqual(data.get("problems"), [expected_held])
+        self.assertTrue(any(m["id"] == healthy for m in data["messages"]))
+
 
 class HoldBase(Base):
     """A second process that holds a store folder, and probes of what the platform met (D01 T01 §24, §25)."""
@@ -3829,6 +3936,8 @@ class HeldFolders(HoldBase):
             r = run_at(self.store, tomorrow + k, "inbox", me="os/userland")
             self.assertEqual(r.returncode, 3, r)
             self.assertIn(self.HELD, r.stderr)
+            self.assertIn(b"helio archive", r.stderr)
+            self.assertIn(b"helio check", r.stderr)
         self.assertIsNone(holder.poll())
         self.release(holder)
         self.assertTrue((self.store / "messages" / f"{old}.post").exists())

@@ -50,6 +50,9 @@ unsigned long p_holds_held(void);
 /* Starts a call: until one of its holds ends P_HELD, a hold waits out a refusal; after that, the call's later holds try
    once, so a listing of many jobs under one held folder fails in one wait, not one per job. */
 void p_holds_call(void);
+#ifdef HELIO_TEST_HOOKS
+void p_test_note_hold(void);
+#endif
 /* Current working directory as newly allocated UTF-8 string, or P_FAILED. */
 p_result p_cwd(char **path_out);
 p_result p_list(const char *path, bool (*each)(void *user, const char *name), void *user);

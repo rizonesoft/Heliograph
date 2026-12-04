@@ -87,7 +87,19 @@ bool archive_is_clean_remnant(const char *folder, const char *id, const char *ev
 s_result archive_store(const char *folder, size_t limit, size_t *moved, text *report,
                        void (*pause)(void *user, const char *stage), void *pause_user);
 
+/* Allocation-independent cause of an archive_store / archive_daily failure. */
+typedef enum archive_fail_kind {
+    ARCHIVE_FAIL_NONE = 0,
+    ARCHIVE_FAIL_DAMAGED,
+    ARCHIVE_FAIL_HELD,
+    ARCHIVE_FAIL_WRITE,
+    ARCHIVE_FAIL_READ,
+    ARCHIVE_FAIL_OOM
+} archive_fail_kind;
+
 /* Daily auto-archive of at most 200 eligible jobs, gated by summary/<YYYY-MM-DD>.archived and slot files. */
+s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *kind_out,
+                          void (*pause)(void *user, const char *stage), void *pause_user);
 s_result archive_daily(const char *folder, text *report, void (*pause)(void *user, const char *stage), void *pause_user);
 
 #ifdef HELIO_TEST_HOOKS

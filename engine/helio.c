@@ -92,6 +92,7 @@ static struct {
     text body, warnings, problems, fields;
     json_list members; /* the members of those fields, in fields */
     bool own_problems; /* the command gave its own "problems" (check) */
+    bool force_problems; /* emit "problems" even for a single error (daily archive failure) */
     bool queue_empty;  /* the queue had no job: the value is null, or {"id": null, "warnings": [...]} */
     unsigned problem_count;
     char *error;
@@ -181,7 +182,7 @@ static bool reply_send(void) {
     if (reply.warnings.length) json_key(&o, "warnings"), add(&out, "["), add(&out, reply.warnings.data), add(&out, "]");
     if (reply.error && !hook) json_put_text(&o, "error", reply.error), json_put_number(&o, "code", (uint64_t)reply.code);
     bool held_error = reply.error && same(reply.error, FOLDER_HELD); /* then its own reason is a problem, even alone */
-    if (!reply.own_problems && (reply.problem_count > 1 || ((hook || held_error) && reply.problem_count)))
+    if (!reply.own_problems && (reply.problem_count > 1 || ((hook || held_error || reply.force_problems) && reply.problem_count)))
         json_key(&o, "problems"), add(&out, "["), add(&out, reply.problems.data), add(&out, "]");
     json_object_end(&o);
     add(&out, "\n");
@@ -1692,6 +1693,16 @@ static int summary_command(options *o, void (*pause)(void *user, const char *sta
     return code;
 }
 
+static const char *daily_archive_reason(archive_fail_kind kind) {
+    switch (kind) {
+    case ARCHIVE_FAIL_HELD:  return "daily archive failed: " FOLDER_HELD "; run helio archive or helio check";
+    case ARCHIVE_FAIL_WRITE: return "daily archive failed: write error; run helio archive or helio check";
+    case ARCHIVE_FAIL_READ:  return "daily archive failed: unreadable archive metadata; run helio archive or helio check";
+    case ARCHIVE_FAIL_OOM:   return "daily archive failed: out of memory; run helio archive or helio check";
+    default:                 return "daily archive failed: damaged message; run helio archive or helio check";
+    }
+}
+
 static int run(options *o, void (*pause)(void *user, const char *stage), void *pause_user) {
     archive_pauses(pause, pause_user);
     const char *command = o->count ? o->words[0] : "inbox";
@@ -1857,8 +1868,20 @@ static int run(options *o, void (*pause)(void *user, const char *stage), void *p
     bool daily_err = false;
     if (which == 0 && !summary_err) {
         text drep = {0};
-        if (archive_daily(o->folder, &drep, pause, pause_user) != S_OK) {
-            fail("daily archive failed", 3);
+        archive_fail_kind dkind = ARCHIVE_FAIL_NONE;
+        unsigned long holds_before_daily = p_holds_held();
+        if (archive_daily_ex(o->folder, &drep, &dkind, pause, pause_user) != S_OK) {
+            if (p_holds_held() != holds_before_daily) dkind = ARCHIVE_FAIL_HELD;
+            const char *why = daily_archive_reason(dkind);
+            reply.force_problems = true;
+            if (dkind == ARCHIVE_FAIL_HELD && !reply.on) {
+                if (!held_said) {
+                    held_said = true;
+                    p_error("helio: "), p_error(why), p_error("\n");
+                }
+            } else {
+                fail(why, 3);
+            }
             daily_err = true;
         }
         text_free(&drep);

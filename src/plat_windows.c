@@ -190,6 +190,9 @@ static unsigned long holds_held = 0, holds_at_call = 0; /* one call at a time: H
 unsigned long p_holds_held(void) { return holds_held; }
 void p_holds_call(void) { holds_at_call = holds_held; }
 static bool call_held(void) { return holds_held != holds_at_call; } /* this call has met a held folder already */
+#ifdef HELIO_TEST_HOOKS
+void p_test_note_hold(void) { holds_held++; }
+#endif
 
 #ifdef HELIO_TEST_HOOKS
 /* Runs the wait against an operation refused every time with error; returns its tries, sets *ms to their time and
