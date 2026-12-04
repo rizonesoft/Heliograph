@@ -1042,6 +1042,8 @@ Filed 2026-11-30 from an operator question (does Heliograph work completely with
 
 ## 31. Stale work named stale in the inbox
 
+> **Started:** 2026-12-04T12:44Z
+
 Filed 2026-12-04 from Derick's order (Rizonetech Cadence, Marcus Steyn's jobs `947cf6`, `09aa7e` and `e2ce9a` in the Cadence Heliograph store). The inbox showed the same items from 29 November all morning and hid four of the day's messages, so work reached nobody for over an hour. Derick, 11:22: "the 5 line limit should be a 99 line limit with stale entries priority first and then oldest first". Heliograph already names two late states, `overdue` (a job past its `--due`, `watch_classify_job` in `engine/watch.c`) and `silent` (a taker gone quiet, §5); it has no "stale". Stale is defined here as: a job past its `--due` (overdue); a job taken more than 7 days ago and not done or refused (`job.when` of the take, `engine/store.h`); an open job or an unopened heads-up, finding or answer sent more than 3 days ago. A stale row is marked `stale` in text and `"stale": true` in `--json`. Nothing about staleness archives or hides anything: archiving still moves only closed jobs and seen messages (§2, §12).
 
 **Phase:** 3
