@@ -9468,7 +9468,13 @@ class Sessions(Base):
         helped = self.helio("help", me=None).stdout.decode()
         hello_lines = [line for line in helped.splitlines() if "helio hello <agent>" in line]
         self.assertEqual(len(hello_lines), 1, hello_lines)
-        for token in ("hook claude", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDE_CODE_SESSION_ID"):
+        for token in (
+            "hook claude",
+            "CODEX_THREAD_ID",
+            "ANTIGRAVITY_CONVERSATION_ID",
+            "CLAUDE_CODE_SESSION_ID",
+            "like hook claude, outranks CODEX_THREAD_ID, ANTIGRAVITY_CONVERSATION_ID, CLAUDE_CODE_SESSION_ID",
+        ):
             self.assertIn(token, hello_lines[0])
         root = Path(__file__).resolve().parent.parent
         readme = (root / "README.md").read_text(encoding="utf-8")
@@ -9481,6 +9487,20 @@ class Sessions(Base):
             self.assertIn(token, hello_rows[0])
         self.assertLessEqual(len(silent_rows[0]), 120)
         self.assertLessEqual(len(hello_rows[0]), 120)
+        cmd_table_end = re.search(r"\| Command \| What it does \|\n\| --- \| --- \|\n(?:\|.*\n)+\n([^\n]+)\n\n\| Option \| What it does \|", readme)
+        self.assertIsNotNone(cmd_table_end, "README must carry a one-line prose note directly below the command table")
+        note = cmd_table_end.group(1)
+        for phrase in (
+            "neither `--session` nor `HELIO_SESSION` is set",
+            "only one nonempty integration variable",
+            "`CODEX_THREAD_ID` for `codex`",
+            "`ANTIGRAVITY_CONVERSATION_ID` for `antigravity`",
+            "`CLAUDE_CODE_SESSION_ID` for `claude`",
+            "`helio hello`",
+            "`helio hook claude`",
+            "always outranks an inferred agent for the same session across repositories",
+        ):
+            self.assertIn(phrase, note)
         design = (root / "docs/specs/2026-11-23-heliograph-design.md").read_text(encoding="utf-8")
         reader_sec = design[design.index("## How does it find the reader?"):design.index("## How does it reach the reader?")]
         for phrase in (

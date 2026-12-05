@@ -387,6 +387,9 @@ bool place_parse_session(const char *data, size_t length, session_info *out) {
         pos = end < length ? end + 1 : length;
     }
     bool whole = have_time && (have_end || (have_agent && have_repo && have_session && data[length - 1] == '\n'));
+    /* Translate the un-shipped intermediate `agent-found: yes` format with found_agent_when = 0: that writer
+       overwrote agent-time on refresh, so the original inference time cannot be recovered and translating it
+       to zero can let another repository's inferred agent win when merging records for the same session. */
     if (whole && legacy_agent_found && *out->agent) {
         if (!*out->found_agent) copy_str(out->found_agent, sizeof out->found_agent, out->agent);
         out->found_agent_when = 0, have_found_time = true;
