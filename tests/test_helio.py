@@ -4352,16 +4352,15 @@ class Archive(Base):
             put(st / f"messages/{jid}.link.0001", l1)
 
         # (a) Interleaved filenames across forced --batch-size 2 boundary + racing late .seen.* mark.
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as ptmp:
             st = Path(tmp)
+            pdir = Path(ptmp)
             put(st / "helio.conf", "project: os\n")
             self.assertEqual(run(st, "init", me=None).returncode, 0)
             self.assertEqual(run(st, "summary", me=None).returncode, 0)
             ids = [f"{old_us + i:016d}-aa{i:04d}" for i in range(1, 6)]
             for jid in ids:
                 make_job(st, jid)
-            pdir = st.parent / f"p38a_{os.getpid()}"
-            pdir.mkdir(exist_ok=True)
             p = subprocess.Popen(
                 [str(RACER), "--count-list-cli", "--batch-size", "2", "--pause-cli", "before-remove-post", str(pdir),
                  "archive", "--store", str(st)],
@@ -4404,8 +4403,9 @@ class Archive(Base):
             self.assertIn(b"the store cannot be read", r_fail.stderr)
             self.assertEqual(run(st, "check", me=None).returncode, 0)
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as ptmp_b:
             st = Path(tmp)
+            pdir_b = Path(ptmp_b)
             put(st / "helio.conf", "project: os\n")
             self.assertEqual(run(st, "init", me=None).returncode, 0)
             self.assertEqual(run(st, "summary", me=None).returncode, 0)
@@ -4418,8 +4418,6 @@ class Archive(Base):
             self.assertEqual([p.name for p in (st / "summary").iterdir() if ".slot." in p.name or ".done." in p.name or ".archived" in p.name], [])
             # Fail post-batch late-tail p_list (after slot.0 spent its move AND a reader wrote a late .seen.* mark):
             # spent slot.0 stays (no .done.0), .archived unpublished, late mark remains live, and retry archives & removes it.
-            pdir_b = st.parent / f"p38b_{os.getpid()}"
-            pdir_b.mkdir(exist_ok=True)
             p_d2 = subprocess.Popen(
                 [str(RACER), "--fail-list-after-cli", "5", "--pause-cli", "before-remove-post", str(pdir_b),
                  "inbox", "--store", str(st), "--as", "os/userland"],
@@ -4446,15 +4444,14 @@ class Archive(Base):
             self.assertEqual(run(st, "check", me=None).returncode, 0)
 
         # (b2) Daily late-tail sweep runs BEFORE .done.0 under live slot_ctl (fenced against .archived / expiry).
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as ptmp_f:
             st = Path(tmp)
+            pdir_f = Path(ptmp_f)
             put(st / "helio.conf", "project: os\n")
             self.assertEqual(run(st, "init", me=None).returncode, 0)
             self.assertEqual(run(st, "summary", me=None).returncode, 0)
             jid = f"{old_us + 10:016d}-bd0001"
             make_job(st, jid)
-            pdir_f = st.parent / f"p38f_{os.getpid()}"
-            pdir_f.mkdir(exist_ok=True)
             p_f = subprocess.Popen(
                 [str(RACER), "--pause-cli", "before-remove-post,before-remove-seen", str(pdir_f),
                  "inbox", "--store", str(st), "--as", "os/userland"],
@@ -4478,9 +4475,12 @@ class Archive(Base):
             self.assertTrue((st / f"messages/{jid}.seen.os+userland").exists(), "fenced late-tail sweep must not remove live mark after .archived")
 
         # (b3) Overlapping daily inboxes race for the last free slot while a late .seen.* mark is outstanding:
-        # owner 1 loses slot.1 to a peer, so it sweeps its late mark under slot.0's live ctl BEFORE writing .done.0.
-        with tempfile.TemporaryDirectory() as tmp:
+        # slot.1 is free throughout slot.0's batch and is claimed by a peer right at before-next-slot-claim (after
+        # slot.0 finishes its 20 moves); owner 1 loses the pre-claim and immediately sweeps its late mark under
+        # slot.0's live ctl BEFORE writing .done.0.
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as ptmp_r:
             st = Path(tmp)
+            pdir_r = Path(ptmp_r)
             put(st / "helio.conf", "project: os\n")
             self.assertEqual(run(st, "init", me=None).returncode, 0)
             self.assertEqual(run(st, "summary", me=None).returncode, 0)
@@ -4491,10 +4491,8 @@ class Archive(Base):
             ids_r = [f"{old_us + 200 + i:016d}-be{i:04d}" for i in range(1, 26)]
             for jid in ids_r:
                 make_job(st, jid)
-            pdir_r = st.parent / f"p38r_{os.getpid()}"
-            pdir_r.mkdir(exist_ok=True)
             p_r = subprocess.Popen(
-                [str(RACER), "--pause-cli", "before-remove-post", str(pdir_r),
+                [str(RACER), "--pause-cli", "before-remove-post,before-next-slot-claim", str(pdir_r),
                  "inbox", "--store", str(st), "--as", "os/userland"],
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=st, env=clean_env,
             )
@@ -4502,9 +4500,13 @@ class Archive(Base):
                 self.wait_for(pdir_r / "paused.before-remove-post")
                 self.assertEqual(run(st, "show", ids_r[0], me="os/userland").returncode, 0)
                 self.assertTrue((st / f"messages/{ids_r[0]}.seen.os+userland").exists())
-                # Peer claims slot.1 (the last remaining slot) before owner 1 finishes slot.0.
-                put(st / f"summary/{day_name}.slot.1", "9999999999999999\n")
                 put(pdir_r / "resume.before-remove-post", "go")
+                # Wait until slot.0 has finished its 20 moves and is about to pre-claim slot.1 (with .done.0 NOT yet written).
+                self.wait_for(pdir_r / "paused.before-next-slot-claim")
+                self.assertFalse((st / f"summary/{day_name}.done.0").exists(), ".done.0 must not exist before slot handoff")
+                # Peer claims slot.1 (the last remaining slot) at this exact handoff boundary.
+                put(st / f"summary/{day_name}.slot.1", "9999999999999999\n")
+                put(pdir_r / "resume.before-next-slot-claim", "go")
                 _, err_r = p_r.communicate(timeout=30)
             finally:
                 if p_r.poll() is None:
@@ -4558,22 +4560,36 @@ class Archive(Base):
             put(st / f"messages/{bid_ref}.post", f"id: {bid_ref}\ntime: {old_iso}\nfrom: os/main\nto: os/all\nkind: headsup\nabout: \nurgency: next\nre: \ndue: \nlength: 4\nsubject: bcast-ref\n\nbody")
             put(st / f"messages/{bid_ref}.seen.os+alpha", "seen\n")
             put(st / f"messages/{bid_ref}.seen.os+beta", "seen\n")
-            pdir = st.parent / f"p38d_{os.getpid()}"
-            pdir.mkdir(exist_ok=True)
-            p = subprocess.Popen(
-                [str(RACER), "--pause-cli", "before-remove-post", str(pdir), "archive", "--store", str(st)],
-                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=st, env=clean_env,
-            )
-            try:
-                self.wait_for(pdir / "paused.before-remove-post")
-                self.assertIn(run(st, "inbox", me="os/gamma").returncode, (0, 1))
-                put(pdir / "resume.before-remove-post", "go")
-                _, err = p.communicate(timeout=30)
-            finally:
-                if p.poll() is None:
-                    p.kill()
+            with tempfile.TemporaryDirectory() as ptmp_d:
+                pdir = Path(ptmp_d)
+                p = subprocess.Popen(
+                    [str(RACER), "--pause-cli", "before-remove-post", str(pdir), "archive", "--store", str(st)],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=st, env=clean_env,
+                )
+                try:
+                    self.wait_for(pdir / "paused.before-remove-post")
+                    self.assertIn(run(st, "inbox", me="os/gamma").returncode, (0, 1))
+                    put(pdir / "resume.before-remove-post", "go")
+                    _, err = p.communicate(timeout=30)
+                finally:
+                    if p.poll() is None:
+                        p.kill()
             self.assertEqual(p.returncode, 1, err)
             self.assertTrue((st / f"messages/{bid_ref}.post").exists(), "broadcast must remain live when new lane joined before unlink")
+
+            # Truncated archive post beside a live broadcast with no qualifying seen mark MUST surface damage (exit 3).
+            with tempfile.TemporaryDirectory() as tmp3:
+                st3 = Path(tmp3)
+                put(st3 / "helio.conf", "project: os\n")
+                self.assertEqual(run(st3, "init", me=None).returncode, 0)
+                bid_bad = f"{old_us + 301:016d}-dg0301"
+                put(st3 / f"messages/{bid_bad}.post",
+                    f"id: {bid_bad}\ntime: {old_iso}\nfrom: os/main\nto: os/all\nkind: headsup\nabout: \nurgency: next\nre: \ndue: \nlength: 4\nsubject: bad\n\nbody")
+                (st3 / "archive/2025-02").mkdir(parents=True, exist_ok=True)
+                put(st3 / f"archive/2025-02/{bid_bad}.post", "truncated\n")
+                r_bad = run(st3, "archive", me=None)
+                self.assertEqual(r_bad.returncode, 3, r_bad.stderr)
+                self.assertIn(bid_bad.encode(), r_bad.stderr)
 
             # Recovery case: 15 live duplicates of already-archived /all broadcasts in a populated 100-message month,
             # with archived-only seen marks and empty sessions/: archive/2025-02 is listed AT MOST ONCE (not per duplicate).

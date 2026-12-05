@@ -1350,7 +1350,12 @@ static bool gather_arch_seen_snap(void *user, const char *name) {
    and finds the target ID's marks in O(log N) via binary search on the heapsorted month snapshot. */
 static s_result arch_seen_cache_marks(arch_seen_cache *c, const char *folder, const char *id, str_list *out) {
     char month[8];
-    if (!archive_month(id, month)) return S_OK;
+    if (!archive_month(id, month)) return S_DAMAGED;
+    store tmp = {.folder = folder};
+    message am = {0};
+    s_result mr = archive_read_message(&tmp, id, &am);
+    message_free(&am);
+    if (mr != S_OK) return mr;
     arch_month_entry *ent = NULL;
     for (size_t i = 0; i < c->count; i++) {
         if (same(c->items[i].month, month)) {
@@ -3157,6 +3162,7 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
            is won, we still hold `slot` live and fenced, so we sweep all daily_moved right now before writing .done.<slot>. */
         bool snap_done = (ar == S_NOTHING) || (daily_snap.loaded && daily_snap.cursor >= daily_snap.snap.count);
         if (daily_moved.count > 0 && !snap_done) {
+            if (pause) pause(pause_user, "before-next-slot-claim");
             while (next_scan < end_slot) {
                 unsigned cand = next_scan++;
                 if (try_claim_daily_slot(sdir.data, day.data, cand, day_start, day_end, unique.data, mark.data,
