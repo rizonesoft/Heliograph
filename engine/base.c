@@ -87,7 +87,10 @@ bool read_time(const char *t, uint64_t *microseconds) {
         }
     }
     uint64_t y = part[0], m = part[1], d = part[2];
-    if (t[20] || y < 1970 || m < 1 || m > 12 || d < 1 || d > 31 || part[3] > 23 || part[4] > 59 || part[5] > 60) return false;
+    if (t[20] || y < 1970 || m < 1 || m > 12 || d < 1 || part[3] > 23 || part[4] > 59 || part[5] > 59) return false;
+    static const uint8_t mdays[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    uint64_t leap = (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)) ? 1 : 0;
+    if (d > (uint64_t)mdays[m - 1] + (m == 2 ? leap : 0)) return false;
     y -= m <= 2;
     uint64_t era = y / 400, yoe = y - era * 400, doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;
     uint64_t days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
