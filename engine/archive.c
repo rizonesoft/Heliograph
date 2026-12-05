@@ -1356,7 +1356,9 @@ static bool gather_arch_seen_snap(void *user, const char *name) {
    (renewing `ctl` during enumeration and surfacing any vanished/unreadable month as S_DAMAGED) and finds the target
    ID's marks in O(log N) via binary search on the heapsorted month snapshot. */
 static s_result arch_seen_cache_marks(arch_seen_cache *c, const char *folder, const char *id,
-                                      archive_slot_ctl *ctl, str_list *out) {
+                                      archive_slot_ctl *ctl,
+                                      void (*pause)(void *user, const char *stage), void *pause_user,
+                                      str_list *out) {
     char month[8];
     if (!archive_month(id, month)) return S_DAMAGED;
     store tmp = {.folder = folder};
@@ -1383,6 +1385,7 @@ static s_result arch_seen_cache_marks(arch_seen_cache *c, const char *folder, co
         ent = &c->items[c->count];
         for (size_t i = 0; i < 8; i++) ent->month[i] = month[i];
         ent->snap = (dir_snap){0};
+        if (pause) pause(pause_user, "before-arch-cache-list");
         arch_seen_gather_ctx gctx = {.snap = &ent->snap, .ctl = ctl};
         p_result lr = arch_list(folder, month, gather_arch_seen_snap, &gctx, NULL);
         if (ctl && (ctl->expired || ctl->beat_failed)) {
@@ -1472,7 +1475,8 @@ static s_result archive_expiry_ex(store *s, const message *m, char *const *seen_
     str_list all = {0};
     for (size_t i = 0; i < live_count; i++) list_push(&all, seen_live[i], len(seen_live[i]));
     s_result ar = all.failed ? S_DAMAGED
-        : (acache ? arch_seen_cache_marks(acache, s->folder, m->id, ctl, &all) : archived_marks(s->folder, m->id, &all));
+        : (acache ? arch_seen_cache_marks(acache, s->folder, m->id, ctl, s->pause, s->pause_user, &all)
+                  : archived_marks(s->folder, m->id, &all));
     if (ar == S_DAMAGED) {
         life_list_free(&l);
         list_free(&all);
@@ -1593,7 +1597,8 @@ static s_result last_decision(store *s, const message *m, const str_list *first,
         /* Recovery case (killed keyed retry restored a live duplicate of an already-archived broadcast whose only
            qualifying seen mark lives in archive/<month>/ with no qualifying current heartbeat): load archived marks. */
         if (e == EXPIRY_HELD && arch_post_exists(s->folder, m->id)) {
-            s_result ar = acache ? arch_seen_cache_marks(acache, s->folder, m->id, ctl, &marks) : archived_marks(s->folder, m->id, &marks);
+            s_result ar = acache ? arch_seen_cache_marks(acache, s->folder, m->id, ctl, s->pause, s->pause_user, &marks)
+                                 : archived_marks(s->folder, m->id, &marks);
             if (ar == S_DAMAGED) r = S_DAMAGED;
             else if (ctl && ctl->expired) e = EXPIRY_HELD;
             else e = archive_expiry(m, marks.items, marks.count, l.items, l.count, now);
@@ -1755,7 +1760,7 @@ static s_result move_non_job(const char *folder, batch_item *it, const message *
             return S_DAMAGED;
         }
     }
-    store tmp = {.folder = folder};
+    store tmp = {.folder = folder, .pause = pause, .pause_user = pause_user};
     expiry e = EXPIRY_NOT_YET;
     s_result er = archive_expiry_ex(&tmp, m, present.items, present.count, now, NULL, acache, ctl, &e);
     if (er != S_OK || e != EXPIRY_READY) {

@@ -4633,6 +4633,76 @@ class Archive(Base):
                 self.assertIn(bid_bad.encode(), r_bad.stderr)
                 self.assertIn(b"a seen mark in the archive cannot be read", r_bad.stderr)
 
+            # Vanished archive month between archive_read_message and arch_list MUST surface damage (exit 3), never S_OK.
+            with tempfile.TemporaryDirectory() as tmp4, tempfile.TemporaryDirectory() as ptmp4:
+                st4 = Path(tmp4)
+                pdir4 = Path(ptmp4)
+                put(st4 / "helio.conf", "project: os\n")
+                self.assertEqual(run(st4, "init", me=None).returncode, 0)
+                bid_van = f"{old_us + 302:016d}-da0302"
+                vpost = f"id: {bid_van}\ntime: {old_iso}\nfrom: os/main\nto: os/all\nkind: headsup\nabout: \nurgency: next\nre: \ndue: \nlength: 4\nsubject: van\n\nbody"
+                put(st4 / f"messages/{bid_van}.post", vpost)
+                (st4 / "archive/2025-02").mkdir(parents=True, exist_ok=True)
+                put(st4 / f"archive/2025-02/{bid_van}.post", vpost)
+                p_van = subprocess.Popen(
+                    [str(RACER), "--pause-cli", "before-arch-cache-list", str(pdir4), "archive", "--store", str(st4)],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=st4, env=clean_env,
+                )
+                try:
+                    self.wait_for(pdir4 / "paused.before-arch-cache-list")
+                    (st4 / "archive/2025-02").rename(st4 / "archive/2025-02.gone")
+                    put(pdir4 / "resume.before-arch-cache-list", "go")
+                    _, err_van = p_van.communicate(timeout=30)
+                finally:
+                    if p_van.poll() is None:
+                        p_van.kill()
+                self.assertEqual(p_van.returncode, 3, err_van)
+                self.assertIn(bid_van.encode(), err_van)
+                self.assertIn(b"a seen mark in the archive cannot be read", err_van)
+
+            # Daily recovery of a duplicate broadcast in a populated archive month under slow enumeration MUST renew its
+            # slot lease during gather_arch_seen_snap (messages/ has only 1 file so gather_msg_snap alone advances only 2s).
+            with tempfile.TemporaryDirectory() as tmp5, tempfile.TemporaryDirectory() as ptmp5:
+                st5 = Path(tmp5)
+                pdir5 = Path(ptmp5)
+                day_us = 1750000000_000_000  # 2025-06-15T15:06:40Z
+                day_iso = "2025-06-15"
+                put(st5 / "helio.conf", "project: os\n")
+                self.assertEqual(subprocess.run([str(RACER), "--now", str(day_us), "init", "--store", str(st5)], capture_output=True, timeout=30, cwd=st5, env=clean_env).returncode, 0)
+                self.assertEqual(subprocess.run([str(RACER), "--now", str(day_us), "summary", "--store", str(st5)], capture_output=True, timeout=30, cwd=st5, env=clean_env).returncode, 0)
+                for k in range(9):
+                    put(st5 / f"summary/{day_iso}.slot.{k}", f"{day_us}\n")
+                    put(st5 / f"summary/{day_iso}.done.{k}", "done\n")
+                (st5 / "archive/2025-02").mkdir(parents=True, exist_ok=True)
+                for i in range(1, 41):
+                    uid = f"{old_us + i:016d}-db{i:04d}"
+                    ubody = f"id: {uid}\ntime: {old_iso}\nfrom: os/main\nto: os/all\nkind: headsup\nabout: \nurgency: next\nre: \ndue: \nlength: 2\nsubject: u\n\nok"
+                    put(st5 / f"archive/2025-02/{uid}.post", ubody)
+                    put(st5 / f"archive/2025-02/{uid}.seen.os+alpha", "seen\n")
+                bid_hb = f"{old_us + 303:016d}-da0303"
+                hpost = f"id: {bid_hb}\ntime: {old_iso}\nfrom: os/main\nto: os/all\nkind: headsup\nabout: \nurgency: next\nre: \ndue: \nlength: 4\nsubject: hb\n\nbody"
+                put(st5 / f"messages/{bid_hb}.post", hpost)
+                put(st5 / f"archive/2025-02/{bid_hb}.post", hpost)
+                put(st5 / f"archive/2025-02/{bid_hb}.seen.os+alpha", "seen\n")
+                put(st5 / f"archive/2025-02/{bid_hb}.seen.os+userland", "seen\n")
+                p_hb = subprocess.Popen(
+                    [str(RACER), "--now-list-step", str(day_us), "2000000", "--pause-cli", "after-slot-claim", str(pdir5),
+                     "inbox", "--store", str(st5), "--as", "os/userland"],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=st5, env=clean_env,
+                )
+                try:
+                    self.wait_for(pdir5 / "paused.after-slot-claim")
+                    init_ts = int((st5 / f"summary/{day_iso}.slot.9").read_text().strip())
+                    put(pdir5 / "resume.after-slot-claim", "go")
+                    _, err_hb = p_hb.communicate(timeout=30)
+                finally:
+                    if p_hb.poll() is None:
+                        p_hb.kill()
+                self.assertIn(p_hb.returncode, (0, 1), err_hb)
+                self.assertFalse((st5 / f"messages/{bid_hb}.post").exists(), "duplicate broadcast must be cleaned up without slot expiry")
+                end_ts = int((st5 / f"summary/{day_iso}.slot.9").read_text().strip())
+                self.assertGreaterEqual(end_ts, init_ts + 60_000_000, f"gather_arch_seen_snap must renew slot.9 past 60s: {init_ts} -> {end_ts}")
+
             # Recovery case: 15 live duplicates of already-archived /all broadcasts in a populated 100-message month,
             # with archived-only seen marks and empty sessions/: archive/2025-02 is listed AT MOST ONCE (not per duplicate).
             with tempfile.TemporaryDirectory() as tmp2:
