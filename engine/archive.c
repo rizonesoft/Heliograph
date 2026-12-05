@@ -524,10 +524,15 @@ typedef struct {
     bool non_job; /* a heads-up, finding or answer: it has no steps and no landed marks */
 } batch_item;
 
+struct archive_slot_ctl;
+static bool slot_ctl_beat(struct archive_slot_ctl *ctl);
+
 typedef struct {
     batch_item *items;
     size_t count;
     bool failed;
+    struct archive_slot_ctl *ctl;
+    size_t seen;
 } batch_events;
 
 static int find_batch_id(const batch_events *be, const char *id, size_t id_len) {
@@ -563,6 +568,7 @@ static bool is_post_part_name(const char *name, size_t n) {
 
 static bool attach_events(void *user, const char *name) {
     batch_events *be = user;
+    if (be->ctl && (++be->seen & 63u) == 0 && !slot_ctl_beat(be->ctl)) return false;
     size_t n = len(name);
     if (n > 5 && same(name + n - 5, ".part") && !is_post_part_name(name, n)) return true;
     const char *dot = name;
@@ -628,6 +634,7 @@ typedef struct archive_slot_ctl {
     const char *mark_path;
     const char *unique;
     uint64_t last_beat;
+    uint64_t day_start;
     uint64_t day_end;
     uint64_t seq;
     size_t beat_writes;
@@ -823,8 +830,6 @@ static s_result sweep_item_tail(const char *folder, const batch_item *it, archiv
     return res;
 }
 
-static bool slot_ctl_beat(archive_slot_ctl *ctl);
-
 typedef struct {
     str_list ids;
     const char *after;
@@ -877,10 +882,10 @@ static bool gather_batch(void *user, const char *name) {
     return true;
 }
 
-static p_result remove_post_exclusive(const char *path, uint64_t deadline_us) {
+static p_result remove_post_exclusive(const char *path, uint64_t min_us, uint64_t max_us) {
     text uniq = {0};
     add_number(&uniq, p_tick(), 0);
-    p_result r = uniq.failed ? P_FAILED : p_claim_remove(path, uniq.data, deadline_us);
+    p_result r = uniq.failed ? P_FAILED : p_claim_remove(path, uniq.data, min_us, max_us);
     text_free(&uniq);
     return r;
 }
@@ -1143,7 +1148,6 @@ static s_result last_decision(store *s, const message *m, const str_list *first,
 
 static const uint64_t SLOT_STALE_US = 60ull * 1000000ull;
 static const uint64_t SLOT_BEAT_US = 15ull * 1000000ull;
-static const uint64_t DAY_END_MARGIN_US = 3ull * 1000000ull; /* exceeds Windows 2s MoveFileExW retry window */
 
 static void add_slot_gen(text *out, const char *sdir, const char *day, const char *kind, unsigned slot, unsigned gen) {
     add(out, sdir), add(out, "/"), add(out, day), add(out, kind), add_number(out, slot, 0);
@@ -1176,8 +1180,8 @@ static bool slot_ctl_write(archive_slot_ctl *ctl, uint64_t now) {
     }
     if (ctl->pause) ctl->pause(ctl->pause_user, "during-slot-beat");
     uint64_t after = p_now();
-    /* A renewal is only valid if it completes before BOTH the previous lease deadline and UTC midnight margin. */
-    if (after + DAY_END_MARGIN_US >= ctl->day_end || (after > prev_beat && after - prev_beat >= SLOT_STALE_US)) {
+    /* A renewal is only valid if it completes within [day_start, day_end) and before the previous lease deadline. */
+    if (after < ctl->day_start || after >= ctl->day_end || (after > prev_beat && after - prev_beat >= SLOT_STALE_US)) {
         ctl->expired = true;
         return false;
     }
@@ -1189,7 +1193,7 @@ static bool slot_ctl_beat(archive_slot_ctl *ctl) {
     if (!ctl) return true;
     if (ctl->expired || ctl->beat_failed) return false;
     uint64_t now = p_now();
-    if (now + DAY_END_MARGIN_US >= ctl->day_end || (now > ctl->last_beat && now - ctl->last_beat >= SLOT_STALE_US)) {
+    if (now < ctl->day_start || now >= ctl->day_end || (now > ctl->last_beat && now - ctl->last_beat >= SLOT_STALE_US)) {
         ctl->expired = true;
         return false;
     }
@@ -1356,7 +1360,7 @@ static s_result move_non_job(const char *folder, batch_item *it, const message *
         list_free(&present);
         return ctl && ctl->expired ? S_NOTHING : S_DAMAGED;
     }
-    p_result rm_post = remove_post_exclusive(post_path, slot_unlink_deadline(ctl));
+    p_result rm_post = remove_post_exclusive(post_path, ctl ? ctl->day_start : 0, slot_unlink_deadline(ctl));
     if (rm_post == P_EXPIRED) {
         list_free(&present);
         if (ctl) {
@@ -1560,7 +1564,7 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
             text_free(&post_p);
             return ctl && ctl->expired ? S_NOTHING : S_DAMAGED;
         }
-        p_result rm_post = remove_post_exclusive(post_p.data, slot_unlink_deadline(ctl));
+        p_result rm_post = remove_post_exclusive(post_p.data, ctl ? ctl->day_start : 0, slot_unlink_deadline(ctl));
         text_free(&post_p);
         if (rm_post == P_EXPIRED) {
             if (ctl) {
@@ -1767,7 +1771,7 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
         return ctl && ctl->expired ? S_NOTHING : S_DAMAGED;
     }
     if (pause) pause(pause_user, "before-claim-remove");
-    p_result rm_post = remove_post_exclusive(post_p.data, slot_unlink_deadline(ctl));
+    p_result rm_post = remove_post_exclusive(post_p.data, ctl ? ctl->day_start : 0, slot_unlink_deadline(ctl));
 #ifdef HELIO_TEST_HOOKS
     if (archive_fail_unlink_ambiguous && rm_post == P_OK) {
         archive_fail_unlink_ambiguous = false;
@@ -1865,13 +1869,18 @@ static s_result archive_store_ex(const char *folder, size_t limit, size_t *moved
             break;
         }
         for (size_t i = 0; i < b.ids.count; i++) be.items[i].id = b.ids.items[i];
+        be.ctl = ctl;
 
         /* One directory pass collects all .link.* and .seen.* for the entire batch! */
         if (!populate_batch_events(folder, &be)) {
-            bool oom = p_oom();
-            had_damage = true;
-            set_fail_kind(kind_out, oom ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
-            if (report) add(report, oom ? "out of memory\n" : "the store cannot be read\n");
+            if (ctl && (ctl->expired || ctl->beat_failed)) {
+                if (ctl->beat_failed) had_damage = true;
+            } else {
+                bool oom = p_oom();
+                had_damage = true;
+                set_fail_kind(kind_out, oom ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
+                if (report) add(report, oom ? "out of memory\n" : "the store cannot be read\n");
+            }
         } else {
             size_t batch_post_removed = 0;
             for (size_t i = 0; i < be.count; i++) {
@@ -1905,11 +1914,16 @@ static s_result archive_store_ex(const char *folder, size_t limit, size_t *moved
             }
             /* One single post-unlink scan collects any late .seen.* marks for all moved jobs in this batch! */
             if (batch_post_removed > 0 && slot_ctl_beat(ctl)) {
+                be.seen = 0;
                 if (!populate_batch_events(folder, &be)) {
-                    bool oom = p_oom();
-                    had_damage = true;
-                    set_fail_kind(kind_out, oom ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
-                    if (report) add(report, oom ? "out of memory\n" : "the store cannot be read\n");
+                    if (ctl && (ctl->expired || ctl->beat_failed)) {
+                        if (ctl->beat_failed) had_damage = true;
+                    } else {
+                        bool oom = p_oom();
+                        had_damage = true;
+                        set_fail_kind(kind_out, oom ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
+                        if (report) add(report, oom ? "out of memory\n" : "the store cannot be read\n");
+                    }
                 } else {
                     for (size_t i = 0; i < be.count; i++) {
                         if (!be.items[i].post_removed) continue;
@@ -1964,90 +1978,89 @@ s_result archive_store(const char *folder, size_t limit, size_t *moved, text *re
     return archive_store_ex(folder, limit, moved, report, NULL, NULL, pause, pause_user);
 }
 
-static bool is_iso_day_prefix(const char *s) {
-    for (int i = 0; i < 10; i++) {
-        if (i == 4 || i == 7) {
-            if (s[i] != '-') return false;
-        } else if (s[i] < '0' || s[i] > '9') {
-            return false;
+/* Count incomplete slots from yesterday (UTC day - 1) in O(1): probe only slots 0..9 directly without
+   listing summary/. A slot counts if its active generation has .slot.<k> with no .done.<k> and no .void.<k>. */
+static s_result count_yesterday_incomplete(const char *sdir, const char *yesterday, size_t *count_out,
+                                           archive_fail_kind *kind_out) {
+    *count_out = 0;
+    if (!yesterday || len(yesterday) != 10) return S_OK;
+    for (unsigned slot = 0; slot < 10; slot++) {
+        for (unsigned gen = 0;; gen++) {
+            text vp = {0};
+            add_slot_gen(&vp, sdir, yesterday, ".void.", slot, gen);
+            if (vp.failed) {
+                text_free(&vp);
+                set_fail_kind(kind_out, ARCHIVE_FAIL_OOM);
+                return S_DAMAGED;
+            }
+            uint64_t mt = 0;
+            p_result vr = p_file_mtime(vp.data, &mt);
+            text_free(&vp);
+            if (vr == P_OK) {
+                if (gen == ~0u) break;
+                continue;
+            }
+            if (vr != P_MISSING) {
+                set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
+                return S_DAMAGED;
+            }
+            text fp = {0};
+            add_slot_gen(&fp, sdir, yesterday, ".debit.", slot, gen);
+            if (fp.failed) {
+                text_free(&fp);
+                set_fail_kind(kind_out, ARCHIVE_FAIL_OOM);
+                return S_DAMAGED;
+            }
+            char *fd = NULL;
+            size_t fl = 0;
+            p_result fr = p_read(fp.data, 32, &fd, &fl);
+            text_free(&fp);
+            if (fr == P_OK) {
+                bool is_void = (fl == 5 && same(fd, "void\n"));
+                p_free(fd);
+                if (is_void) {
+                    if (gen == ~0u) break;
+                    continue;
+                }
+            } else {
+                p_free(fd);
+                if (fr != P_MISSING) {
+                    set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
+                    return S_DAMAGED;
+                }
+            }
+            text dp = {0};
+            add_slot_gen(&dp, sdir, yesterday, ".done.", slot, gen);
+            if (dp.failed) {
+                text_free(&dp);
+                set_fail_kind(kind_out, ARCHIVE_FAIL_OOM);
+                return S_DAMAGED;
+            }
+            p_result dr = p_file_mtime(dp.data, &mt);
+            text_free(&dp);
+            if (dr == P_OK) break;
+            if (dr != P_MISSING) {
+                set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
+                return S_DAMAGED;
+            }
+            text sp = {0};
+            add_slot_gen(&sp, sdir, yesterday, ".slot.", slot, gen);
+            if (sp.failed) {
+                text_free(&sp);
+                set_fail_kind(kind_out, ARCHIVE_FAIL_OOM);
+                return S_DAMAGED;
+            }
+            p_result sr = p_file_mtime(sp.data, &mt);
+            text_free(&sp);
+            if (sr == P_OK) (*count_out)++;
+            else if (sr != P_MISSING) {
+                set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
+                return S_DAMAGED;
+            }
+            break;
         }
     }
-    return true;
-}
-
-typedef struct {
-    const char *sdir;
-    const char *yesterday;
-    size_t incomplete;
-    bool failed;
-    archive_fail_kind *kind_out;
-} prior_slot_ctx;
-
-static bool count_prior_incomplete_cb(void *user, const char *name) {
-    prior_slot_ctx *c = user;
-    if (c->failed || c->incomplete >= 10) return false;
-    size_t n = len(name);
-    if (n <= 16 || !is_iso_day_prefix(name)) return true;
-    for (int i = 0; i < 10; i++)
-        if (name[i] != c->yesterday[i]) return true;
-    if (name[10] != '.' || name[11] != 's' || name[12] != 'l' || name[13] != 'o' || name[14] != 't' || name[15] != '.')
-        return true;
-    const char *suffix = name + 16;
-    /* Ignore non-digit suffixes (e.g. .part temp files). */
-    if (*suffix < '0' || *suffix > '9') return true;
-    for (const char *p = suffix; *p; p++)
-        if ((*p < '0' || *p > '9') && *p != '.') return true;
-    text dp = {0}, vp = {0}, fp = {0};
-    add(&dp, c->sdir), add(&dp, "/"), add_bytes(&dp, name, 10), add(&dp, ".done."), add(&dp, suffix);
-    add(&vp, c->sdir), add(&vp, "/"), add_bytes(&vp, name, 10), add(&vp, ".void."), add(&vp, suffix);
-    add(&fp, c->sdir), add(&fp, "/"), add_bytes(&fp, name, 10), add(&fp, ".debit."), add(&fp, suffix);
-    if (dp.failed || vp.failed || fp.failed) {
-        text_free(&dp), text_free(&vp), text_free(&fp);
-        set_fail_kind(c->kind_out, ARCHIVE_FAIL_OOM);
-        c->failed = true;
-        return false;
-    }
-    uint64_t mt = 0;
-    p_result dr = p_file_mtime(dp.data, &mt);
-    if (dr == P_OK) {
-        text_free(&dp), text_free(&vp), text_free(&fp);
-        return true;
-    }
-    if (dr != P_MISSING) {
-        text_free(&dp), text_free(&vp), text_free(&fp);
-        set_fail_kind(c->kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
-        c->failed = true;
-        return false;
-    }
-    p_result vr = p_file_mtime(vp.data, &mt);
-    if (vr == P_OK) {
-        text_free(&dp), text_free(&vp), text_free(&fp);
-        return true;
-    }
-    if (vr != P_MISSING) {
-        text_free(&dp), text_free(&vp), text_free(&fp);
-        set_fail_kind(c->kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
-        c->failed = true;
-        return false;
-    }
-    char *fd = NULL;
-    size_t fl = 0;
-    p_result fr = p_read(fp.data, 32, &fd, &fl);
-    text_free(&dp), text_free(&vp), text_free(&fp);
-    if (fr == P_OK) {
-        bool is_void = (fl == 5 && same(fd, "void\n"));
-        p_free(fd);
-        if (is_void) return true;
-    } else {
-        p_free(fd);
-        if (fr != P_MISSING) {
-            set_fail_kind(c->kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
-            c->failed = true;
-            return false;
-        }
-    }
-    c->incomplete++;
-    return true;
+    return S_OK;
 }
 
 static void add_closing_gen(text *out, const char *sdir, const char *day, unsigned gen, const char *suffix) {
@@ -2055,10 +2068,87 @@ static void add_closing_gen(text *out, const char *sdir, const char *day, unsign
     if (suffix && *suffix) add(out, suffix);
 }
 
+static void add_pub_path(text *out, const char *sdir, const char *day, const char *token) {
+    add(out, sdir), add(out, "/"), add(out, day), add(out, ".pub."), add(out, token);
+}
+
+/* Parse `<ts>\n` or `<ts> <pub_token>\n` from a closing barrier file. */
+static bool parse_closing_file(const char *data, size_t n, uint64_t *ts_out, text *tok_out) {
+    *ts_out = 0;
+    if (n == 0) return false;
+    size_t i = 0;
+    uint64_t v = 0;
+    while (i < n && data[i] >= '0' && data[i] <= '9') {
+        uint64_t d = (uint64_t)(data[i++] - '0');
+        if (v > (~0ull - d) / 10ull) return false;
+        v = v * 10ull + d;
+    }
+    if (i == 0 || v == 0) return false;
+    if (i < n && data[i] == ' ') {
+        i++;
+        size_t start = i;
+        while (i < n && ((data[i] >= '0' && data[i] <= '9') || (data[i] >= 'a' && data[i] <= 'z') ||
+                         (data[i] >= 'A' && data[i] <= 'Z') || data[i] == '-' || data[i] == '_'))
+            i++;
+        if (i == start) return false;
+        if (tok_out) add_bytes(tok_out, data + start, i - start);
+    }
+    if (i >= n || data[i] != '\n' || i + 1 != n) return false;
+    *ts_out = v;
+    return true;
+}
+
+static s_result retire_closing_pub(const char *sdir, const char *day, const char *cp_path, archive_fail_kind *kind_out) {
+    char *cd = NULL;
+    size_t cl = 0;
+    p_result cr = p_read(cp_path, 128, &cd, &cl);
+    if (cr == P_MISSING) {
+        p_free(cd);
+        return S_OK;
+    }
+    if (cr != P_OK) {
+        p_free(cd);
+        set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
+        return S_DAMAGED;
+    }
+    uint64_t cts = 0;
+    text tok = {0};
+    bool parsed = parse_closing_file(cd, cl, &cts, &tok);
+    p_free(cd);
+    if (tok.failed) {
+        text_free(&tok);
+        set_fail_kind(kind_out, ARCHIVE_FAIL_OOM);
+        return S_DAMAGED;
+    }
+    if (parsed && tok.length > 0) {
+        text pub = {0};
+        add_pub_path(&pub, sdir, day, tok.data);
+        if (pub.failed) {
+            text_free(&pub), text_free(&tok);
+            set_fail_kind(kind_out, ARCHIVE_FAIL_OOM);
+            return S_DAMAGED;
+        }
+        p_result prm = p_remove(pub.data);
+        text_free(&pub);
+        if (prm != P_OK && prm != P_MISSING) {
+            text_free(&tok);
+            set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
+            return S_DAMAGED;
+        }
+    }
+    text_free(&tok);
+    p_result rm = p_remove(cp_path);
+    if (rm != P_OK && rm != P_MISSING) {
+        set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
+        return S_DAMAGED;
+    }
+    return S_OK;
+}
+
 /* Probe monotonic closing barriers (summary/<day>.closing.<gen> / .closing.<gen>.void).
-   A stale barrier (>= SLOT_STALE_US) is retired by writing .closing.<gen>.void BEFORE unlinking
-   .closing.<gen>, so any suspended publisher's p_move_excl(.closing.<gen>, .archived) atomically
-   fails with P_MISSING in the kernel and generation <gen> can never be reused. */
+   A stale barrier (>= SLOT_STALE_US) is retired by writing .closing.<gen>.void, then unlinking the
+   publisher's unique .pub.<token> source file (so a suspended publisher's p_move_excl(.pub.<token>, .archived)
+   atomically fails with P_MISSING even if a peer later touches .closing.<gen>), then unlinking .closing.<gen>. */
 static s_result closing_probe(const char *sdir, const char *day, uint64_t now, const char *unique,
                               bool *active_out, unsigned *gen_out, archive_fail_kind *kind_out) {
     *active_out = false;
@@ -2075,14 +2165,10 @@ static s_result closing_probe(const char *sdir, const char *day, uint64_t now, c
         uint64_t vmt = 0;
         p_result vr = p_file_mtime(vp.data, &vmt);
         if (vr == P_OK) {
-            /* Always unlink any surviving .closing.<gen> before skipping a retired generation so a suspended
-               publisher's p_move_excl(.closing.<gen>, .archived) is revoked before any claimant is admitted. */
-            p_result rm = p_remove(cp.data);
+            /* Always unlink any surviving .pub.<token> and .closing.<gen> before skipping a retired generation. */
+            s_result rr = retire_closing_pub(sdir, day, cp.data, kind_out);
             text_free(&vp), text_free(&cp);
-            if (rm != P_OK && rm != P_MISSING) {
-                set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
-                return S_DAMAGED;
-            }
+            if (rr != S_OK) return rr;
             if (gen == ~0u) {
                 set_fail_kind(kind_out, ARCHIVE_FAIL_WRITE);
                 return S_DAMAGED;
@@ -2096,7 +2182,7 @@ static s_result closing_probe(const char *sdir, const char *day, uint64_t now, c
         }
         char *cd = NULL;
         size_t cl = 0;
-        p_result cr = p_read(cp.data, 64, &cd, &cl);
+        p_result cr = p_read(cp.data, 128, &cd, &cl);
         if (cr == P_MISSING) {
             p_free(cd);
             text_free(&vp), text_free(&cp);
@@ -2110,18 +2196,24 @@ static s_result closing_probe(const char *sdir, const char *day, uint64_t now, c
             return S_DAMAGED;
         }
         uint64_t cts = 0;
-        bool parsed = parse_slot_file(cd, cl, &cts);
+        text tok = {0};
+        bool parsed = parse_closing_file(cd, cl, &cts, &tok);
         p_free(cd);
+        if (tok.failed) {
+            text_free(&tok), text_free(&vp), text_free(&cp);
+            set_fail_kind(kind_out, ARCHIVE_FAIL_OOM);
+            return S_DAMAGED;
+        }
         if (!parsed) {
             uint64_t mt = 0;
             p_result mr = p_file_mtime(cp.data, &mt);
             if (mr == P_OK) cts = mt;
             else if (mr == P_MISSING) {
-                text_free(&vp), text_free(&cp);
+                text_free(&tok), text_free(&vp), text_free(&cp);
                 if (gen_out) *gen_out = gen;
                 return S_OK;
             } else {
-                text_free(&vp), text_free(&cp);
+                text_free(&tok), text_free(&vp), text_free(&cp);
                 set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
                 return S_DAMAGED;
             }
@@ -2130,12 +2222,23 @@ static s_result closing_probe(const char *sdir, const char *day, uint64_t now, c
             p_result vw = p_write(vp.data, "void\n", 5, false, unique);
             if (vw != P_OK && vw != P_EXISTS) {
                 if (vw == P_UNFLUSHED) p_remove(vp.data);
-                text_free(&vp), text_free(&cp);
+                text_free(&tok), text_free(&vp), text_free(&cp);
                 set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
                 return S_DAMAGED;
             }
+            if (tok.length > 0) {
+                text pub = {0};
+                add_pub_path(&pub, sdir, day, tok.data);
+                p_result prm = pub.failed ? P_FAILED : p_remove(pub.data);
+                text_free(&pub);
+                if (prm != P_OK && prm != P_MISSING) {
+                    text_free(&tok), text_free(&vp), text_free(&cp);
+                    set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
+                    return S_DAMAGED;
+                }
+            }
             p_result rm = p_remove(cp.data);
-            text_free(&vp), text_free(&cp);
+            text_free(&tok), text_free(&vp), text_free(&cp);
             if (rm != P_OK && rm != P_MISSING) {
                 set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
                 return S_DAMAGED;
@@ -2146,7 +2249,7 @@ static s_result closing_probe(const char *sdir, const char *day, uint64_t now, c
             }
             continue;
         }
-        text_free(&vp), text_free(&cp);
+        text_free(&tok), text_free(&vp), text_free(&cp);
         *active_out = true;
         if (gen_out) *gen_out = gen;
         return S_OK;
@@ -2379,25 +2482,25 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
         text_free(&day), text_free(&sdir), text_free(&mark), text_free(&unique);
         return S_DAMAGED;
     }
-    prior_slot_ctx pctx = {.sdir = sdir.data, .yesterday = yday.data ? yday.data : "", .kind_out = kind_out};
-    p_result plr = yday.length == 10 ? p_list(sdir.data, count_prior_incomplete_cb, &pctx) : P_OK;
+    size_t y_incomplete = 0;
+    s_result yres = yday.length == 10 ? count_yesterday_incomplete(sdir.data, yday.data, &y_incomplete, kind_out) : S_OK;
     text_free(&yday);
-    if (pctx.failed || (plr != P_OK && plr != P_MISSING)) {
-        if (!pctx.failed) set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
+    if (yres != S_OK) {
         text_free(&day), text_free(&sdir), text_free(&mark), text_free(&unique);
-        return S_DAMAGED;
+        return yres;
     }
-    size_t daily_budget = pctx.incomplete >= 10 ? 190 : 200 - pctx.incomplete;
+    size_t daily_budget = y_incomplete >= 10 ? 190 : 200 - y_incomplete;
     unsigned end_slot = (unsigned)((daily_budget + 19) / 20);
     if (end_slot > 10) end_slot = 10;
 
-    uint64_t day_end = (now / (86400ull * 1000000ull) + 1) * (86400ull * 1000000ull);
+    uint64_t day_start = (now / (86400ull * 1000000ull)) * (86400ull * 1000000ull);
+    uint64_t day_end = day_start + 86400ull * 1000000ull;
     s_result res = S_OK;
     bool exhausted = false;
     bool owner_expired = false;
     for (unsigned slot = start_slot; slot < end_slot; slot++) {
         uint64_t claim_now = p_now();
-        if (claim_now + DAY_END_MARGIN_US >= day_end) {
+        if (claim_now < day_start || claim_now >= day_end) {
             owner_expired = true;
             break;
         }
@@ -2507,6 +2610,7 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
             .mark_path = mark.data,
             .unique = unique.data,
             .last_beat = claim_now,
+            .day_start = day_start,
             .day_end = day_end,
             .kind_out = kind_out,
             .pause = pause,
@@ -2614,84 +2718,110 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
             break;
         }
     }
-    if (res == S_OK && !owner_expired && p_now() < day_end) {
-        /* Publish .archived through a single exclusive .closing Dekker barrier: pre-check slots, acquire
-           summary/<day>.closing exclusively (never touching any .slot or .done file), re-verify every slot in
-           [start_slot..end_slot), publish .archived (syncing on P_EXISTS), and release .closing. */
+    uint64_t fin_now = p_now();
+    if (res == S_OK && !owner_expired && fin_now >= day_start && fin_now < day_end) {
+        /* Publish .archived through a single exclusive .closing.<gen> Dekker barrier and per-publisher
+           unique .pub.<unique> source file: pre-check slots, create .pub.<unique>, acquire .closing.<gen>
+           exclusively (storing `<close_ts> <unique>\n`), re-verify all 10 slots [start_slot..10), move
+           .pub.<unique> -> .archived via kernel-atomic p_move_excl, and release .closing.<gen>. */
         bool all_finished = false;
-        res = slots_all_finished(sdir.data, day.data, start_slot, end_slot, exhausted, p_now(), &all_finished, kind_out);
+        res = slots_all_finished(sdir.data, day.data, start_slot, end_slot, exhausted, fin_now, &all_finished, kind_out);
         if (res == S_OK && all_finished) {
             bool cls_live = false;
             unsigned cgen = 0;
             uint64_t close_ts = p_now();
             res = closing_probe(sdir.data, day.data, close_ts, unique.data, &cls_live, &cgen, kind_out);
             if (res == S_OK && !cls_live) {
-                text cg = {0}, cv = {0}, cbody = {0};
+                text cg = {0}, cv = {0}, pub = {0}, pbody = {0}, cbody = {0};
                 add_closing_gen(&cg, sdir.data, day.data, cgen, NULL);
                 add_closing_gen(&cv, sdir.data, day.data, cgen, ".void");
-                add_number(&cbody, close_ts, 0), add(&cbody, "\n");
-                p_result cw = (cg.failed || cv.failed || cbody.failed) ? P_FAILED
-                                                                       : p_create_excl(cg.data, cbody.data, cbody.length);
-                text_free(&cbody);
-                if (cw == P_OK) {
-                    /* Verify generation cgen was not retired before our exclusive create landed. */
-                    uint64_t vmt = 0;
-                    p_result vr = p_file_mtime(cv.data, &vmt);
-                    bool retired = (vr == P_OK);
-                    if (vr != P_OK && vr != P_MISSING) {
-                        set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
-                        res = S_DAMAGED;
-                    }
-                    bool verified = false;
-                    if (res == S_OK && !retired) {
-                        res = slots_all_finished(sdir.data, day.data, start_slot, end_slot, exhausted, p_now(),
-                                                 &verified, kind_out);
-                    }
-                    bool published = false;
-                    bool moved_out = false;
-                    if (res == S_OK && !retired && verified && p_now() < day_end) {
-                        /* Kernel-atomic publication: p_move_excl(cg, mark) fails with P_MISSING if cg was
-                           expired and unlinked while this publisher was suspended. */
-                        p_result wr = p_move_excl(cg.data, mark.data);
-                        if (wr == P_OK) {
-                            published = true;
-                            moved_out = true;
-                        } else if (wr == P_MISSING) {
-                            moved_out = true;
-                        } else if (wr == P_EXISTS) {
-                            p_result msr = p_sync(mark.data);
-                            if (msr == P_OK) {
+                add_pub_path(&pub, sdir.data, day.data, unique.data);
+                add_number(&pbody, close_ts, 0), add(&pbody, "\n");
+                add_number(&cbody, close_ts, 0), add(&cbody, " "), add(&cbody, unique.data), add(&cbody, "\n");
+                bool oom = cg.failed || cv.failed || pub.failed || pbody.failed || cbody.failed;
+                p_result pw = oom ? P_FAILED : p_create_excl(pub.data, pbody.data, pbody.length);
+                text_free(&pbody);
+                if (pw != P_OK) {
+                    if (pw == P_UNFLUSHED && !pub.failed) p_remove(pub.data);
+                    text_free(&cbody);
+                    set_fail_kind(kind_out, (oom || p_oom()) ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
+                    res = S_DAMAGED;
+                } else {
+                    p_result cw = p_create_excl(cg.data, cbody.data, cbody.length);
+                    text_free(&cbody);
+                    if (cw == P_OK) {
+                        /* Verify generation cgen was not retired before our exclusive create landed. */
+                        uint64_t vmt = 0;
+                        p_result vr = p_file_mtime(cv.data, &vmt);
+                        bool retired = (vr == P_OK);
+                        if (vr != P_OK && vr != P_MISSING) {
+                            set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
+                            res = S_DAMAGED;
+                        }
+                        bool verified = false;
+                        if (res == S_OK && !retired) {
+                            res = slots_all_finished(sdir.data, day.data, start_slot, end_slot, exhausted, p_now(),
+                                                     &verified, kind_out);
+                        }
+                        bool published = false;
+                        bool pub_gone = false;
+                        bool expired_by_peer = false;
+                        uint64_t pub_now = p_now();
+                        if (res == S_OK && !retired && verified && pub_now >= day_start && pub_now < day_end) {
+                            /* Kernel-atomic publication: p_move_excl(pub, mark) fails with P_MISSING if
+                               retirement unlinked this publisher's unique .pub.<unique> while suspended. */
+                            p_result wr = p_move_excl(pub.data, mark.data);
+                            if (wr == P_OK) {
                                 published = true;
+                                pub_gone = true;
+                            } else if (wr == P_MISSING) {
+                                pub_gone = true;
+                                expired_by_peer = true;
+                            } else if (wr == P_EXISTS) {
+                                p_result msr = p_sync(mark.data);
+                                if (msr == P_OK) {
+                                    published = true;
+                                } else {
+                                    set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
+                                    res = S_DAMAGED;
+                                }
                             } else {
+                                if (wr == P_UNFLUSHED) {
+                                    p_result mrm = p_remove(mark.data);
+                                    if (mrm != P_OK && mrm != P_MISSING)
+                                        set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
+                                }
                                 set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
                                 res = S_DAMAGED;
                             }
-                        } else {
-                            if (wr == P_UNFLUSHED) {
-                                p_result mrm = p_remove(mark.data);
-                                if (mrm != P_OK && mrm != P_MISSING) set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
-                                moved_out = true;
+                        }
+                        if (!pub_gone) {
+                            p_result prm = p_remove(pub.data);
+                            if (prm != P_OK && prm != P_MISSING && (!published || res == S_DAMAGED)) {
+                                set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
+                                res = S_DAMAGED;
+                            }
+                        }
+                        if (!expired_by_peer) {
+                            p_result crm = p_remove(cg.data);
+                            if (crm != P_OK && crm != P_MISSING && (!published || res == S_DAMAGED)) {
+                                set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
+                                res = S_DAMAGED;
+                            }
+                        }
+                    } else {
+                        p_remove(pub.data);
+                        if (cw != P_EXISTS) {
+                            if (cw == P_UNFLUSHED) {
+                                p_result crm = p_remove(cg.data);
+                                if (crm != P_OK && crm != P_MISSING) set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
                             }
                             set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
                             res = S_DAMAGED;
                         }
                     }
-                    if (!moved_out) {
-                        p_result crm = p_remove(cg.data);
-                        if (crm != P_OK && crm != P_MISSING && (!published || res == S_DAMAGED)) {
-                            set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
-                            res = S_DAMAGED;
-                        }
-                    }
-                } else if (cw != P_EXISTS) {
-                    if (cw == P_UNFLUSHED && !cg.failed) {
-                        p_result crm = p_remove(cg.data);
-                        if (crm != P_OK && crm != P_MISSING) set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
-                    }
-                    set_fail_kind(kind_out, (cg.failed || cv.failed || p_oom()) ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
-                    res = S_DAMAGED;
                 }
-                text_free(&cg), text_free(&cv);
+                text_free(&cg), text_free(&cv), text_free(&pub);
             }
         }
     }

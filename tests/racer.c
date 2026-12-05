@@ -82,6 +82,10 @@ static void on_pause(void *user, const char *stage) {
         plat_now_override = 0, plat_now_step = 0;
         p_write(paused.data, "x", 1, true, "p");
         for (uint64_t until = p_now() + 30000000;;) {
+            if (p_now() > until) {
+                ctx->timed_out = true;
+                break;
+            }
             char *data = NULL;
             size_t length = 0;
             if (p_read(resume.data, 32, &data, &length) == P_OK) {
@@ -100,10 +104,6 @@ static void on_pause(void *user, const char *stage) {
                     saved_now += adv;
                 }
                 p_free(data);
-                break;
-            }
-            if (p_now() > until) {
-                ctx->timed_out = true;
                 break;
             }
         }

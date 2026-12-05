@@ -241,12 +241,15 @@ p_result p_file_mtime(const char *path, uint64_t *mtime_us) {
     return P_OK;
 }
 
-p_result p_claim_remove(const char *path, const char *unique, uint64_t deadline_us) {
+p_result p_claim_remove(const char *path, const char *unique, uint64_t min_us, uint64_t max_us) {
     const int dir = AT_FDCWD;
     char temp[4096];
     if ((size_t)snprintf(temp, sizeof temp, "%s.%s.rm.part", path, unique) >= sizeof temp) return P_FAILED;
     for (int attempt = 0;; attempt++) {
-        if (deadline_us && p_now() >= deadline_us) return P_EXPIRED;
+        if (min_us || max_us) {
+            uint64_t now = p_now();
+            if ((min_us && now < min_us) || (max_us && now >= max_us)) return P_EXPIRED;
+        }
         if (!rename(path, temp)) break;
         if (!passing_linux(attempt, errno)) return why();
     }
@@ -270,11 +273,19 @@ p_result p_move_excl(const char *from, const char *to) {
         }
     }
     if (lr != P_OK) return lr;
-    unlink(from);
+    bool unlinked = false;
+    for (int attempt = 0;; attempt++) {
+        if (!unlink(from) || errno == ENOENT) {
+            unlinked = true;
+            break;
+        }
+        if (!passing_linux(attempt, errno)) break;
+    }
 #ifdef HELIO_TEST_HOOKS
     if (plat_fail_write_flush) return P_UNFLUSHED;
 #endif
-    return settle_at(AT_FDCWD, to) ? P_OK : P_UNFLUSHED;
+    bool settled = settle_at(AT_FDCWD, to);
+    return (unlinked && settled) ? P_OK : P_UNFLUSHED;
 }
 
 static p_result remove_at(int dir, const char *path) {

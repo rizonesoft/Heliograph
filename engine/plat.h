@@ -22,7 +22,7 @@ p_result p_create_excl(const char *path, const char *data, size_t length);
 p_result p_file_mtime(const char *path, uint64_t *mtime_us);
 p_result p_remove(const char *path);
 /* Atomically claim and remove path via a unique per-caller rename before unlink. */
-p_result p_claim_remove(const char *path, const char *unique, uint64_t deadline_us);
+p_result p_claim_remove(const char *path, const char *unique, uint64_t min_us, uint64_t max_us);
 p_result p_move_excl(const char *from, const char *to);
 p_result p_sync(const char *path);
 p_result p_folder(const char *path);

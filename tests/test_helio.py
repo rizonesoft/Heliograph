@@ -4233,7 +4233,9 @@ class Archive(Base):
             put(st / f"messages/{jid}.link.0000", l0)
             put(st / f"messages/{jid}.link.0001", l1)
             closing_file = st / f"summary/{day_iso}.closing.0"
-            put(closing_file, f"{day_us}\n")
+            pub_file = st / f"summary/{day_iso}.pub.fakeu0"
+            put(pub_file, f"{day_us}\n")
+            put(closing_file, f"{day_us} fakeu0\n")
             # Fresh .closing.0 blocks concurrent claimants without stranding any .slot/.done file.
             r_cls = run_at(st, day_us + 1, "inbox", me="os/userland")
             self.assertIn(r_cls.returncode, (0, 1), r_cls.stderr)
@@ -4242,17 +4244,18 @@ class Archive(Base):
             self.assertEqual(list((st / "summary").glob(f"{day_iso}.done.*")), [])
             self.assertFalse((st / f"summary/{day_iso}.archived").exists())
             # Once .closing.0 ages past 60s (simulating a crashed publisher), the next ordinary inbox automatically retires it
-            # (.closing.0.void + unlink .closing.0), archives the post, and publishes .archived via .closing.1.
+            # (.closing.0.void + unlink .pub.fakeu0 + unlink .closing.0), archives the post, and publishes .archived via .closing.1.
             r_after = run_at(st, day_us + 60_000_000, "inbox", me="os/userland")
             self.assertIn(r_after.returncode, (0, 1), r_after.stderr)
             self.assertFalse((st / f"messages/{jid}.post").exists())
             self.assertTrue((st / f"summary/{day_iso}.archived").exists())
+            self.assertFalse(pub_file.exists(), "stale publisher's unique .pub.fakeu0 must be unlinked on retirement")
             self.assertFalse(closing_file.exists(), "stale .closing.0 must be unlinked on recovery")
             self.assertTrue((st / f"summary/{day_iso}.closing.0.void").exists(), "retired .closing.0 must leave .closing.0.void")
-            self.assertFalse((st / f"summary/{day_iso}.closing.1").exists(), "published .closing.1 must be moved into .archived")
+            self.assertFalse((st / f"summary/{day_iso}.closing.1").exists(), "published .closing.1 must be cleaned up after publishing .archived")
 
-        # (e2) Interrupted retirement (.closing.0.void exists while .closing.0 still survives): next inbox unlinks .closing.0
-        #      before claiming so any suspended publisher's p_move_excl(.closing.0, .archived) is revoked first.
+        # (e2) Interrupted retirement (.closing.0.void exists while .closing.0 and .pub.fakeu1 still survive): next inbox unlinks
+        #      both .pub.fakeu1 and .closing.0 before claiming so any suspended publisher's p_move_excl(.pub.fakeu1, .archived) is revoked.
         with tempfile.TemporaryDirectory() as tmp:
             st = Path(tmp)
             put(st / "helio.conf", "project: os\n")
@@ -4262,10 +4265,12 @@ class Archive(Base):
             put(st / f"messages/{jid}.post", f"id: {jid}\ntime: {old_iso}\nfrom: os/main\nto: os/userland\nkind: request\nabout: \nurgency: next\nre: \ndue: \nlength: 4\nsubject: cls2\n\nbody")
             put(st / f"messages/{jid}.link.0000", l0)
             put(st / f"messages/{jid}.link.0001", l1)
-            put(st / f"summary/{day_iso}.closing.0", f"{day_us}\n")
+            put(st / f"summary/{day_iso}.pub.fakeu1", f"{day_us}\n")
+            put(st / f"summary/{day_iso}.closing.0", f"{day_us} fakeu1\n")
             put(st / f"summary/{day_iso}.closing.0.void", "void\n")
             r_int = run_at(st, day_us + 1, "inbox", me="os/userland")
             self.assertIn(r_int.returncode, (0, 1), r_int.stderr)
+            self.assertFalse((st / f"summary/{day_iso}.pub.fakeu1").exists(), "surviving .pub.fakeu1 under .closing.0.void must be unlinked")
             self.assertFalse((st / f"summary/{day_iso}.closing.0").exists(), "surviving .closing.0 under .closing.0.void must be unlinked")
             self.assertFalse((st / f"messages/{jid}.post").exists())
             self.assertTrue((st / f"summary/{day_iso}.archived").exists())
