@@ -82,7 +82,7 @@ Sections: 9 | Checklist items: 51
 
 | Status | Reference  | Deliverable                                              | Needs | Items |
 | ------ | ---------- | -------------------------------------------------------- | ----- | ----- |
-| [ ]    | D01 T02 §1 | Program and wiring version command                       | none  | 8     |
+| [x]    | D01 T02 §1 | Program and wiring version command                       | none  | 8     |
 | [ ]    | D01 T02 §2 | A wiring line accepted in helio.conf                     | none  | 5     |
 | [ ]    | D01 T02 §3 | Hosts recorded in session records                        | none  | 5     |
 | [ ]    | D01 T02 §4 | Lanes with sessions and counts                           | none  | 6     |
@@ -170,6 +170,6 @@ Sections: 1 | Checklist items: 3
 | ------ | ----------- | ------------------------------------- | -------- | ----- |
 | [ ]    | D02 T01 §15 | Operator check of drag, snap and tray | operator | 3     |
 
-Progress: 42/101 verified sections, 5 ready to run now.
+Progress: 43/101 verified sections, 5 ready to run now.
 
-Checklist: 279/549 items completed (includes Commit items).
+Checklist: 280/549 items completed (includes Commit items).

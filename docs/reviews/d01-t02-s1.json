@@ -1,0 +1,90 @@
+{
+  "ref": "D01 T02 \u00a71",
+  "title": "Program and wiring version command",
+  "implementation_sha": "1960adf9ef57105ec445901b80bbfd8e5bdb8cea",
+  "date": "2026-12-05",
+  "reviews": [
+    {
+      "round": 1,
+      "report": "docs/reviews/01-heliograph/D01-T02-s1.md",
+      "verdict": "fixed"
+    }
+  ],
+  "checks": [
+    "python3 ../SDK/tools/app_build.py . -> Ran 329 tests in 824.518s, OK (skipped=43); Version.test_version_names_program_and_wiring fails with version row removed (AssertionError: -11 != 0)",
+    "CI Build on 1960adf9ef57105ec445901b80bbfd8e5bdb8cea -> https://github.com/rizonesoft/Heliograph/actions/runs/46437178690 success"
+  ],
+  "completion": {
+    "report": "docs/reviews/01-heliograph/D01-T02-s1.md",
+    "verdict": "filed",
+    "candidate": "1960adf9ef57105ec445901b80bbfd8e5bdb8cea",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "filed": [
+      "D01 T02 \u00a713"
+    ]
+  },
+  "rounds_spent": 1,
+  "round_cap": 33,
+  "plan": {
+    "report": "docs/reviews/01-heliograph/D01-T02-s1.md",
+    "candidate": "982ed213204a4b9a4480612dc5333c2005dd180a",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "effort": "medium",
+    "lenses": [
+      "plan"
+    ]
+  },
+  "schedule_sha": "982ed213204a4b9a4480612dc5333c2005dd180a",
+  "schedule": {
+    "policy": "three-pass",
+    "pass_cap": 33,
+    "blocking": [
+      "P1",
+      "P2"
+    ],
+    "plan": {
+      "effort": "medium",
+      "lenses": [
+        "plan"
+      ]
+    },
+    "rounds": [
+      {
+        "effort": "medium",
+        "lenses": [
+          "adversarial",
+          "integration",
+          "source-defect",
+          "consistency",
+          "quality",
+          "optimization",
+          "design"
+        ]
+      }
+    ],
+    "completion": {
+      "effort": "low",
+      "lenses": [
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "reconciliation": {
+      "effort": "low",
+      "lenses": [
+        "adversarial",
+        "integration",
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "lenses": {
+      "thread-safety": "Which state is reached from two threads (UI, worker, callback, timer) without one lock or atomic owning it, and which lock order, wait, cancellation or teardown can deadlock or run after its owner is gone?",
+      "memory-safety": "Which pointer, reference, view, handle or iterator can outlive what it refers to, and which size, index or cast is trusted unchecked?"
+    }
+  },
+  "passes_spent": 3,
+  "pass_cap": 33
+}

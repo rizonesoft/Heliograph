@@ -41,7 +41,7 @@ title: "TODO-02 -- Console feeds and setup in the engine"
 
 | Order | Section | Deliverable | Depends On | Status |
 | ----- | ------- | ----------- | ---------- | ------ |
-| 1 | §1 | Program and wiring version command | -- | [ ] |
+| 1 | §1 | Program and wiring version command | -- | [x] |
 | 2 | §2 | A wiring line accepted in helio.conf | §1 | [ ] |
 | 3 | §3 | Hosts recorded in session records | -- | [ ] |
 | 4 | §4 | Lanes with sessions and counts | §3 | [ ] |
@@ -77,9 +77,12 @@ The console shows the program version and compares each folder's wiring with the
 - [x] Add `helio version` to the command table of `README.md` and of `docs/specs/2026-11-23-heliograph-design.md`, matching the help line. Done when: `DocsMatchProgram` passes. Cheaper substitute: leaving docs to a later section, which fails this section's full build.
 - [x] Prove it in `Version.test_version_names_program_and_wiring` of `tests/test_helio.py`, reading the version from `app.json`, with separate assertions on the real program: exit 0 and exactly `helio <version>, wiring <n>` with nothing on standard error, and with `--json` one JSON object whose `version` is a string and `wiring` an integer and nothing else. Done when: the test passes, and fails when `HELIO_WIRING` is changed to 3 without changing the test.
 - [x] Record how the console calls it: `version` takes `--json` alone, never the store the runner passes to other calls, in item 1 of "Console data flow" in `docs/specs/2026-11-30-heliograph-console-design.md` and as a micro-step of D02 T01 §7 with a real-program test. Done when: both say so and `validate` passes. Cheaper substitute: none (a runner that passes the store gets exit 2 on every version read). (Plan review P2.)
-- [ ] Commit: `version: helio names its version and the wiring it writes`
+- [x] Commit: `version: helio names its version and the wiring it writes`
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0, and `Version.test_version_names_program_and_wiring` fails with the `version` row removed.
+
+> **Verified:** 2026-12-05 | §1 | 1960adf9ef57105ec445901b80bbfd8e5bdb8cea
+> **Review:** `docs/reviews/d01-t02-s1.json`
 
 ## 2. A wiring line accepted in helio.conf
 
