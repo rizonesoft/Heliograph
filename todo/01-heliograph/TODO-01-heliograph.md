@@ -71,11 +71,12 @@ title: "TODO-01 -- Heliograph"
 | 34 | §34 | Cadence back on the Heliograph hook | §33 | [x] |
 | 35 | §35 | Secret marks matched only at a word start | -- | [x] |
 | 36 | §36 | Daily archive that says why it failed | -- | [x] |
-| 37 | §37 | Daily archive slot given back after a failure | §36 | [ ] |
+| 37 | §37 | Daily archive slot given back after a failure | §36 | [x] |
 | 38 | §38 | Archive batches read in time linear in the store | §37 | [ ] |
 | 39 | §39 | Sending refusals that say what is wrong | -- | [ ] |
 | 40 | §40 | Message times that are real calendar dates | -- | [ ] |
 | 41 | §41 | Session-variable README note and legacy inference docs | §30 | [ ] |
+| 42 | §42 | Orphan .pub cleanup and closing-barrier doc note | §37 | [ ] |
 
 ## 1. Steps that notice an archived job
 
@@ -1236,9 +1237,12 @@ Found 2026-12-04 in a bug scan for Derick (reproduced: three inbox calls left `s
 
 - [x] In `archive_daily_ex`, `archive_store_ex` (`engine/archive.c`), and `p_claim_remove` (`engine/plat.h`, `src/plat_linux.c`, `src/plat_windows.c`), keep `.slot.<k>` (`<now>\n`, strict overflow-checked `parse_slot_file` accepting `<ts>\n` and `<ts> 0|1\n`) exclusive with no peer reclamation, clean up `.slot.<k>` on `P_UNFLUSHED` initial claim, set `ctl.spent = true` immediately before any `remove_post_exclusive` call and restore `was_spent` on `P_MISSING` or `P_EXPIRED` (charging and stopping the batch on ambiguous unlink failure), remove `.slot.<k>` on `S_DAMAGED`, final-heartbeat failure, or `.done.<k>` failure only when `!ctl.spent` (removing `.done.<k>` first on `P_UNFLUSHED` before releasing `.slot.<k>`, surfacing `p_remove` failure via `set_fail_kind_cleanup`), check `min(day_end, last_beat + 60s)` before claim, before unlink, and before every `rename`/`MoveFileExW` attempt and retry (`P_EXPIRED`), reserve 1 post per incomplete yesterday slot (`daily_budget` in `[190..200]`, with OS kernel preemption between `p_now()` and `rename`/`MoveFileExW` documented as an OS boundary), verify `.archived` durability via `p_sync` on every observation path (rolling back `.archived` on `P_UNFLUSHED` when writable and failing on persistent sync error if rollback fails), and honor pre-existing `.claiming` and voided generations read-only. Done when: `Archive.test_a_failed_daily_slot_is_given_back` verifies (a) three failing inboxes on a damaged message each emit the diagnostic and leave no `.slot.*`, `.done.0`, or `.archived`, and same-day repair reuses `slot.0`, archives an eligible post, and writes readable `.done.0`; (b) repeated same-day retries over >200 eligible posts plus a damaged post sorted first (and an ambiguous unlink failure) never exceed 200 distinct IDs removed from `messages/`, and a peer-removed `P_MISSING` post followed by a damaged post restores `was_spent` and returns `slot.0`; (c) injected `p_remove` failure surfaces `write error` and remaining slots continue cleanly; (d) `.done` write failure, zero-spend `P_UNFLUSHED` initial claim, zero-spend `P_UNFLUSHED` `.done`, spent `P_UNFLUSHED` `.done`, and surviving `.archived` under flush failure preserve spent slots, recover unspent slots without orphaned `.done`, and never return false `S_OK`; (e) UTC midnight rollover stops before unlink (`before-remove-post`) and on entry to `p_claim_remove` (`before-claim-remove` returning `P_EXPIRED`), and yesterday-only incomplete-slot reserve deducts 1 post per incomplete yesterday slot without accumulating older days; and (f) old-format `<ts> 1\n` and pre-existing live `.slot.0.1` (with `.debit.0 == void\n`) are honored read-only. Cheaper substitute: unconditionally deleting `.slot.<k>` on `S_DAMAGED`, which double-spends the 200-job daily allowance.
 - [x] Pass `archive_slot_ctl` from `archive_daily_ex` into `archive_store_ex`, `gather_batch`, and `sweep_item_tail` so `slot_ctl_beat` atomically refreshes `summary/<YYYY-MM-DD>.slot.<k>` via `p_write(..., true, ...)` whenever `p_now()` advances at least 15 seconds (including during directory enumeration), aborts the batch on renewal failure (`S_DAMAGED`) or lease/day/marker stop (`after - prev_beat >= 60s`, `now >= day_end`, or `summary/<day>.archived` present and synced, checked before every unlink, tail-sweep removal, and `.done.<k>` write, releasing an unspent slot on final-heartbeat failure or pre-`.archived` expiry), and publish `.archived` via monotonic `summary/<day>.closing.<gen>` (where `closing_probe` always unlinks any surviving `.closing.<gen>` before advancing past `.closing.<gen>.void`, revoking any suspended publisher's `p_move_excl` before admitting a claimant) and kernel-atomic `p_move_excl(closing.<gen>, .archived)` after scanning all 10 slots `[start_slot..10)` (with claimants checking `.closing.<gen>` then `.archived` in reverse order after `p_create_excl`); keep `--now-step` chained to `--pause-cli` in `tests/racer.c`. Done when: `Archive.test_a_long_batch_keeps_its_slot` proves (a) a progressing batch past 60s renews its `.slot.9` timestamp on disk (compared against its exact `after-slot-claim` timestamp) and prevents a peer (with `slot.0..8` done) from publishing `.archived` early while allowing publication at the exact 60s boundary for a terminated owner; (b) a live owner paused mid-batch (`before-remove-post`, `after-remove-post`, `before-remove-link`, `during-slot-beat` crossing `prev_beat + 60s`, and when a peer publishes `.archived` before the next check) stops without further mutations; (c) an `exhausted` peer with a free slot does not publish `.archived` while another owner is paused before its tail sweep; (d) injected heartbeat failure (before debit, after debit, and on final heartbeat of an empty store) aborts with exit 3 (`write error`), releasing an unspent slot and preserving a spent slot; and (e) a fresh `.closing.0` barrier blocks claimants without stranding slots, a stale `>= 60s` `.closing.0` is automatically retired via `.closing.0.void` + unlink (even if `.closing.0.void` already exists while `.closing.0` survives), and the next ordinary inbox recovers and publishes `.archived` via `.closing.1`. Cheaper substitute: raising the 60 seconds, which only moves the race.
-- [ ] Commit: `archive: a failed daily slot is given back`
+- [x] Commit: `archive: a failed daily slot is given back`
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0.
+
+> **Verified:** 2026-12-05 | §37 | 095406b8fd035c95d059147bc0fcb285002e125b
+> **Review:** `docs/reviews/d01-t01-s37.json`
 
 ## 38. Archive batches read in time linear in the store
 
@@ -1315,6 +1319,25 @@ Filed 2026-12-04 from Reconciliation 3 of `§30` (`docs/reviews/01-heliograph/D0
 - [ ] Commit: `docs: session-variable README note and legacy inference comment`
 
 **Test checkpoint:** `IMPOSSIBLE_BUILD=/home/derickpayne/impossible/Heliograph/build/linux IMPOSSIBLE_SDK_DIR=/home/derickpayne/impossible/SDK python3 -m unittest tests.test_helio.Sessions tests.test_helio.DocsMatchProgram` exits 0 and fails if the README prose note or help precedence wording is removed.
+
+## 42. Orphan .pub cleanup and closing-barrier doc note
+
+Filed 2026-12-05 from Chain 3 Reconciliation 4 of `§37` (`docs/reviews/01-heliograph/D01-T01-s37.md`, P3 findings 4 and 5): (1) if a peer retires `.closing.<gen>` after the publisher's first `.void` check, accepts `P_MISSING` for `.pub.<unique>`, and removes `.closing.<gen>`, and the publisher then creates `.pub.<unique>` and exits before its second `.void` check, the orphan `.pub.<unique>` file survives without a `.closing.<gen>` record to discover it; (2) document the `.pub.<unique>` move-source architecture clearly in `engine/archive.c` so the code comment and `§37` record match without retroactively editing a stamped section.
+
+**Phase:** 3
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Sweep orphan `.pub.<unique>` files for completed or stale days without leaving stale temporary files behind. Done when: `archive_daily_ex` (or `closing_probe` / summary maintenance) cleans up any `.pub.<unique>` file whose day already has `.archived` or whose owning `.closing.<gen>` is absent and whose timestamp is stale (`>= 60s`), and a regression test reproduces the post-retirement `.pub.<unique>` creation interleaving and verifies the orphan is removed on the next archive/inbox pass.
+2. Document the `.closing.<gen>` + `.pub.<unique>` atomic-move protocol in `engine/archive.c`. Done when: `try_publish_archived` carries a clear comment naming `.closing.<gen>` as the monotonic barrier/revocation record and `.pub.<unique>` as the `p_move_excl` source so both files' roles are explicit.
+
+- [ ] In `engine/archive.c`, sweep orphan `summary/<day>.pub.<unique>` files when `summary/<day>.archived` already exists or when no live `.closing.<gen>` references `<unique>` and the `.pub.<unique>` file is stale (`>= 60s`), handling `p_remove` errors cleanly. Done when: `Archive.test_orphan_pub_after_retirement_is_cleaned` pauses a publisher between its first `.void` check and `.pub.<unique>` creation, lets a peer retire and unlink `.closing.0`, lets the publisher create `.pub.<unique>` and exit before its second `.void` check, and verifies the next inbox pass removes the orphan `.pub.<unique>`. Cheaper substitute: ignoring orphan `.pub.*` files in `summary/`.
+- [ ] In `engine/archive.c` (`try_publish_archived`), add a concise comment documenting why `.closing.<gen>` is the monotonic barrier/revocation record while `.pub.<unique>` is the `p_move_excl` source for `summary/<day>.archived`. Done when: the comment is present and `python3 ../SDK/tools/app_build.py . --no-test` compiles cleanly. Cheaper substitute: none.
+- [ ] Commit: `archive: clean up orphan .pub files and document closing barrier`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0 and `Archive.test_orphan_pub_after_retirement_is_cleaned` fails before the fix and passes after it.
 
 ## Verification
 
