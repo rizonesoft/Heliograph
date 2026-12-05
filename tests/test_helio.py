@@ -3804,8 +3804,38 @@ class Archive(Base):
             self.assertTrue((st / f"messages/{jid}.post").exists(), "batch crossing UTC midnight must not unlink under yesterday's slot")
             self.assertFalse((st / f"summary/{day_iso}.archived").exists())
 
-        # (e2) Prior-day incomplete slots reserve 1 post each from today's 200-post ceiling (ignoring completed/voided prior slots)
-        #      so any thread suspended between p_now() and rename/MoveFileExW on a prior UTC day cannot push today over 200.
+        # (e1b) Pause AFTER slot_ctl_before_unlink passed and BEFORE p_claim_remove, advance +20s across UTC midnight:
+        #       p_claim_remove itself returns P_EXPIRED without touching the post.
+        with tempfile.TemporaryDirectory() as tmp:
+            st, pdir = Path(tmp) / "store", Path(tmp) / "pause"
+            st.mkdir(), pdir.mkdir()
+            put(st / "helio.conf", "project: os\n")
+            before_mid = (base_day + 86400 - 15) * 1_000_000
+            self.assertEqual(run_at(st, before_mid, "init", me=None).returncode, 0)
+            self.assertEqual(run_at(st, before_mid, "summary", me=None).returncode, 0)
+            jid = f"{old_us + 6:016d}-d00005"
+            put(st / f"messages/{jid}.post", f"id: {jid}\ntime: {old_iso}\nfrom: os/main\nto: os/userland\nkind: request\nabout: \nurgency: next\nre: \ndue: \nlength: 4\nsubject: mid2\n\nbody")
+            put(st / f"messages/{jid}.link.0000", l0)
+            put(st / f"messages/{jid}.link.0001", l1)
+            clean_env = {k: v for k, v in os.environ.items() if k not in ("HELIO_STORE", "HELIO_AS", "HELIO_SESSION")}
+            p_mid2 = subprocess.Popen(
+                [str(RACER), "--now", str(before_mid), "--pause-cli", "before-claim-remove", str(pdir),
+                 "inbox", "--store", str(st), "--as", "os/userland"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=st, env=clean_env,
+            )
+            try:
+                self.wait_for(pdir / "paused.before-claim-remove")
+                put(pdir / "resume.before-claim-remove", "20000000\n")
+                out, err = p_mid2.communicate(timeout=30)
+            finally:
+                if p_mid2.poll() is None:
+                    p_mid2.kill()
+            self.assertIn(p_mid2.returncode, (0, 1), err)
+            self.assertTrue((st / f"messages/{jid}.post").exists(), "p_claim_remove crossing UTC midnight must return P_EXPIRED without unlinking")
+            self.assertFalse((st / f"summary/{day_iso}.archived").exists())
+
+        # (e2) Yesterday's incomplete slots reserve 1 post each from today's 200-post ceiling (ignoring completed/voided
+        #      yesterday slots and older historical days so budget stays in [190..200] and never accumulates across days).
         with tempfile.TemporaryDirectory() as tmp:
             st = Path(tmp)
             put(st / "helio.conf", "project: os\n")
@@ -3815,8 +3845,8 @@ class Archive(Base):
             prev2_iso = time.strftime("%Y-%m-%d", time.gmtime(base_day - 2 * 86400))
             put(st / f"summary/{prev_iso}.slot.0", f"{day_us - 10_000_000}\n")
             put(st / f"summary/{prev_iso}.slot.1", f"{day_us - 10_000_000}\n")
+            # Older-than-yesterday, completed, and voided slots must NOT reduce today's budget.
             put(st / f"summary/{prev2_iso}.slot.4", f"{day_us - 90_000_000_000}\n")
-            # Completed and voided prior-day slots must NOT reduce today's budget.
             put(st / f"summary/{prev_iso}.slot.2", f"{day_us - 10_000_000}\n")
             put(st / f"summary/{prev_iso}.done.2", "done\n")
             put(st / f"summary/{prev_iso}.slot.3", f"{day_us - 10_000_000}\n")
@@ -3829,7 +3859,7 @@ class Archive(Base):
             r_spill = run_at(st, day_us + 1, "inbox", me="os/userland")
             self.assertIn(r_spill.returncode, (0, 1), r_spill.stderr)
             remaining = len(list((st / "messages").glob("*.post")))
-            self.assertEqual(205 - remaining, 197, f"expected 200 - 3 = 197 archived with 3 incomplete prior slots, got {205 - remaining}")
+            self.assertEqual(205 - remaining, 198, f"expected 200 - 2 = 198 archived with 2 incomplete yesterday slots, got {205 - remaining}")
             self.assertTrue((st / f"summary/{day_iso}.archived").exists())
 
         # (f) Same-day read-only upgrade compatibility: old-format <ts> 1\n slots and live pre-existing .slot.0.1 (with .debit.0 == void\n) are honored.
@@ -4172,18 +4202,19 @@ class Archive(Base):
             put(st / f"messages/{jid}.link.0001", l1)
             closing_file = st / f"summary/{day_iso}.closing"
             put(closing_file, f"{day_us}\n")
+            # Fresh .closing blocks concurrent claimants without stranding any .slot/.done file.
             r_cls = run_at(st, day_us + 1, "inbox", me="os/userland")
             self.assertIn(r_cls.returncode, (0, 1), r_cls.stderr)
-            self.assertTrue((st / f"messages/{jid}.post").exists(), "claimant must not archive while .closing barrier is held")
+            self.assertTrue((st / f"messages/{jid}.post").exists(), "claimant must not archive while fresh .closing barrier is held")
             self.assertEqual(list((st / "summary").glob(f"{day_iso}.slot.*")), [])
             self.assertEqual(list((st / "summary").glob(f"{day_iso}.done.*")), [])
             self.assertFalse((st / f"summary/{day_iso}.archived").exists())
-            closing_file.unlink()
-            r_after = run_at(st, day_us + 2, "inbox", me="os/userland")
+            # Once .closing ages past 60s (simulating a crashed publisher), the next ordinary inbox automatically recovers.
+            r_after = run_at(st, day_us + 60_000_000, "inbox", me="os/userland")
             self.assertIn(r_after.returncode, (0, 1), r_after.stderr)
             self.assertFalse((st / f"messages/{jid}.post").exists())
             self.assertTrue((st / f"summary/{day_iso}.archived").exists())
-            self.assertFalse(closing_file.exists(), ".closing must be removed after publishing .archived")
+            self.assertFalse(closing_file.exists(), "stale .closing must be recovered and removed after publishing .archived")
 
 
 class HoldBase(Base):
