@@ -9486,20 +9486,13 @@ class Sessions(Base):
         cmd_table_end = re.search(r"\| Command \| What it does \|\n\| --- \| --- \|\n(?:\|.*\n)+\n([^\n]+)(?:\n\n|\Z)", readme)
         self.assertIsNotNone(cmd_table_end, "README must carry a one-line prose note directly below the command table")
         note = cmd_table_end.group(1)
-        self.assertFalse(note.lstrip().startswith(("<!--", "|")), f"expected visible prose paragraph, got: {note!r}")
-        self.assertNotIn("<!--", note)
-        for phrase in (
-            "`--session` is omitted, `HELIO_SESSION` is unset or empty",
-            "only one nonempty integration variable",
-            "`CODEX_THREAD_ID` for `codex`",
-            "`ANTIGRAVITY_CONVERSATION_ID` for `antigravity`",
-            "`CLAUDE_CODE_SESSION_ID` for `claude`",
-            "`helio` infers that agent",
-            "`helio hello`",
-            "`helio hook claude`",
-            "always outranks an inferred agent for the same session across repositories",
-        ):
-            self.assertIn(phrase, note)
+        expected_note = (
+            "When `--session` is omitted, `HELIO_SESSION` is unset or empty, and only one nonempty integration variable "
+            "supplies the session ID (`CODEX_THREAD_ID` for `codex`, `ANTIGRAVITY_CONVERSATION_ID` for `antigravity`, "
+            "or `CLAUDE_CODE_SESSION_ID` for `claude`), `helio` infers that agent; an explicit `helio hello` or "
+            "`helio hook claude` always outranks an inferred agent for the same session across repositories."
+        )
+        self.assertEqual(note, expected_note)
         design = (root / "docs/specs/2026-11-23-heliograph-design.md").read_text(encoding="utf-8")
         reader_sec = design[design.index("## How does it find the reader?"):design.index("## How does it reach the reader?")]
         for phrase in (
