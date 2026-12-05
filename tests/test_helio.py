@@ -9425,6 +9425,7 @@ class Sessions(Base):
             finally:
                 if p_win.poll() is None:
                     p_win.kill()
+                    p_win.communicate(timeout=10)
             for f in ("paused.hello-create", "resume.hello-create", "paused.hello-retry", "resume.hello-retry"):
                 if (self.store / f).exists():
                     (self.store / f).unlink()
@@ -9944,8 +9945,7 @@ class Sessions(Base):
                     f"time: 1000\norder: 1\nagent: claude\nagent-order: 1\nagent-time: 1000\nrepository: \nsession: bad-host\n{bad_line}\nend: yes\n",
                 )
                 bad_rc, bad_row = self.read_session("os/apps", "bad-host")
-                self.assertNotEqual(bad_rc, 0)
-                self.assertIsNone(bad_row)
+                self.assertEqual((bad_rc, bad_row), (3, None))
 
     def test_hosts_union_across_hosts(self):
         peer_host = "linux" if ON_WINDOWS else "windows"
@@ -9982,6 +9982,7 @@ class Sessions(Base):
             finally:
                 if p_win.poll() is None:
                     p_win.kill()
+                    p_win.communicate(timeout=10)
             for f in ("paused.hello-create", "resume.hello-create", "paused.hello-retry", "resume.hello-retry"):
                 if (self.store / f).exists():
                     (self.store / f).unlink()
@@ -10040,6 +10041,15 @@ class Sessions(Base):
         self.assertEqual((rc_a, row_a["repository"], row_a["hosts"]), (0, "repo-a", "linux"))
         rc_b, row_b = self.read_session_repo("os/apps", "union-keys", "repo-b")
         self.assertEqual((rc_b, row_b["repository"], row_b["hosts"]), (0, "repo-b", "windows"))
+
+        # Legacy repo-time: entry for repo-b inside a repo-a record must not attribute repo-a's host to repo-b.
+        self.backdate_session(
+            "os/apps",
+            "legacy-rt",
+            "time: 1000\norder: 1\nagent: claude\nagent-order: 1\nagent-time: 1000\nrepository: repo-a\nsession: legacy-rt\nhost: windows\nrepo-time: repo-b 900\nend: yes\n",
+        )
+        rc_rt, row_rt = self.read_session_repo("os/apps", "legacy-rt", "repo-b")
+        self.assertEqual((rc_rt, row_rt["repository"], row_rt["hosts"]), (0, "repo-b", ""))
 
     def test_a_record_without_host_still_reads(self):
         expected_host = "windows" if ON_WINDOWS else "linux"

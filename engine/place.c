@@ -1032,7 +1032,7 @@ s_result place_session_repo(store *s, const char *lane, const char *session, con
             copy_str(out->repository, sizeof out->repository, repository);
             out->when = ct;
             best_when = ct;
-            merged_hosts |= canon_info.hosts;
+            if (same(canon_info.repository, repository)) merged_hosts |= canon_info.hosts;
             have = true;
         }
     }
