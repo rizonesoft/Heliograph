@@ -10063,11 +10063,11 @@ class Sessions(Base):
         self.assertEqual(rc_kv, 0)
         self.assertEqual((row_kv["lane"], row_kv["session"], row_kv["agent"], row_kv["hosts"]), ("os/apps", "old-kv", "claude", ""))
 
-        # Legacy timestamp-only session record reads cleanly with legacy=1 and empty hosts.
+        # Legacy timestamp-only session record reads cleanly with legacy=1, empty session, and empty hosts.
         self.backdate_session("os/legacy", "", "1700000000000000\n")
         rc_leg, row_leg = self.read_session("os/legacy", "")
         self.assertEqual(rc_leg, 0)
-        self.assertEqual((row_leg["lane"], row_leg["legacy"], row_leg["hosts"]), ("os/legacy", "1", ""))
+        self.assertEqual((row_leg["lane"], row_leg["session"], row_leg["legacy"], row_leg["hosts"]), ("os/legacy", "", "1", ""))
 
         # Mixed-version rollout boundary: new writer records host, simulated pre-§3 old writer
         # writes a higher-generation hostless successor and sweeps the old one; new reader still
