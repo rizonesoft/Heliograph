@@ -4517,6 +4517,41 @@ class Archive(Base):
                              "owner 1 must sweep its late mark under slot.0 before writing .done.0 when slot.1 is taken")
             self.assertEqual((st / f"archive/2025-02/{ids_r[0]}.seen.os+userland").read_bytes(), b"seen\n")
 
+        # (b4) Winning handoff invariant (structurally impossible under old check-then-defer): when slot.1 is free,
+        # owner 1 MUST exclusively claim .slot.1 BEFORE writing .done.0, so no window exists where .done.0 is visible
+        # without an owned successor slot.
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as ptmp_w:
+            st = Path(tmp)
+            pdir_w = Path(ptmp_w)
+            put(st / "helio.conf", "project: os\n")
+            self.assertEqual(run(st, "init", me=None).returncode, 0)
+            self.assertEqual(run(st, "summary", me=None).returncode, 0)
+            day_name = next(p.name.split(".")[0] for p in (st / "summary").iterdir() if len(p.name.split(".")[0]) == 10)
+            for k in range(2, 10):
+                put(st / f"summary/{day_name}.slot.{k}", "1\n")
+                put(st / f"summary/{day_name}.done.{k}", "done\n")
+            ids_w = [f"{old_us + 250 + i:016d}-bf{i:04d}" for i in range(1, 26)]
+            for jid in ids_w:
+                make_job(st, jid)
+            p_w = subprocess.Popen(
+                [str(RACER), "--pause-cli", "before-slot-done", str(pdir_w),
+                 "inbox", "--store", str(st), "--as", "os/userland"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=st, env=clean_env,
+            )
+            try:
+                self.wait_for(pdir_w / "paused.before-slot-done")
+                self.assertFalse((st / f"summary/{day_name}.done.0").exists())
+                self.assertTrue((st / f"summary/{day_name}.slot.1").exists(),
+                                "slot.1 MUST already be exclusively claimed on disk BEFORE .done.0 is written")
+                put(pdir_w / "resume.before-slot-done", "go")
+                _, err_w = p_w.communicate(timeout=30)
+            finally:
+                if p_w.poll() is None:
+                    p_w.kill()
+            self.assertIn(p_w.returncode, (0, 1), err_w)
+            self.assertTrue((st / f"summary/{day_name}.done.0").exists())
+            self.assertTrue((st / f"summary/{day_name}.done.1").exists())
+
         # (c) Multi-batch helio check (--batch-size 2) detects damaged chain in last batch with single arch_list scan.
         with tempfile.TemporaryDirectory() as tmp:
             st = Path(tmp)
@@ -4577,19 +4612,26 @@ class Archive(Base):
             self.assertEqual(p.returncode, 1, err)
             self.assertTrue((st / f"messages/{bid_ref}.post").exists(), "broadcast must remain live when new lane joined before unlink")
 
-            # Truncated archive post beside a live broadcast with no qualifying seen mark MUST surface damage (exit 3).
+            # Truncated archive post beside a valid live broadcast with no qualifying seen mark MUST surface damage (exit 3),
+            # while a healthy archive post control with the exact same valid hex ID stays held (exit 1, not damaged).
             with tempfile.TemporaryDirectory() as tmp3:
                 st3 = Path(tmp3)
                 put(st3 / "helio.conf", "project: os\n")
                 self.assertEqual(run(st3, "init", me=None).returncode, 0)
-                bid_bad = f"{old_us + 301:016d}-dg0301"
-                put(st3 / f"messages/{bid_bad}.post",
-                    f"id: {bid_bad}\ntime: {old_iso}\nfrom: os/main\nto: os/all\nkind: headsup\nabout: \nurgency: next\nre: \ndue: \nlength: 4\nsubject: bad\n\nbody")
+                bid_bad = f"{old_us + 301:016d}-da0301"
+                valid_post = f"id: {bid_bad}\ntime: {old_iso}\nfrom: os/main\nto: os/all\nkind: headsup\nabout: \nurgency: next\nre: \ndue: \nlength: 4\nsubject: bad\n\nbody"
+                put(st3 / f"messages/{bid_bad}.post", valid_post)
                 (st3 / "archive/2025-02").mkdir(parents=True, exist_ok=True)
+                # Control: healthy archive copy with no qualifying seen mark is held (exit 1), not damaged.
+                put(st3 / f"archive/2025-02/{bid_bad}.post", valid_post)
+                r_ctl = run(st3, "archive", me=None)
+                self.assertEqual(r_ctl.returncode, 1, r_ctl.stderr)
+                # Truncated archive copy MUST be detected by arch_seen_cache_marks and reported with exit 3.
                 put(st3 / f"archive/2025-02/{bid_bad}.post", "truncated\n")
                 r_bad = run(st3, "archive", me=None)
                 self.assertEqual(r_bad.returncode, 3, r_bad.stderr)
                 self.assertIn(bid_bad.encode(), r_bad.stderr)
+                self.assertIn(b"a seen mark in the archive cannot be read", r_bad.stderr)
 
             # Recovery case: 15 live duplicates of already-archived /all broadcasts in a populated 100-message month,
             # with archived-only seen marks and empty sessions/: archive/2025-02 is listed AT MOST ONCE (not per duplicate).
@@ -4713,20 +4755,22 @@ class Archive(Base):
                 _, entries = self._parse_list_counts(r.stderr)
                 return elapsed, entries
 
-        # Take 1 pair on clean runs; if a single-sample OS/AV hiccup pushes the ratio over 2.5x, take 2 more pairs and compare medians.
-        t20_samples, t40_samples = [], []
-        e_20k = e_40k = 0
-        for _ in range(3):
-            t_20k, e_20k = run_scale(20_000, 20)
-            t_40k, e_40k = run_scale(40_000, 40)
-            self.assertLessEqual(e_40k, e_20k * 2.1, f"40,000 files visited {e_40k} entries vs {e_20k} for 20,000 files (non-linear)")
-            t20_samples.append(t_20k)
-            t40_samples.append(t_40k)
-            if t_40k <= t_20k * 2.5:
-                break
-        t20_med = sorted(t20_samples)[len(t20_samples) // 2]
-        t40_med = sorted(t40_samples)[len(t40_samples) // 2]
-        self.assertLessEqual(t40_med, t20_med * 2.5, f"40,000 files median ({t40_med:.3f}s) exceeded 2.5x of 20,000 files median ({t20_med:.3f}s)")
+        # Take 1 pair on clean runs; if a single-sample OS/AV hiccup pushes the ratio over 2.5x, always collect both
+        # remaining pairs (3 total) and compare the true medians.
+        t_20k, e_20k = run_scale(20_000, 20)
+        t_40k, e_40k = run_scale(40_000, 40)
+        self.assertLessEqual(e_40k, e_20k * 2.1, f"40,000 files visited {e_40k} entries vs {e_20k} for 20,000 files (non-linear)")
+        if t_40k > t_20k * 2.5:
+            t20_samples, t40_samples = [t_20k], [t_40k]
+            for _ in range(2):
+                s20, e20 = run_scale(20_000, 20)
+                s40, e40 = run_scale(40_000, 40)
+                self.assertLessEqual(e40, e20 * 2.1, f"40,000 files visited {e40} entries vs {e20} for 20,000 files (non-linear)")
+                t20_samples.append(s20)
+                t40_samples.append(s40)
+            t_20k = sorted(t20_samples)[1]
+            t_40k = sorted(t40_samples)[1]
+        self.assertLessEqual(t_40k, t_20k * 2.5, f"40,000 files median ({t_40k:.3f}s) exceeded 2.5x of 20,000 files median ({t_20k:.3f}s)")
 
 
 class HoldBase(Base):

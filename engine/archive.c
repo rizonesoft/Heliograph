@@ -3194,6 +3194,7 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
                 break;
             }
         }
+        if (pause) pause(pause_user, "before-slot-done");
 #ifdef HELIO_TEST_HOOKS
         p_result dw;
         if (archive_fail_slot_done == 1) dw = P_FAILED;
