@@ -72,7 +72,7 @@ title: "TODO-01 -- Heliograph"
 | 35 | §35 | Secret marks matched only at a word start | -- | [x] |
 | 36 | §36 | Daily archive that says why it failed | -- | [x] |
 | 37 | §37 | Daily archive slot given back after a failure | §36 | [x] |
-| 38 | §38 | Archive batches read in time linear in the store | §37 | [ ] |
+| 38 | §38 | Archive batches read in time linear in the store | §37 | [x] |
 | 39 | §39 | Sending refusals that say what is wrong | -- | [ ] |
 | 40 | §40 | Message times that are real calendar dates | -- | [ ] |
 | 41 | §41 | Session-variable README note and legacy inference docs | §30 | [ ] |
@@ -1263,9 +1263,12 @@ Found 2026-12-04 in a bug scan for Derick (measured: 20,000 files 3.3 s, 40,000 
 
 - [x] Replace `list_contains`, `gather_batch`, `gather_arch_post_batch`, and `gather_arch_check_batch` in `engine/archive.c` with an in-engine heapsorted `dir_snap` (no `qsort`) + bounded `batch_cap` cursor + single end-of-run late-tail `p_list` with binary search, share one `dir_snap` + cursor across slots in `archive_daily_ex`, and replace per-broadcast `relist_live_marks`/`archived_marks` in `last_decision` with direct O(1) `p_read`/`arch_read` probes, keeping the bounded batch of §2 and `§37` slot/heartbeat/error invariants. Done when: existing archive tests pass unchanged, plus targeted regressions verify (a) interleaved filenames across a forced small `--batch-size` boundary and a racing late `.seen.*` mark read back cleanly with live cleanup, (b) injected post-batch `p_list` failure (`--fail-list-after-cli`) exits 3 on manual archive and preserves `§37` slot accounting without publishing `.archived` on daily archive while a clean retry finishes, (c) multi-batch `helio check` detects a damaged chain in the last batch with bounded `arch_list` entries, (d) `/all` broadcasts stay bounded and still refuse to unlink when the audience grows, and (e) multi-slot daily `inbox` past ineligible messages stays bounded across slots with `§37` heartbeat renewal and the 200-job ceiling. Cheaper substitute: a larger batch, which keeps the square growth.
 - [x] Add timing and deterministic enumeration-bound tests in `tests/test_helio.py` (with `--count-list-cli` and `--fail-list-after-cli` in `tests/racer.c`, `src/plat_linux.c`, `src/plat_windows.c`). Done when: `Archive.test_archive_time_grows_linearly` times `helio archive` alone on 20,000 and 40,000 valid store files in scratch stores (forcing full 10-batch and 20-batch scans and moving eligible messages placed at the end), verifies exit 0 and exact eligible IDs moved in both, and finds the second run at most 2.5 times the first in wall time and at most 2.1 times in directory entries visited, while deterministic `--count-list-cli` bounds verify linear directory-entry visits across multi-batch `archive`, multi-slot daily `inbox`, `/all` broadcasts, and multi-batch `check`. Cheaper substitute: none.
-- [ ] Commit: `archive: batches read in linear time`
+- [x] Commit: `archive: batches read in linear time`
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0.
+
+> **Verified:** 2026-12-05 | §38 | 6d3bd4070537afb3f14f1f0540e8957df6bebe87
+> **Review:** `docs/reviews/d01-t01-s38.json`
 
 ## 39. Sending refusals that say what is wrong
 
@@ -1339,7 +1342,8 @@ Filed 2026-12-05 from Chain 3 Reconciliation 4 of `§37` (`docs/reviews/01-helio
 
 - [ ] In `engine/archive.c`, sweep orphan `summary/<day>.pub.<unique>` files when `summary/<day>.archived` already exists or when no live `.closing.<gen>` references `<unique>` and the `.pub.<unique>` file is stale (`>= 60s`), handling `p_remove` errors cleanly. Done when: `Archive.test_orphan_pub_after_retirement_is_cleaned` pauses a publisher between its first `.void` check and `.pub.<unique>` creation, lets a peer retire and unlink `.closing.0`, lets the publisher create `.pub.<unique>` and exit before its second `.void` check, and verifies the next inbox pass removes the orphan `.pub.<unique>`. Cheaper substitute: ignoring orphan `.pub.*` files in `summary/`.
 - [ ] In `engine/archive.c` (`try_publish_archived`), add a concise comment documenting why `.closing.<gen>` is the monotonic barrier/revocation record while `.pub.<unique>` is the `p_move_excl` source for `summary/<day>.archived`. Done when: the comment is present and `python3 ../SDK/tools/app_build.py . --no-test` compiles cleanly. Cheaper substitute: none.
-- [ ] Commit: `archive: clean up orphan .pub files and document closing barrier`
+- [ ] In `engine/archive.c` (`arch_seen_cache_marks`), keep the cached `arch_seen_month` array sorted by `month` and locate/insert months via binary search (or direct fixed-width lookup) instead of a linear scan across cached months, addressing `D01 T01 §38` Reconciliation 7 P3 item 19. Done when: a regression test recovering duplicate broadcasts across multiple archive months passes with `O(log M)` month lookup. Cheaper substitute: linear scan across cached months.
+- [ ] Commit: `archive: clean up orphan .pub files, document closing barrier, and sort month cache`
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0 and `Archive.test_orphan_pub_after_retirement_is_cleaned` fails before the fix and passes after it.
 

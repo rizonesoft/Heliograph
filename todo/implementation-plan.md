@@ -45,7 +45,7 @@ Sections: 10 | Checklist items: 60
 
 ### Phase 3: Scripts and queues
 
-Sections: 26 | Checklist items: 168
+Sections: 26 | Checklist items: 169
 
 | Status | Reference   | Deliverable                                                | Needs               | Items |
 | ------ | ----------- | ---------------------------------------------------------- | ------------------- | ----- |
@@ -70,11 +70,11 @@ Sections: 26 | Checklist items: 168
 | [x]    | D01 T01 §35 | Secret marks matched only at a word start                  | none                | 4     |
 | [x]    | D01 T01 §36 | Daily archive that says why it failed                      | none                | 3     |
 | [x]    | D01 T01 §37 | Daily archive slot given back after a failure              | none                | 3     |
-| [ ]    | D01 T01 §38 | Archive batches read in time linear in the store           | none                | 3     |
+| [x]    | D01 T01 §38 | Archive batches read in time linear in the store           | none                | 3     |
 | [ ]    | D01 T01 §39 | Sending refusals that say what is wrong                    | none                | 4     |
 | [ ]    | D01 T01 §40 | Message times that are real calendar dates                 | none                | 2     |
 | [ ]    | D01 T01 §41 | Session-variable README note and legacy inference docs     | none                | 3     |
-| [ ]    | D01 T01 §42 | Orphan .pub cleanup and closing-barrier doc note           | none                | 3     |
+| [ ]    | D01 T01 §42 | Orphan .pub cleanup and closing-barrier doc note           | none                | 4     |
 
 ### Phase 4: Console feeds in the engine
 
@@ -170,6 +170,6 @@ Sections: 1 | Checklist items: 3
 | ------ | ----------- | ------------------------------------- | -------- | ----- |
 | [ ]    | D02 T01 §15 | Operator check of drag, snap and tray | operator | 3     |
 
-Progress: 37/101 verified sections, 10 ready to run now.
+Progress: 38/101 verified sections, 9 ready to run now.
 
-Checklist: 265/548 items completed (includes Commit items).
+Checklist: 266/549 items completed (includes Commit items).
