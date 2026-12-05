@@ -3209,14 +3209,14 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
                 text_free(&sp), text_free(&dp);
                 break;
             }
-            if (!slot_ctl_beat(&ctl)) {
-                if (ctl.beat_failed) res = S_DAMAGED;
-                else owner_expired = true;
-                text_free(&sp), text_free(&dp);
-                break;
-            }
         }
         if (pause) pause(pause_user, "before-slot-done");
+        if (!slot_ctl_beat(&ctl)) {
+            if (ctl.beat_failed) res = S_DAMAGED;
+            else owner_expired = true;
+            text_free(&sp), text_free(&dp);
+            break;
+        }
 #ifdef HELIO_TEST_HOOKS
         p_result dw;
         if (archive_fail_slot_done == 1) dw = P_FAILED;
