@@ -518,6 +518,8 @@ int racer(int count, char **args) {
     }
     if (count >= 3 && same(args[1], "--fail-slot-remove-cli")) {
         archive_fail_slot_remove = true;
+        if (same(args[2], "--pause-cli") || same(args[2], "--batch-size") || same(args[2], "--now"))
+            return racer(count - 1, args + 1);
         return helio(count - 1, args + 1);
     }
     if (count >= 3 && same(args[1], "--fail-slot-done-cli")) {

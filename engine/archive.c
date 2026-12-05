@@ -2958,6 +2958,48 @@ static bool try_claim_daily_slot(const char *sdir, const char *day, unsigned slo
     return true;
 }
 
+static void cleanup_aborted_daily_slot(const archive_slot_ctl *ctl, const char *sp, const char *mark,
+                                       archive_fail_kind *kind_out, bool *owner_expired, s_result *res) {
+    if (ctl->beat_failed || *res != S_OK) {
+        if (!ctl->spent) {
+#ifdef HELIO_TEST_HOOKS
+            p_result rm = archive_fail_slot_remove ? P_FAILED : p_remove(sp);
+#else
+            p_result rm = p_remove(sp);
+#endif
+            if (rm != P_OK && rm != P_MISSING)
+                set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
+        }
+        *res = S_DAMAGED;
+    } else {
+        if (!ctl->spent) {
+            uint64_t mt = 0;
+            p_result mr = p_file_mtime(mark, &mt);
+            if (mr == P_MISSING) {
+#ifdef HELIO_TEST_HOOKS
+                p_result rm = archive_fail_slot_remove ? P_FAILED : p_remove(sp);
+#else
+                p_result rm = p_remove(sp);
+#endif
+                if (rm != P_OK && rm != P_MISSING) {
+                    set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
+                    *res = S_DAMAGED;
+                }
+            } else if (mr == P_OK) {
+                p_result msr = p_sync(mark);
+                if (msr != P_OK && msr != P_MISSING) {
+                    set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
+                    *res = S_DAMAGED;
+                }
+            } else {
+                set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
+                *res = S_DAMAGED;
+            }
+        }
+        *owner_expired = true;
+    }
+}
+
 s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *kind_out,
                           void (*pause)(void *user, const char *stage), void *pause_user) {
     if (kind_out) *kind_out = ARCHIVE_FAIL_NONE;
@@ -3139,44 +3181,7 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
             break;
         }
         if (ctl.expired || !slot_ctl_beat(&ctl)) {
-            if (ctl.beat_failed) {
-                if (!ctl.spent) {
-#ifdef HELIO_TEST_HOOKS
-                    p_result rm = archive_fail_slot_remove ? P_FAILED : p_remove(sp.data);
-#else
-                    p_result rm = p_remove(sp.data);
-#endif
-                    if (rm != P_OK && rm != P_MISSING)
-                        set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
-                }
-                res = S_DAMAGED;
-            } else {
-                if (!ctl.spent) {
-                    uint64_t mt = 0;
-                    p_result mr = p_file_mtime(mark.data, &mt);
-                    if (mr == P_MISSING) {
-#ifdef HELIO_TEST_HOOKS
-                        p_result rm = archive_fail_slot_remove ? P_FAILED : p_remove(sp.data);
-#else
-                        p_result rm = p_remove(sp.data);
-#endif
-                        if (rm != P_OK && rm != P_MISSING) {
-                            set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
-                            res = S_DAMAGED;
-                        }
-                    } else if (mr == P_OK) {
-                        p_result msr = p_sync(mark.data);
-                        if (msr != P_OK && msr != P_MISSING) {
-                            set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
-                            res = S_DAMAGED;
-                        }
-                    } else {
-                        set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
-                        res = S_DAMAGED;
-                    }
-                }
-                owner_expired = true;
-            }
+            cleanup_aborted_daily_slot(&ctl, sp.data, mark.data, kind_out, &owner_expired, &res);
             text_free(&sp), text_free(&dp);
             break;
         }
@@ -3196,6 +3201,7 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
                 if (owner_expired || res != S_OK) break;
             }
             if (owner_expired || res != S_OK) {
+                cleanup_aborted_daily_slot(&ctl, sp.data, mark.data, kind_out, &owner_expired, &res);
                 text_free(&sp), text_free(&dp);
                 break;
             }
@@ -3204,16 +3210,15 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
             s_result sr = sweep_late_tails(folder, &daily_moved, &ctl, pause, pause_user, report, kind_out);
             moved_list_free(&daily_moved);
             if (ctl.expired || ctl.beat_failed || sr != S_OK) {
-                if (ctl.beat_failed || sr != S_OK) res = S_DAMAGED;
-                else owner_expired = true;
+                if (sr != S_OK) res = S_DAMAGED;
+                cleanup_aborted_daily_slot(&ctl, sp.data, mark.data, kind_out, &owner_expired, &res);
                 text_free(&sp), text_free(&dp);
                 break;
             }
         }
         if (pause) pause(pause_user, "before-slot-done");
         if (!slot_ctl_beat(&ctl)) {
-            if (ctl.beat_failed) res = S_DAMAGED;
-            else owner_expired = true;
+            cleanup_aborted_daily_slot(&ctl, sp.data, mark.data, kind_out, &owner_expired, &res);
             text_free(&sp), text_free(&dp);
             break;
         }
@@ -3252,8 +3257,15 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
         }
     }
     if (have_held) {
+#ifdef HELIO_TEST_HOOKS
+        p_result rm = archive_fail_slot_remove ? P_FAILED : p_remove(held_sp.data);
+#else
         p_result rm = p_remove(held_sp.data);
-        if (rm != P_OK && rm != P_MISSING) set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
+#endif
+        if (rm != P_OK && rm != P_MISSING) {
+            set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
+            res = S_DAMAGED;
+        }
         text_free(&held_sp), text_free(&held_dp);
     }
     dir_snap_free(&daily_snap.snap);

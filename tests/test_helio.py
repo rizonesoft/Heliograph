@@ -4585,6 +4585,68 @@ class Archive(Base):
             self.assertFalse((st / f"summary/{day_iso}.done.0").exists(), "expired handoff must not write .done.0")
             self.assertFalse((st / f"summary/{day_iso}.slot.1").exists(), "expired handoff must clean up unspent pre-claimed .slot.1")
 
+        # (b6) Unspent current slot expires at the final heartbeat before .done.0 (0 eligible posts, no .archived):
+        # MUST refuse .done.0 AND release the unspent .slot.0 so a retry does not skip it.
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as ptmp_u:
+            st = Path(tmp)
+            pdir_u = Path(ptmp_u)
+            day_us = 1750000000_000_000  # 2025-06-15T15:06:40Z
+            day_iso = "2025-06-15"
+            put(st / "helio.conf", "project: os\n")
+            self.assertEqual(subprocess.run([str(RACER), "--now", str(day_us), "init", "--store", str(st)], capture_output=True, timeout=30, cwd=st, env=clean_env).returncode, 0)
+            self.assertEqual(subprocess.run([str(RACER), "--now", str(day_us), "summary", "--store", str(st)], capture_output=True, timeout=30, cwd=st, env=clean_env).returncode, 0)
+            p_u = subprocess.Popen(
+                [str(RACER), "--now", str(day_us), "--pause-cli", "before-slot-done", str(pdir_u),
+                 "inbox", "--store", str(st), "--as", "os/userland"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=st, env=clean_env,
+            )
+            try:
+                self.wait_for(pdir_u / "paused.before-slot-done")
+                self.assertTrue((st / f"summary/{day_iso}.slot.0").exists())
+                put(pdir_u / "resume.before-slot-done", "65000000\n")
+                _, err_u = p_u.communicate(timeout=30)
+            finally:
+                if p_u.poll() is None:
+                    p_u.kill()
+            self.assertIn(p_u.returncode, (0, 1), err_u)
+            self.assertFalse((st / f"summary/{day_iso}.done.0").exists(), "expired unspent slot must not write .done.0")
+            self.assertFalse((st / f"summary/{day_iso}.slot.0").exists(), "expired unspent slot must be released on final heartbeat expiry")
+
+        # (b7) Winning handoff expires before .done.0 AND removing the unspent pre-claimed .slot.1 fails:
+        # archive_daily_ex MUST return S_DAMAGED with ARCHIVE_FAIL_WRITE so inbox exits 3 and reports the write failure.
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as ptmp_f:
+            st = Path(tmp)
+            pdir_f = Path(ptmp_f)
+            day_us = 1750000000_000_000  # 2025-06-15T15:06:40Z
+            day_iso = "2025-06-15"
+            put(st / "helio.conf", "project: os\n")
+            self.assertEqual(subprocess.run([str(RACER), "--now", str(day_us), "init", "--store", str(st)], capture_output=True, timeout=30, cwd=st, env=clean_env).returncode, 0)
+            self.assertEqual(subprocess.run([str(RACER), "--now", str(day_us), "summary", "--store", str(st)], capture_output=True, timeout=30, cwd=st, env=clean_env).returncode, 0)
+            for k in range(2, 10):
+                put(st / f"summary/{day_iso}.slot.{k}", f"{day_us}\n")
+                put(st / f"summary/{day_iso}.done.{k}", "done\n")
+            ids_f = [f"{old_us + 320 + i:016d}-bf{i:04d}" for i in range(1, 26)]
+            for jid in ids_f:
+                make_job(st, jid)
+            p_f = subprocess.Popen(
+                [str(RACER), "--now", str(day_us), "--fail-slot-remove-cli", "--pause-cli", "before-slot-done", str(pdir_f),
+                 "inbox", "--store", str(st), "--as", "os/userland"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=st, env=clean_env,
+            )
+            try:
+                self.wait_for(pdir_f / "paused.before-slot-done")
+                self.assertTrue((st / f"summary/{day_iso}.slot.1").exists())
+                put(pdir_f / "resume.before-slot-done", "65000000\n")
+                _, err_f = p_f.communicate(timeout=30)
+            finally:
+                if p_f.poll() is None:
+                    p_f.kill()
+            self.assertEqual(p_f.returncode, 3, err_f)
+            self.assertIn(b"daily archive failed:", err_f)
+            self.assertIn(b"write error", err_f)
+            self.assertFalse((st / f"summary/{day_iso}.done.0").exists())
+            self.assertTrue((st / f"summary/{day_iso}.slot.1").exists())
+
         # (c) Multi-batch helio check (--batch-size 2) detects damaged chain in last batch with single arch_list scan.
         with tempfile.TemporaryDirectory() as tmp:
             st = Path(tmp)
