@@ -9986,6 +9986,7 @@ class Sessions(Base):
                 if (self.store / f).exists():
                     (self.store / f).unlink()
         else:
+            (self.store / "sessions").mkdir(exist_ok=True)
             put(
                 self.store / f"sessions/{same_base}",
                 f"time: 1000\norder: 1\nagent: codex\nagent-order: 1\nagent-time: 1000\nrepository: repo-same\nsession: union-same\nhost: {peer_host}\nend: yes\n",
