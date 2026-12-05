@@ -353,6 +353,16 @@ static void copy_slice(char *to, size_t room, const char *from, size_t n) {
     to[take] = 0;
 }
 
+static uint8_t host_bit_slice(const char *s, size_t n) {
+    if (n == 5 && starts(s, "linux")) return PLACE_HOST_LINUX;
+    if (n == 7 && starts(s, "windows")) return PLACE_HOST_WINDOWS;
+    return 0;
+}
+
+static uint8_t host_bit(const char *s) {
+    return s ? host_bit_slice(s, len(s)) : 0;
+}
+
 bool place_parse_session(const char *data, size_t length, session_info *out) {
     *out = (session_info){0};
     if (!data || !length) return false;
@@ -413,6 +423,11 @@ bool place_parse_session(const char *data, size_t length, session_info *out) {
                 out->legacy_repos[out->legacy_repo_count].when = rt;
                 out->legacy_repo_count++;
             }
+        } else if (line_len >= 5 && starts(line, "host:")) {
+            if (line_len < 6 || line[5] != ' ') return false;
+            uint8_t bit = host_bit_slice(line + 6, line_len - 6);
+            if (!bit) return false;
+            out->hosts |= bit;
         } else if (line_len == 8 && starts(line, "end: yes")) {
             have_end = true;
         }
@@ -432,7 +447,7 @@ bool place_parse_session(const char *data, size_t length, session_info *out) {
     return whole;
 }
 
-static void format_session(text *out, uint64_t when, uint64_t order, const char *agent, uint64_t agent_order, uint64_t agent_when, const char *found_agent, uint64_t found_agent_when, const char *repository, const char *session) {
+static void format_session(text *out, uint64_t when, uint64_t order, const char *agent, uint64_t agent_order, uint64_t agent_when, const char *found_agent, uint64_t found_agent_when, const char *repository, const char *session, uint8_t hosts) {
     add(out, "time: "), add_number(out, when, 0), add(out, "\n");
     add(out, "order: "), add_number(out, order, 0), add(out, "\n");
     add(out, "agent: "), add(out, agent ? agent : ""), add(out, "\n");
@@ -445,6 +460,8 @@ static void format_session(text *out, uint64_t when, uint64_t order, const char 
     }
     add(out, "repository: "), add(out, repository ? repository : ""), add(out, "\n");
     add(out, "session: "), add(out, session ? session : ""), add(out, "\n");
+    if (hosts & PLACE_HOST_LINUX) add(out, "host: linux\n");
+    if (hosts & PLACE_HOST_WINDOWS) add(out, "host: windows\n");
     add(out, "end: yes\n");
 }
 
@@ -697,9 +714,11 @@ static s_result publish_session_key(store *s, const char *base, const char *ag, 
             use_found = fd, found_when = now;
         }
 
+        uint8_t hosts = (have_existing ? existing.hosts : 0) | host_bit(p_host());
+
         text next_path = {0}, data = {0};
         session_seq_path(s, &next_path, base, next_seq);
-        format_session(&data, now, order, use_agent, agent_order, agent_when, use_found, found_when, rp, ss);
+        format_session(&data, now, order, use_agent, agent_order, agent_when, use_found, found_when, rp, ss, hosts);
         if (next_path.failed || data.failed) {
             text_free(&next_path), text_free(&data);
             return s->why = "out of memory", S_DAMAGED;
@@ -865,6 +884,7 @@ typedef struct {
     uint64_t agent_order, agent_when;
     char found_agent[16], found_repo[36];
     uint64_t found_when;
+    uint8_t hosts;
     bool have;
 } session_merge;
 
@@ -893,6 +913,7 @@ static void merge_record(session_merge *m, const session_info *r) {
         copy_str(m->found_repo, sizeof m->found_repo, r->repository);
         m->found_when = r->found_agent_when;
     }
+    m->hosts |= r->hosts;
     m->have = true;
 }
 
@@ -953,6 +974,7 @@ s_result place_session(store *s, const char *lane, const char *session, session_
        the newest time of any key is `newest`, read by unscoped liveness alone. */
     *out = m.latest;
     out->newest = m.newest;
+    out->hosts = m.hosts;
     if (*m.agent) {
         copy_str(out->agent, sizeof out->agent, m.agent);
         out->agent_order = m.agent_order, out->agent_when = m.agent_when;
@@ -1001,6 +1023,7 @@ s_result place_session_repo(store *s, const char *lane, const char *session, con
     if (cr == S_DAMAGED || rr == S_DAMAGED) return S_DAMAGED;
 
     uint64_t best_when = 0;
+    uint8_t merged_hosts = 0;
     bool have = false;
     if (cr == S_OK) {
         uint64_t ct = place_session_repo_when(&canon_info, repository);
@@ -1009,13 +1032,18 @@ s_result place_session_repo(store *s, const char *lane, const char *session, con
             copy_str(out->repository, sizeof out->repository, repository);
             out->when = ct;
             best_when = ct;
+            merged_hosts |= canon_info.hosts;
             have = true;
         }
     }
-    if (rr == S_OK && same(repo_info.repository, repository) && (!have || repo_info.when > best_when)) {
-        *out = repo_info;
-        have = true;
+    if (rr == S_OK && same(repo_info.repository, repository)) {
+        merged_hosts |= repo_info.hosts;
+        if (!have || repo_info.when > best_when) {
+            *out = repo_info;
+            have = true;
+        }
     }
+    if (have) out->hosts = merged_hosts;
     return have ? S_OK : S_NOTHING;
 }
 

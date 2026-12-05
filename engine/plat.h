@@ -66,3 +66,4 @@ char *p_env(const char *name); /* new memory or NULL */
 p_result p_env_checked(const char *name, char **value_out);
 bool p_print(const char *text);
 bool p_error(const char *text);
+const char *p_host(void); /* "windows" or "linux" */

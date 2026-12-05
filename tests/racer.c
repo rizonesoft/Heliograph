@@ -266,6 +266,10 @@ static bool print_one_session(void *user, const session_info *info) {
     add(&out, "\trepository="), add(&out, info->repository);
     add(&out, "\tsession="), add(&out, info->session);
     add(&out, "\tlegacy="), add(&out, info->legacy ? "1" : "0");
+    add(&out, "\thosts=");
+    if (info->hosts & PLACE_HOST_LINUX) add(&out, "linux");
+    if ((info->hosts & (PLACE_HOST_LINUX | PLACE_HOST_WINDOWS)) == (PLACE_HOST_LINUX | PLACE_HOST_WINDOWS)) add(&out, ",");
+    if (info->hosts & PLACE_HOST_WINDOWS) add(&out, "windows");
     add(&out, "\n");
     if (!out.failed) p_print(out.data);
     text_free(&out);
@@ -425,6 +429,14 @@ int racer(int count, char **args) {
         const char *sess = count >= 5 ? args[4] : "";
         session_info info = {0};
         s_result r = place_session(&s, lane, sess, &info);
+        if (r == S_OK) print_one_session(NULL, &info);
+        else if (s.why) p_error(s.why), p_error("\n");
+        return (int)r;
+    }
+    if (count >= 6 && same(args[1], "--read-session-repo")) {
+        store s = {.folder = args[2]};
+        session_info info = {0};
+        s_result r = place_session_repo(&s, args[3], args[4], args[5], &info);
         if (r == S_OK) print_one_session(NULL, &info);
         else if (s.why) p_error(s.why), p_error("\n");
         return (int)r;

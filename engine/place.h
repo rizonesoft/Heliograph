@@ -10,7 +10,7 @@
 #pragma once
 #include "store.h"
 
-enum { PLACE_SILENT_DEFAULT = 120, PLACE_LEGACY_REPOS = 16 };
+enum { PLACE_SILENT_DEFAULT = 120, PLACE_LEGACY_REPOS = 16, PLACE_HOST_WINDOWS = 1u << 0, PLACE_HOST_LINUX = 1u << 1 };
 
 typedef struct place {
     char *file;
@@ -40,6 +40,7 @@ typedef struct session_info {
     char session[72];
     repo_time legacy_repos[PLACE_LEGACY_REPOS];
     size_t legacy_repo_count;
+    uint8_t hosts;        /* bitmask of PLACE_HOST_WINDOWS | PLACE_HOST_LINUX; 0 when absent */
     bool legacy;
 } session_info;
 

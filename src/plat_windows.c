@@ -958,3 +958,5 @@ p_result p_dir_folder(p_dir *dir, const char *name) {
 }
 
 p_result p_dir_list(p_dir *dir, bool (*each)(void *user, const char *name), void *user) { return p_list(dir->path, each, user); }
+
+const char *p_host(void) { return "windows"; }

@@ -9045,6 +9045,14 @@ class Sessions(Base):
         rows = self.parse_racer_sessions(r.stdout.decode())
         return 0, rows[0] if rows else None
 
+    def read_session_repo(self, lane, session, repository, store=None):
+        st = store or self.store
+        r = subprocess.run([str(RACER), "--read-session-repo", str(st), lane, session, repository], capture_output=True, timeout=30)
+        if r.returncode != 0:
+            return r.returncode, None
+        rows = self.parse_racer_sessions(r.stdout.decode())
+        return 0, rows[0] if rows else None
+
     def list_sessions(self, store=None):
         st = store or self.store
         r = subprocess.run([str(RACER), "--list-sessions", str(st)], capture_output=True, timeout=30)
@@ -9899,6 +9907,180 @@ class Sessions(Base):
             "an explicitly named agent always outranks an inferred one across repositories",
         ):
             self.assertIn(phrase, reader_sec)
+
+    def session_key_base(self, lane, session="", repository=""):
+        prefix = lane.replace("/", "+")
+        if session:
+            digest = hashlib.sha256(session.encode("utf-8")).hexdigest()[:32]
+            if repository:
+                return f"{prefix}+r{digest}+{repository}"
+            return f"{prefix}+o{digest}"
+        if repository:
+            return f"{prefix}++{repository}"
+        return prefix
+
+    def test_a_session_names_its_host(self):
+        expected_host = "windows" if ON_WINDOWS else "linux"
+        r = self.helio("hello", "claude", "--session", "host-one", me="os/apps")
+        self.assertEqual((r.returncode, r.stderr), (0, b""))
+
+        rc, row = self.read_session("os/apps", "host-one")
+        self.assertEqual(rc, 0)
+        self.assertIsNotNone(row)
+        self.assertEqual((row["lane"], row["session"], row["agent"], row["hosts"]), ("os/apps", "host-one", "claude", expected_host))
+
+        # On-disk session record carries the exact host line.
+        base = self.session_key_base("os/apps", "host-one")
+        files = [p for p in (self.store / "sessions").iterdir() if p.name == base or p.name.startswith(base + "~")]
+        self.assertEqual(len(files), 1, files)
+        self.assertIn(f"host: {expected_host}\n", files[0].read_text(encoding="utf-8"))
+
+        # Malformed host lines (bare host:, empty host: , and unknown host value) are refused as damaged.
+        for bad_line in ("host:", "host: ", "host: macos", "host: linux extra"):
+            with self.subTest(bad_line=bad_line):
+                self.backdate_session(
+                    "os/apps",
+                    "bad-host",
+                    f"time: 1000\norder: 1\nagent: claude\nagent-order: 1\nagent-time: 1000\nrepository: \nsession: bad-host\n{bad_line}\nend: yes\n",
+                )
+                bad_rc, bad_row = self.read_session("os/apps", "bad-host")
+                self.assertNotEqual(bad_rc, 0)
+                self.assertIsNone(bad_row)
+
+    def test_hosts_union_across_hosts(self):
+        peer_host = "linux" if ON_WINDOWS else "windows"
+        clean = {k: v for k, v in os.environ.items() if k not in ("HELIO_AS", "HELIO_STORE", "HELIO_SESSION", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID")}
+
+        # (a) Same-key union: forced CAS retry collision on WSL with real Windows + Linux binaries,
+        # or native refresh over a peer-host generation on single-OS CI hosts.
+        repo_same = self.store / "repo-same"
+        repo_same.mkdir()
+        put(repo_same / "helio.conf", "project: os\nlane: apps\nrepository: repo-same\n")
+        same_base = self.session_key_base("os/apps", "union-same", "repo-same")
+        if WSL and not ON_WINDOWS:
+            self.assertTrue((BUILD / "racer.exe").exists(), "Windows racer.exe must be built on WSL for cross-host proof")
+            self.assertTrue((BUILD / "helio.exe").exists(), "Windows helio.exe must be built on WSL for cross-host proof")
+            win_store = subprocess.run(["wslpath", "-w", str(self.store)], capture_output=True, text=True, check=True, timeout=30).stdout.strip()
+            p_win = subprocess.Popen(
+                [str(BUILD / "racer.exe"), "--pause-cli", "hello-create,hello-retry", win_store, "inbox", "--store", win_store, "--as", "os/apps", "--session", "union-same"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=repo_same, env=clean,
+            )
+            try:
+                deadline = time.time() + 15
+                while not (self.store / "paused.hello-create").exists():
+                    self.assertLess(time.time(), deadline)
+                    time.sleep(0.01)
+                r_lin = self.helio("hello", "codex", "--session", "union-same", me=None, cwd=repo_same)
+                self.assertEqual((r_lin.returncode, r_lin.stderr), (0, b""))
+                put(self.store / "resume.hello-create", "go")
+                while not (self.store / "paused.hello-retry").exists():
+                    self.assertLess(time.time(), deadline)
+                    time.sleep(0.01)
+                put(self.store / "resume.hello-retry", "go")
+                _, win_err = p_win.communicate(timeout=30)
+                self.assertEqual((p_win.returncode, win_err), (1, b""))
+            finally:
+                if p_win.poll() is None:
+                    p_win.kill()
+            for f in ("paused.hello-create", "resume.hello-create", "paused.hello-retry", "resume.hello-retry"):
+                if (self.store / f).exists():
+                    (self.store / f).unlink()
+        else:
+            put(
+                self.store / f"sessions/{same_base}",
+                f"time: 1000\norder: 1\nagent: codex\nagent-order: 1\nagent-time: 1000\nrepository: repo-same\nsession: union-same\nhost: {peer_host}\nend: yes\n",
+            )
+            r_nat = self.helio("hello", "codex", "--session", "union-same", me=None, cwd=repo_same)
+            self.assertEqual((r_nat.returncode, r_nat.stderr), (0, b""))
+
+        same_files = [p for p in (self.store / "sessions").iterdir() if p.name == same_base or p.name.startswith(same_base + "~")]
+        self.assertEqual(len(same_files), 1, same_files)
+        same_text = same_files[0].read_text(encoding="utf-8")
+        self.assertIn("host: linux\n", same_text)
+        self.assertIn("host: windows\n", same_text)
+        rc_same, row_same = self.read_session("os/apps", "union-same")
+        self.assertEqual((rc_same, row_same["hosts"]), (0, "linux,windows"))
+
+        # (b) Cross-key union (two distinct repository keys, each with exactly one different host)
+        # and (c) repository-scoped read-back isolation via place_session_repo.
+        repo_a = self.store / "repo-a"
+        repo_b = self.store / "repo-b"
+        repo_a.mkdir()
+        repo_b.mkdir()
+        put(repo_a / "helio.conf", "project: os\nlane: apps\nrepository: repo-a\n")
+        put(repo_b / "helio.conf", "project: os\nlane: apps\nrepository: repo-b\n")
+        if WSL and not ON_WINDOWS:
+            r_a = self.helio("hello", "claude", "--session", "union-keys", me=None, cwd=repo_a)
+            self.assertEqual((r_a.returncode, r_a.stderr), (0, b""))
+            win_store = subprocess.run(["wslpath", "-w", str(self.store)], capture_output=True, text=True, check=True, timeout=30).stdout.strip()
+            r_b = subprocess.run(
+                [str(BUILD / "helio.exe"), "hello", "claude", "--store", win_store, "--as", "os/apps", "--session", "union-keys"],
+                capture_output=True, cwd=repo_b, env=clean, timeout=30,
+            )
+            self.assertEqual((r_b.returncode, r_b.stderr), (0, b""))
+        else:
+            native_repo, peer_repo = ("repo-a", "repo-b") if not ON_WINDOWS else ("repo-b", "repo-a")
+            r_nat = self.helio("hello", "claude", "--session", "union-keys", me=None, cwd=self.store / native_repo)
+            self.assertEqual((r_nat.returncode, r_nat.stderr), (0, b""))
+            peer_base = self.session_key_base("os/apps", "union-keys", peer_repo)
+            put(
+                self.store / f"sessions/{peer_base}",
+                f"time: 2000\norder: 2\nagent: claude\nagent-order: 2\nagent-time: 2000\nrepository: {peer_repo}\nsession: union-keys\nhost: {peer_host}\nend: yes\n",
+            )
+
+        listed = [row for row in self.list_sessions() if row["session"] == "union-keys"]
+        self.assertEqual(len(listed), 1, listed)
+        self.assertEqual((listed[0]["lane"], listed[0]["hosts"]), ("os/apps", "linux,windows"))
+
+        rc_all, row_all = self.read_session("os/apps", "union-keys")
+        self.assertEqual((rc_all, row_all["hosts"]), (0, "linux,windows"))
+
+        rc_a, row_a = self.read_session_repo("os/apps", "union-keys", "repo-a")
+        self.assertEqual((rc_a, row_a["repository"], row_a["hosts"]), (0, "repo-a", "linux"))
+        rc_b, row_b = self.read_session_repo("os/apps", "union-keys", "repo-b")
+        self.assertEqual((rc_b, row_b["repository"], row_b["hosts"]), (0, "repo-b", "windows"))
+
+    def test_a_record_without_host_still_reads(self):
+        expected_host = "windows" if ON_WINDOWS else "linux"
+        # Pre-§3 key-value session record with no host: line reads cleanly with empty hosts.
+        self.backdate_session(
+            "os/apps",
+            "old-kv",
+            "time: 1000\norder: 1\nagent: claude\nagent-order: 1\nagent-time: 1000\nrepository: \nsession: old-kv\nend: yes\n",
+        )
+        rc_kv, row_kv = self.read_session("os/apps", "old-kv")
+        self.assertEqual(rc_kv, 0)
+        self.assertEqual((row_kv["lane"], row_kv["session"], row_kv["agent"], row_kv["hosts"]), ("os/apps", "old-kv", "claude", ""))
+
+        # Legacy timestamp-only session record reads cleanly with legacy=1 and empty hosts.
+        self.backdate_session("os/legacy", "", "1700000000000000\n")
+        rc_leg, row_leg = self.read_session("os/legacy", "")
+        self.assertEqual(rc_leg, 0)
+        self.assertEqual((row_leg["lane"], row_leg["legacy"], row_leg["hosts"]), ("os/legacy", "1", ""))
+
+        # Mixed-version rollout boundary: new writer records host, simulated pre-§3 old writer
+        # writes a higher-generation hostless successor and sweeps the old one; new reader still
+        # reads cleanly with empty hosts, and a later new-writer refresh re-records its host.
+        r1 = self.helio("hello", "claude", "--session", "rollout", me="os/apps")
+        self.assertEqual((r1.returncode, r1.stderr), (0, b""))
+        rc1, row1 = self.read_session("os/apps", "rollout")
+        self.assertEqual((rc1, row1["hosts"]), (0, expected_host))
+
+        base = self.session_key_base("os/apps", "rollout")
+        for p in list((self.store / "sessions").iterdir()):
+            if p.name == base or p.name.startswith(base + "~"):
+                p.unlink()
+        put(
+            self.store / f"sessions/{base}~1",
+            f"time: {int(row1['when']) + 10}\norder: 2\nagent: claude\nagent-order: 2\nagent-time: {int(row1['when']) + 10}\nrepository: \nsession: rollout\nend: yes\n",
+        )
+        rc2, row2 = self.read_session("os/apps", "rollout")
+        self.assertEqual((rc2, row2["session"], row2["hosts"]), (0, "rollout", ""))
+
+        r3 = self.helio("hello", "claude", "--session", "rollout", me="os/apps")
+        self.assertEqual((r3.returncode, r3.stderr), (0, b""))
+        rc3, row3 = self.read_session("os/apps", "rollout")
+        self.assertEqual((rc3, row3["hosts"]), (0, expected_host))
 
 
 class SilentTaker(unittest.TestCase):
