@@ -4318,7 +4318,11 @@ class Archive(Base):
                 renewed_ts = int((st / f"summary/{day_iso}.slot.9").read_text().strip())
                 self.assertGreaterEqual(renewed_ts, initial_ts + 60_000_000,
                                         f"slow enumeration must renew slot.9 past 60s before first unlink: {initial_ts} -> {renewed_ts}")
-                r_peer = run_at(st, initial_ts + 65_000_000, "inbox", me="os/userland")
+                # Peer runs strictly AFTER renewed_ts (not before it) and past initial_ts + 60s, proving a past-but-live
+                # renewed timestamp blocks premature .archived publication.
+                peer_now = renewed_ts + 1_000_000
+                self.assertGreater(peer_now, initial_ts + 60_000_000)
+                r_peer = run_at(st, peer_now, "inbox", me="os/userland")
                 self.assertIn(r_peer.returncode, (0, 1), r_peer.stderr)
                 self.assertFalse((st / f"summary/{day_iso}.archived").exists(), "peer must not publish .archived during slow enumeration")
                 put(pdir / "resume.before-remove-post", "go")

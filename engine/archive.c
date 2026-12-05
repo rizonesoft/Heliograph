@@ -2816,12 +2816,14 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
                     }
                     if (pub_created && !pub_gone) {
                         p_result prm = p_remove(pub.data);
-                        if (prm != P_OK && prm != P_MISSING && (!published || res == S_DAMAGED)) {
+                        if (prm == P_OK || prm == P_MISSING) {
+                            pub_gone = true;
+                        } else if (!published || res == S_DAMAGED) {
                             set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
                             res = S_DAMAGED;
                         }
                     }
-                    if (!expired_by_peer) {
+                    if (!expired_by_peer && (!pub_created || pub_gone)) {
                         p_result crm = p_remove(cg.data);
                         if (crm != P_OK && crm != P_MISSING && (!published || res == S_DAMAGED)) {
                             set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
