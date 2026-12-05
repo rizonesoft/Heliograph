@@ -4200,21 +4200,24 @@ class Archive(Base):
             put(st / f"messages/{jid}.post", f"id: {jid}\ntime: {old_iso}\nfrom: os/main\nto: os/userland\nkind: request\nabout: \nurgency: next\nre: \ndue: \nlength: 4\nsubject: cls\n\nbody")
             put(st / f"messages/{jid}.link.0000", l0)
             put(st / f"messages/{jid}.link.0001", l1)
-            closing_file = st / f"summary/{day_iso}.closing"
+            closing_file = st / f"summary/{day_iso}.closing.0"
             put(closing_file, f"{day_us}\n")
-            # Fresh .closing blocks concurrent claimants without stranding any .slot/.done file.
+            # Fresh .closing.0 blocks concurrent claimants without stranding any .slot/.done file.
             r_cls = run_at(st, day_us + 1, "inbox", me="os/userland")
             self.assertIn(r_cls.returncode, (0, 1), r_cls.stderr)
-            self.assertTrue((st / f"messages/{jid}.post").exists(), "claimant must not archive while fresh .closing barrier is held")
+            self.assertTrue((st / f"messages/{jid}.post").exists(), "claimant must not archive while fresh .closing.0 barrier is held")
             self.assertEqual(list((st / "summary").glob(f"{day_iso}.slot.*")), [])
             self.assertEqual(list((st / "summary").glob(f"{day_iso}.done.*")), [])
             self.assertFalse((st / f"summary/{day_iso}.archived").exists())
-            # Once .closing ages past 60s (simulating a crashed publisher), the next ordinary inbox automatically recovers.
+            # Once .closing.0 ages past 60s (simulating a crashed publisher), the next ordinary inbox automatically retires it
+            # (.closing.0.void + unlink .closing.0), archives the post, and publishes .archived via .closing.1.
             r_after = run_at(st, day_us + 60_000_000, "inbox", me="os/userland")
             self.assertIn(r_after.returncode, (0, 1), r_after.stderr)
             self.assertFalse((st / f"messages/{jid}.post").exists())
             self.assertTrue((st / f"summary/{day_iso}.archived").exists())
-            self.assertFalse(closing_file.exists(), "stale .closing must be recovered and removed after publishing .archived")
+            self.assertFalse(closing_file.exists(), "stale .closing.0 must be unlinked on recovery")
+            self.assertTrue((st / f"summary/{day_iso}.closing.0.void").exists(), "retired .closing.0 must leave .closing.0.void")
+            self.assertFalse((st / f"summary/{day_iso}.closing.1").exists(), "published .closing.1 must be moved into .archived")
 
 
 class HoldBase(Base):

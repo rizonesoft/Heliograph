@@ -257,6 +257,26 @@ p_result p_claim_remove(const char *path, const char *unique, uint64_t deadline_
     return settle_at(dir, path) ? P_OK : P_FAILED;
 }
 
+p_result p_move_excl(const char *from, const char *to) {
+    p_result lr = P_FAILED;
+    for (int attempt = 0;; attempt++) {
+        if (!link(from, to)) {
+            lr = P_OK;
+            break;
+        }
+        if (!passing_linux(attempt, errno)) {
+            lr = why();
+            break;
+        }
+    }
+    if (lr != P_OK) return lr;
+    unlink(from);
+#ifdef HELIO_TEST_HOOKS
+    if (plat_fail_write_flush) return P_UNFLUSHED;
+#endif
+    return settle_at(AT_FDCWD, to) ? P_OK : P_UNFLUSHED;
+}
+
 static p_result remove_at(int dir, const char *path) {
     for (int attempt = 0;; attempt++) {
         if (!unlinkat(dir, path, 0)) break;

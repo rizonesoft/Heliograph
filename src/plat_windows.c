@@ -484,6 +484,35 @@ p_result p_claim_remove(const char *path, const char *unique, uint64_t deadline_
     return settle_win(path) ? P_OK : P_FAILED;
 }
 
+p_result p_move_excl(const char *from, const char *to) {
+    wchar_t *wf = im_wide(from);
+    wchar_t *wt = im_wide(to);
+    if (!wf || !wt) {
+        im_free(wf), im_free(wt);
+        return P_FAILED;
+    }
+    DWORD err = 0;
+    bool moved = false;
+    for (p_wait wait = {0};;) {
+        if (MoveFileExW(wf, wt, MOVEFILE_WRITE_THROUGH)) {
+            moved = true;
+            break;
+        }
+        err = GetLastError();
+        if (!passing_win(&wait, err)) break;
+    }
+    im_free(wf), im_free(wt);
+    if (!moved) {
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return P_MISSING;
+        if (err == ERROR_ALREADY_EXISTS || err == ERROR_FILE_EXISTS) return P_EXISTS;
+        return P_FAILED;
+    }
+#ifdef HELIO_TEST_HOOKS
+    if (plat_fail_write_flush) return P_UNFLUSHED;
+#endif
+    return settle_win(to) ? P_OK : P_UNFLUSHED;
+}
+
 static bool sync_dir_win(const char *path, bool allow_unc_enosys) {
 #ifdef HELIO_TEST_HOOKS
     if (plat_fail_flush) return false;

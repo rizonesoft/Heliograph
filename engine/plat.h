@@ -23,6 +23,7 @@ p_result p_file_mtime(const char *path, uint64_t *mtime_us);
 p_result p_remove(const char *path);
 /* Atomically claim and remove path via a unique per-caller rename before unlink. */
 p_result p_claim_remove(const char *path, const char *unique, uint64_t deadline_us);
+p_result p_move_excl(const char *from, const char *to);
 p_result p_sync(const char *path);
 p_result p_folder(const char *path);
 /* One look at path: P_OK when it is a real directory (never a symlink or reparse point), P_MISSING when
