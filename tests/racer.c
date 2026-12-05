@@ -39,6 +39,7 @@ extern bool archive_fail_daily_hold;
 extern bool archive_fail_slot_remove;
 extern bool archive_fail_pub_remove;
 extern bool archive_fail_pub_list;
+extern bool archive_fail_pub_read;
 extern int archive_fail_slot_done;
 extern bool archive_fail_slot_claim_unflushed;
 extern bool archive_fail_unlink_ambiguous;
@@ -533,6 +534,12 @@ int racer(int count, char **args) {
     }
     if (count >= 3 && same(args[1], "--fail-pub-list-cli")) {
         archive_fail_pub_list = true;
+        if (same(args[2], "--pause-cli") || same(args[2], "--batch-size") || same(args[2], "--now"))
+            return racer(count - 1, args + 1);
+        return helio(count - 1, args + 1);
+    }
+    if (count >= 3 && same(args[1], "--fail-pub-read-cli")) {
+        archive_fail_pub_read = true;
         if (same(args[2], "--pause-cli") || same(args[2], "--batch-size") || same(args[2], "--now"))
             return racer(count - 1, args + 1);
         return helio(count - 1, args + 1);

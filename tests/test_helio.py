@@ -5179,18 +5179,21 @@ class Archive(Base):
                 live_pubs = pubs_for(st, day_iso)
                 self.assertEqual(len(live_pubs), 1, live_pubs)
                 self.assertFalse((st / f"summary/{day_iso}.archived").exists())
-                # Concurrent inbox 10s later MUST preserve the live publisher's .pub.<unique>.
+                # Backdate .pub.<unique> to -120s while keeping .closing.0 fresh (<60s) so ONLY ownership protection
+                # (not the 60s age guard) prevents sweep_orphan_pubs from deleting the live publisher's move source.
+                put(st / "summary" / live_pubs[0], f"{day_us - 120_000_000}\n")
                 r_conc = subprocess.run(
                     [str(RACER), "--now", str(day_us + 10_000_000), "inbox", "--store", str(st), "--as", "os/userland"],
                     capture_output=True, timeout=30, cwd=st, env=clean_env,
                 )
                 self.assertIn(r_conc.returncode, (0, 1), r_conc.stderr)
-                self.assertEqual(pubs_for(st, day_iso), live_pubs, "live unrevoked .closing.0 must protect .pub.<unique>")
+                self.assertEqual(pubs_for(st, day_iso), live_pubs, "live unrevoked .closing.0 must protect .pub.<unique> even when .pub is >60s old")
                 put(pdir / "resume.after-pub-create", "go\n")
                 _, err1 = p1.communicate(timeout=30)
             finally:
                 if p1.poll() is None:
                     p1.kill()
+                    p1.communicate(timeout=15)
             self.assertIn(p1.returncode, (0, 1), err1)
             self.assertTrue((st / f"summary/{day_iso}.archived").exists(), "resumed publisher must publish .archived")
             self.assertEqual(pubs_for(st, day_iso), [])
@@ -5258,6 +5261,16 @@ class Archive(Base):
             self.assertIn(b"daily archive failed:", r_wfail.stderr)
             self.assertIn(b"write error", r_wfail.stderr)
             self.assertEqual(pubs_for(st, day_iso), orphans, "failed unlink must preserve .pub")
+            # Per-file read failure on unowned .pub preserves .pub and reports unreadable archive metadata.
+            r_pread = subprocess.run(
+                [str(RACER), "--now", str(day_us + 60_000_000), "--fail-pub-read-cli",
+                 "inbox", "--store", str(st), "--as", "os/userland"],
+                capture_output=True, timeout=30, cwd=st, env=clean_env,
+            )
+            self.assertEqual(r_pread.returncode, 3, r_pread.stderr)
+            self.assertIn(b"daily archive failed:", r_pread.stderr)
+            self.assertIn(b"unreadable archive metadata", r_pread.stderr)
+            self.assertEqual(pubs_for(st, day_iso), orphans, "failed .pub read must preserve .pub")
             # Retry once fault clears: at +60s, unowned orphan .pub.<unique> is removed while .archived stays absent.
             r60 = subprocess.run(
                 [str(RACER), "--now", str(day_us + 60_000_000), "inbox", "--store", str(st), "--as", "os/userland"],
@@ -5268,16 +5281,18 @@ class Archive(Base):
             self.assertFalse((st / f"summary/{day_iso}.archived").exists())
 
         # (c) Already-archived day removes .pub.<unique> immediately (+0s) without changing .archived,
-        # (d) UTC rollover cleans yesterday's orphan alongside today's .archived leaving today's .archived unchanged,
-        # and (e) failed listing preserves .pub and exits 3 with read diagnostic while clean retry succeeds.
-        with tempfile.TemporaryDirectory() as tmp:
-            st = Path(tmp)
+        # (d) UTC rollover cleans yesterday's orphan AND retires yesterday's stale unrevoked .closing.0 alongside today's .archived,
+        # and (e) failed listing preserves .pub and real concurrent disappearance (P_MISSING mid-sweep) succeeds cleanly.
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as ptmp_c:
+            st, pdir_c = Path(tmp), Path(ptmp_c)
             init_day(st, next_day_us)
             today_mark = st / f"summary/{next_day_iso}.archived"
             put(today_mark, "today-mark\n")
             put(st / f"summary/{next_day_iso}.pub.fresh", f"{next_day_us}\n")
             put(st / f"summary/{day_iso}.pub.yest", f"{day_us}\n")
-            # Listing failure on summary/ preserves both .pub files and reports read failure.
+            put(st / f"summary/{day_iso}.closing.0", f"{day_us} midcrash\n")
+            put(st / f"summary/{day_iso}.pub.midcrash", f"{day_us}\n")
+            # Listing failure on summary/ preserves all .pub files and reports read failure.
             r_rfail = subprocess.run(
                 [str(RACER), "--now", str(next_day_us), "--fail-pub-list-cli",
                  "inbox", "--store", str(st), "--as", "os/userland"],
@@ -5287,8 +5302,8 @@ class Archive(Base):
             self.assertIn(b"daily archive failed:", r_rfail.stderr)
             self.assertIn(b"unreadable archive metadata", r_rfail.stderr)
             self.assertEqual(pubs_for(st, next_day_iso), [f"{next_day_iso}.pub.fresh"])
-            self.assertEqual(pubs_for(st, day_iso), [f"{day_iso}.pub.yest"])
-            # Clean inbox sweeps both today's +0s orphan (already archived) and yesterday's rollover orphan.
+            self.assertEqual(pubs_for(st, day_iso), [f"{day_iso}.pub.midcrash", f"{day_iso}.pub.yest"])
+            # Clean inbox sweeps today's +0s orphan, yesterday's unowned orphan, AND yesterday's stale .closing.0 + .pub.midcrash.
             r_ok = subprocess.run(
                 [str(RACER), "--now", str(next_day_us), "inbox", "--store", str(st), "--as", "os/userland"],
                 capture_output=True, timeout=30, cwd=st, env=clean_env,
@@ -5296,13 +5311,27 @@ class Archive(Base):
             self.assertIn(r_ok.returncode, (0, 1), r_ok.stderr)
             self.assertEqual(pubs_for(st, next_day_iso), [])
             self.assertEqual(pubs_for(st, day_iso), [])
+            self.assertFalse((st / f"summary/{day_iso}.closing.0").exists())
+            self.assertTrue((st / f"summary/{day_iso}.closing.0.void").exists())
             self.assertEqual(today_mark.read_bytes(), b"today-mark\n")
-            # Second sweep with no orphans left (concurrent disappearance / clean state) succeeds cleanly.
-            r_again = subprocess.run(
-                [str(RACER), "--now", str(next_day_us), "inbox", "--store", str(st), "--as", "os/userland"],
-                capture_output=True, timeout=30, cwd=st, env=clean_env,
+            # Real concurrent disappearance: pause after enumeration, delete .pub on disk while paused, resume -> P_MISSING succeeds.
+            vanish = st / f"summary/{next_day_iso}.pub.vanish"
+            put(vanish, f"{next_day_us}\n")
+            p_van = subprocess.Popen(
+                [str(RACER), "--now", str(next_day_us), "--pause-cli", "before-pub-sweep-read", str(pdir_c),
+                 "inbox", "--store", str(st), "--as", "os/userland"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=st, env=clean_env,
             )
-            self.assertIn(r_again.returncode, (0, 1), r_again.stderr)
+            try:
+                self.wait_for(pdir_c / "paused.before-pub-sweep-read")
+                vanish.unlink()
+                put(pdir_c / "resume.before-pub-sweep-read", "go\n")
+                _, err_van = p_van.communicate(timeout=30)
+            finally:
+                if p_van.poll() is None:
+                    p_van.kill()
+            self.assertIn(p_van.returncode, (0, 1), err_van)
+            self.assertEqual(pubs_for(st, next_day_iso), [])
 
     def test_multi_month_broadcast_recovery_is_linear(self):
         """D01 T01 §42: arch_seen_cache_marks hash table recovers archived-only multi-month broadcasts in O(1)
@@ -5356,14 +5385,16 @@ class Archive(Base):
                 # Exact live IDs removed vs retained.
                 remaining = sorted(p.name for p in (st / "messages").glob("*.post"))
                 self.assertEqual(remaining, [f"{held_id}.post"], f"expected only held broadcast to remain, got {remaining}")
-                # Read back archived posts and marks intact.
+                # Verify original archived seen marks across ALL months BEFORE invoking show as os/a (which writes seen marks).
+                for mid, ym in elig_ids:
+                    self.assertTrue((st / f"archive/{ym}/{mid}.seen.os+a").exists(), (mid, ym))
+                    self.assertTrue((st / f"archive/{ym}/{mid}.seen.os+b").exists(), (mid, ym))
+                # Read back archived posts intact.
                 for mid, ym in (elig_ids[0], elig_ids[-1]):
                     shown = run(st, "show", mid, "--json", me="os/a")
                     self.assertEqual(shown.returncode, 0, shown.stderr)
                     sj = json.loads(shown.stdout.decode())
                     self.assertTrue(sj["archived"], sj)
-                    self.assertTrue((st / f"archive/{ym}/{mid}.seen.os+a").exists())
-                    self.assertTrue((st / f"archive/{ym}/{mid}.seen.os+b").exists())
                 return cmps
 
         cmps_16 = run_months(16)
