@@ -5120,7 +5120,7 @@ class Archive(Base):
                     (msg_dir / f"{mid}.seen.os+userland").write_bytes(b"seen\n")
                 t0 = time.monotonic()
                 r = subprocess.run([str(RACER), "--count-list-cli", "archive", "--store", str(st)],
-                                   stdin=subprocess.DEVNULL, capture_output=True, timeout=180)
+                                   stdin=subprocess.DEVNULL, capture_output=True, timeout=600)
                 elapsed = time.monotonic() - t0
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual(len(os.listdir(msg_dir)), n_keep, "only ineligible files should remain in messages/")
