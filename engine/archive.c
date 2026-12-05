@@ -621,9 +621,23 @@ static bool ensure_archive_month(const char *folder, const char *month) {
     return ok;
 }
 
+typedef struct archive_slot_ctl {
+    const char *slot_path;
+    const char *debit_path;
+    const char *unique;
+    uint64_t last_beat;
+    uint64_t seq;
+    size_t beat_writes;
+    bool debited;
+    bool expired;
+    bool beat_failed;
+    archive_fail_kind *kind_out;
+} archive_slot_ctl;
+static bool slot_ctl_beat(archive_slot_ctl *ctl);
+
 /* Verifies and removes live .seen.* (copying valid late marks first) and live .link.* (last-to-first,
    verifying byte-equality against archive copies before removing). */
-static s_result sweep_item_tail(const char *folder, const batch_item *it,
+static s_result sweep_item_tail(const char *folder, const batch_item *it, archive_slot_ctl *ctl,
                                 void (*pause)(void *user, const char *stage), void *pause_user,
                                 const char **why, archive_fail_kind *kind_out) {
     s_result res = S_OK;
@@ -653,6 +667,11 @@ static s_result sweep_item_tail(const char *folder, const batch_item *it,
                     res = S_DAMAGED;
                 } else {
                     if (pause) pause(pause_user, "before-remove-seen");
+                    if (!slot_ctl_beat(ctl)) {
+                        if (ctl && ctl->beat_failed) { *why = "slot heartbeat failed"; res = S_DAMAGED; }
+                        text_free(&src), arch_at_free(&dst);
+                        return res;
+                    }
                     p_result rm = p_remove(src.data);
                     if (rm != P_OK && rm != P_MISSING) {
                         *why = "a seen mark could not be removed";
@@ -691,6 +710,11 @@ static s_result sweep_item_tail(const char *folder, const batch_item *it,
                     res = S_DAMAGED;
                 } else {
                     if (pause) pause(pause_user, "before-remove-landed");
+                    if (!slot_ctl_beat(ctl)) {
+                        if (ctl && ctl->beat_failed) { *why = "slot heartbeat failed"; res = S_DAMAGED; }
+                        text_free(&src), arch_at_free(&dst);
+                        return res;
+                    }
                     p_result rm = p_remove(src.data);
                     if (rm != P_OK && rm != P_MISSING) {
                         *why = "a landed mark could not be removed";
@@ -762,6 +786,11 @@ static s_result sweep_item_tail(const char *folder, const batch_item *it,
         }
         p_free(ldata);
         if (pause) pause(pause_user, "before-remove-link");
+        if (!slot_ctl_beat(ctl)) {
+            if (ctl && ctl->beat_failed) { *why = "slot heartbeat failed"; res = S_DAMAGED; }
+            text_free(&src), arch_at_free(&dst);
+            return res;
+        }
         p_result rm = p_remove(src.data);
         text_free(&src), arch_at_free(&dst);
         if (rm != P_OK && rm != P_MISSING) {
@@ -771,6 +800,10 @@ static s_result sweep_item_tail(const char *folder, const batch_item *it,
         }
     }
     for (size_t i = 0; res == S_OK && i < it->rm_parts.count; i++) {
+        if (!slot_ctl_beat(ctl)) {
+            if (ctl && ctl->beat_failed) { *why = "slot heartbeat failed"; res = S_DAMAGED; }
+            return res;
+        }
         text src = {0};
         live_path(folder, &src, it->id, it->rm_parts.items[i]);
         p_result rm = src.failed ? P_FAILED : p_remove(src.data);
@@ -1099,25 +1132,11 @@ static s_result last_decision(store *s, const message *m, const str_list *first,
 
 static const uint64_t SLOT_STALE_US = 60ull * 1000000ull;
 static const uint64_t SLOT_BEAT_US = 15ull * 1000000ull;
-static const unsigned SLOT_MAX_GEN = 64;
 
 static void add_slot_gen(text *out, const char *sdir, const char *day, const char *kind, unsigned slot, unsigned gen) {
     add(out, sdir), add(out, "/"), add(out, day), add(out, kind), add_number(out, slot, 0);
     if (gen > 0) add(out, "."), add_number(out, gen, 0);
 }
-
-typedef struct {
-    const char *slot_path;
-    const char *debit_path;
-    const char *unique;
-    uint64_t last_beat;
-    uint64_t seq;
-    size_t beat_writes;
-    bool debited;
-    bool expired;
-    bool beat_failed;
-    archive_fail_kind *kind_out;
-} archive_slot_ctl;
 
 static bool slot_ctl_write(archive_slot_ctl *ctl, uint64_t now, bool debited) {
     text body = {0}, u = {0};
@@ -1155,7 +1174,12 @@ static bool slot_ctl_beat(archive_slot_ctl *ctl) {
         return false;
     }
     if (now > ctl->last_beat && now - ctl->last_beat >= SLOT_BEAT_US) {
-        return slot_ctl_write(ctl, now, ctl->debited);
+        if (!slot_ctl_write(ctl, now, ctl->debited)) return false;
+        uint64_t after = p_now();
+        if (after > ctl->last_beat && after - ctl->last_beat >= SLOT_STALE_US) {
+            ctl->expired = true;
+            return false;
+        }
     }
     return true;
 }
@@ -1166,6 +1190,14 @@ static bool slot_ctl_before_unlink(archive_slot_ctl *ctl) {
     if (ctl->debited) return slot_ctl_beat(ctl);
     uint64_t now = p_now();
     if (now > ctl->last_beat && now - ctl->last_beat >= SLOT_STALE_US) {
+        ctl->expired = true;
+        return false;
+    }
+    /* Refresh the slot timestamp first (before creating debit_path), so a failed replacement write leaves
+       debit_path absent and ctl->debited false, allowing the unused slot to be returned cleanly. */
+    if (!slot_ctl_write(ctl, now, true)) return false;
+    uint64_t after = p_now();
+    if (after > ctl->last_beat && after - ctl->last_beat >= SLOT_STALE_US) {
         ctl->expired = true;
         return false;
     }
@@ -1182,12 +1214,12 @@ static bool slot_ctl_before_unlink(archive_slot_ctl *ctl) {
         return false;
     }
     ctl->debited = true;
-    return slot_ctl_write(ctl, now, true);
+    return true;
 }
 
-static bool parse_slot_file(const char *sd, size_t sl, uint64_t *ts_out, bool *zero_debit_out) {
+static bool parse_slot_file(const char *sd, size_t sl, uint64_t *ts_out, bool *legacy_out) {
     *ts_out = 0;
-    if (zero_debit_out) *zero_debit_out = false;
+    if (legacy_out) *legacy_out = false;
     if (!sd || sl < 2 || sd[sl - 1] != '\n') return false;
     uint64_t sts = 0;
     size_t i = 0;
@@ -1200,11 +1232,11 @@ static bool parse_slot_file(const char *sd, size_t sl, uint64_t *ts_out, bool *z
     if (i == 0 || sts == 0) return false;
     if (i + 1 == sl && sd[i] == '\n') {
         *ts_out = sts;
+        if (legacy_out) *legacy_out = true;
         return true;
     }
     if (i + 3 == sl && sd[i] == ' ' && (sd[i + 1] == '0' || sd[i + 1] == '1') && sd[i + 2] == '\n') {
         *ts_out = sts;
-        if (zero_debit_out && sd[i + 1] == '0') *zero_debit_out = true;
         return true;
     }
     return false;
@@ -1825,11 +1857,12 @@ static s_result archive_store_ex(const char *folder, size_t limit, size_t *moved
                             break;
                         }
                         const char *why = NULL;
-                        s_result sw = sweep_item_tail(folder, &be.items[i], pause, pause_user, &why, kind_out);
+                        s_result sw = sweep_item_tail(folder, &be.items[i], ctl, pause, pause_user, &why, kind_out);
                         if (sw != S_OK) {
                             add_report(report, be.items[i].id, why);
                             had_damage = true;
                         }
+                        if (ctl && (ctl->expired || ctl->beat_failed)) break;
                     }
                 }
             } else if (batch_post_removed > 0 && ctl && ctl->beat_failed) {
@@ -1948,7 +1981,7 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
         text sp = {0}, dp = {0}, fp = {0};
         uint64_t claim_now = 0;
         bool claimed = false;
-        for (unsigned gen = 0; gen <= SLOT_MAX_GEN; gen++) {
+        for (unsigned gen = 0;; gen++) {
             text sbody = {0};
             text_free(&sp), text_free(&dp), text_free(&fp);
             sp = (text){0}, dp = (text){0}, fp = (text){0};
@@ -2032,12 +2065,26 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
                 break;
             }
             uint64_t sts = 0;
-            bool zero_debit = false;
-            bool parsed = parse_slot_file(sd, sl, &sts, &zero_debit);
+            bool is_legacy = false;
+            bool parsed = parse_slot_file(sd, sl, &sts, &is_legacy);
             p_free(sd);
             text_free(&sbody);
-            if (parsed && zero_debit && claim_now > sts && claim_now - sts >= SLOT_STALE_US && gen < SLOT_MAX_GEN) {
-                /* Atomically fence expired zero-debit generation via O_CREAT|O_EXCL before advancing to gen + 1. */
+            if (!parsed) {
+                /* Interrupted create (0-byte or partial .slot with no .debit): age by file mtime so an unspent
+                   partial claim is reclaimed via atomic void fence at 60s instead of consuming the slot. */
+                uint64_t mt = 0;
+                p_result mr = p_file_mtime(sp.data, &mt);
+                if (mr == P_OK) sts = mt;
+                else if (mr != P_MISSING) {
+                    set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
+                    res = S_DAMAGED;
+                    break;
+                } else {
+                    break;
+                }
+            }
+            if (!is_legacy && sts > 0 && claim_now > sts && claim_now - sts >= SLOT_STALE_US && gen < ~0u) {
+                /* Atomically fence expired unspent generation (debit_path is missing) via O_CREAT|O_EXCL before gen + 1. */
                 p_result vr = p_create_excl(fp.data, "void\n", 5);
                 if (vr == P_OK) continue;
                 if (vr == P_EXISTS) {
@@ -2144,7 +2191,7 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
         bool all_finished = true;
         uint64_t check_now = p_now();
         for (unsigned slot = start_slot; slot < 10 && all_finished; slot++) {
-            for (unsigned gen = 0; gen <= SLOT_MAX_GEN; gen++) {
+            for (unsigned gen = 0;; gen++) {
                 text fp = {0};
                 add_slot_gen(&fp, sdir.data, day.data, ".debit.", slot, gen);
                 if (fp.failed) {
@@ -2162,7 +2209,7 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
                     bool is_void = (fl == 5 && same(fd, "void\n"));
                     p_free(fd);
                     if (is_void) {
-                        if (gen == SLOT_MAX_GEN) all_finished = false;
+                        if (gen == ~0u) { all_finished = false; break; }
                         continue;
                     }
                 } else {
