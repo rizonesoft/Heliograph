@@ -2034,6 +2034,27 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
             res = S_DAMAGED;
             break;
         }
+        /* Re-check .archived after exclusive claim: if an exhausted peer sealed this slot, wrote .archived, and
+           released its temporary seal before our create succeeded, .archived is already durable on disk. */
+        uint64_t mmt = 0;
+        p_result mchk = p_file_mtime(mark.data, &mmt);
+        if (mchk != P_MISSING) {
+            p_result rm = p_remove(sp.data);
+            text_free(&sp), text_free(&dp);
+            if (mchk == P_OK) {
+                if (rm != P_OK && rm != P_MISSING) {
+                    set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
+                    res = S_DAMAGED;
+                } else {
+                    owner_expired = true;
+                }
+            } else {
+                set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
+                if (rm != P_OK && rm != P_MISSING) set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
+                res = S_DAMAGED;
+            }
+            break;
+        }
         if (pause) pause(pause_user, "after-slot-claim");
         /* This process exclusively owns slot `slot` for at most 20 jobs; run its batch with heartbeat/deadline control
            and write .done.<slot> only on non-damaged, non-expired completion. */
@@ -2150,6 +2171,7 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
         /* Publish .archived only when every slot's active generation in [start_slot..9] has either completed (.done)
            or been abandoned past SLOT_STALE_US (60s), and (when not exhausted) all slots in [start_slot..9] exist. */
         bool all_finished = true;
+        unsigned sealed_mask = 0;
         uint64_t check_now = p_now();
         for (unsigned slot = start_slot; slot < 10 && all_finished; slot++) {
             for (unsigned gen = 0;; gen++) {
@@ -2242,24 +2264,14 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
                 if (sr == P_MISSING) {
                     p_free(sd);
                     if (exhausted && gen == 0) {
-                        /* Atomically seal the unclaimed slot via p_create_excl before publishing .archived so no
-                           concurrent inbox can claim it after this scan passes. */
+                        /* Temporarily seal the unclaimed slot via p_create_excl while publishing .archived so no
+                           concurrent inbox can claim and run it before .archived is durable; released below. */
                         text seal = {0};
                         add_number(&seal, check_now, 0), add(&seal, "\n");
                         p_result cr = seal.failed ? P_FAILED : p_create_excl(sp.data, seal.data, seal.length);
                         text_free(&seal);
                         if (cr == P_OK) {
-                            text dp2 = {0};
-                            add_slot_gen(&dp2, sdir.data, day.data, ".done.", slot, 0);
-                            p_result dw2 = dp2.failed ? P_FAILED : p_write(dp2.data, "done\n", 5, false, unique.data);
-                            if (dw2 != P_OK && dw2 != P_EXISTS) {
-                                if (dw2 == P_UNFLUSHED) p_remove(dp2.data);
-                                p_remove(sp.data);
-                                set_fail_kind(kind_out, (dp2.failed || p_oom()) ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
-                                res = S_DAMAGED;
-                                all_finished = false;
-                            }
-                            text_free(&dp2);
+                            sealed_mask |= (1u << slot);
                             text_free(&sp);
                             break;
                         }
@@ -2305,7 +2317,7 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
                         break;
                     } else {
                         text_free(&sp);
-                        if (!exhausted) all_finished = false;
+                        all_finished = false;
                         break;
                     }
                 }
@@ -2333,6 +2345,17 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
                     res = S_DAMAGED;
                 }
             }
+        }
+        for (unsigned s = 0; s < 10; s++) {
+            if (!(sealed_mask & (1u << s))) continue;
+            text sp = {0};
+            add_slot_gen(&sp, sdir.data, day.data, ".slot.", s, 0);
+            if (!sp.failed) {
+                p_result srm = p_remove(sp.data);
+                if (srm != P_OK && srm != P_MISSING && res == S_DAMAGED)
+                    set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
+            }
+            text_free(&sp);
         }
     }
     text_free(&day), text_free(&sdir), text_free(&mark), text_free(&unique);
