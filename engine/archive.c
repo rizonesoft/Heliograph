@@ -823,10 +823,14 @@ static s_result sweep_item_tail(const char *folder, const batch_item *it, archiv
     return res;
 }
 
+static bool slot_ctl_beat(archive_slot_ctl *ctl);
+
 typedef struct {
     str_list ids;
     const char *after;
     bool truncated;
+    archive_slot_ctl *ctl;
+    size_t seen;
 } batch_ctx;
 
 static bool list_contains(const str_list *l, const char *s, size_t n) {
@@ -837,6 +841,7 @@ static bool list_contains(const str_list *l, const char *s, size_t n) {
 
 static bool gather_batch(void *user, const char *name) {
     batch_ctx *b = user;
+    if (b->ctl && (++b->seen & 63u) == 0 && !slot_ctl_beat(b->ctl)) return false;
     size_t n = len(name);
     if (n > 5 && same(name + n - 5, ".part") && !is_post_part_name(name, n)) return true;
     const char *dot = name;
@@ -1214,6 +1219,13 @@ static bool slot_ctl_beat(archive_slot_ctl *ctl) {
     return true;
 }
 
+static uint64_t slot_unlink_deadline(const archive_slot_ctl *ctl) {
+    if (!ctl) return 0;
+    uint64_t d = ctl->day_end;
+    uint64_t lease = ctl->last_beat + SLOT_STALE_US;
+    return lease < d ? lease : d;
+}
+
 static bool slot_ctl_before_unlink(archive_slot_ctl *ctl) {
     if (!ctl) return true;
     if (!slot_ctl_beat(ctl)) return false;
@@ -1344,7 +1356,7 @@ static s_result move_non_job(const char *folder, batch_item *it, const message *
         list_free(&present);
         return ctl && ctl->expired ? S_NOTHING : S_DAMAGED;
     }
-    p_result rm_post = remove_post_exclusive(post_path, ctl ? ctl->day_end : 0);
+    p_result rm_post = remove_post_exclusive(post_path, slot_unlink_deadline(ctl));
     if (rm_post == P_EXPIRED) {
         list_free(&present);
         if (ctl) {
@@ -1353,6 +1365,7 @@ static s_result move_non_job(const char *folder, batch_item *it, const message *
         }
         return S_NOTHING;
     }
+    if (rm_post == P_MISSING && ctl) ctl->spent = was_spent;
     if (rm_post != P_OK && rm_post != P_MISSING) {
         if (ctl) ctl->ambiguous_unlink = true;
         list_free(&present);
@@ -1547,7 +1560,7 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
             text_free(&post_p);
             return ctl && ctl->expired ? S_NOTHING : S_DAMAGED;
         }
-        p_result rm_post = remove_post_exclusive(post_p.data, ctl ? ctl->day_end : 0);
+        p_result rm_post = remove_post_exclusive(post_p.data, slot_unlink_deadline(ctl));
         text_free(&post_p);
         if (rm_post == P_EXPIRED) {
             if (ctl) {
@@ -1556,6 +1569,7 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
             }
             return S_NOTHING;
         }
+        if (rm_post == P_MISSING && ctl) ctl->spent = was_spent;
         if (rm_post != P_OK && rm_post != P_MISSING) {
             if (ctl) ctl->ambiguous_unlink = true;
             add_report(report, it->id, "the post could not be removed");
@@ -1753,7 +1767,7 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
         return ctl && ctl->expired ? S_NOTHING : S_DAMAGED;
     }
     if (pause) pause(pause_user, "before-claim-remove");
-    p_result rm_post = remove_post_exclusive(post_p.data, ctl ? ctl->day_end : 0);
+    p_result rm_post = remove_post_exclusive(post_p.data, slot_unlink_deadline(ctl));
 #ifdef HELIO_TEST_HOOKS
     if (archive_fail_unlink_ambiguous && rm_post == P_OK) {
         archive_fail_unlink_ambiguous = false;
@@ -1768,6 +1782,7 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
         }
         return S_NOTHING;
     }
+    if (rm_post == P_MISSING && ctl) ctl->spent = was_spent;
     if (rm_post != P_OK && rm_post != P_MISSING) {
         if (ctl) ctl->ambiguous_unlink = true;
         add_report(report, it->id, "the post could not be removed");
@@ -1808,8 +1823,13 @@ static s_result archive_store_ex(const char *folder, size_t limit, size_t *moved
 #else
         size_t batch_cap = 2048;
 #endif
-        batch_ctx b = {.ids = {.cap_limit = batch_cap}, .after = cursor, .truncated = false};
+        batch_ctx b = {.ids = {.cap_limit = batch_cap}, .after = cursor, .truncated = false, .ctl = ctl};
         p_result lr = p_list(msg_dir.data, gather_batch, &b);
+        if (ctl && (ctl->expired || ctl->beat_failed)) {
+            list_free(&b.ids);
+            if (ctl->beat_failed) had_damage = true;
+            break;
+        }
         if (lr == P_MISSING) {
             list_free(&b.ids);
             p_free(cursor);
@@ -2055,7 +2075,14 @@ static s_result closing_probe(const char *sdir, const char *day, uint64_t now, c
         uint64_t vmt = 0;
         p_result vr = p_file_mtime(vp.data, &vmt);
         if (vr == P_OK) {
+            /* Always unlink any surviving .closing.<gen> before skipping a retired generation so a suspended
+               publisher's p_move_excl(.closing.<gen>, .archived) is revoked before any claimant is admitted. */
+            p_result rm = p_remove(cp.data);
             text_free(&vp), text_free(&cp);
+            if (rm != P_OK && rm != P_MISSING) {
+                set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
+                return S_DAMAGED;
+            }
             if (gen == ~0u) {
                 set_fail_kind(kind_out, ARCHIVE_FAIL_WRITE);
                 return S_DAMAGED;

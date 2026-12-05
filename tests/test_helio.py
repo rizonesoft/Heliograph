@@ -3650,6 +3650,38 @@ class Archive(Base):
             self.assertFalse((st / f"summary/{day_iso}.done.0").exists())
             self.assertFalse((st / f"summary/{day_iso}.archived").exists())
 
+        # (b3) Peer wins unlink (P_MISSING): loser restores was_spent=false, so a subsequent damaged post still returns slot.0.
+        with tempfile.TemporaryDirectory() as tmp:
+            st, pdir = Path(tmp) / "store", Path(tmp) / "pause"
+            st.mkdir(), pdir.mkdir()
+            put(st / "helio.conf", "project: os\n")
+            self.assertEqual(run_at(st, day_us, "init", me=None).returncode, 0)
+            self.assertEqual(run_at(st, day_us, "summary", me=None).returncode, 0)
+            j1 = f"{old_us + 10:016d}-b30001"
+            put(st / f"messages/{j1}.post", f"id: {j1}\ntime: {old_iso}\nfrom: os/main\nto: os/userland\nkind: request\nabout: \nurgency: next\nre: \ndue: \nlength: 4\nsubject: race\n\nbody")
+            put(st / f"messages/{j1}.link.0000", l0)
+            put(st / f"messages/{j1}.link.0001", l1)
+            bad = st / f"messages/{old_us + 11:016d}-b3bad0.post"
+            put(bad, "id: broken\n\nnot valid")
+            clean_env = {k: v for k, v in os.environ.items() if k not in ("HELIO_STORE", "HELIO_AS", "HELIO_SESSION")}
+            p_loser = subprocess.Popen(
+                [str(RACER), "--now", str(day_us + 1), "--pause-cli", "before-claim-remove", str(pdir),
+                 "inbox", "--store", str(st), "--as", "os/userland"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=st, env=clean_env,
+            )
+            try:
+                self.wait_for(pdir / "paused.before-claim-remove")
+                # Simulate peer removing j1.post before loser's p_claim_remove runs.
+                (st / f"messages/{j1}.post").unlink()
+                put(pdir / "resume.before-claim-remove", "go")
+                out, err = p_loser.communicate(timeout=30)
+            finally:
+                if p_loser.poll() is None:
+                    p_loser.kill()
+            self.assertEqual(p_loser.returncode, 3, err)
+            self.assertFalse((st / f"summary/{day_iso}.slot.0").exists(), "P_MISSING loser hitting subsequent damage must return slot.0")
+            self.assertFalse((st / f"summary/{day_iso}.archived").exists())
+
         # (c) Injected p_remove failure surfaces write error (not masked by damage), leaves slot.0 untouched by peers, and remaining slots continue cleanly.
         with tempfile.TemporaryDirectory() as tmp:
             st = Path(tmp)
@@ -4218,6 +4250,25 @@ class Archive(Base):
             self.assertFalse(closing_file.exists(), "stale .closing.0 must be unlinked on recovery")
             self.assertTrue((st / f"summary/{day_iso}.closing.0.void").exists(), "retired .closing.0 must leave .closing.0.void")
             self.assertFalse((st / f"summary/{day_iso}.closing.1").exists(), "published .closing.1 must be moved into .archived")
+
+        # (e2) Interrupted retirement (.closing.0.void exists while .closing.0 still survives): next inbox unlinks .closing.0
+        #      before claiming so any suspended publisher's p_move_excl(.closing.0, .archived) is revoked first.
+        with tempfile.TemporaryDirectory() as tmp:
+            st = Path(tmp)
+            put(st / "helio.conf", "project: os\n")
+            self.assertEqual(run_at(st, day_us, "init", me=None).returncode, 0)
+            self.assertEqual(run_at(st, day_us, "summary", me=None).returncode, 0)
+            jid = f"{old_us + 91:016d}-f00091"
+            put(st / f"messages/{jid}.post", f"id: {jid}\ntime: {old_iso}\nfrom: os/main\nto: os/userland\nkind: request\nabout: \nurgency: next\nre: \ndue: \nlength: 4\nsubject: cls2\n\nbody")
+            put(st / f"messages/{jid}.link.0000", l0)
+            put(st / f"messages/{jid}.link.0001", l1)
+            put(st / f"summary/{day_iso}.closing.0", f"{day_us}\n")
+            put(st / f"summary/{day_iso}.closing.0.void", "void\n")
+            r_int = run_at(st, day_us + 1, "inbox", me="os/userland")
+            self.assertIn(r_int.returncode, (0, 1), r_int.stderr)
+            self.assertFalse((st / f"summary/{day_iso}.closing.0").exists(), "surviving .closing.0 under .closing.0.void must be unlinked")
+            self.assertFalse((st / f"messages/{jid}.post").exists())
+            self.assertTrue((st / f"summary/{day_iso}.archived").exists())
 
 
 class HoldBase(Base):
