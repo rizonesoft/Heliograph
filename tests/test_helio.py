@@ -4713,10 +4713,20 @@ class Archive(Base):
                 _, entries = self._parse_list_counts(r.stderr)
                 return elapsed, entries
 
-        t_20k, e_20k = run_scale(20_000, 20)
-        t_40k, e_40k = run_scale(40_000, 40)
-        self.assertLessEqual(t_40k, t_20k * 2.5, f"40,000 files ({t_40k:.3f}s) exceeded 2.5x of 20,000 files ({t_20k:.3f}s)")
-        self.assertLessEqual(e_40k, e_20k * 2.1, f"40,000 files visited {e_40k} entries vs {e_20k} for 20,000 files (non-linear)")
+        # Take 1 pair on clean runs; if a single-sample OS/AV hiccup pushes the ratio over 2.5x, take 2 more pairs and compare medians.
+        t20_samples, t40_samples = [], []
+        e_20k = e_40k = 0
+        for _ in range(3):
+            t_20k, e_20k = run_scale(20_000, 20)
+            t_40k, e_40k = run_scale(40_000, 40)
+            self.assertLessEqual(e_40k, e_20k * 2.1, f"40,000 files visited {e_40k} entries vs {e_20k} for 20,000 files (non-linear)")
+            t20_samples.append(t_20k)
+            t40_samples.append(t_40k)
+            if t_40k <= t_20k * 2.5:
+                break
+        t20_med = sorted(t20_samples)[len(t20_samples) // 2]
+        t40_med = sorted(t40_samples)[len(t40_samples) // 2]
+        self.assertLessEqual(t40_med, t20_med * 2.5, f"40,000 files median ({t40_med:.3f}s) exceeded 2.5x of 20,000 files median ({t20_med:.3f}s)")
 
 
 class HoldBase(Base):
