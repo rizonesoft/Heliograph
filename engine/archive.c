@@ -2241,6 +2241,41 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
                 p_result sr = p_read(sp.data, 64, &sd, &sl);
                 if (sr == P_MISSING) {
                     p_free(sd);
+                    if (exhausted && gen == 0) {
+                        /* Atomically seal the unclaimed slot via p_create_excl before publishing .archived so no
+                           concurrent inbox can claim it after this scan passes. */
+                        text seal = {0};
+                        add_number(&seal, check_now, 0), add(&seal, "\n");
+                        p_result cr = seal.failed ? P_FAILED : p_create_excl(sp.data, seal.data, seal.length);
+                        text_free(&seal);
+                        if (cr == P_OK) {
+                            text dp2 = {0};
+                            add_slot_gen(&dp2, sdir.data, day.data, ".done.", slot, 0);
+                            p_result dw2 = dp2.failed ? P_FAILED : p_write(dp2.data, "done\n", 5, false, unique.data);
+                            if (dw2 != P_OK && dw2 != P_EXISTS) {
+                                if (dw2 == P_UNFLUSHED) p_remove(dp2.data);
+                                p_remove(sp.data);
+                                set_fail_kind(kind_out, (dp2.failed || p_oom()) ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
+                                res = S_DAMAGED;
+                                all_finished = false;
+                            }
+                            text_free(&dp2);
+                            text_free(&sp);
+                            break;
+                        }
+                        if (cr == P_EXISTS) {
+                            /* A concurrent inbox just claimed this slot: do not publish .archived. */
+                            text_free(&sp);
+                            all_finished = false;
+                            break;
+                        }
+                        if (cr == P_UNFLUSHED) p_remove(sp.data);
+                        text_free(&sp);
+                        set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
+                        res = S_DAMAGED;
+                        all_finished = false;
+                        break;
+                    }
                     text_free(&sp);
                     if (!exhausted) all_finished = false;
                     break;
@@ -2290,7 +2325,10 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
                 p_result wr = p_write(mark.data, body.data, body.length, false, unique.data);
                 text_free(&body);
                 if (wr != P_OK && wr != P_EXISTS) {
-                    if (wr == P_UNFLUSHED) p_remove(mark.data);
+                    if (wr == P_UNFLUSHED) {
+                        p_result mrm = p_remove(mark.data);
+                        if (mrm != P_OK && mrm != P_MISSING) set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
+                    }
                     set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
                     res = S_DAMAGED;
                 }

@@ -447,6 +447,7 @@ p_result p_claim_remove(const char *path, const char *unique) {
     }
     DWORD err = 0;
     bool moved = false;
+    uint64_t wall_start = p_now();
     for (p_wait wait = {0};;) {
         if (MoveFileExW(from, to, MOVEFILE_WRITE_THROUGH)) {
             moved = true;
@@ -454,6 +455,9 @@ p_result p_claim_remove(const char *path, const char *unique) {
         }
         err = GetLastError();
         if (!passing_win(&wait, err)) break;
+        /* Stop retrying if wall-clock time advanced >= 2s (e.g. machine sleep across UTC midnight). */
+        uint64_t wall_now = p_now();
+        if (wall_now > wall_start && wall_now - wall_start >= 2000000ull) break;
     }
     im_free(from);
     if (!moved) {

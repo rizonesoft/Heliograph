@@ -3738,6 +3738,28 @@ class Archive(Base):
             self.assertEqual((st / f"summary/{day_iso}.done.0").read_text(), "done\n")
             self.assertTrue((st / f"summary/{day_iso}.archived").exists())
 
+        # (d4) P_UNFLUSHED on a SPENT slot's .done write preserves slot.0 (and visible .done.0) and leaves .archived absent until retry.
+        with tempfile.TemporaryDirectory() as tmp:
+            st = Path(tmp)
+            put(st / "helio.conf", "project: os\n")
+            self.assertEqual(run_at(st, day_us, "init", me=None).returncode, 0)
+            self.assertEqual(run_at(st, day_us, "summary", me=None).returncode, 0)
+            jid = f"{old_us + 4:016d}-d00009"
+            put(st / f"messages/{jid}.post", f"id: {jid}\ntime: {old_iso}\nfrom: os/main\nto: os/userland\nkind: request\nabout: \nurgency: next\nre: \ndue: \nlength: 4\nsubject: spu\n\nbody")
+            put(st / f"messages/{jid}.link.0000", l0)
+            put(st / f"messages/{jid}.link.0001", l1)
+            r_spu = subprocess.run([str(RACER), "--now", str(day_us + 1), "--fail-slot-done-unflushed-cli",
+                                    "--store", str(st), "--as", "os/userland"], capture_output=True, timeout=60)
+            self.assertEqual(r_spu.returncode, 3, r_spu.stderr)
+            self.assertIn(b"daily archive failed: write error; run helio archive or helio check", r_spu.stderr)
+            self.assertTrue((st / f"archive/{old_month}/{jid}.post").exists())
+            self.assertTrue((st / f"summary/{day_iso}.slot.0").exists(), "spent slot.0 must be preserved on P_UNFLUSHED .done")
+            self.assertTrue((st / f"summary/{day_iso}.done.0").exists(), "visible .done.0 on spent slot stays intact")
+            self.assertFalse((st / f"summary/{day_iso}.archived").exists())
+            r_spu_ok = run_at(st, day_us + 2, "inbox", me="os/userland")
+            self.assertIn(r_spu_ok.returncode, (0, 1), r_spu_ok.stderr)
+            self.assertTrue((st / f"summary/{day_iso}.archived").exists())
+
         # (e) UTC midnight rollover: batch started 15s before UTC midnight pauses before unlink, advances +20s past 00:00:00Z,
         #     and stops without spending yesterday's slot on the new day.
         with tempfile.TemporaryDirectory() as tmp:
