@@ -1298,7 +1298,9 @@ Found 2026-12-04 in a bug scan for Derick (each reproduced). Three refusals misl
 
 ## 40. Message times that are real calendar dates
 
-Found 2026-12-04 in a bug scan for Derick (low impact: only `helio` writes these files). `read_time` in `engine/base.c` accepts any day up to 31 in any month and seconds up to 60, so `2026-02-31T00:00:00Z` reads as 3 March. It validates message times and job steps in `store_parse_post` and `store_apply_step`, and `helio check` should call such a file damaged.
+> **Started:** 2026-12-05T09:49Z
+
+Found 2026-12-04 in a bug scan for Derick (low impact: only `helio` writes these files). `read_time` in `engine/base.c` accepts any day up to 31 in any month and seconds up to 60 (even though `add_time` at `engine/base.c:72` emits seconds `00..59`), so `2026-02-31T00:00:00Z` reads as 3 March and `23:59:60Z` rolls into the next minute. It validates message times and job steps in `store_parse_post` and `store_apply_step`, and `helio check` should call such a file damaged.
 
 **Phase:** 3
 **Needs:** none
@@ -1306,9 +1308,9 @@ Found 2026-12-04 in a bug scan for Derick (low impact: only `helio` writes these
 
 **Build order:**
 
-1. Check the day against its month. Done when: `read_time` refuses a day past the month's length, leap years counted.
+1. Check the day against its month and cap seconds at `59`. Done when: `read_time` refuses any day past the month's Gregorian length (including 30/31-day months and 4/100/400 leap-year rules) and refuses second `60`, while accepting valid month ends, leap days, and `23:59:59Z`.
 
-- [ ] Check the day against the month's length (February 29 only in a leap year) in `read_time` of `engine/base.c`, and keep seconds at most 59 unless the design allows a leap second. Done when: `Damage.test_an_impossible_date_is_damage` makes `helio check` exit 3 on a `.post` whose time is `2026-02-31T00:00:00Z`, and `2028-02-29T00:00:00Z` still reads. Cheaper substitute: none.
+- [ ] Check the day against the Gregorian month length (February 29 only when `y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)`) and require seconds `00..59` (`part[5] > 59`) in `read_time` of `engine/base.c`. Done when: `Damage.test_an_impossible_date_is_damage` starts from a clean store (`helio check` exit 0), mutates only the `time:` line of a `.post` and checks that impossible dates (`2026-02-31T00:00:00Z`, `2026-02-29T00:00:00Z`, `2100-02-29T00:00:00Z`, `2026-04-31T00:00:00Z`, `2026-01-31T23:59:60Z`) each cause `helio check` to exit 3 and name that message ID while valid boundary dates (`2028-02-29T00:00:00Z`, `2000-02-29T23:59:59Z`, `2026-04-30T23:59:59Z`, `2026-01-31T23:59:59Z`) each pass `helio check` (exit 0) and read cleanly via `helio show`, and does the same isolated timestamp-mutation round-trip on a taken job's `.link.0000` (failing with exit 3 naming the job ID on `2026-02-29T00:00:00Z` and `2026-01-31T23:59:60Z`, and passing cleanly when restored). Cheaper substitute: none.
 - [ ] Commit: `base: message times are real calendar dates`
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0.
