@@ -464,6 +464,14 @@ p_result p_dir_write(p_dir *dir, const char *name, const char *data, size_t leng
     return plain_name(name) ? write_at(dir->fd, name, data, length, replace, unique) : P_FAILED;
 }
 p_result p_dir_remove(p_dir *dir, const char *name) { return plain_name(name) ? remove_at(dir->fd, name) : P_FAILED; }
+p_result p_dir_mtime(p_dir *dir, const char *name, uint64_t *mtime_us) {
+    if (!plain_name(name)) return P_FAILED;
+    struct stat st;
+    if (fstatat(dir->fd, name, &st, AT_SYMLINK_NOFOLLOW) < 0) return why();
+    if (st.st_mtim.tv_sec < 0) return P_FAILED;
+    *mtime_us = (uint64_t)st.st_mtim.tv_sec * 1000000ull + (uint64_t)st.st_mtim.tv_nsec / 1000ull;
+    return P_OK;
+}
 p_result p_dir_sync(p_dir *dir, const char *name) { return plain_name(name) ? sync_at(dir->fd, name) : P_FAILED; }
 p_result p_dir_folder(p_dir *dir, const char *name) { return plain_name(name) ? folder_at(dir->fd, name) : P_FAILED; }
 p_result p_dir_list(p_dir *dir, bool (*each)(void *user, const char *name), void *user) { return list_at(dir->fd, ".", each, user); }

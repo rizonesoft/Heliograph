@@ -885,6 +885,14 @@ p_result p_dir_remove(p_dir *dir, const char *name) {
     return r;
 }
 
+p_result p_dir_mtime(p_dir *dir, const char *name, uint64_t *mtime_us) {
+    char *path = inside(dir, name);
+    if (!path) return P_FAILED;
+    p_result r = p_file_mtime(path, mtime_us);
+    im_free(path);
+    return r;
+}
+
 p_result p_dir_sync(p_dir *dir, const char *name) {
 #ifdef HELIO_TEST_HOOKS
     if (plat_fail_flush || plat_fail_sync) return P_FAILED;

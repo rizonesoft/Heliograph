@@ -42,6 +42,7 @@ void p_dir_close(p_dir *dir);
 p_result p_dir_read(p_dir *dir, const char *name, size_t most, char **data, size_t *length);
 p_result p_dir_write(p_dir *dir, const char *name, const char *data, size_t length, bool replace, const char *unique);
 p_result p_dir_remove(p_dir *dir, const char *name);
+p_result p_dir_mtime(p_dir *dir, const char *name, uint64_t *mtime_us);
 p_result p_dir_sync(p_dir *dir, const char *name);
 p_result p_dir_folder(p_dir *dir, const char *name);
 p_result p_dir_list(p_dir *dir, bool (*each)(void *user, const char *name), void *user);

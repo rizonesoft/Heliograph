@@ -5332,6 +5332,17 @@ class Archive(Base):
                     p_van.kill()
             self.assertIn(p_van.returncode, (0, 1), err_van)
             self.assertEqual(pubs_for(st, next_day_iso), [])
+            # Interrupted prior-day barrier retirement (.void written, .pub already unlinked, .closing.1 still on disk):
+            # one clean inbox MUST remove the retired .closing.1 while preserving .closing.1.void.
+            put(st / f"summary/{day_iso}.closing.1.void", "void\n")
+            put(st / f"summary/{day_iso}.closing.1", f"{day_us} interrupted\n")
+            r_fin = subprocess.run(
+                [str(RACER), "--now", str(next_day_us), "inbox", "--store", str(st), "--as", "os/userland"],
+                capture_output=True, timeout=30, cwd=st, env=clean_env,
+            )
+            self.assertIn(r_fin.returncode, (0, 1), r_fin.stderr)
+            self.assertFalse((st / f"summary/{day_iso}.closing.1").exists(), "one inbox must remove interrupted prior-day .closing.1")
+            self.assertTrue((st / f"summary/{day_iso}.closing.1.void").exists(), ".closing.1.void revocation marker must be preserved")
 
     def test_multi_month_broadcast_recovery_is_linear(self):
         """D01 T01 §42: arch_seen_cache_marks hash table recovers archived-only multi-month broadcasts in O(1)
@@ -5389,12 +5400,14 @@ class Archive(Base):
                 for mid, ym in elig_ids:
                     self.assertTrue((st / f"archive/{ym}/{mid}.seen.os+a").exists(), (mid, ym))
                     self.assertTrue((st / f"archive/{ym}/{mid}.seen.os+b").exists(), (mid, ym))
-                # Read back archived posts intact.
+                # Read back archived posts AND archived seen marks intact through helio show --json (which reports seen before acknowledging).
                 for mid, ym in (elig_ids[0], elig_ids[-1]):
-                    shown = run(st, "show", mid, "--json", me="os/a")
-                    self.assertEqual(shown.returncode, 0, shown.stderr)
-                    sj = json.loads(shown.stdout.decode())
-                    self.assertTrue(sj["archived"], sj)
+                    for reader in ("os/a", "os/b"):
+                        shown = run(st, "show", mid, "--json", me=reader)
+                        self.assertEqual(shown.returncode, 0, (mid, reader, shown.stderr))
+                        sj = json.loads(shown.stdout.decode())
+                        self.assertTrue(sj["archived"], sj)
+                        self.assertIs(sj["seen"], True, f"archived mark for {reader} must read back as seen=True via show: {sj}")
                 return cmps
 
         cmps_16 = run_months(16)
