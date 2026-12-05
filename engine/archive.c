@@ -1336,19 +1336,27 @@ static void arch_seen_cache_free(arch_seen_cache *c) {
     c->items = NULL, c->count = 0, c->cap = 0;
 }
 
+typedef struct {
+    dir_snap *snap;
+    archive_slot_ctl *ctl;
+} arch_seen_gather_ctx;
+
 static bool gather_arch_seen_snap(void *user, const char *name) {
-    dir_snap *snap = user;
+    arch_seen_gather_ctx *ctx = user;
+    if (ctx->ctl && !slot_ctl_beat(ctx->ctl)) return false;
     size_t n = len(name);
     if (n > 5 && same(name + n - 5, ".part")) return true;
     const char *dot = name;
     while (*dot && *dot != '.') dot++;
     if (!*dot || !starts(dot + 1, "seen.")) return true;
-    return dir_snap_push(snap, name);
+    return dir_snap_push(ctx->snap, name);
 }
 
 /* Cached per-month lookup of archived .seen.* marks for one message: lists each archive month at most once per run
-   and finds the target ID's marks in O(log N) via binary search on the heapsorted month snapshot. */
-static s_result arch_seen_cache_marks(arch_seen_cache *c, const char *folder, const char *id, str_list *out) {
+   (renewing `ctl` during enumeration and surfacing any vanished/unreadable month as S_DAMAGED) and finds the target
+   ID's marks in O(log N) via binary search on the heapsorted month snapshot. */
+static s_result arch_seen_cache_marks(arch_seen_cache *c, const char *folder, const char *id,
+                                      archive_slot_ctl *ctl, str_list *out) {
     char month[8];
     if (!archive_month(id, month)) return S_DAMAGED;
     store tmp = {.folder = folder};
@@ -1375,11 +1383,11 @@ static s_result arch_seen_cache_marks(arch_seen_cache *c, const char *folder, co
         ent = &c->items[c->count];
         for (size_t i = 0; i < 8; i++) ent->month[i] = month[i];
         ent->snap = (dir_snap){0};
-        p_result lr = arch_list(folder, month, gather_arch_seen_snap, &ent->snap, NULL);
-        if (lr == P_MISSING) {
+        arch_seen_gather_ctx gctx = {.snap = &ent->snap, .ctl = ctl};
+        p_result lr = arch_list(folder, month, gather_arch_seen_snap, &gctx, NULL);
+        if (ctl && (ctl->expired || ctl->beat_failed)) {
             dir_snap_free(&ent->snap);
-            c->count++;
-            return S_OK;
+            return ctl->beat_failed ? S_DAMAGED : S_NOTHING;
         }
         if (lr != P_OK || ent->snap.failed) {
             dir_snap_free(&ent->snap);
@@ -1433,7 +1441,7 @@ static bool arch_post_exists(const char *folder, const char *id) {
 }
 
 static s_result archive_expiry_ex(store *s, const message *m, char *const *seen_live, size_t live_count, uint64_t now,
-                                  const archive_posts *known, arch_seen_cache *acache, expiry *out) {
+                                  const archive_posts *known, arch_seen_cache *acache, archive_slot_ctl *ctl, expiry *out) {
     *out = EXPIRY_NOT_YET;
     if (archive_expiry(m, seen_live, live_count, NULL, 0, now) == EXPIRY_NOT_YET) return S_OK;
     size_t to_n = len(m->to);
@@ -1464,12 +1472,18 @@ static s_result archive_expiry_ex(store *s, const message *m, char *const *seen_
     str_list all = {0};
     for (size_t i = 0; i < live_count; i++) list_push(&all, seen_live[i], len(seen_live[i]));
     s_result ar = all.failed ? S_DAMAGED
-        : (acache ? arch_seen_cache_marks(acache, s->folder, m->id, &all) : archived_marks(s->folder, m->id, &all));
+        : (acache ? arch_seen_cache_marks(acache, s->folder, m->id, ctl, &all) : archived_marks(s->folder, m->id, &all));
     if (ar == S_DAMAGED) {
         life_list_free(&l);
         list_free(&all);
         s->why = "a seen mark in the archive cannot be read";
         return S_DAMAGED;
+    }
+    if (ctl && ctl->expired) {
+        *out = EXPIRY_HELD;
+        life_list_free(&l);
+        list_free(&all);
+        return S_OK;
     }
     *out = archive_expiry(m, all.items, all.count, l.items, l.count, now);
     life_list_free(&l);
@@ -1479,7 +1493,7 @@ static s_result archive_expiry_ex(store *s, const message *m, char *const *seen_
 
 s_result archive_expiry_known(store *s, const message *m, char *const *seen_live, size_t live_count, uint64_t now,
                               const archive_posts *known, expiry *out) {
-    return archive_expiry_ex(s, m, seen_live, live_count, now, known, NULL, out);
+    return archive_expiry_ex(s, m, seen_live, live_count, now, known, NULL, NULL, out);
 }
 
 static bool marks_cover_lane(const str_list *marks, const char *lane, const char *for_s) {
@@ -1536,10 +1550,10 @@ static s_result probe_seen_mark(const char *folder, const char *id, const char *
    seen mark is probed directly (live then archived) in O(1), with no per-broadcast directory scan. A lane
    message has no listing; its marks only grow, so the marks read first still hold. */
 static s_result last_decision(store *s, const message *m, const str_list *first, uint64_t now,
-                              arch_seen_cache *acache, expiry *out) {
+                              arch_seen_cache *acache, archive_slot_ctl *ctl, expiry *out) {
     size_t to_n = len(m->to);
     if (!(to_n > 4 && same(m->to + to_n - 4, "/all")))
-        return archive_expiry_ex(s, m, first->items, first->count, now, NULL, acache, out);
+        return archive_expiry_ex(s, m, first->items, first->count, now, NULL, acache, ctl, out);
     life_list l = {.repository = m->repository ? m->repository : ""};
     p_result lr = *l.repository ? place_lane_sessions_repo(s, NULL, l.repository, life_each, &l) : place_each_session(s, life_each, &l);
     if (lr == P_MISSING) l.count = 0;
@@ -1579,8 +1593,9 @@ static s_result last_decision(store *s, const message *m, const str_list *first,
         /* Recovery case (killed keyed retry restored a live duplicate of an already-archived broadcast whose only
            qualifying seen mark lives in archive/<month>/ with no qualifying current heartbeat): load archived marks. */
         if (e == EXPIRY_HELD && arch_post_exists(s->folder, m->id)) {
-            s_result ar = acache ? arch_seen_cache_marks(acache, s->folder, m->id, &marks) : archived_marks(s->folder, m->id, &marks);
+            s_result ar = acache ? arch_seen_cache_marks(acache, s->folder, m->id, ctl, &marks) : archived_marks(s->folder, m->id, &marks);
             if (ar == S_DAMAGED) r = S_DAMAGED;
+            else if (ctl && ctl->expired) e = EXPIRY_HELD;
             else e = archive_expiry(m, marks.items, marks.count, l.items, l.count, now);
         }
         if (r == S_OK) *out = e;
@@ -1742,7 +1757,7 @@ static s_result move_non_job(const char *folder, batch_item *it, const message *
     }
     store tmp = {.folder = folder};
     expiry e = EXPIRY_NOT_YET;
-    s_result er = archive_expiry_ex(&tmp, m, present.items, present.count, now, NULL, acache, &e);
+    s_result er = archive_expiry_ex(&tmp, m, present.items, present.count, now, NULL, acache, ctl, &e);
     if (er != S_OK || e != EXPIRY_READY) {
         list_free(&present);
         if (er == S_OK) return S_NOTHING;
@@ -1791,7 +1806,7 @@ static s_result move_non_job(const char *folder, batch_item *it, const message *
        is not in it is after the cutoff (D01 T01 §12), and nothing is put back after the removal. The copy beside a
        live post is an unfinished move, decided again by the next run. */
     store last = {.folder = folder, .pause = pause, .pause_user = pause_user}; /* its listing pauses at sessions-after-list */
-    er = last_decision(&last, m, &present, now, acache, &e);
+    er = last_decision(&last, m, &present, now, acache, ctl, &e);
     tmp.why = last.why;
     if (er != S_OK || e != EXPIRY_READY) {
         list_free(&present);
