@@ -72,7 +72,7 @@ Sections: 26 | Checklist items: 169
 | [x]    | D01 T01 §37 | Daily archive slot given back after a failure              | none                | 3     |
 | [x]    | D01 T01 §38 | Archive batches read in time linear in the store           | none                | 3     |
 | [x]    | D01 T01 §39 | Sending refusals that say what is wrong                    | none                | 4     |
-| [ ]    | D01 T01 §40 | Message times that are real calendar dates                 | none                | 2     |
+| [x]    | D01 T01 §40 | Message times that are real calendar dates                 | none                | 2     |
 | [ ]    | D01 T01 §41 | Session-variable README note and legacy inference docs     | none                | 3     |
 | [ ]    | D01 T01 §42 | Orphan .pub cleanup and closing-barrier doc note           | none                | 4     |
 
@@ -170,6 +170,6 @@ Sections: 1 | Checklist items: 3
 | ------ | ----------- | ------------------------------------- | -------- | ----- |
 | [ ]    | D02 T01 §15 | Operator check of drag, snap and tray | operator | 3     |
 
-Progress: 39/101 verified sections, 8 ready to run now.
+Progress: 40/101 verified sections, 7 ready to run now.
 
-Checklist: 271/549 items completed (includes Commit items).
+Checklist: 272/549 items completed (includes Commit items).
