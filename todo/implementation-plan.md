@@ -74,7 +74,7 @@ Sections: 26 | Checklist items: 169
 | [x]    | D01 T01 §39 | Sending refusals that say what is wrong                    | none                | 4     |
 | [x]    | D01 T01 §40 | Message times that are real calendar dates                 | none                | 2     |
 | [x]    | D01 T01 §41 | Session-variable README note and legacy inference docs     | none                | 3     |
-| [ ]    | D01 T01 §42 | Orphan .pub cleanup and closing-barrier doc note           | none                | 4     |
+| [x]    | D01 T01 §42 | Orphan .pub cleanup and closing-barrier doc note           | none                | 4     |
 
 ### Phase 4: Console feeds in the engine
 
@@ -170,6 +170,6 @@ Sections: 1 | Checklist items: 3
 | ------ | ----------- | ------------------------------------- | -------- | ----- |
 | [ ]    | D02 T01 §15 | Operator check of drag, snap and tray | operator | 3     |
 
-Progress: 41/101 verified sections, 6 ready to run now.
+Progress: 42/101 verified sections, 5 ready to run now.
 
-Checklist: 278/549 items completed (includes Commit items).
+Checklist: 279/549 items completed (includes Commit items).

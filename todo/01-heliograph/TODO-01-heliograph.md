@@ -2,7 +2,7 @@
 schema_version: 1
 id: heliograph
 domain: 01-heliograph
-status: active
+status: done
 title: "TODO-01 -- Heliograph"
 ---
 
@@ -76,7 +76,7 @@ title: "TODO-01 -- Heliograph"
 | 39 | §39 | Sending refusals that say what is wrong | -- | [x] |
 | 40 | §40 | Message times that are real calendar dates | -- | [x] |
 | 41 | §41 | Session-variable README note and legacy inference docs | §30 | [x] |
-| 42 | §42 | Orphan .pub cleanup and closing-barrier doc note | §37, §38 | [ ] |
+| 42 | §42 | Orphan .pub cleanup and closing-barrier doc note | §37, §38 | [x] |
 
 ## 1. Steps that notice an archived job
 
@@ -1361,9 +1361,12 @@ Filed 2026-12-05 from Chain 3 Reconciliation 4 of `§37` (`docs/reviews/01-helio
 - [x] In `engine/archive.c`, add `sweep_orphan_pubs(sdir, now, kind_out)` called from `archive_daily_ex` (both on the early `.archived`-exists path and after publication/probe) and add deterministic pause hooks `before-pub-create` (after the first `.void` check, before `p_create_excl(pub)`) and `after-pub-create` (after `p_create_excl(pub)`, before the second `.void` check), plus `HELIO_TEST_HOOKS` fault injection for `.pub` removal. Done when: `Archive.test_orphan_pub_after_retirement_is_cleaned` proves: (a) a live unrevoked `.closing.0` protects its `.pub.<unique>` from a concurrent inbox and the resumed publisher produces `.archived`; (b) pausing at `before-pub-create`, retiring `.closing.0` via a peer while `.archived` stays absent, resuming to `after-pub-create` and killing the publisher leaves an unowned `.pub.<unique>` that survives at `+59s` and is removed at `+60s`; (c) an already-archived day removes `.pub.<unique>` immediately (`+0s`) without modifying `.archived`; (d) UTC rollover cleans yesterday's orphan alongside today's `.archived` leaving today's `.archived` unchanged; (e) concurrent disappearance (`P_MISSING`) succeeds, failed listing/read preserves `.pub.<unique>` and exits 3 with a read diagnostic, and failed unlink preserves `.pub.<unique>` and exits 3 with a write diagnostic while a subsequent clean inbox removes it. Cheaper substitute: ignoring orphan `.pub.*` files in `summary/`.
 - [x] In `engine/archive.c` (`archive_daily_ex`), replace both stale protocol comments (lines 3276 and 3295) with an accurate description of the exact order: acquire `.closing.<gen>`, check `.void`, create `.pub.<unique>`, re-check `.void`, re-verify slots, `p_move_excl(.pub.<unique>, .archived)`, retirement, and `sweep_orphan_pubs` orphan recovery. Done when: neither stale claim remains and `python3 ../SDK/tools/app_build.py . --no-test` compiles cleanly. Cheaper substitute: none.
 - [x] In `engine/archive.c` (`arch_seen_cache_marks`), replace the linear scan over `c->items` with an `O(1)` amortized open-addressed hash table keyed by `month` (growing at `<= 50%` load factor) and count actual bucket probes (including collisions) in `HELIO_TEST_HOOKS` `archive_month_cache_cmps` printed by `--count-list-cli`. Done when: `Archive.test_multi_month_broadcast_recovery_is_linear` recovers broadcasts with archived-only qualifying `.seen.*` marks across 16 vs 32 distinct archive months alongside a held broadcast awaiting a reader, verifies exact live IDs removed and retained, reads back archived posts and marks via `helio show`, asserts `month_cache_cmps >= 16` / `>= 32` and `cmps_32 <= cmps_16 * 2.5`. Cheaper substitute: linear scan across cached months.
-- [ ] Commit: `archive: clean up orphan .pub files, document closing barrier, and hash month cache`
+- [x] Commit: `archive: clean up orphan .pub files, document closing barrier, and hash month cache`
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0 and `Archive.test_orphan_pub_after_retirement_is_cleaned` and `Archive.test_multi_month_broadcast_recovery_is_linear` pass.
+
+> **Verified:** 2026-12-05 | §42 | d767ab1a996c558e6e223be64259337afc33d81a
+> **Review:** `docs/reviews/d01-t01-s42.json`
 
 ## Verification
 
