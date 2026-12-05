@@ -4196,7 +4196,7 @@ class Archive(Base):
                 put(st / f"messages/{jid}.post", f"id: {jid}\ntime: {old_iso}\nfrom: os/main\nto: os/userland\nkind: request\nabout: \nurgency: next\nre: \ndue: \nlength: 4\nsubject: bt2\n\nbody")
                 put(st / f"messages/{jid}.link.0000", l0)
                 put(st / f"messages/{jid}.link.0001", l1)
-            r_bt2 = subprocess.run([str(RACER), "--now-step", str(day_us), str(10_000_000), "--fail-slot-beat-after-cli", "4",
+            r_bt2 = subprocess.run([str(RACER), "--now-step", str(day_us), str(10_000_000), "--fail-slot-beat-after-cli", "16",
                                     "--store", str(st), "--as", "os/userland"], capture_output=True, timeout=60)
             self.assertEqual(r_bt2.returncode, 3, r_bt2.stderr)
             self.assertIn(b"daily archive failed: write error; run helio archive or helio check", r_bt2.stderr)
@@ -4244,13 +4244,27 @@ class Archive(Base):
             self.assertEqual(list((st / "summary").glob(f"{day_iso}.done.*")), [])
             self.assertFalse((st / f"summary/{day_iso}.archived").exists())
             # Once .closing.0 ages past 60s (simulating a crashed publisher), the next ordinary inbox automatically retires it
-            # (.closing.0.void + unlink .pub.fakeu0 + unlink .closing.0), archives the post, and publishes .archived via .closing.1.
-            r_after = run_at(st, day_us + 60_000_000, "inbox", me="os/userland")
-            self.assertIn(r_after.returncode, (0, 1), r_after.stderr)
+            # (.closing.0.void + unlink .pub.fakeu0 + unlink .closing.0), archives the post, acquires .closing.1, and publishes .archived.
+            pdir = Path(tmp) / "pause"
+            pdir.mkdir()
+            p_after = subprocess.Popen(
+                [str(RACER), "--now", str(day_us + 60_000_000), "--pause-cli", "after-closing-claim", str(pdir),
+                 "inbox", "--store", str(st), "--as", "os/userland"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=st, env=clean,
+            )
+            try:
+                self.wait_for(pdir / "paused.after-closing-claim")
+                self.assertTrue((st / f"summary/{day_iso}.closing.1").exists(), "recovery publisher must acquire generation 1 (.closing.1)")
+                self.assertFalse(closing_file.exists(), "stale .closing.0 must be unlinked before .closing.1")
+                self.assertFalse(pub_file.exists(), "stale publisher's unique .pub.fakeu0 must be unlinked on retirement")
+                put(pdir / "resume.after-closing-claim", "go")
+                out, err = p_after.communicate(timeout=30)
+            finally:
+                if p_after.poll() is None:
+                    p_after.kill()
+            self.assertIn(p_after.returncode, (0, 1), err)
             self.assertFalse((st / f"messages/{jid}.post").exists())
             self.assertTrue((st / f"summary/{day_iso}.archived").exists())
-            self.assertFalse(pub_file.exists(), "stale publisher's unique .pub.fakeu0 must be unlinked on retirement")
-            self.assertFalse(closing_file.exists(), "stale .closing.0 must be unlinked on recovery")
             self.assertTrue((st / f"summary/{day_iso}.closing.0.void").exists(), "retired .closing.0 must leave .closing.0.void")
             self.assertFalse((st / f"summary/{day_iso}.closing.1").exists(), "published .closing.1 must be cleaned up after publishing .archived")
 
@@ -4274,6 +4288,45 @@ class Archive(Base):
             self.assertFalse((st / f"summary/{day_iso}.closing.0").exists(), "surviving .closing.0 under .closing.0.void must be unlinked")
             self.assertFalse((st / f"messages/{jid}.post").exists())
             self.assertTrue((st / f"summary/{day_iso}.archived").exists())
+
+        # (f) Slow progressing enumeration (2s per callback across 35 posts = 70s+ before first unlink) renews .slot.9
+        #     during gather_batch/attach_events so a peer checking past 60s from claim leaves .archived absent.
+        with tempfile.TemporaryDirectory() as tmp:
+            st, pdir = Path(tmp) / "store", Path(tmp) / "pause"
+            st.mkdir(), pdir.mkdir()
+            put(st / "helio.conf", "project: os\n")
+            self.assertEqual(run_at(st, day_us, "init", me=None).returncode, 0)
+            self.assertEqual(run_at(st, day_us, "summary", me=None).returncode, 0)
+            for s_idx in range(9):
+                put(st / f"summary/{day_iso}.slot.{s_idx}", f"{day_us}\n")
+                put(st / f"summary/{day_iso}.done.{s_idx}", "done\n")
+            for idx in range(35):
+                jid = f"{old_us + 200 + idx:016d}-{idx:06x}"
+                put(st / f"messages/{jid}.post", f"id: {jid}\ntime: {old_iso}\nfrom: os/main\nto: os/userland\nkind: request\nabout: \nurgency: next\nre: \ndue: \nlength: 4\nsubject: en{idx}\n\nbody")
+                put(st / f"messages/{jid}.link.0000", l0)
+                put(st / f"messages/{jid}.link.0001", l1)
+            p_enum = subprocess.Popen(
+                [str(RACER), "--now-step", str(day_us), "2000000", "--pause-cli", "after-slot-claim,before-remove-post", str(pdir),
+                 "inbox", "--store", str(st), "--as", "os/userland"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=st, env=clean,
+            )
+            try:
+                self.wait_for(pdir / "paused.after-slot-claim")
+                initial_ts = int((st / f"summary/{day_iso}.slot.9").read_text().strip())
+                put(pdir / "resume.after-slot-claim", "go")
+                self.wait_for(pdir / "paused.before-remove-post")
+                renewed_ts = int((st / f"summary/{day_iso}.slot.9").read_text().strip())
+                self.assertGreaterEqual(renewed_ts, initial_ts + 60_000_000,
+                                        f"slow enumeration must renew slot.9 past 60s before first unlink: {initial_ts} -> {renewed_ts}")
+                r_peer = run_at(st, initial_ts + 65_000_000, "inbox", me="os/userland")
+                self.assertIn(r_peer.returncode, (0, 1), r_peer.stderr)
+                self.assertFalse((st / f"summary/{day_iso}.archived").exists(), "peer must not publish .archived during slow enumeration")
+                put(pdir / "resume.before-remove-post", "go")
+                out, err = p_enum.communicate(timeout=30)
+            finally:
+                if p_enum.poll() is None:
+                    p_enum.kill()
+            self.assertIn(p_enum.returncode, (0, 1), err)
 
 
 class HoldBase(Base):

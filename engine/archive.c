@@ -568,7 +568,7 @@ static bool is_post_part_name(const char *name, size_t n) {
 
 static bool attach_events(void *user, const char *name) {
     batch_events *be = user;
-    if (be->ctl && (++be->seen & 63u) == 0 && !slot_ctl_beat(be->ctl)) return false;
+    if (be->ctl && !slot_ctl_beat(be->ctl)) return false;
     size_t n = len(name);
     if (n > 5 && same(name + n - 5, ".part") && !is_post_part_name(name, n)) return true;
     const char *dot = name;
@@ -846,7 +846,7 @@ static bool list_contains(const str_list *l, const char *s, size_t n) {
 
 static bool gather_batch(void *user, const char *name) {
     batch_ctx *b = user;
-    if (b->ctl && (++b->seen & 63u) == 0 && !slot_ctl_beat(b->ctl)) return false;
+    if (b->ctl && !slot_ctl_beat(b->ctl)) return false;
     size_t n = len(name);
     if (n > 5 && same(name + n - 5, ".part") && !is_post_part_name(name, n)) return true;
     const char *dot = name;
@@ -2550,7 +2550,10 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
             continue;
         }
         if (sw != P_OK) {
-            if (sw == P_UNFLUSHED) p_remove(sp.data);
+            if (sw == P_UNFLUSHED) {
+                p_result rm = p_remove(sp.data);
+                if (rm != P_OK && rm != P_MISSING) set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
+            }
             text_free(&sp), text_free(&dp);
             set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
             res = S_DAMAGED;
@@ -2739,88 +2742,101 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
                 add_number(&pbody, close_ts, 0), add(&pbody, "\n");
                 add_number(&cbody, close_ts, 0), add(&cbody, " "), add(&cbody, unique.data), add(&cbody, "\n");
                 bool oom = cg.failed || cv.failed || pub.failed || pbody.failed || cbody.failed;
-                p_result pw = oom ? P_FAILED : p_create_excl(pub.data, pbody.data, pbody.length);
-                text_free(&pbody);
-                if (pw != P_OK) {
-                    if (pw == P_UNFLUSHED && !pub.failed) p_remove(pub.data);
-                    text_free(&cbody);
-                    set_fail_kind(kind_out, (oom || p_oom()) ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
-                    res = S_DAMAGED;
-                } else {
-                    p_result cw = p_create_excl(cg.data, cbody.data, cbody.length);
-                    text_free(&cbody);
-                    if (cw == P_OK) {
-                        /* Verify generation cgen was not retired before our exclusive create landed. */
-                        uint64_t vmt = 0;
-                        p_result vr = p_file_mtime(cv.data, &vmt);
-                        bool retired = (vr == P_OK);
-                        if (vr != P_OK && vr != P_MISSING) {
-                            set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
-                            res = S_DAMAGED;
-                        }
-                        bool verified = false;
-                        if (res == S_OK && !retired) {
-                            res = slots_all_finished(sdir.data, day.data, start_slot, end_slot, exhausted, p_now(),
-                                                     &verified, kind_out);
-                        }
-                        bool published = false;
-                        bool pub_gone = false;
-                        bool expired_by_peer = false;
-                        uint64_t pub_now = p_now();
-                        if (res == S_OK && !retired && verified && pub_now >= day_start && pub_now < day_end) {
-                            /* Kernel-atomic publication: p_move_excl(pub, mark) fails with P_MISSING if
-                               retirement unlinked this publisher's unique .pub.<unique> while suspended. */
-                            p_result wr = p_move_excl(pub.data, mark.data);
-                            if (wr == P_OK) {
-                                published = true;
-                                pub_gone = true;
-                            } else if (wr == P_MISSING) {
-                                pub_gone = true;
-                                expired_by_peer = true;
-                            } else if (wr == P_EXISTS) {
-                                p_result msr = p_sync(mark.data);
-                                if (msr == P_OK) {
-                                    published = true;
-                                } else {
-                                    set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
-                                    res = S_DAMAGED;
-                                }
-                            } else {
-                                if (wr == P_UNFLUSHED) {
-                                    p_result mrm = p_remove(mark.data);
-                                    if (mrm != P_OK && mrm != P_MISSING)
-                                        set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
-                                }
-                                set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
+                /* Acquire .closing.<gen> (naming <unique>) BEFORE creating .pub.<unique> so any crash after
+                   .pub.<unique> creation is always discoverable and cleaned up by closing_probe. */
+                p_result cw = oom ? P_FAILED : p_create_excl(cg.data, cbody.data, cbody.length);
+                text_free(&cbody);
+                if (cw == P_OK) {
+                    if (pause) pause(pause_user, "after-closing-claim");
+                    /* Verify generation cgen was not retired before our exclusive create landed. */
+                    uint64_t vmt = 0;
+                    p_result vr = p_file_mtime(cv.data, &vmt);
+                    bool retired = (vr == P_OK);
+                    if (vr != P_OK && vr != P_MISSING) {
+                        set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
+                        res = S_DAMAGED;
+                    }
+                    bool pub_created = false;
+                    bool pub_gone = false;
+                    bool published = false;
+                    bool expired_by_peer = false;
+                    if (res == S_OK && !retired) {
+                        p_result pw = p_create_excl(pub.data, pbody.data, pbody.length);
+                        if (pw == P_OK) {
+                            pub_created = true;
+                            /* Re-check .void in case retirement raced .pub.<unique> creation. */
+                            p_result vr2 = p_file_mtime(cv.data, &vmt);
+                            if (vr2 == P_OK) retired = true;
+                            else if (vr2 != P_MISSING) {
+                                set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
                                 res = S_DAMAGED;
                             }
-                        }
-                        if (!pub_gone) {
-                            p_result prm = p_remove(pub.data);
-                            if (prm != P_OK && prm != P_MISSING && (!published || res == S_DAMAGED)) {
-                                set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
-                                res = S_DAMAGED;
-                            }
-                        }
-                        if (!expired_by_peer) {
-                            p_result crm = p_remove(cg.data);
-                            if (crm != P_OK && crm != P_MISSING && (!published || res == S_DAMAGED)) {
-                                set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
-                                res = S_DAMAGED;
-                            }
-                        }
-                    } else {
-                        p_remove(pub.data);
-                        if (cw != P_EXISTS) {
-                            if (cw == P_UNFLUSHED) {
-                                p_result crm = p_remove(cg.data);
-                                if (crm != P_OK && crm != P_MISSING) set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
+                        } else {
+                            if (pw == P_UNFLUSHED) {
+                                p_result prm = p_remove(pub.data);
+                                if (prm != P_OK && prm != P_MISSING) set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
                             }
                             set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
                             res = S_DAMAGED;
                         }
                     }
+                    bool verified = false;
+                    if (res == S_OK && !retired && pub_created) {
+                        res = slots_all_finished(sdir.data, day.data, start_slot, end_slot, exhausted, p_now(),
+                                                 &verified, kind_out);
+                    }
+                    uint64_t pub_now = p_now();
+                    if (res == S_OK && !retired && pub_created && verified && pub_now >= day_start && pub_now < day_end) {
+                        /* Kernel-atomic publication: p_move_excl(pub, mark) fails with P_MISSING if
+                           retirement unlinked this publisher's unique .pub.<unique> while suspended. */
+                        p_result wr = p_move_excl(pub.data, mark.data);
+                        if (wr == P_OK) {
+                            published = true;
+                            pub_gone = true;
+                        } else if (wr == P_MISSING) {
+                            pub_gone = true;
+                            expired_by_peer = true;
+                        } else if (wr == P_EXISTS) {
+                            p_result msr = p_sync(mark.data);
+                            if (msr == P_OK) {
+                                published = true;
+                            } else {
+                                set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
+                                res = S_DAMAGED;
+                            }
+                        } else {
+                            if (wr == P_UNFLUSHED) {
+                                p_result mrm = p_remove(mark.data);
+                                if (mrm != P_OK && mrm != P_MISSING)
+                                    set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
+                            }
+                            set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
+                            res = S_DAMAGED;
+                        }
+                    }
+                    if (pub_created && !pub_gone) {
+                        p_result prm = p_remove(pub.data);
+                        if (prm != P_OK && prm != P_MISSING && (!published || res == S_DAMAGED)) {
+                            set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
+                            res = S_DAMAGED;
+                        }
+                    }
+                    if (!expired_by_peer) {
+                        p_result crm = p_remove(cg.data);
+                        if (crm != P_OK && crm != P_MISSING && (!published || res == S_DAMAGED)) {
+                            set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
+                            res = S_DAMAGED;
+                        }
+                    }
+                } else if (cw != P_EXISTS) {
+                    if (cw == P_UNFLUSHED && !cg.failed) {
+                        p_result crm = p_remove(cg.data);
+                        if (crm != P_OK && crm != P_MISSING) set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
+                    }
+                    set_fail_kind(kind_out, (oom || p_oom()) ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
+                    res = S_DAMAGED;
                 }
+                text_free(&pbody);
                 text_free(&cg), text_free(&cv), text_free(&pub);
             }
         }
