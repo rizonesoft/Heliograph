@@ -1665,7 +1665,7 @@ class Damage(Base):
     def test_an_impossible_date_is_damage(self):
         msg = self.send("tell", to="os/apps", subject="calendar check")
         post = self.store / f"messages/{msg}.post"
-        orig_post = post.read_text(encoding="utf-8")
+        orig_post = post.read_bytes().decode("utf-8")
         self.assertEqual(self.helio("check", me=None).returncode, 0)
 
         def set_time(text, stamp):
@@ -1680,7 +1680,7 @@ class Damage(Base):
             "2026-04-31T00:00:00Z",
             "2026-01-31T23:59:60Z",
         ):
-            post.write_text(set_time(orig_post, bad), encoding="utf-8")
+            put(post, set_time(orig_post, bad))
             chk = self.helio("check", me=None)
             self.assertEqual(chk.returncode, 3, (bad, chk.stdout, chk.stderr))
             self.assertIn(msg, chk.stdout.decode() + chk.stderr.decode(), bad)
@@ -1691,14 +1691,14 @@ class Damage(Base):
             "2026-04-30T23:59:59Z",
             "2026-01-31T23:59:59Z",
         ):
-            post.write_text(set_time(orig_post, good), encoding="utf-8")
+            put(post, set_time(orig_post, good))
             chk = self.helio("check", me=None)
             self.assertEqual(chk.returncode, 0, (good, chk.stdout, chk.stderr))
             shown = self.helio("show", msg, "--json", me="os/apps")
             self.assertEqual(shown.returncode, 0, (good, shown.stderr))
             self.assertEqual(json.loads(shown.stdout.decode())["time"], good)
 
-        post.write_text(orig_post, encoding="utf-8")
+        put(post, orig_post)
         self.assertEqual(self.helio("check", me=None).returncode, 0)
 
         # Isolated timestamp-mutation round-trip on a taken job's .link.0000 step.
@@ -1706,13 +1706,13 @@ class Damage(Base):
         self.assertEqual(self.helio("take", job, me="os/userland").returncode, 0)
         self.assertEqual(self.helio("check", me=None).returncode, 0)
         step = self.store / f"messages/{job}.link.0000"
-        orig_step = step.read_text(encoding="utf-8")
+        orig_step = step.read_bytes().decode("utf-8")
         for bad in ("2026-02-29T00:00:00Z", "2026-01-31T23:59:60Z"):
-            step.write_text(set_time(orig_step, bad), encoding="utf-8")
+            put(step, set_time(orig_step, bad))
             chk = self.helio("check", me=None)
             self.assertEqual(chk.returncode, 3, (bad, chk.stdout, chk.stderr))
             self.assertIn(job, chk.stdout.decode() + chk.stderr.decode(), bad)
-        step.write_text(orig_step, encoding="utf-8")
+        put(step, orig_step)
         self.assertEqual(self.helio("check", me=None).returncode, 0)
         self.assertEqual(self.helio("show", job, me="os/userland").returncode, 0)
 
