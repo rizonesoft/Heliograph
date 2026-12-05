@@ -623,12 +623,14 @@ static bool ensure_archive_month(const char *folder, const char *month) {
 
 typedef struct archive_slot_ctl {
     const char *slot_path;
-    const char *debit_path;
+    const char *mark_path;
     const char *unique;
     uint64_t last_beat;
+    uint64_t day_end;
     uint64_t seq;
     size_t beat_writes;
-    bool debited;
+    bool spent;
+    bool ambiguous_unlink;
     bool expired;
     bool beat_failed;
     archive_fail_kind *kind_out;
@@ -1140,10 +1142,10 @@ static void add_slot_gen(text *out, const char *sdir, const char *day, const cha
     if (gen > 0) add(out, "."), add_number(out, gen, 0);
 }
 
-static bool slot_ctl_write(archive_slot_ctl *ctl, uint64_t now, bool debited) {
+static bool slot_ctl_write(archive_slot_ctl *ctl, uint64_t now) {
     uint64_t prev_beat = ctl->last_beat;
     text body = {0}, u = {0};
-    add_number(&body, now, 0), add(&body, debited ? " 1\n" : " 0\n");
+    add_number(&body, now, 0), add(&body, "\n");
     add(&u, ctl->unique), add(&u, "."), add_number(&u, ctl->seq++, 0);
     bool fail = body.failed || u.failed;
     p_result wr = fail ? P_FAILED : P_OK;
@@ -1166,8 +1168,8 @@ static bool slot_ctl_write(archive_slot_ctl *ctl, uint64_t now, bool debited) {
     }
     if (ctl->pause) ctl->pause(ctl->pause_user, "during-slot-beat");
     uint64_t after = p_now();
-    /* A renewal is only valid if it finishes before the PREVIOUS lease's deadline (prev_beat + SLOT_STALE_US). */
-    if (after > prev_beat && after - prev_beat >= SLOT_STALE_US) {
+    /* A renewal is only valid if it completes before BOTH the previous lease deadline and UTC midnight. */
+    if (after >= ctl->day_end || (after > prev_beat && after - prev_beat >= SLOT_STALE_US)) {
         ctl->expired = true;
         return false;
     }
@@ -1179,92 +1181,38 @@ static bool slot_ctl_beat(archive_slot_ctl *ctl) {
     if (!ctl) return true;
     if (ctl->expired || ctl->beat_failed) return false;
     uint64_t now = p_now();
-    if (now > ctl->last_beat && now - ctl->last_beat >= SLOT_STALE_US) {
+    if (now >= ctl->day_end || (now > ctl->last_beat && now - ctl->last_beat >= SLOT_STALE_US)) {
         ctl->expired = true;
         return false;
+    }
+    if (ctl->mark_path) {
+        uint64_t mt = 0;
+        p_result mr = p_file_mtime(ctl->mark_path, &mt);
+        if (mr == P_OK) {
+            ctl->expired = true;
+            return false;
+        }
+        if (mr != P_MISSING) {
+            ctl->beat_failed = true;
+            set_fail_kind(ctl->kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
+            return false;
+        }
     }
     if (now > ctl->last_beat && now - ctl->last_beat >= SLOT_BEAT_US) {
-        return slot_ctl_write(ctl, now, ctl->debited);
+        return slot_ctl_write(ctl, now);
     }
     return true;
 }
 
-static bool slot_ctl_before_unlink(archive_slot_ctl *ctl, const char *post_id) {
+static bool slot_ctl_before_unlink(archive_slot_ctl *ctl) {
     if (!ctl) return true;
-    if (ctl->expired || ctl->beat_failed) return false;
-    if (ctl->debited) return slot_ctl_beat(ctl);
-    uint64_t prev_beat = ctl->last_beat;
-    uint64_t now = p_now();
-    if (now > prev_beat && now - prev_beat >= SLOT_STALE_US) {
-        ctl->expired = true;
-        return false;
-    }
-    /* Atomically record the exact first post ID in debit_path via O_CREAT|O_EXCL:
-       - If a peer already fenced this generation with "void\n", P_EXISTS stops us before any unlink.
-       - If this process crashes or hits a read-only FS before unlinking post_id, messages/<post_id>.post stays live,
-         so after SLOT_STALE_US a peer verifies zero removals and reclaims gen + 1 via an atomic .void fence. */
-    text db = {0};
-    add(&db, post_id), add(&db, "\n");
-    if (db.failed) {
-        text_free(&db);
-        ctl->beat_failed = true;
-        set_fail_kind(ctl->kind_out, ARCHIVE_FAIL_OOM);
-        return false;
-    }
-    p_result cr = p_create_excl(ctl->debit_path, db.data, db.length);
-    text_free(&db);
-    if (cr == P_EXISTS) {
-        ctl->expired = true;
-        return false;
-    }
-    if (cr != P_OK) {
-        if (cr == P_UNFLUSHED) p_remove(ctl->debit_path);
-        ctl->beat_failed = true;
-        set_fail_kind(ctl->kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
-        return false;
-    }
-    uint64_t after = p_now();
-    if (after > prev_beat && after - prev_beat >= SLOT_STALE_US) {
-        p_remove(ctl->debit_path);
-        ctl->expired = true;
-        return false;
-    }
+    if (!slot_ctl_beat(ctl)) return false;
+    ctl->spent = true;
     return true;
 }
 
-static void slot_ctl_after_unlink(archive_slot_ctl *ctl) {
-    if (!ctl || ctl->debited) return;
-    ctl->debited = true;
-    /* Best-effort update of .slot to "<now> 1\n" once the live post is actually unlinked; .debit + missing live post
-       is already the authoritative crash-safe debit proof even if this refresh fails. */
-    uint64_t now = p_now();
-    if (!(now > ctl->last_beat && now - ctl->last_beat >= SLOT_STALE_US)) {
-        text body = {0}, u = {0};
-        add_number(&body, now, 0), add(&body, " 1\n");
-        add(&u, ctl->unique), add(&u, "."), add_number(&u, ctl->seq++, 0);
-        if (!body.failed && !u.failed) {
-#ifdef HELIO_TEST_HOOKS
-            if (!archive_fail_slot_beat && (!archive_fail_slot_beat_after || ctl->beat_writes + 1 < archive_fail_slot_beat_after)) {
-                ctl->beat_writes++;
-                if (p_write(ctl->slot_path, body.data, body.length, true, u.data) == P_OK) {
-                    uint64_t after = p_now();
-                    if (!(after > ctl->last_beat && after - ctl->last_beat >= SLOT_STALE_US)) ctl->last_beat = now;
-                }
-            }
-#else
-            if (p_write(ctl->slot_path, body.data, body.length, true, u.data) == P_OK) {
-                uint64_t after = p_now();
-                if (!(after > ctl->last_beat && after - ctl->last_beat >= SLOT_STALE_US)) ctl->last_beat = now;
-            }
-#endif
-        }
-        text_free(&body), text_free(&u);
-    }
-}
-
-static bool parse_slot_file(const char *sd, size_t sl, uint64_t *ts_out, bool *zero_debit_out) {
+static bool parse_slot_file(const char *sd, size_t sl, uint64_t *ts_out) {
     *ts_out = 0;
-    if (zero_debit_out) *zero_debit_out = false;
     if (!sd || sl < 2 || sd[sl - 1] != '\n') return false;
     uint64_t sts = 0;
     size_t i = 0;
@@ -1281,7 +1229,6 @@ static bool parse_slot_file(const char *sd, size_t sl, uint64_t *ts_out, bool *z
     }
     if (i + 3 == sl && sd[i] == ' ' && (sd[i + 1] == '0' || sd[i + 1] == '1') && sd[i + 2] == '\n') {
         *ts_out = sts;
-        if (zero_debit_out && sd[i + 1] == '0') *zero_debit_out = true;
         return true;
     }
     return false;
@@ -1382,13 +1329,13 @@ static s_result move_non_job(const char *folder, batch_item *it, const message *
         return S_DAMAGED;
     }
     if (pause) pause(pause_user, "before-unlink-post");
-    if (!slot_ctl_before_unlink(ctl, it->id)) {
+    if (!slot_ctl_before_unlink(ctl)) {
         list_free(&present);
         return ctl && ctl->expired ? S_NOTHING : S_DAMAGED;
     }
     p_result rm_post = remove_post_exclusive(post_path);
-    if (rm_post == P_OK) slot_ctl_after_unlink(ctl);
     if (rm_post != P_OK && rm_post != P_MISSING) {
+        if (ctl) ctl->ambiguous_unlink = true;
         list_free(&present);
         add_report(report, it->id, "the post could not be removed");
         set_fail_kind(kind_out, ARCHIVE_FAIL_WRITE);
@@ -1576,14 +1523,14 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
                 return S_DAMAGED;
             }
         }
-        if (!slot_ctl_before_unlink(ctl, it->id)) {
+        if (!slot_ctl_before_unlink(ctl)) {
             text_free(&post_p);
             return ctl && ctl->expired ? S_NOTHING : S_DAMAGED;
         }
         p_result rm_post = remove_post_exclusive(post_p.data);
-        if (rm_post == P_OK) slot_ctl_after_unlink(ctl);
         text_free(&post_p);
         if (rm_post != P_OK && rm_post != P_MISSING) {
+            if (ctl) ctl->ambiguous_unlink = true;
             add_report(report, it->id, "the post could not be removed");
             set_fail_kind(kind_out, ARCHIVE_FAIL_WRITE);
             return S_DAMAGED;
@@ -1773,14 +1720,14 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
     message_free(&m);
 
     if (pause) pause(pause_user, "before-remove-post");
-    if (!slot_ctl_before_unlink(ctl, it->id)) {
+    if (!slot_ctl_before_unlink(ctl)) {
         text_free(&post_p);
         return ctl && ctl->expired ? S_NOTHING : S_DAMAGED;
     }
     p_result rm_post = remove_post_exclusive(post_p.data);
-    if (rm_post == P_OK) slot_ctl_after_unlink(ctl);
     text_free(&post_p);
     if (rm_post != P_OK && rm_post != P_MISSING) {
+        if (ctl) ctl->ambiguous_unlink = true;
         add_report(report, it->id, "the post could not be removed");
         set_fail_kind(kind_out, ARCHIVE_FAIL_WRITE);
         return S_DAMAGED;
@@ -1872,6 +1819,10 @@ static s_result archive_store_ex(const char *folder, size_t limit, size_t *moved
                 }
                 s_result r = copy_and_unlink_post(folder, &be.items[i], now, report, kind_out, ctl, pause, pause_user);
                 if (r == S_DAMAGED) had_damage = true;
+                if (ctl && ctl->ambiguous_unlink) {
+                    total_removed++;
+                    break;
+                }
                 if (ctl && (ctl->expired || ctl->beat_failed)) {
                     if (ctl->beat_failed) had_damage = true;
                     break;
@@ -1925,7 +1876,7 @@ static s_result archive_store_ex(const char *folder, size_t limit, size_t *moved
         }
         p_free(be.items);
 
-        if ((ctl && (ctl->expired || ctl->beat_failed)) || (limit && (total_moved >= limit || total_removed >= limit)) || !b.truncated) {
+        if ((ctl && (ctl->expired || ctl->beat_failed || ctl->ambiguous_unlink)) || (limit && (total_moved >= limit || total_removed >= limit)) || !b.truncated) {
             list_free(&b.ids);
             break;
         }
@@ -2021,241 +1972,51 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
         return S_DAMAGED;
     }
 
+    uint64_t day_end = (now / (86400ull * 1000000ull) + 1) * (86400ull * 1000000ull);
     size_t spent = 0;
     s_result res = S_OK;
     bool exhausted = false;
     bool owner_expired = false;
     for (unsigned slot = start_slot; slot < 10; slot++) {
-        text sp = {0}, dp = {0}, fp = {0}, vp = {0};
-        uint64_t claim_now = 0;
-        bool claimed = false;
-        for (unsigned gen = 0;; gen++) {
-            text sbody = {0};
-            text_free(&sp), text_free(&dp), text_free(&fp), text_free(&vp);
-            sp = (text){0}, dp = (text){0}, fp = (text){0}, vp = (text){0};
-            add_slot_gen(&sp, sdir.data, day.data, ".slot.", slot, gen);
-            add_slot_gen(&dp, sdir.data, day.data, ".done.", slot, gen);
-            add_slot_gen(&fp, sdir.data, day.data, ".debit.", slot, gen);
-            add_slot_gen(&vp, sdir.data, day.data, ".void.", slot, gen);
-            claim_now = p_now();
-            add_number(&sbody, claim_now, 0), add(&sbody, " 0\n");
-            if (sp.failed || dp.failed || fp.failed || vp.failed || sbody.failed) {
-                text_free(&sbody);
-                set_fail_kind(kind_out, ARCHIVE_FAIL_OOM);
-                res = S_DAMAGED;
-                break;
-            }
-            /* Check .void fence first: if present, this generation was reclaimed and we advance to gen + 1. */
-            char *vd0 = NULL;
-            size_t vl0 = 0;
-            p_result vr0 = p_read(vp.data, 32, &vd0, &vl0);
-            p_free(vd0);
-            if (vr0 == P_OK) {
-                text_free(&sbody);
-                if (gen < ~0u) continue;
-                break;
-            }
-            if (vr0 != P_MISSING) {
-                text_free(&sbody);
-                set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
-                res = S_DAMAGED;
-                break;
-            }
-            /* Check existing atomic debit/void fence before claiming this generation so an orphaned fence is never ignored. */
-            char *fd = NULL;
-            size_t fl = 0;
-            p_result fr = p_read(fp.data, 128, &fd, &fl);
-            bool has_debit_id = false;
-            text debit_id = {0};
-            if (fr == P_OK) {
-                bool is_void = (fl == 5 && same(fd, "void\n"));
-                if (is_void) {
-                    p_free(fd);
-                    text_free(&sbody);
-                    if (gen < ~0u) continue;
-                    break;
-                }
-                if (fl > 1 && fd[fl - 1] == '\n') {
-                    add_bytes(&debit_id, fd, fl - 1);
-                    if (debit_id.failed) {
-                        p_free(fd);
-                        text_free(&debit_id), text_free(&sbody);
-                        set_fail_kind(kind_out, ARCHIVE_FAIL_OOM);
-                        res = S_DAMAGED;
-                        break;
-                    }
-                    has_debit_id = valid_id(debit_id.data);
-                }
-                p_free(fd);
-                if (!has_debit_id) {
-                    /* Legacy "spent\n" or unparseable debit: treat as spent and never reclaim. */
-                    text_free(&debit_id), text_free(&sbody);
-                    break;
-                }
-            } else {
-                p_free(fd);
-                if (fr != P_MISSING) {
-                    text_free(&sbody);
-                    set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
-                    res = S_DAMAGED;
-                    break;
-                }
-            }
-            if (!has_debit_id) {
-                p_result sw = p_create_excl(sp.data, sbody.data, sbody.length);
-                if (sw == P_OK) {
-                    text_free(&debit_id), text_free(&sbody);
-                    claimed = true;
-                    break;
-                }
-                if (sw != P_EXISTS) {
-                    text_free(&debit_id), text_free(&sbody);
-                    set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
-                    res = S_DAMAGED;
-                    break;
-                }
-            }
-            char *dd = NULL;
-            size_t dl = 0;
-            p_result dr = p_read(dp.data, 32, &dd, &dl);
-            p_free(dd);
-            if (dr == P_OK) {
-                text_free(&debit_id), text_free(&sbody);
-                break; /* completed: move to next slot */
-            }
-            if (dr != P_MISSING) {
-                text_free(&debit_id), text_free(&sbody);
-                set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
-                res = S_DAMAGED;
-                break;
-            }
-            char *sd = NULL;
-            size_t sl = 0;
-            p_result sr = p_read(sp.data, 64, &sd, &sl);
-            if (sr == P_MISSING) {
-                p_free(sd);
-                if (has_debit_id) {
-                    /* Orphaned .debit without .slot: if the recorded post is still live, fence .void and advance. */
-                    text pp = {0};
-                    live_path(folder, &pp, debit_id.data, "post");
-                    uint64_t pmt = 0;
-                    p_result pmr = pp.failed ? P_FAILED : p_file_mtime(pp.data, &pmt);
-                    text_free(&pp), text_free(&debit_id), text_free(&sbody);
-                    if (pmr == P_OK && gen < ~0u) {
-                        p_result vr = p_create_excl(vp.data, "void\n", 5);
-                        if (vr == P_OK || vr == P_EXISTS) continue;
-                        set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
-                        res = S_DAMAGED;
-                    } else if (pmr != P_OK && pmr != P_MISSING) {
-                        set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
-                        res = S_DAMAGED;
-                    }
-                    break;
-                }
-                p_result sw = p_create_excl(sp.data, sbody.data, sbody.length);
-                text_free(&debit_id), text_free(&sbody);
-                if (sw == P_OK) {
-                    claimed = true;
-                    break;
-                }
-                if (sw != P_EXISTS) {
-                    set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
-                    res = S_DAMAGED;
-                }
-                break;
-            }
-            if (sr != P_OK) {
-                p_free(sd);
-                text_free(&debit_id), text_free(&sbody);
-                set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
-                res = S_DAMAGED;
-                break;
-            }
-            uint64_t sts = 0;
-            bool zero_debit = false;
-            bool parsed = parse_slot_file(sd, sl, &sts, &zero_debit);
-            p_free(sd);
-            text_free(&sbody);
-            if (!parsed) {
-                /* Interrupted create (0-byte or partial .slot with no .debit): age by file mtime so an unspent
-                   partial claim is reclaimed via atomic void fence at 60s instead of consuming the slot. */
-                uint64_t mt = 0;
-                p_result mr = p_file_mtime(sp.data, &mt);
-                if (mr == P_OK) {
-                    sts = mt;
-                    zero_debit = true;
-                } else if (mr != P_MISSING) {
-                    text_free(&debit_id);
-                    set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
-                    res = S_DAMAGED;
-                    break;
-                } else {
-                    text_free(&debit_id);
-                    break;
-                }
-            }
-            if (zero_debit && sts > 0 && claim_now > sts && claim_now - sts >= SLOT_STALE_US && gen < ~0u) {
-                if (has_debit_id) {
-                    /* Owner wrote .debit(<id>\n) but died or failed before unlinking? Check if messages/<id>.post is still live. */
-                    text pp = {0};
-                    live_path(folder, &pp, debit_id.data, "post");
-                    uint64_t pmt = 0;
-                    p_result pmr = pp.failed ? P_FAILED : p_file_mtime(pp.data, &pmt);
-                    text_free(&pp), text_free(&debit_id);
-                    if (pmr == P_OK) {
-                        /* Post is still live after expiry: zero removals occurred; atomically fence .void and advance to gen + 1. */
-                        p_result vr = p_create_excl(vp.data, "void\n", 5);
-                        if (vr == P_OK || vr == P_EXISTS) continue;
-                        set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
-                        res = S_DAMAGED;
-                    } else if (pmr != P_MISSING) {
-                        set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
-                        res = S_DAMAGED;
-                    }
-                    break; /* if P_MISSING, post was unlinked: slot is spent and never reclaimed */
-                }
-                text_free(&debit_id);
-                /* Atomically fence expired unspent generation (debit_path is missing) via O_CREAT|O_EXCL before gen + 1. */
-                p_result vr = p_create_excl(fp.data, "void\n", 5);
-                if (vr == P_OK) continue;
-                if (vr == P_EXISTS) {
-                    char *vd = NULL;
-                    size_t vl = 0;
-                    p_result vrr = p_read(fp.data, 32, &vd, &vl);
-                    bool is_void = (vrr == P_OK && vl == 5 && same(vd, "void\n"));
-                    p_free(vd);
-                    if (is_void) continue;
-                    if (vrr != P_OK) {
-                        set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
-                        res = S_DAMAGED;
-                    }
-                    break; /* owner won the debit race: never reclaim */
-                }
-                set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
-                res = S_DAMAGED;
-                break;
-            }
-            text_free(&debit_id);
+        uint64_t claim_now = p_now();
+        if (claim_now >= day_end) {
+            owner_expired = true;
             break;
         }
-        if (res != S_OK) {
-            text_free(&sp), text_free(&dp), text_free(&fp), text_free(&vp);
+        text sp = {0}, dp = {0}, sbody = {0};
+        add_slot_gen(&sp, sdir.data, day.data, ".slot.", slot, 0);
+        add_slot_gen(&dp, sdir.data, day.data, ".done.", slot, 0);
+        add_number(&sbody, claim_now, 0), add(&sbody, "\n");
+        if (sp.failed || dp.failed || sbody.failed) {
+            text_free(&sp), text_free(&dp), text_free(&sbody);
+            set_fail_kind(kind_out, ARCHIVE_FAIL_OOM);
+            res = S_DAMAGED;
             break;
         }
-        if (!claimed) {
-            text_free(&sp), text_free(&dp), text_free(&fp), text_free(&vp);
+        p_result sw = p_create_excl(sp.data, sbody.data, sbody.length);
+        text_free(&sbody);
+        if (sw == P_EXISTS) {
+            text_free(&sp), text_free(&dp);
             continue;
         }
+        if (sw != P_OK) {
+            if (sw == P_UNFLUSHED) p_remove(sp.data);
+            text_free(&sp), text_free(&dp);
+            set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
+            res = S_DAMAGED;
+            break;
+        }
         if (pause) pause(pause_user, "after-slot-claim");
-        /* This process exclusively owns (slot, gen) for at most 20 jobs; run its batch with heartbeat/debit control
-           and write .done only on non-damaged, non-expired completion. */
+        /* This process exclusively owns slot `slot` for at most 20 jobs; run its batch with heartbeat/deadline control
+           and write .done.<slot> only on non-damaged, non-expired completion. */
         size_t moved = 0;
         unsigned long holds_before = p_holds_held();
         archive_slot_ctl ctl = {
             .slot_path = sp.data,
-            .debit_path = fp.data,
+            .mark_path = mark.data,
             .unique = unique.data,
             .last_beat = claim_now,
+            .day_end = day_end,
             .kind_out = kind_out,
             .pause = pause,
             .pause_user = pause_user,
@@ -2274,10 +2035,22 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
         spent += moved;
         if (ar == S_DAMAGED) {
             if (p_holds_held() != holds_before) set_fail_kind(kind_out, ARCHIVE_FAIL_HELD);
-            if (!ctl.debited && !ctl.expired) {
-                uint64_t end_now = p_now();
-                if (!(end_now > ctl.last_beat && end_now - ctl.last_beat >= SLOT_STALE_US)) {
-                    p_remove(fp.data);
+            if (!ctl.spent) {
+#ifdef HELIO_TEST_HOOKS
+                p_result rm = archive_fail_slot_remove ? P_FAILED : p_remove(sp.data);
+#else
+                p_result rm = p_remove(sp.data);
+#endif
+                if (rm != P_OK && rm != P_MISSING)
+                    set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
+            }
+            text_free(&sp), text_free(&dp);
+            res = S_DAMAGED;
+            break;
+        }
+        if (ctl.expired || !slot_ctl_beat(&ctl)) {
+            if (ctl.beat_failed) {
+                if (!ctl.spent) {
 #ifdef HELIO_TEST_HOOKS
                     p_result rm = archive_fail_slot_remove ? P_FAILED : p_remove(sp.data);
 #else
@@ -2286,15 +2059,15 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
                     if (rm != P_OK && rm != P_MISSING)
                         set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
                 }
+                res = S_DAMAGED;
+            } else {
+                if (!ctl.spent) {
+                    uint64_t mt = 0;
+                    if (p_file_mtime(mark.data, &mt) == P_MISSING) p_remove(sp.data);
+                }
+                owner_expired = true;
             }
-            text_free(&sp), text_free(&dp), text_free(&fp), text_free(&vp);
-            res = S_DAMAGED;
-            break;
-        }
-        if (ctl.expired || !slot_ctl_beat(&ctl)) {
-            if (ctl.beat_failed) res = S_DAMAGED;
-            else owner_expired = true;
-            text_free(&sp), text_free(&dp), text_free(&fp), text_free(&vp);
+            text_free(&sp), text_free(&dp);
             break;
         }
 #ifdef HELIO_TEST_HOOKS
@@ -2302,25 +2075,31 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
 #else
         p_result dw = p_write(dp.data, "done\n", 5, false, unique.data);
 #endif
-        text_free(&dp), text_free(&fp), text_free(&vp);
         if (dw != P_OK && dw != P_EXISTS) {
             set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
-            if (!ctl.debited) {
-                p_result rm = p_remove(sp.data);
-                if (rm != P_OK && rm != P_MISSING)
-                    set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
+            if (!ctl.spent) {
+                bool done_gone = true;
+                if (dw == P_UNFLUSHED) {
+                    p_result drm = p_remove(dp.data);
+                    done_gone = (drm == P_OK || drm == P_MISSING);
+                }
+                if (done_gone) {
+                    p_result rm = p_remove(sp.data);
+                    if (rm != P_OK && rm != P_MISSING)
+                        set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
+                }
             }
-            text_free(&sp);
+            text_free(&sp), text_free(&dp);
             res = S_DAMAGED;
             break;
         }
-        text_free(&sp);
+        text_free(&sp), text_free(&dp);
         if (ar == S_NOTHING) {
             exhausted = true;
             break;
         }
     }
-    if (res == S_OK && !owner_expired) {
+    if (res == S_OK && !owner_expired && p_now() < day_end) {
         /* Publish .archived only when every slot's active generation in [start_slot..9] has either completed (.done)
            or been abandoned past SLOT_STALE_US (60s), and (when not exhausted) all slots in [start_slot..9] exist. */
         bool all_finished = true;
@@ -2428,7 +2207,7 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
                     break;
                 }
                 uint64_t sts = 0;
-                bool parsed = parse_slot_file(sd, sl, &sts, NULL);
+                bool parsed = parse_slot_file(sd, sl, &sts);
                 p_free(sd);
                 if (!parsed) {
                     /* Empty or partial slot from an interrupted create: fall back to file mtime so it expires at 60s

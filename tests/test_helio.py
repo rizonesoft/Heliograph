@@ -3566,7 +3566,7 @@ class Archive(Base):
         self.assertEqual(data.get("problems"), [expected_oom])
 
     def test_a_failed_daily_slot_is_given_back(self):
-        """D01 T01 §37: zero-debit failed slots are returned, debited slots preserve the 200-job ceiling, and cleanup/done faults recover."""
+        """D01 T01 §37: unspent failed slots are returned, spent slots preserve the 200-job ceiling, midnight stops, and old formats stay compatible."""
         base_day = 20100 * 86400  # 2025-01-13 00:00:00 UTC
         day_iso = time.strftime("%Y-%m-%d", time.gmtime(base_day))
         day_us = (base_day + 3600) * 1_000_000
@@ -3604,15 +3604,18 @@ class Archive(Base):
             self.assertEqual((st / f"summary/{day_iso}.done.0").read_text(), "done\n")
             self.assertTrue((st / f"summary/{day_iso}.archived").exists())
 
-        # (b) Repeated same-day retries over >200 eligible posts plus a damaged one sorted FIRST never exceed 200 distinct removed posts.
+        # (b) Repeated same-day retries over >200 eligible posts plus a damaged post sorted FIRST never exceed 200 distinct IDs removed from messages/.
         with tempfile.TemporaryDirectory() as tmp:
             st = Path(tmp)
             put(st / "helio.conf", "project: os\n")
             self.assertEqual(run_at(st, day_us, "init", me=None).returncode, 0)
             self.assertEqual(run_at(st, day_us, "summary", me=None).returncode, 0)
-            put(st / f"messages/{old_us:016d}-000000.post", "id: broken\n\nnot valid")
+            bad_id = f"{old_us:016d}-000000"
+            put(st / f"messages/{bad_id}.post", "id: broken\n\nnot valid")
+            eligible_ids = []
             for i in range(220):
                 jid = f"{old_us + 100 + i:016d}-b{i:05x}"
+                eligible_ids.append(jid)
                 put(st / f"messages/{jid}.post", f"id: {jid}\ntime: {old_iso}\nfrom: os/main\nto: os/userland\nkind: request\nabout: \nurgency: next\nre: \ndue: \nlength: 4\nsubject: j{i}\n\nbody")
                 put(st / f"messages/{jid}.link.0000", l0)
                 put(st / f"messages/{jid}.link.0001", l1)
@@ -3621,11 +3624,11 @@ class Archive(Base):
                 if k < 10:
                     self.assertEqual(r.returncode, 3, r.stderr)
                     self.assertIn(b"daily archive failed: damaged message; run helio archive or helio check", r.stderr)
-            archived_count = len(list((st / f"archive/{old_month}").glob("*.post")))
-            self.assertLessEqual(archived_count, 200, f"daily 200 ceiling exceeded: {archived_count}")
-            self.assertEqual(archived_count, 200)
+            removed_from_messages = sum(1 for jid in eligible_ids if not (st / f"messages/{jid}.post").exists())
+            self.assertLessEqual(removed_from_messages, 200, f"daily 200 ceiling exceeded: {removed_from_messages}")
+            self.assertEqual(removed_from_messages, 200)
 
-        # (c) Injected p_remove failure (zero-debit slot left behind) reports write error (not masked by damage) and recovers via generation fence after 60s expiry.
+        # (c) Injected p_remove failure surfaces write error (not masked by damage), leaves slot.0 untouched by peers, and remaining slots continue cleanly.
         with tempfile.TemporaryDirectory() as tmp:
             st = Path(tmp)
             put(st / "helio.conf", "project: os\n")
@@ -3639,7 +3642,7 @@ class Archive(Base):
             self.assertIn(b"daily archive failed: write error; run helio archive or helio check", r_rm.stderr)
             s0 = st / f"summary/{day_iso}.slot.0"
             self.assertTrue(s0.exists())
-            self.assertTrue(s0.read_text().endswith(" 0\n"), s0.read_text())
+            s0_before = s0.read_text()
             bad.unlink()
             jid = f"{old_us + 2:016d}-c00001"
             put(st / f"messages/{jid}.post", f"id: {jid}\ntime: {old_iso}\nfrom: os/main\nto: os/userland\nkind: request\nabout: \nurgency: next\nre: \ndue: \nlength: 4\nsubject: rec\n\nbody")
@@ -3647,12 +3650,13 @@ class Archive(Base):
             put(st / f"messages/{jid}.link.0001", l1)
             r_rec = run_at(st, day_us + 65_000_000, "inbox", me="os/userland")
             self.assertIn(r_rec.returncode, (0, 1), r_rec.stderr)
+            self.assertEqual(s0.read_text(), s0_before, "peer must leave original slot.0 untouched")
             self.assertTrue((st / f"archive/{old_month}/{jid}.post").exists())
-            self.assertEqual((st / f"summary/{day_iso}.debit.0").read_text(), "void\n")
-            self.assertEqual((st / f"summary/{day_iso}.done.0.1").read_text(), "done\n")
+            self.assertEqual((st / f"summary/{day_iso}.done.1").read_text(), "done\n")
             self.assertTrue((st / f"summary/{day_iso}.archived").exists())
 
-        # (d) Injected .done write failure reports write error, preserves debit, leaves .archived absent, and recovers.
+        # (d) Injected .done write failure on a spent slot preserves slot.0 and leaves .archived absent;
+        # (d2) Injected .done write failure on an empty store (zero-spend) releases slot.0 and reuses slot.0 on same-day retry.
         with tempfile.TemporaryDirectory() as tmp:
             st = Path(tmp)
             put(st / "helio.conf", "project: os\n")
@@ -3668,12 +3672,11 @@ class Archive(Base):
             self.assertIn(b"daily archive failed: write error; run helio archive or helio check", r_dn.stderr)
             self.assertFalse((st / f"summary/{day_iso}.done.0").exists())
             self.assertFalse((st / f"summary/{day_iso}.archived").exists())
-            self.assertTrue((st / f"summary/{day_iso}.slot.0").read_text().endswith(" 1\n"))
+            self.assertTrue((st / f"summary/{day_iso}.slot.0").exists())
             r_fin = run_at(st, day_us + 65_000_000, "inbox", me="os/userland")
             self.assertIn(r_fin.returncode, (0, 1), r_fin.stderr)
             self.assertTrue((st / f"summary/{day_iso}.archived").exists())
 
-        # (d2) Zero-debit .done write failure (empty eligible store) removes the unused slot and recovers on slot.0.
         with tempfile.TemporaryDirectory() as tmp:
             st = Path(tmp)
             put(st / "helio.conf", "project: os\n")
@@ -3683,7 +3686,7 @@ class Archive(Base):
                                     "--store", str(st), "--as", "os/userland"], capture_output=True, timeout=60)
             self.assertEqual(r_dn0.returncode, 3, r_dn0.stderr)
             self.assertIn(b"daily archive failed: write error; run helio archive or helio check", r_dn0.stderr)
-            self.assertFalse((st / f"summary/{day_iso}.slot.0").exists(), "zero-debit .done failure must release slot.0")
+            self.assertFalse((st / f"summary/{day_iso}.slot.0").exists(), "zero-spend .done failure must release slot.0")
             self.assertFalse((st / f"summary/{day_iso}.done.0").exists())
             self.assertFalse((st / f"summary/{day_iso}.archived").exists())
             r_dn0_ok = run_at(st, day_us + 2, "inbox", me="os/userland")
@@ -3691,28 +3694,37 @@ class Archive(Base):
             self.assertEqual((st / f"summary/{day_iso}.done.0").read_text(), "done\n")
             self.assertTrue((st / f"summary/{day_iso}.archived").exists())
 
-        # (e) Interrupted 0-byte initial claim (no .debit) is reclaimed via void fence after 60s expiry instead of consuming the slot.
+        # (e) UTC midnight rollover: batch started 15s before UTC midnight pauses before unlink, advances +20s past 00:00:00Z,
+        #     and stops without spending yesterday's slot on the new day.
         with tempfile.TemporaryDirectory() as tmp:
-            st = Path(tmp)
+            st, pdir = Path(tmp) / "store", Path(tmp) / "pause"
+            st.mkdir(), pdir.mkdir()
             put(st / "helio.conf", "project: os\n")
-            self.assertEqual(run_at(st, day_us, "init", me=None).returncode, 0)
-            self.assertEqual(run_at(st, day_us, "summary", me=None).returncode, 0)
-            s0 = st / f"summary/{day_iso}.slot.0"
-            put(s0, "")
-            old_t = (day_us / 1_000_000) - 120
-            os.utime(s0, (old_t, old_t))
-            jid = f"{old_us + 4:016d}-d00002"
-            put(st / f"messages/{jid}.post", f"id: {jid}\ntime: {old_iso}\nfrom: os/main\nto: os/userland\nkind: request\nabout: \nurgency: next\nre: \ndue: \nlength: 4\nsubject: zero\n\nbody")
+            before_mid = (base_day + 86400 - 15) * 1_000_000
+            self.assertEqual(run_at(st, before_mid, "init", me=None).returncode, 0)
+            self.assertEqual(run_at(st, before_mid, "summary", me=None).returncode, 0)
+            jid = f"{old_us + 5:016d}-d00003"
+            put(st / f"messages/{jid}.post", f"id: {jid}\ntime: {old_iso}\nfrom: os/main\nto: os/userland\nkind: request\nabout: \nurgency: next\nre: \ndue: \\nlength: 4\nsubject: mid\n\nbody".replace("\\n", "\n"))
             put(st / f"messages/{jid}.link.0000", l0)
             put(st / f"messages/{jid}.link.0001", l1)
-            r_z = run_at(st, day_us + 1, "inbox", me="os/userland")
-            self.assertIn(r_z.returncode, (0, 1), r_z.stderr)
-            self.assertEqual((st / f"summary/{day_iso}.debit.0").read_text(), "void\n")
-            self.assertEqual((st / f"summary/{day_iso}.done.0.1").read_text(), "done\n")
-            self.assertTrue((st / f"archive/{old_month}/{jid}.post").exists())
-            self.assertTrue((st / f"summary/{day_iso}.archived").exists())
+            clean_env = {k: v for k, v in os.environ.items() if k not in ("HELIO_STORE", "HELIO_AS", "HELIO_SESSION")}
+            p_mid = subprocess.Popen(
+                [str(RACER), "--now", str(before_mid), "--pause-cli", "before-remove-post", str(pdir),
+                 "inbox", "--store", str(st), "--as", "os/userland"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=st, env=clean_env,
+            )
+            try:
+                self.wait_for(pdir / "paused.before-remove-post")
+                put(pdir / "resume.before-remove-post", "20000000\n")
+                out, err = p_mid.communicate(timeout=30)
+            finally:
+                if p_mid.poll() is None:
+                    p_mid.kill()
+            self.assertIn(p_mid.returncode, (0, 1), err)
+            self.assertTrue((st / f"messages/{jid}.post").exists(), "batch crossing UTC midnight must not unlink under yesterday's slot")
+            self.assertFalse((st / f"summary/{day_iso}.archived").exists())
 
-        # (f) An expired <ts> 1\n slot (even without .debit) is NEVER reclaimed, preserving the 200-job ceiling.
+        # (f) Same-day read-only upgrade compatibility: old-format <ts> 1\n slots and live pre-existing .slot.0.1 (with .debit.0 == void\n) are honored.
         with tempfile.TemporaryDirectory() as tmp:
             st = Path(tmp)
             put(st / "helio.conf", "project: os\n")
@@ -3720,35 +3732,13 @@ class Archive(Base):
             self.assertEqual(run_at(st, day_us, "summary", me=None).returncode, 0)
             for s_idx in range(10):
                 put(st / f"summary/{day_iso}.slot.{s_idx}", f"{day_us - 120_000_000} 1\n")
-            jid = f"{old_us + 5:016d}-d00003"
-            put(st / f"messages/{jid}.post", f"id: {jid}\ntime: {old_iso}\nfrom: os/main\nto: os/userland\nkind: request\nabout: \nurgency: next\nre: \ndue: \nlength: 4\nsubject: one\n\nbody")
-            put(st / f"messages/{jid}.link.0000", l0)
-            put(st / f"messages/{jid}.link.0001", l1)
-            r_one = run_at(st, day_us + 1, "inbox", me="os/userland")
-            self.assertIn(r_one.returncode, (0, 1), r_one.stderr)
-            self.assertTrue((st / f"messages/{jid}.post").exists(), "expired <ts> 1\\n slot must never be reclaimed")
-            self.assertFalse((st / f"summary/{day_iso}.debit.0").exists())
-            self.assertTrue((st / f"summary/{day_iso}.archived").exists())
-
-        # (g) Whole-class debit-recovery redesign: stranded .debit.<k> recording <id>\n recovers via .void.<k> when
-        #     messages/<id>.post is still live (owner crashed or hit RO FS before unlink), and NEVER reclaims when
-        #     messages/<id>.post is already gone (owner unlinked before crashing).
-        with tempfile.TemporaryDirectory() as tmp:
-            st = Path(tmp)
-            put(st / "helio.conf", "project: os\n")
-            self.assertEqual(run_at(st, day_us, "init", me=None).returncode, 0)
-            self.assertEqual(run_at(st, day_us, "summary", me=None).returncode, 0)
             jid = f"{old_us + 6:016d}-d00004"
-            put(st / f"messages/{jid}.post", f"id: {jid}\ntime: {old_iso}\nfrom: os/main\nto: os/userland\nkind: request\nabout: \nurgency: next\nre: \ndue: \nlength: 4\nsubject: stranded\n\nbody")
+            put(st / f"messages/{jid}.post", f"id: {jid}\ntime: {old_iso}\nfrom: os/main\nto: os/userland\nkind: request\nabout: \nurgency: next\nre: \ndue: \nlength: 4\nsubject: old1\n\nbody")
             put(st / f"messages/{jid}.link.0000", l0)
             put(st / f"messages/{jid}.link.0001", l1)
-            put(st / f"summary/{day_iso}.slot.0", f"{day_us - 120_000_000} 0\n")
-            put(st / f"summary/{day_iso}.debit.0", f"{jid}\n")
-            r_str = run_at(st, day_us + 1, "inbox", me="os/userland")
-            self.assertIn(r_str.returncode, (0, 1), r_str.stderr)
-            self.assertEqual((st / f"summary/{day_iso}.void.0").read_text(), "void\n")
-            self.assertEqual((st / f"summary/{day_iso}.done.0.1").read_text(), "done\n")
-            self.assertTrue((st / f"archive/{old_month}/{jid}.post").exists())
+            r_old = run_at(st, day_us + 1, "inbox", me="os/userland")
+            self.assertIn(r_old.returncode, (0, 1), r_old.stderr)
+            self.assertTrue((st / f"messages/{jid}.post").exists())
             self.assertTrue((st / f"summary/{day_iso}.archived").exists())
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -3756,22 +3746,15 @@ class Archive(Base):
             put(st / "helio.conf", "project: os\n")
             self.assertEqual(run_at(st, day_us, "init", me=None).returncode, 0)
             self.assertEqual(run_at(st, day_us, "summary", me=None).returncode, 0)
-            for s_idx in range(10):
-                gone_id = f"{old_us + 50 + s_idx:016d}-d0001{s_idx}"
-                put(st / f"summary/{day_iso}.slot.{s_idx}", f"{day_us - 120_000_000} 0\n")
-                put(st / f"summary/{day_iso}.debit.{s_idx}", f"{gone_id}\n")
-            jid = f"{old_us + 7:016d}-d00005"
-            put(st / f"messages/{jid}.post", f"id: {jid}\ntime: {old_iso}\nfrom: os/main\nto: os/userland\nkind: request\nabout: \nurgency: next\nre: \ndue: \nlength: 4\nsubject: spent\n\nbody")
-            put(st / f"messages/{jid}.link.0000", l0)
-            put(st / f"messages/{jid}.link.0001", l1)
-            r_sp = run_at(st, day_us + 1, "inbox", me="os/userland")
-            self.assertIn(r_sp.returncode, (0, 1), r_sp.stderr)
-            self.assertTrue((st / f"messages/{jid}.post").exists(), "expired .debit with missing post must never be reclaimed")
-            self.assertFalse((st / f"summary/{day_iso}.void.0").exists())
-            self.assertTrue((st / f"summary/{day_iso}.archived").exists())
+            put(st / f"summary/{day_iso}.slot.0", f"{day_us - 120_000_000} 0\n")
+            put(st / f"summary/{day_iso}.debit.0", "void\n")
+            put(st / f"summary/{day_iso}.slot.0.1", f"{day_us} 0\n")
+            r_gen = run_at(st, day_us + 5_000_000, "inbox", me="os/userland")
+            self.assertIn(r_gen.returncode, (0, 1), r_gen.stderr)
+            self.assertFalse((st / f"summary/{day_iso}.archived").exists(), "live pre-existing .slot.0.1 must prevent premature .archived")
 
     def test_a_long_batch_keeps_its_slot(self):
-        """D01 T01 §37: heartbeat renewal keeps a long batch live past 60s, expired owners stop, exhausted peers wait, and beat failures abort."""
+        """D01 T01 §37: heartbeat renewal keeps a long batch live past 60s, expired/marked owners stop, exhausted peers wait, and beat failures abort."""
         base_day = 20105 * 86400  # 2025-01-18 00:00:00 UTC
         day_iso = time.strftime("%Y-%m-%d", time.gmtime(base_day))
         day_us = (base_day + 3600) * 1_000_000
@@ -3782,8 +3765,8 @@ class Archive(Base):
         l1 = f"by: os/userland\ntime: {old_iso}\nsession: \nstate: done\nnote: ok\nend: yes\n"
         clean = {k: v for k, v in os.environ.items() if k not in ("HELIO_STORE", "HELIO_AS", "HELIO_SESSION")}
 
-        # (a) Progressing batch renews slot.9 on disk past 60s from original claim; peer with slot.0..8 done does NOT
-        #     publish .archived early, and terminated owner expires at exact 60s boundary.
+        # (a) Progressing batch renews slot.9 on disk past 60s from exact after-slot-claim timestamp; peer with slot.0..8 done
+        #     does NOT publish .archived early, and terminated owner expires at exact 60s boundary.
         with tempfile.TemporaryDirectory() as tmp:
             st = Path(tmp) / "store"
             pdir = Path(tmp) / "pause"
@@ -3792,14 +3775,13 @@ class Archive(Base):
             self.assertEqual(run_at(st, day_us, "init", me=None).returncode, 0)
             self.assertEqual(run_at(st, day_us, "summary", me=None).returncode, 0)
             for s_idx in range(9):
-                put(st / f"summary/{day_iso}.slot.{s_idx}", f"{day_us} 1\n")
+                put(st / f"summary/{day_iso}.slot.{s_idx}", f"{day_us}\n")
                 put(st / f"summary/{day_iso}.done.{s_idx}", "done\n")
             for i in range(3):
                 jid = f"{old_us + 10 + i:016d}-e{i:05x}"
                 put(st / f"messages/{jid}.post", f"id: {jid}\ntime: {old_iso}\nfrom: os/main\nto: os/userland\nkind: request\nabout: \nurgency: next\nre: \ndue: \nlength: 4\nsubject: long{i}\n\nbody")
                 put(st / f"messages/{jid}.link.0000", l0)
                 put(st / f"messages/{jid}.link.0001", l1)
-            # Step 10s per p_now(): capture exact initial claim timestamp at after-slot-claim, then verify renewal before before-remove-post.
             step = 10_000_000
             p_owner = subprocess.Popen(
                 [str(RACER), "--now-step", str(day_us), str(step), "--pause-cli", "after-slot-claim,before-remove-post", str(pdir),
@@ -3808,14 +3790,11 @@ class Archive(Base):
             )
             try:
                 self.wait_for(pdir / "paused.after-slot-claim")
-                initial_text = (st / f"summary/{day_iso}.slot.9").read_text().strip()
-                initial_ts = int(initial_text.split()[0])
+                initial_ts = int((st / f"summary/{day_iso}.slot.9").read_text().strip())
                 put(pdir / "resume.after-slot-claim", "go")
                 self.wait_for(pdir / "paused.before-remove-post")
-                slot9_text = (st / f"summary/{day_iso}.slot.9").read_text().strip()
-                renewed_ts = int(slot9_text.split()[0])
-                self.assertGreater(renewed_ts, initial_ts, f"expected renewed slot timestamp > {initial_ts}, got {slot9_text!r}")
-                # Peer runs strictly >= 60s after initial_ts while still < 60s after renewed_ts!
+                renewed_ts = int((st / f"summary/{day_iso}.slot.9").read_text().strip())
+                self.assertGreater(renewed_ts, initial_ts, f"expected renewed slot timestamp > {initial_ts}, got {renewed_ts}")
                 peer_now = initial_ts + 65_000_000
                 self.assertGreaterEqual(peer_now - initial_ts, 60_000_000)
                 self.assertLess(peer_now - renewed_ts, 60_000_000)
@@ -3837,9 +3816,9 @@ class Archive(Base):
             self.assertEqual(run_at(st, day_us, "init", me=None).returncode, 0)
             self.assertEqual(run_at(st, day_us, "summary", me=None).returncode, 0)
             for s_idx in range(9):
-                put(st / f"summary/{day_iso}.slot.{s_idx}", f"{day_us} 1\n")
+                put(st / f"summary/{day_iso}.slot.{s_idx}", f"{day_us}\n")
                 put(st / f"summary/{day_iso}.done.{s_idx}", "done\n")
-            put(st / f"summary/{day_iso}.slot.9", f"{day_us} 1\n")
+            put(st / f"summary/{day_iso}.slot.9", f"{day_us}\n")
             r_before = run_at(st, day_us + 59_999_999, "inbox", me="os/userland")
             self.assertIn(r_before.returncode, (0, 1), r_before.stderr)
             self.assertFalse((st / f"summary/{day_iso}.archived").exists())
@@ -3847,8 +3826,8 @@ class Archive(Base):
             self.assertIn(r_at.returncode, (0, 1), r_at.stderr)
             self.assertTrue((st / f"summary/{day_iso}.archived").exists())
 
-        # (b) Mid-batch expiry: owner paused at before-remove-post and resumed +65s later refuses to unlink under expired claim;
-        #     owner paused at after-remove-post and resumed +65s later stops BEFORE tail sweep (live links untouched).
+        # (b) Mid-batch expiry at before-remove-post, after-remove-post, before-remove-link, during-slot-beat (crossing prev_beat + 60s),
+        #     and when a peer publishes .archived before the owner's next check.
         with tempfile.TemporaryDirectory() as tmp:
             st, pdir = Path(tmp) / "store", Path(tmp) / "pause"
             st.mkdir(), pdir.mkdir()
@@ -3873,6 +3852,7 @@ class Archive(Base):
                     p_exp.kill()
             self.assertIn(p_exp.returncode, (0, 1), err)
             self.assertTrue((st / f"messages/{jid}.post").exists(), "expired owner unlinked post mid-batch")
+            self.assertFalse((st / f"summary/{day_iso}.slot.0").exists(), "unspent expired owner before .archived must release slot.0")
             self.assertFalse((st / f"summary/{day_iso}.done.0").exists())
             self.assertFalse((st / f"summary/{day_iso}.archived").exists())
 
@@ -3903,7 +3883,6 @@ class Archive(Base):
             self.assertFalse((st / f"summary/{day_iso}.done.0").exists())
             self.assertFalse((st / f"summary/{day_iso}.archived").exists())
 
-        # (b1b) Inner tail-sweep expiry: owner paused at before-remove-link and resumed +65s later stops BEFORE deleting live link.
         with tempfile.TemporaryDirectory() as tmp:
             st, pdir = Path(tmp) / "store", Path(tmp) / "pause"
             st.mkdir(), pdir.mkdir()
@@ -3931,40 +3910,6 @@ class Archive(Base):
             self.assertFalse((st / f"summary/{day_iso}.done.0").exists())
             self.assertFalse((st / f"summary/{day_iso}.archived").exists())
 
-        # (b2) Suspended zero-debit owner fenced by peer reclaiming gen 1: owner stops without touching gen 1 or writing .done.0.
-        with tempfile.TemporaryDirectory() as tmp:
-            st, pdir = Path(tmp) / "store", Path(tmp) / "pause"
-            st.mkdir(), pdir.mkdir()
-            put(st / "helio.conf", "project: os\n")
-            self.assertEqual(run_at(st, day_us, "init", me=None).returncode, 0)
-            self.assertEqual(run_at(st, day_us, "summary", me=None).returncode, 0)
-            jid = f"{old_us + 22:016d}-f00003"
-            put(st / f"messages/{jid}.post", f"id: {jid}\ntime: {old_iso}\nfrom: os/main\nto: os/userland\nkind: request\nabout: \nurgency: next\nre: \ndue: \nlength: 4\nsubject: fence\n\nbody")
-            put(st / f"messages/{jid}.link.0000", l0)
-            put(st / f"messages/{jid}.link.0001", l1)
-            p_old = subprocess.Popen(
-                [str(RACER), "--now", str(day_us + 1), "--pause-cli", "before-remove-post", str(pdir),
-                 "inbox", "--store", str(st), "--as", "os/userland"],
-                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=st, env=clean,
-            )
-            try:
-                self.wait_for(pdir / "paused.before-remove-post")
-                # Peer runs at +65s: fences gen 0 (.debit.0 = void\n) and reclaims gen 1 (.slot.0.1 / .done.0.1).
-                r_peer = run_at(st, day_us + 65_000_000, "inbox", me="os/userland")
-                self.assertIn(r_peer.returncode, (0, 1), r_peer.stderr)
-                self.assertEqual((st / f"summary/{day_iso}.debit.0").read_text(), "void\n")
-                self.assertTrue((st / f"summary/{day_iso}.done.0.1").exists())
-                # Resume old owner WITHOUT advancing its clock: atomic .debit.0 fence MUST stop it!
-                put(pdir / "resume.before-remove-post", "go")
-                out, err = p_old.communicate(timeout=30)
-            finally:
-                if p_old.poll() is None:
-                    p_old.kill()
-            self.assertIn(p_old.returncode, (0, 1), err)
-            self.assertFalse((st / f"summary/{day_iso}.done.0").exists(), "fenced owner wrote .done.0")
-
-        # (b3) Whole-class lease-deadline redesign: a renewal started at +50s that stalls 20s (ending at +70s, only 20s
-        #      after start but crossing prev_beat + 60s) sets expired and stops without unlinking the post.
         with tempfile.TemporaryDirectory() as tmp:
             st, pdir = Path(tmp) / "store", Path(tmp) / "pause"
             st.mkdir(), pdir.mkdir()
@@ -3975,8 +3920,6 @@ class Archive(Base):
             put(st / f"messages/{jid}.post", f"id: {jid}\ntime: {old_iso}\nfrom: os/main\nto: os/userland\nkind: request\nabout: \nurgency: next\nre: \ndue: \nlength: 4\nsubject: cross\n\nbody")
             put(st / f"messages/{jid}.link.0000", l0)
             put(st / f"messages/{jid}.link.0001", l1)
-            # Pause at after-slot-claim, advance +50s so next beat starts at +50s, then pause at during-slot-beat and
-            # advance +20s so write finishes at +70s (crossing prev_beat + 60s even though write took only 20s).
             p_cross = subprocess.Popen(
                 [str(RACER), "--now", str(day_us + 1), "--pause-cli", "after-slot-claim,during-slot-beat", str(pdir),
                  "inbox", "--store", str(st), "--as", "os/userland"],
@@ -3995,6 +3938,33 @@ class Archive(Base):
             self.assertTrue((st / f"messages/{jid}.post").exists(), "renewal crossing prev_beat + 60s must not unlink post")
             self.assertFalse((st / f"summary/{day_iso}.done.0").exists())
             self.assertFalse((st / f"summary/{day_iso}.archived").exists())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            st, pdir = Path(tmp) / "store", Path(tmp) / "pause"
+            st.mkdir(), pdir.mkdir()
+            put(st / "helio.conf", "project: os\n")
+            self.assertEqual(run_at(st, day_us, "init", me=None).returncode, 0)
+            self.assertEqual(run_at(st, day_us, "summary", me=None).returncode, 0)
+            jid = f"{old_us + 24:016d}-f00006"
+            put(st / f"messages/{jid}.post", f"id: {jid}\ntime: {old_iso}\nfrom: os/main\nto: os/userland\nkind: request\nabout: \nurgency: next\nre: \ndue: \nlength: 4\nsubject: mark\n\nbody")
+            put(st / f"messages/{jid}.link.0000", l0)
+            put(st / f"messages/{jid}.link.0001", l1)
+            p_mk = subprocess.Popen(
+                [str(RACER), "--now", str(day_us + 1), "--pause-cli", "before-remove-post", str(pdir),
+                 "inbox", "--store", str(st), "--as", "os/userland"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=st, env=clean,
+            )
+            try:
+                self.wait_for(pdir / "paused.before-remove-post")
+                put(st / f"summary/{day_iso}.archived", "0\n")
+                put(pdir / "resume.before-remove-post", "go")
+                out, err = p_mk.communicate(timeout=30)
+            finally:
+                if p_mk.poll() is None:
+                    p_mk.kill()
+            self.assertIn(p_mk.returncode, (0, 1), err)
+            self.assertTrue((st / f"messages/{jid}.post").exists(), "owner must stop once .archived is published")
+            self.assertFalse((st / f"summary/{day_iso}.done.0").exists())
 
         # (c) Exhausted peer with a free slot MUST NOT publish .archived while another owner is paused before its tail sweep.
         with tempfile.TemporaryDirectory() as tmp:
@@ -4015,7 +3985,6 @@ class Archive(Base):
             )
             try:
                 self.wait_for(pdir / "paused.after-remove-post")
-                # Peer claims slot.1, sees S_NOTHING (exhausted), writes .done.1, MUST see live slot.0 and keep .archived absent.
                 r_peer = run_at(st, day_us + 5_000_000, "inbox", me="os/userland")
                 self.assertIn(r_peer.returncode, (0, 1), r_peer.stderr)
                 self.assertTrue((st / f"summary/{day_iso}.done.1").exists())
@@ -4027,7 +3996,7 @@ class Archive(Base):
             self.assertTrue((st / f"summary/{day_iso}.done.0").exists())
             self.assertTrue((st / f"summary/{day_iso}.archived").exists())
 
-        # (d) Heartbeat write failure aborts the batch with exit 3, write error, and releases the zero-debit slot.
+        # (d) Heartbeat write failure before spend releases slot.0; (d2) after spend preserves slot.0; (d3) final heartbeat on empty store releases slot.0.
         with tempfile.TemporaryDirectory() as tmp:
             st = Path(tmp)
             put(st / "helio.conf", "project: os\n")
@@ -4046,7 +4015,6 @@ class Archive(Base):
             self.assertFalse((st / f"summary/{day_iso}.done.0").exists())
             self.assertFalse((st / f"summary/{day_iso}.archived").exists())
 
-        # (d2) Heartbeat write failure AFTER first post is debited & removed preserves the debited slot (.debit.0 == <j1>\n).
         with tempfile.TemporaryDirectory() as tmp:
             st = Path(tmp)
             put(st / "helio.conf", "project: os\n")
@@ -4058,18 +4026,30 @@ class Archive(Base):
                 put(st / f"messages/{jid}.post", f"id: {jid}\ntime: {old_iso}\nfrom: os/main\nto: os/userland\nkind: request\nabout: \nurgency: next\nre: \ndue: \nlength: 4\nsubject: bt2\n\nbody")
                 put(st / f"messages/{jid}.link.0000", l0)
                 put(st / f"messages/{jid}.link.0001", l1)
-            # With step 10s: fail on beat write 3 (after j1 is debited and unlinked, during renewal before j2).
-            r_bt2 = subprocess.run([str(RACER), "--now-step", str(day_us), str(10_000_000), "--fail-slot-beat-after-cli", "3",
+            r_bt2 = subprocess.run([str(RACER), "--now-step", str(day_us), str(10_000_000), "--fail-slot-beat-after-cli", "4",
                                     "--store", str(st), "--as", "os/userland"], capture_output=True, timeout=60)
             self.assertEqual(r_bt2.returncode, 3, r_bt2.stderr)
             self.assertIn(b"daily archive failed: write error; run helio archive or helio check", r_bt2.stderr)
             self.assertFalse((st / f"messages/{j1}.post").exists(), "first post should be unlinked before beat failure")
-            self.assertTrue((st / f"archive/{old_month}/{j1}.post").exists(), "first post should be archived before beat failure")
             self.assertTrue((st / f"messages/{j2}.post").exists(), "second post should remain live after beat failure")
-            self.assertTrue((st / f"summary/{day_iso}.slot.0").exists(), "debited slot must remain on disk")
-            self.assertEqual((st / f"summary/{day_iso}.debit.0").read_text(), f"{j1}\n")
+            self.assertTrue((st / f"summary/{day_iso}.slot.0").exists(), "spent slot must remain on disk")
             self.assertFalse((st / f"summary/{day_iso}.done.0").exists())
             self.assertFalse((st / f"summary/{day_iso}.archived").exists())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            st = Path(tmp)
+            put(st / "helio.conf", "project: os\n")
+            self.assertEqual(run_at(st, day_us, "init", me=None).returncode, 0)
+            self.assertEqual(run_at(st, day_us, "summary", me=None).returncode, 0)
+            r_bt3 = subprocess.run([str(RACER), "--now-step", str(day_us), str(10_000_000), "--fail-slot-beat-cli",
+                                    "--store", str(st), "--as", "os/userland"], capture_output=True, timeout=60)
+            self.assertEqual(r_bt3.returncode, 3, r_bt3.stderr)
+            self.assertIn(b"daily archive failed: write error; run helio archive or helio check", r_bt3.stderr)
+            self.assertFalse((st / f"summary/{day_iso}.slot.0").exists(), "final heartbeat failure on empty store must release slot.0")
+            r_bt3_ok = run_at(st, day_us + 20_000_000, "inbox", me="os/userland")
+            self.assertIn(r_bt3_ok.returncode, (0, 1), r_bt3_ok.stderr)
+            self.assertEqual((st / f"summary/{day_iso}.done.0").read_text(), "done\n")
+            self.assertTrue((st / f"summary/{day_iso}.archived").exists())
 
 
 class HoldBase(Base):
