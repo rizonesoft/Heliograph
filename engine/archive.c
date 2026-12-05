@@ -1193,14 +1193,6 @@ static bool slot_ctl_before_unlink(archive_slot_ctl *ctl) {
         ctl->expired = true;
         return false;
     }
-    /* Refresh the slot timestamp first (before creating debit_path), so a failed replacement write leaves
-       debit_path absent and ctl->debited false, allowing the unused slot to be returned cleanly. */
-    if (!slot_ctl_write(ctl, now, true)) return false;
-    uint64_t after = p_now();
-    if (after > ctl->last_beat && after - ctl->last_beat >= SLOT_STALE_US) {
-        ctl->expired = true;
-        return false;
-    }
     /* Atomically claim exclusive spend ownership for this (slot, gen) via O_CREAT|O_EXCL on debit_path:
        if a peer already fenced this generation with "void\n", P_EXISTS stops us before any unlink. */
     p_result cr = p_create_excl(ctl->debit_path, "spent\n", 6);
@@ -1209,17 +1201,39 @@ static bool slot_ctl_before_unlink(archive_slot_ctl *ctl) {
         return false;
     }
     if (cr != P_OK) {
+        if (cr == P_UNFLUSHED) {
+            p_result rm = p_remove(ctl->debit_path);
+            if (rm != P_OK && rm != P_MISSING) ctl->debited = true;
+        }
         ctl->beat_failed = true;
         set_fail_kind(ctl->kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
+        return false;
+    }
+    uint64_t after_cr = p_now();
+    if (after_cr > ctl->last_beat && after_cr - ctl->last_beat >= SLOT_STALE_US) {
+        p_result rm = p_remove(ctl->debit_path);
+        if (rm != P_OK && rm != P_MISSING) ctl->debited = true;
+        ctl->expired = true;
+        return false;
+    }
+    if (!slot_ctl_write(ctl, after_cr, true)) {
+        p_result rm = p_remove(ctl->debit_path);
+        if (rm != P_OK && rm != P_MISSING) ctl->debited = true;
+        return false;
+    }
+    uint64_t after_wr = p_now();
+    if (after_wr > ctl->last_beat && after_wr - ctl->last_beat >= SLOT_STALE_US) {
+        ctl->debited = true;
+        ctl->expired = true;
         return false;
     }
     ctl->debited = true;
     return true;
 }
 
-static bool parse_slot_file(const char *sd, size_t sl, uint64_t *ts_out, bool *legacy_out) {
+static bool parse_slot_file(const char *sd, size_t sl, uint64_t *ts_out, bool *zero_debit_out) {
     *ts_out = 0;
-    if (legacy_out) *legacy_out = false;
+    if (zero_debit_out) *zero_debit_out = false;
     if (!sd || sl < 2 || sd[sl - 1] != '\n') return false;
     uint64_t sts = 0;
     size_t i = 0;
@@ -1232,11 +1246,11 @@ static bool parse_slot_file(const char *sd, size_t sl, uint64_t *ts_out, bool *l
     if (i == 0 || sts == 0) return false;
     if (i + 1 == sl && sd[i] == '\n') {
         *ts_out = sts;
-        if (legacy_out) *legacy_out = true;
         return true;
     }
     if (i + 3 == sl && sd[i] == ' ' && (sd[i + 1] == '0' || sd[i + 1] == '1') && sd[i + 2] == '\n') {
         *ts_out = sts;
+        if (zero_debit_out && sd[i + 1] == '0') *zero_debit_out = true;
         return true;
     }
     return false;
@@ -1996,19 +2010,7 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
                 res = S_DAMAGED;
                 break;
             }
-            p_result sw = p_create_excl(sp.data, sbody.data, sbody.length);
-            if (sw == P_OK) {
-                text_free(&sbody);
-                claimed = true;
-                break;
-            }
-            if (sw != P_EXISTS) {
-                text_free(&sbody);
-                set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
-                res = S_DAMAGED;
-                break;
-            }
-            /* Slot generation already exists: check its atomic debit/void fence first. */
+            /* Check existing atomic debit/void fence before claiming this generation so an orphaned fence is never ignored. */
             char *fd = NULL;
             size_t fl = 0;
             p_result fr = p_read(fp.data, 32, &fd, &fl);
@@ -2023,6 +2025,18 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
             if (fr != P_MISSING) {
                 text_free(&sbody);
                 set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
+                res = S_DAMAGED;
+                break;
+            }
+            p_result sw = p_create_excl(sp.data, sbody.data, sbody.length);
+            if (sw == P_OK) {
+                text_free(&sbody);
+                claimed = true;
+                break;
+            }
+            if (sw != P_EXISTS) {
+                text_free(&sbody);
+                set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
                 res = S_DAMAGED;
                 break;
             }
@@ -2065,8 +2079,8 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
                 break;
             }
             uint64_t sts = 0;
-            bool is_legacy = false;
-            bool parsed = parse_slot_file(sd, sl, &sts, &is_legacy);
+            bool zero_debit = false;
+            bool parsed = parse_slot_file(sd, sl, &sts, &zero_debit);
             p_free(sd);
             text_free(&sbody);
             if (!parsed) {
@@ -2074,8 +2088,10 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
                    partial claim is reclaimed via atomic void fence at 60s instead of consuming the slot. */
                 uint64_t mt = 0;
                 p_result mr = p_file_mtime(sp.data, &mt);
-                if (mr == P_OK) sts = mt;
-                else if (mr != P_MISSING) {
+                if (mr == P_OK) {
+                    sts = mt;
+                    zero_debit = true;
+                } else if (mr != P_MISSING) {
                     set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
                     res = S_DAMAGED;
                     break;
@@ -2083,7 +2099,7 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
                     break;
                 }
             }
-            if (!is_legacy && sts > 0 && claim_now > sts && claim_now - sts >= SLOT_STALE_US && gen < ~0u) {
+            if (zero_debit && sts > 0 && claim_now > sts && claim_now - sts >= SLOT_STALE_US && gen < ~0u) {
                 /* Atomically fence expired unspent generation (debit_path is missing) via O_CREAT|O_EXCL before gen + 1. */
                 p_result vr = p_create_excl(fp.data, "void\n", 5);
                 if (vr == P_OK) continue;

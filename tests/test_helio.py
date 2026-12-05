@@ -3712,6 +3712,24 @@ class Archive(Base):
             self.assertTrue((st / f"archive/{old_month}/{jid}.post").exists())
             self.assertTrue((st / f"summary/{day_iso}.archived").exists())
 
+        # (f) An expired <ts> 1\n slot (even without .debit) is NEVER reclaimed, preserving the 200-job ceiling.
+        with tempfile.TemporaryDirectory() as tmp:
+            st = Path(tmp)
+            put(st / "helio.conf", "project: os\n")
+            self.assertEqual(run_at(st, day_us, "init", me=None).returncode, 0)
+            self.assertEqual(run_at(st, day_us, "summary", me=None).returncode, 0)
+            for s_idx in range(10):
+                put(st / f"summary/{day_iso}.slot.{s_idx}", f"{day_us - 120_000_000} 1\n")
+            jid = f"{old_us + 5:016d}-d00003"
+            put(st / f"messages/{jid}.post", f"id: {jid}\ntime: {old_iso}\nfrom: os/main\nto: os/userland\nkind: request\nabout: \nurgency: next\nre: \ndue: \nlength: 4\nsubject: one\n\nbody")
+            put(st / f"messages/{jid}.link.0000", l0)
+            put(st / f"messages/{jid}.link.0001", l1)
+            r_one = run_at(st, day_us + 1, "inbox", me="os/userland")
+            self.assertIn(r_one.returncode, (0, 1), r_one.stderr)
+            self.assertTrue((st / f"messages/{jid}.post").exists(), "expired <ts> 1\\n slot must never be reclaimed")
+            self.assertFalse((st / f"summary/{day_iso}.debit.0").exists())
+            self.assertTrue((st / f"summary/{day_iso}.archived").exists())
+
     def test_a_long_batch_keeps_its_slot(self):
         """D01 T01 §37: heartbeat renewal keeps a long batch live past 60s, expired owners stop, exhausted peers wait, and beat failures abort."""
         base_day = 20105 * 86400  # 2025-01-18 00:00:00 UTC
