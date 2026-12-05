@@ -1038,6 +1038,99 @@ class Messages(Base):
         ):
             self.assertIn(phrase, reach_sec)
 
+    def test_a_subject_after_double_dash_may_start_with_dashes(self):
+        # Fixture options precede -- so -- ends options and later --* words are literal positional words.
+        for subj in ("---", "--json"):
+            r = subprocess.run(
+                [str(PROGRAM), "ask", "os/apps", "--store", str(self.store), "--as", "os/main", "--", subj],
+                input=b"nonempty body\n", capture_output=True, timeout=30,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            mid = r.stdout.decode().strip()
+            self.assertFalse(mid.startswith("{"), f"--json after -- must not enable JSON mode: {mid!r}")
+            shown = json.loads(self.helio("show", mid, "--json", me="os/apps").stdout.decode())
+            self.assertEqual(shown["subject"], subj)
+            self.assertEqual(shown["body"], "nonempty body\n")
+        # Valued option consuming -- as its value preserves option parsing afterward (--now still parsed).
+        r_key = subprocess.run(
+            [str(PROGRAM), "ask", "os/apps", "--store", str(self.store), "--as", "os/main", "--key", "--", "after key", "--now"],
+            input=b"urgent body\n", capture_output=True, timeout=30,
+        )
+        self.assertEqual(r_key.returncode, 0, r_key.stderr)
+        shown_key = json.loads(self.helio("show", r_key.stdout.decode().strip(), "--json", me="os/apps").stdout.decode())
+        self.assertEqual((shown_key["subject"], shown_key["urgency"]), ("after key", "now"))
+        # command_word after --: --json -- check extra gets structured check refusal (ok: false + problems).
+        r_chk = subprocess.run(
+            [str(PROGRAM), "--json", "--store", str(self.store), "--", "check", "extra"],
+            input=b"", capture_output=True, timeout=30,
+        )
+        self.assertEqual(r_chk.returncode, 2, r_chk.stderr)
+        chk_j = json.loads(r_chk.stdout.decode())
+        self.assertIs(chk_j.get("ok"), False, chk_j)
+        self.assertEqual(chk_j.get("code"), 2, chk_j)
+        self.assertTrue(chk_j.get("problems"), chk_j)
+        # command_word after --: --json -- --unknown check must NOT skip --unknown and misidentify check.
+        r_unk = subprocess.run(
+            [str(PROGRAM), "--json", "--store", str(self.store), "--", "--unknown", "check"],
+            input=b"", capture_output=True, timeout=30,
+        )
+        self.assertEqual(r_unk.returncode, 2, r_unk.stderr)
+        unk_j = json.loads(r_unk.stdout.decode())
+        self.assertNotIn("ok", unk_j, unk_j)
+        self.assertEqual(unk_j.get("code"), 2, unk_j)
+        self.assertIn("there is no such command", unk_j.get("error", ""))
+
+    def test_a_long_subject_names_its_limit(self):
+        def stored_ids():
+            return sorted(p.name for p in (self.store / "messages").glob("*.post"))
+
+        before = stored_ids()
+        cases = [
+            ("subject", "é" * 61, "", "body", "the subject is over 120 bytes"),
+            ("about", "ok", "a" * 1001, "body", "the --about list is over 1000 bytes"),
+            ("body", "ok", "", "b" * 16385, "the body is over 16384 bytes"),
+        ]
+        for label, subj, about, body, expected in cases:
+            extra = ["--about", about] if about else []
+            r = self.helio("tell", "os/apps", subj, *extra, body=body)
+            self.assertEqual(r.returncode, 2, (label, r.stdout, r.stderr))
+            self.assertEqual(r.stdout, b"", (label, r.stdout))
+            self.assertEqual(r.stderr.decode(), f"helio: {expected}\n", label)
+            self.assertEqual(stored_ids(), before, label)
+            rj = self.helio("tell", "os/apps", subj, *extra, "--json", body=body)
+            self.assertEqual(rj.returncode, 2, (label, rj.stdout, rj.stderr))
+            dj = json.loads(rj.stdout.decode())
+            self.assertEqual((dj.get("error"), dj.get("code")), (expected, 2), (label, dj))
+            self.assertNotIn("id", dj, (label, dj))
+            self.assertEqual(stored_ids(), before, label)
+        # Direct store_post body-limit check (independent of CLI stdin cap).
+        r_direct = subprocess.run([str(RACER), "--post-body-bytes", str(self.store), "16385"],
+                                  capture_output=True, timeout=30)
+        self.assertEqual(r_direct.returncode, 2, r_direct.stderr)
+        self.assertEqual(r_direct.stderr.decode(), "helio: the body is over 16384 bytes\n")
+        self.assertEqual(stored_ids(), before)
+        # Exact boundaries succeed and round-trip intact without truncation.
+        exact_subj = "é" * 60  # 120 UTF-8 bytes
+        exact_about = "a" * 1000
+        exact_body = "x" * 16384
+        r_ok = self.helio("tell", "os/apps", exact_subj, "--about", exact_about, body=exact_body)
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        mid = r_ok.stdout.decode().strip()
+        shown = json.loads(self.helio("show", mid, "--json", me="os/apps").stdout.decode())
+        self.assertEqual((shown["subject"], shown["about"], shown["body"]), (exact_subj, exact_about, exact_body))
+        # Actual stdin read failure retains exit 3 and its read-error diagnostic (POSIX directory on fd 0).
+        if os.name == "posix":
+            dir_fd = os.open(str(self.store), os.O_RDONLY)
+            try:
+                r_err = subprocess.run(
+                    [str(PROGRAM), "tell", "os/apps", "stdin err", "--store", str(self.store), "--as", "os/main"],
+                    stdin=dir_fd, capture_output=True, timeout=30,
+                )
+            finally:
+                os.close(dir_fd)
+            self.assertEqual(r_err.returncode, 3, r_err.stderr)
+            self.assertEqual(r_err.stderr.decode(), "helio: the message cannot be read from standard input\n")
+
 
 class Jobs(Base):
     def test_a_job_from_open_to_done(self):
@@ -1160,6 +1253,49 @@ class Jobs(Base):
         rows, trailer = unframe(self, self.helio("--all", me="os/apps").stdout.decode())
         self.assertIsNone(trailer)
         self.assertEqual(sorted(line.rsplit(": ", 1)[1] for line in rows), sorted(f"n{n}" for n in range(48)))
+
+    def test_due_has_one_limit(self):
+        def stored_ids():
+            return sorted(p.name for p in (self.store / "messages").glob("*.post"))
+
+        # Accepted maximum at a fixed clock: verify stored deadline is exactly t0 + 1,000,000 minutes.
+        t0 = 1750000000_000_000
+        r_max = subprocess.run(
+            [str(RACER), "--now", str(t0), "ask", "os/apps", "max due", "--due", "1000000",
+             "--store", str(self.store), "--as", "os/main"],
+            input=b"body\n", capture_output=True, timeout=30,
+        )
+        self.assertEqual(r_max.returncode, 0, r_max.stderr)
+        mid = r_max.stdout.decode().strip()
+        shown = json.loads(self.helio("show", mid, "--json", me="os/apps").stdout.decode())
+        due_us = t0 + 1_000_000 * 60_000_000
+        expected_due = "%s.%06dZ" % (time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(due_us // 1_000_000)), due_us % 1_000_000)
+        self.assertEqual(shown["due"], expected_due)
+
+        before = stored_ids()
+        over_msg = "--due is at most 1000000 minutes"
+        bad_msg = "--due is a number of minutes"
+        refusals = [
+            ("1000001", over_msg),
+            ("9999999", over_msg),
+            ("99999999", over_msg),
+            ("18446744073709551616", over_msg),  # 2^64 wraps to 0 if accumulated before cap
+            ("1x", bad_msg),
+            ("99999999x", bad_msg),
+            ("", bad_msg),
+        ]
+        for val, expected in refusals:
+            r = self.helio("ask", "os/apps", "bad due", "--due", val, body="b")
+            self.assertEqual(r.returncode, 2, (val, r.stdout, r.stderr))
+            self.assertEqual(r.stdout, b"", (val, r.stdout))
+            self.assertEqual(r.stderr.decode(), f"helio: {expected}\n", val)
+            self.assertEqual(stored_ids(), before, val)
+            rj = self.helio("ask", "os/apps", "bad due", "--due", val, "--json", body="b")
+            self.assertEqual(rj.returncode, 2, (val, rj.stdout, rj.stderr))
+            dj = json.loads(rj.stdout.decode())
+            self.assertEqual((dj.get("error"), dj.get("code")), (expected, 2), (val, dj))
+            self.assertNotIn("id", dj, (val, dj))
+            self.assertEqual(stored_ids(), before, val)
 
 
 class Watching(Base):
@@ -12166,6 +12302,10 @@ class DocsMatchProgram(Base):
                 self.assertIn(option, queue[0], (where, option))
         for option in valued:
             self.assertEqual(len({entries[where][option] for where in entries}), 1, (option, {w: entries[w][option] for w in entries}))  # one placeholder
+        # Standalone -- end-of-options entry is documented in help, README, and design (not merely matching --json).
+        self.assertRegex(references["help"], r"(?m)^-- \(end of options\)\.$")
+        self.assertRegex(references["README"], r"(?m)^\| `--` \| .*[Ee]nd of options.* \|$")
+        self.assertRegex(references["design"], r"(?m)^-- {2,}end of options$")
 
     def test_every_command_that_posts_shows_options_and_a_targeted_answer_is_read_back(self):
         source = (ROOT / "engine/helio.c").read_text(encoding="utf-8")

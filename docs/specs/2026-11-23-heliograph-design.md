@@ -104,6 +104,7 @@ Options:
 --all                                     everything, not only what is new
 --kind <request|handoff> --lane <lane>    for take without an id only: the next job, as that lane
 --json                                    one JSON value
+--                                        end of options
 ```
 
 `<to>` is `project/lane`, `project/all` or `path:<file>`. `--json` on every command. Exit codes: 0 done, 1 nothing, 2 refused, 3 a damaged store or a failure. **Corrected 2026-11-28:** the list named a `send` command (the program has `ask`, `hand`, `tell` and `find`) and gave `hook` an agent and an event (the program accepts `hook claude` alone, and any further word is refused with exit 2). It gave `log|summary|check` as one line with no signature for `summary`, and left out `landed`, `hand`, `find`, `answer`, `hello`, `archive`, `init` and `help`.

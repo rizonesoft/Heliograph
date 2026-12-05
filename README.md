@@ -158,6 +158,7 @@ helio: it is already taken
 | `--all` | Shows everything, not only what is new |
 | `--kind <request\|handoff>`, `--lane <lane>` | For `take` without an id only: the next job, as that lane |
 | `--json` | Gives one JSON value |
+| `--` | End of options (later words starting with `--` are positional) |
 
 `<to>` is `project/lane`, `project/all` or `path:<file>`. A message body comes from standard input. `--json` works on every command and gives one JSON value.
 

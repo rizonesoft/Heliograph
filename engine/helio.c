@@ -51,7 +51,7 @@ static const command_spec *command_named(const char *name) {
 }
 
 static const char help_tail[] =
-    "Options: --as <project/lane>, --about <paths>, --now or --whenever, --store <folder>,\n--key <text> (sending the same key again sends nothing new), --session <my-session> (who is calling),\n--for-session <target-session> (limit a sent message to one session; show <id> opens visible ids), --all,\n--due <minutes> (an overdue job goes back to its sender and the owner),\n--json (any command gives one JSON value),\n--kind <request|handoff> and --lane <lane> (take only: the next job, as the lane of this project).\n"
+    "Options: --as <project/lane>, --about <paths>, --now or --whenever, --store <folder>,\n--key <text> (sending the same key again sends nothing new), --session <my-session> (who is calling),\n--for-session <target-session> (limit a sent message to one session; show <id> opens visible ids), --all,\n--due <minutes> (an overdue job goes back to its sender and the owner),\n--json (any command gives one JSON value),\n--kind <request|handoff> and --lane <lane> (take only: the next job, as the lane of this project),\n-- (end of options).\n"
     "HELIO_AS and HELIO_STORE give two of them. <to> is project/lane, project/all or path:<file>.\n"
     "helio summary [--json] is the operator's: it holds every project, so it runs with no lane and any lane is refused. --json gives\n{\"day\", \"at\", \"format\", \"overdue\", \"silent\", \"open\", \"taken\", \"done\", \"refused\", \"held_unseen\", \"overlaps\", \"damaged\"}.\n"
     "A session sees only its own project's messages (and those addressed to it); helio log --all outside a configured repository with no lane shows every project.\n"
@@ -74,7 +74,7 @@ static void help_text(text *out) {
 
 typedef struct options {
     const char *me, *about, *urgency, *folder, *session, *found_agent, *for_session, *key, *due, *kind, *lane_word;
-    bool all, from_default, me_flag, session_flag, for_session_flag, kind_flag, lane_flag;
+    bool all, from_default, me_flag, session_flag, for_session_flag, kind_flag, lane_flag, due_flag;
     bool optioned; /* any option but --json was given */
     char *words[4]; /* the command and what follows it */
     int count;
@@ -233,34 +233,41 @@ static bool parse(options *o, int count, char **args) {
     o->me = o->me_env ? o->me_env : "", o->folder = o->folder_env ? o->folder_env : "";
     if (!*o->folder && o->default_env && *o->default_env) o->folder = o->default_env, o->from_default = true;
     o->session = "";
+    bool end_opts = false;
     for (int i = 1; i < count; i++) {
-        const char **value = same(args[i], "--as") ? &o->me
-                           : same(args[i], "--session") ? &o->session
-                           : same(args[i], "--for-session") ? &o->for_session
-                           : same(args[i], "--key") ? &o->key
-                           : same(args[i], "--due") ? &o->due
-                           : same(args[i], "--about") ? &o->about
-                           : same(args[i], "--store") ? &o->folder
-                           : same(args[i], "--kind") ? &o->kind
-                           : same(args[i], "--lane") ? &o->lane_word
-                           : NULL;
-        if (value) {
-            o->optioned = true;
-            if (++i == count) return o->why = "an option has no value", false;
-            *value = args[i];
-            if (value == &o->folder) o->from_default = false;
-            if (value == &o->me) o->me_flag = true;
-            if (value == &o->session) o->session_flag = true;
-            if (value == &o->for_session) o->for_session_flag = true;
-            if (value == &o->kind) o->kind_flag = true;
-            if (value == &o->lane_word) o->lane_flag = true;
-        } else if (same(args[i], "--all")) o->all = o->optioned = true;
-        else if (same(args[i], "--now")) o->urgency = "now", o->optioned = true;
-        else if (same(args[i], "--whenever")) o->urgency = "whenever", o->optioned = true;
-        else if (same(args[i], "--json")) {} /* found for the whole call by json_flag */
-        else if (starts(args[i], "--")) return o->why = "there is no such option: see helio help", false;
-        else if (o->count == 4) return o->why = "too many words: put the subject in quotes", false;
-        else o->words[o->count++] = args[i];
+        if (!end_opts) {
+            const char **value = same(args[i], "--as") ? &o->me
+                               : same(args[i], "--session") ? &o->session
+                               : same(args[i], "--for-session") ? &o->for_session
+                               : same(args[i], "--key") ? &o->key
+                               : same(args[i], "--due") ? &o->due
+                               : same(args[i], "--about") ? &o->about
+                               : same(args[i], "--store") ? &o->folder
+                               : same(args[i], "--kind") ? &o->kind
+                               : same(args[i], "--lane") ? &o->lane_word
+                               : NULL;
+            if (value) {
+                o->optioned = true;
+                if (++i == count) return o->why = "an option has no value", false;
+                *value = args[i];
+                if (value == &o->folder) o->from_default = false;
+                if (value == &o->me) o->me_flag = true;
+                if (value == &o->session) o->session_flag = true;
+                if (value == &o->for_session) o->for_session_flag = true;
+                if (value == &o->kind) o->kind_flag = true;
+                if (value == &o->lane_word) o->lane_flag = true;
+                if (value == &o->due) o->due_flag = true;
+                continue;
+            }
+            if (same(args[i], "--all")) { o->all = o->optioned = true; continue; }
+            if (same(args[i], "--now")) { o->urgency = "now", o->optioned = true; continue; }
+            if (same(args[i], "--whenever")) { o->urgency = "whenever", o->optioned = true; continue; }
+            if (same(args[i], "--json")) continue; /* found for the whole call by json_flag */
+            if (same(args[i], "--")) { end_opts = true; continue; }
+            if (starts(args[i], "--")) return o->why = "there is no such option: see helio help", false;
+        }
+        if (o->count == 4) return o->why = "too many words: put the subject in quotes", false;
+        o->words[o->count++] = args[i];
     }
     if (o->count && same(o->words[0], "version")) return true; /* a version reads no session and no helio.conf: it answers anywhere */
     if (!o->session_flag) {
@@ -1429,14 +1436,26 @@ static int post(store *s, options *o, const char *kind, const char *to, const ch
     char *body = NULL;
     size_t length = 0;
     p_result got = p_input(MOST_BODY, &body, &length);
-    if (got != P_OK) return fail(got == P_TOO_LARGE ? "the message is too long" : "the message cannot be read from standard input", got == P_TOO_LARGE ? 2 : 3);
+    if (got != P_OK) return fail(got == P_TOO_LARGE ? "the body is over 16384 bytes" : "the message cannot be read from standard input", got == P_TOO_LARGE ? 2 : 3);
+    if (o->due_flag && !*o->due) {
+        p_free(body);
+        return fail("--due is a number of minutes", 2);
+    }
     uint64_t minutes = 0;
+    bool due_over = false;
     for (const char *d = o->due; *d; d++) {
-        if (*d < '0' || *d > '9' || minutes > 1000000) {
+        if (*d < '0' || *d > '9') {
             p_free(body);
             return fail("--due is a number of minutes", 2);
         }
-        minutes = minutes * 10 + (uint64_t)(*d - '0');
+        if (!due_over) {
+            minutes = minutes * 10 + (uint64_t)(*d - '0');
+            if (minutes > 1000000) due_over = true;
+        }
+    }
+    if (due_over) {
+        p_free(body);
+        return fail("--due is at most 1000000 minutes", 2);
     }
     message m = {.due = *o->due ? p_now() + minutes * 60000000 : 0, .from = o->me, .to = to, .for_session = o->for_session, .repository = repository ? repository : "", .kind = kind, .about = o->about, .urgency = o->urgency, .re = re, .subject = o->words[2], .body = body};
     text id = {0};
@@ -1990,6 +2009,7 @@ static bool json_flag(int count, char **args) {
         bool takes = false;
         for (size_t k = 0; k < sizeof valued / sizeof *valued; k++) takes = takes || same(args[i], valued[k]);
         if (takes) i++;
+        else if (same(args[i], "--")) break;
         else if (same(args[i], "--json")) return true;
     }
     return false;
@@ -2003,6 +2023,7 @@ static const char *command_word(int count, char **args) {
         bool takes = false;
         for (size_t k = 0; k < sizeof valued / sizeof *valued; k++) takes = takes || same(args[i], valued[k]);
         if (takes) i++;
+        else if (same(args[i], "--")) return i + 1 < count ? args[i + 1] : "inbox";
         else if (!starts(args[i], "--")) return args[i];
     }
     return "inbox";

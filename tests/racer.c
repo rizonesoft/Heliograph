@@ -962,6 +962,23 @@ int racer(int count, char **args) {
         p_error("helio: "), p_error(s.why ? s.why : "(no reason)"), p_error("\n");
         return r == S_REFUSED ? 2 : 3;
     }
+    if (count >= 4 && same(args[1], "--post-body-bytes")) {
+        size_t n = 0;
+        for (const char *p = args[3]; *p >= '0' && *p <= '9'; p++) n = n * 10 + (size_t)(*p - '0');
+        char *buf = p_alloc(n + 1);
+        if (!buf) return 3;
+        for (size_t i = 0; i < n; i++) buf[i] = 'a';
+        buf[n] = 0;
+        store s = {.folder = args[2]};
+        message m = {.from = "os/main", .to = "os/apps", .kind = "headsup", .about = "", .urgency = "next", .re = "", .subject = "body limit check", .body = buf};
+        text id = {0};
+        s_result r = store_post(&s, &m, NULL, &id);
+        text_free(&id);
+        p_free(buf);
+        if (r == S_OK) return 0;
+        p_error("helio: "), p_error(s.why ? s.why : "(no reason)"), p_error("\n");
+        return r == S_REFUSED ? 2 : 3;
+    }
     if (count >= 2 && same(args[1], "--pause")) return run_pause(count, args);
     if (count >= 4 && same(args[1], "--pause-cli")) {
         pause_ctx ctx = {args[3], args[2], false};

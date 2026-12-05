@@ -726,7 +726,9 @@ s_result store_post(store *s, const message *m, const char *key, text *id) {
     if (*repo && (!repo_ok(repo) || address_ok(m->to, false) || *for_s)) return say(s, S_REFUSED, "the repository name is invalid");
     if (!one_of(m->kind, kinds)) return say(s, S_REFUSED, "the kind is request, handoff, answer, finding or headsup");
     if (!one_of(m->urgency, urgencies)) return say(s, S_REFUSED, "the urgency is now, next or whenever");
-    if (len(m->subject) > 120 || len(m->about) > 1000 || len(m->body) > MOST_BODY) return say(s, S_REFUSED, "the message is too long");
+    if (len(m->subject) > 120) return say(s, S_REFUSED, "the subject is over 120 bytes");
+    if (len(m->about) > 1000) return say(s, S_REFUSED, "the --about list is over 1000 bytes");
+    if (len(m->body) > MOST_BODY) return say(s, S_REFUSED, "the body is over 16384 bytes");
     if (*m->re) {
         message other;
         s_result result = store_message(s, m->re, &other);
