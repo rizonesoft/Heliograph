@@ -15,6 +15,7 @@ bool archive_fail_slot_claim_unflushed;
 bool archive_fail_unlink_ambiguous;
 bool archive_fail_slot_beat;
 size_t archive_fail_slot_beat_after;
+size_t archive_emitted_cmps;
 extern size_t plat_fail_alloc_after;
 #endif
 
@@ -1319,6 +1320,100 @@ s_result archive_expiry_of(store *s, const message *m, char *const *seen_live, s
     return archive_expiry_known(s, m, seen_live, live_count, now, NULL, out);
 }
 
+typedef struct {
+    char month[8];
+    dir_snap snap;
+} arch_month_entry;
+
+typedef struct {
+    arch_month_entry *items;
+    size_t count, cap;
+} arch_seen_cache;
+
+static void arch_seen_cache_free(arch_seen_cache *c) {
+    for (size_t i = 0; i < c->count; i++) dir_snap_free(&c->items[i].snap);
+    p_free(c->items);
+    c->items = NULL, c->count = 0, c->cap = 0;
+}
+
+static bool gather_arch_seen_snap(void *user, const char *name) {
+    dir_snap *snap = user;
+    size_t n = len(name);
+    if (n > 5 && same(name + n - 5, ".part")) return true;
+    const char *dot = name;
+    while (*dot && *dot != '.') dot++;
+    if (!*dot || !starts(dot + 1, "seen.")) return true;
+    return dir_snap_push(snap, name);
+}
+
+/* Cached per-month lookup of archived .seen.* marks for one message: lists each archive month at most once per run
+   and finds the target ID's marks in O(log N) via binary search on the heapsorted month snapshot. */
+static s_result arch_seen_cache_marks(arch_seen_cache *c, const char *folder, const char *id, str_list *out) {
+    char month[8];
+    if (!archive_month(id, month)) return S_OK;
+    arch_month_entry *ent = NULL;
+    for (size_t i = 0; i < c->count; i++) {
+        if (same(c->items[i].month, month)) {
+            ent = &c->items[i];
+            break;
+        }
+    }
+    if (!ent) {
+        if (c->count == c->cap) {
+            size_t cap = c->cap ? c->cap * 2 : 8;
+            arch_month_entry *ni = p_alloc(cap * sizeof *ni);
+            if (!ni) return S_DAMAGED;
+            for (size_t i = 0; i < c->count; i++) ni[i] = c->items[i];
+            p_free(c->items);
+            c->items = ni, c->cap = cap;
+        }
+        ent = &c->items[c->count];
+        for (size_t i = 0; i < 8; i++) ent->month[i] = month[i];
+        ent->snap = (dir_snap){0};
+        p_result lr = arch_list(folder, month, gather_arch_seen_snap, &ent->snap, NULL);
+        if (lr == P_MISSING) {
+            dir_snap_free(&ent->snap);
+            c->count++;
+            return S_OK;
+        }
+        if (lr != P_OK || ent->snap.failed) {
+            dir_snap_free(&ent->snap);
+            return S_DAMAGED;
+        }
+        dir_snap_sort(&ent->snap);
+        c->count++;
+    }
+    size_t id_n = len(id);
+    size_t low = 0, high = ent->snap.count;
+    while (low < high) {
+        size_t mid = low + (high - low) / 2;
+        const char *cand = ent->snap.buf + ent->snap.offs[mid];
+        size_t clen = name_id_len(cand);
+        size_t m = clen < id_n ? clen : id_n;
+        int ord = 0;
+        for (size_t i = 0; i < m && !ord; i++) ord = (unsigned char)cand[i] - (unsigned char)id[i];
+        if (!ord && clen != id_n) ord = clen < id_n ? -1 : 1;
+        if (ord < 0) low = mid + 1;
+        else high = mid;
+    }
+    for (size_t i = low; i < ent->snap.count; i++) {
+        const char *cand = ent->snap.buf + ent->snap.offs[i];
+        size_t clen = name_id_len(cand);
+        if (!id_same(cand, clen, id, id_n)) break;
+        const char *ev = cand + clen + 1;
+        arch_at ap = {0};
+        arch_at_of(&ap, folder, month, id, ev);
+        char *sd = NULL;
+        size_t sl = 0;
+        p_result sr = ap.name.failed ? P_FAILED : arch_read(&ap, MOST_FILE, &sd, &sl);
+        arch_at_free(&ap);
+        bool ok = sr == P_OK && store_valid_seen_event(ev) && sl == len(ARCHIVE_SEEN) && same(sd, ARCHIVE_SEEN);
+        p_free(sd);
+        if (!ok || !list_push(out, ev, len(ev))) return S_DAMAGED;
+    }
+    return S_OK;
+}
+
 static bool arch_post_exists(const char *folder, const char *id) {
     char month[8];
     if (!archive_month(id, month)) return false;
@@ -1332,8 +1427,8 @@ static bool arch_post_exists(const char *folder, const char *id) {
     return r != P_MISSING;
 }
 
-s_result archive_expiry_known(store *s, const message *m, char *const *seen_live, size_t live_count, uint64_t now,
-                              const archive_posts *known, expiry *out) {
+static s_result archive_expiry_ex(store *s, const message *m, char *const *seen_live, size_t live_count, uint64_t now,
+                                  const archive_posts *known, arch_seen_cache *acache, expiry *out) {
     *out = EXPIRY_NOT_YET;
     if (archive_expiry(m, seen_live, live_count, NULL, 0, now) == EXPIRY_NOT_YET) return S_OK;
     size_t to_n = len(m->to);
@@ -1363,7 +1458,8 @@ s_result archive_expiry_known(store *s, const message *m, char *const *seen_live
     }
     str_list all = {0};
     for (size_t i = 0; i < live_count; i++) list_push(&all, seen_live[i], len(seen_live[i]));
-    s_result ar = all.failed ? S_DAMAGED : archived_marks(s->folder, m->id, &all);
+    s_result ar = all.failed ? S_DAMAGED
+        : (acache ? arch_seen_cache_marks(acache, s->folder, m->id, &all) : archived_marks(s->folder, m->id, &all));
     if (ar == S_DAMAGED) {
         life_list_free(&l);
         list_free(&all);
@@ -1374,6 +1470,11 @@ s_result archive_expiry_known(store *s, const message *m, char *const *seen_live
     life_list_free(&l);
     list_free(&all);
     return S_OK;
+}
+
+s_result archive_expiry_known(store *s, const message *m, char *const *seen_live, size_t live_count, uint64_t now,
+                              const archive_posts *known, expiry *out) {
+    return archive_expiry_ex(s, m, seen_live, live_count, now, known, NULL, out);
 }
 
 static bool marks_cover_lane(const str_list *marks, const char *lane, const char *for_s) {
@@ -1429,9 +1530,11 @@ static s_result probe_seen_mark(const char *folder, const char *id, const char *
 /* The decision just before the removal. For a broadcast the heartbeats are listed first and any uncovered lane's
    seen mark is probed directly (live then archived) in O(1), with no per-broadcast directory scan. A lane
    message has no listing; its marks only grow, so the marks read first still hold. */
-static s_result last_decision(store *s, const message *m, const str_list *first, uint64_t now, expiry *out) {
+static s_result last_decision(store *s, const message *m, const str_list *first, uint64_t now,
+                              arch_seen_cache *acache, expiry *out) {
     size_t to_n = len(m->to);
-    if (!(to_n > 4 && same(m->to + to_n - 4, "/all"))) return archive_expiry_of(s, m, first->items, first->count, now, out);
+    if (!(to_n > 4 && same(m->to + to_n - 4, "/all")))
+        return archive_expiry_ex(s, m, first->items, first->count, now, NULL, acache, out);
     life_list l = {.repository = m->repository ? m->repository : ""};
     p_result lr = *l.repository ? place_lane_sessions_repo(s, NULL, l.repository, life_each, &l) : place_each_session(s, life_each, &l);
     if (lr == P_MISSING) l.count = 0;
@@ -1471,7 +1574,8 @@ static s_result last_decision(store *s, const message *m, const str_list *first,
         /* Recovery case (killed keyed retry restored a live duplicate of an already-archived broadcast whose only
            qualifying seen mark lives in archive/<month>/ with no qualifying current heartbeat): load archived marks. */
         if (e == EXPIRY_HELD && arch_post_exists(s->folder, m->id)) {
-            if (archived_marks(s->folder, m->id, &marks) == S_DAMAGED) r = S_DAMAGED;
+            s_result ar = acache ? arch_seen_cache_marks(acache, s->folder, m->id, &marks) : archived_marks(s->folder, m->id, &marks);
+            if (ar == S_DAMAGED) r = S_DAMAGED;
             else e = archive_expiry(m, marks.items, marks.count, l.items, l.count, now);
         }
         if (r == S_OK) *out = e;
@@ -1601,6 +1705,7 @@ static bool parse_slot_file(const char *sd, size_t sl, uint64_t *ts_out) {
    post is removed. An archived copy beside the live post is an unfinished move and stays while it is held. */
 static s_result move_non_job(const char *folder, batch_item *it, const message *m, const char *post_path, uint64_t now,
                              text *report, archive_fail_kind *kind_out, archive_slot_ctl *ctl,
+                             arch_seen_cache *acache,
                              void (*pause)(void *user, const char *stage), void *pause_user) {
     const char *why = NULL;
     /* A young message is decided by its age alone: its marks are not read, so their damage is check's to name. */
@@ -1632,7 +1737,7 @@ static s_result move_non_job(const char *folder, batch_item *it, const message *
     }
     store tmp = {.folder = folder};
     expiry e = EXPIRY_NOT_YET;
-    s_result er = archive_expiry_of(&tmp, m, present.items, present.count, now, &e);
+    s_result er = archive_expiry_ex(&tmp, m, present.items, present.count, now, NULL, acache, &e);
     if (er != S_OK || e != EXPIRY_READY) {
         list_free(&present);
         if (er == S_OK) return S_NOTHING;
@@ -1681,7 +1786,7 @@ static s_result move_non_job(const char *folder, batch_item *it, const message *
        is not in it is after the cutoff (D01 T01 §12), and nothing is put back after the removal. The copy beside a
        live post is an unfinished move, decided again by the next run. */
     store last = {.folder = folder, .pause = pause, .pause_user = pause_user}; /* its listing pauses at sessions-after-list */
-    er = last_decision(&last, m, &present, now, &e);
+    er = last_decision(&last, m, &present, now, acache, &e);
     tmp.why = last.why;
     if (er != S_OK || e != EXPIRY_READY) {
         list_free(&present);
@@ -1726,6 +1831,7 @@ static s_result move_non_job(const char *folder, batch_item *it, const message *
 /* Prepares and copies one item (and removes its live .post). Leaves live tail sweep for the single batch pass! */
 static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_t now,
                                      text *report, archive_fail_kind *kind_out, archive_slot_ctl *ctl,
+                                     arch_seen_cache *acache,
                                      void (*pause)(void *user, const char *stage), void *pause_user) {
     const char *why = NULL;
     if (!valid_id(it->id)) {
@@ -1930,7 +2036,7 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
         return S_DAMAGED;
     }
     if (!is_job(&m)) {
-        s_result nr = move_non_job(folder, it, &m, post_p.data, now, report, kind_out, ctl, pause, pause_user);
+        s_result nr = move_non_job(folder, it, &m, post_p.data, now, report, kind_out, ctl, acache, pause, pause_user);
         message_free(&m);
         text_free(&post_p);
         return nr;
@@ -2140,7 +2246,7 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
 
 static s_result archive_store_ex(const char *folder, size_t limit, size_t *moved, text *report,
                                  archive_fail_kind *kind_out, archive_slot_ctl *ctl,
-                                 msg_snap_state *shared_snap, moved_list *shared_moved,
+                                 msg_snap_state *shared_snap, moved_list *shared_moved, arch_seen_cache *shared_acache,
                                  void (*pause)(void *user, const char *stage), void *pause_user) {
     if (moved) *moved = 0;
     size_t total_moved = 0, total_peer = 0, total_removed = 0;
@@ -2156,6 +2262,8 @@ static s_result archive_store_ex(const char *folder, size_t limit, size_t *moved
     msg_snap_state *snap_state = shared_snap ? shared_snap : &local_snap;
     moved_list local_moved = {0};
     moved_list *moved_out = shared_moved ? shared_moved : &local_moved;
+    arch_seen_cache local_acache = {0};
+    arch_seen_cache *acache = shared_acache ? shared_acache : &local_acache;
 
     uint64_t now = p_now();
     if (!snap_state->loaded) {
@@ -2221,7 +2329,7 @@ static s_result archive_store_ex(const char *folder, size_t limit, size_t *moved
                 if (ctl && ctl->beat_failed) had_damage = true;
                 break;
             }
-            s_result r = copy_and_unlink_post(folder, &be.items[i], now, report, kind_out, ctl, pause, pause_user);
+            s_result r = copy_and_unlink_post(folder, &be.items[i], now, report, kind_out, ctl, acache, pause, pause_user);
             if (r == S_DAMAGED) had_damage = true;
             if (ctl && ctl->ambiguous_unlink) {
                 total_removed++;
@@ -2283,6 +2391,7 @@ static s_result archive_store_ex(const char *folder, size_t limit, size_t *moved
     }
     if (!shared_snap) dir_snap_free(&local_snap.snap);
     if (!shared_moved) moved_list_free(&local_moved);
+    if (!shared_acache) arch_seen_cache_free(&local_acache);
     text_free(&msg_dir);
     if (moved) *moved = total_moved;
     if (had_damage) return S_DAMAGED;
@@ -2291,7 +2400,7 @@ static s_result archive_store_ex(const char *folder, size_t limit, size_t *moved
 
 s_result archive_store(const char *folder, size_t limit, size_t *moved, text *report,
                        void (*pause)(void *user, const char *stage), void *pause_user) {
-    return archive_store_ex(folder, limit, moved, report, NULL, NULL, NULL, NULL, pause, pause_user);
+    return archive_store_ex(folder, limit, moved, report, NULL, NULL, NULL, NULL, NULL, pause, pause_user);
 }
 
 /* Count incomplete slots from yesterday (UTC day - 1) in O(1): probe only slots 0..9 directly without
@@ -2707,6 +2816,121 @@ static s_result slots_all_finished(const char *sdir, const char *day, unsigned s
     return res;
 }
 
+/* Attempt to exclusively claim one daily slot `slot` (with Dekker barrier verification against .closing.<g> and
+   .archived). Returns true when claimed (caller owns sp/dp); returns false if already claimed/done (skip) or if
+   *owner_expired or *res != S_OK (caller must stop). */
+static bool try_claim_daily_slot(const char *sdir, const char *day, unsigned slot,
+                                 uint64_t day_start, uint64_t day_end,
+                                 const char *unique, const char *mark_path,
+                                 archive_fail_kind *kind_out,
+                                 text *sp_out, text *dp_out, uint64_t *claim_now_out,
+                                 bool *owner_expired, s_result *res) {
+    uint64_t claim_now = p_now();
+    if (claim_now < day_start || claim_now >= day_end) {
+        *owner_expired = true;
+        return false;
+    }
+    bool cls_live = false;
+    s_result cls_r = closing_probe(sdir, day, claim_now, unique, &cls_live, NULL, kind_out);
+    if (cls_r != S_OK) {
+        *res = cls_r;
+        return false;
+    }
+    if (cls_live) {
+        *owner_expired = true;
+        return false;
+    }
+    text sp = {0}, dp = {0}, sbody = {0};
+    add_slot_gen(&sp, sdir, day, ".slot.", slot, 0);
+    add_slot_gen(&dp, sdir, day, ".done.", slot, 0);
+    add_number(&sbody, claim_now, 0), add(&sbody, "\n");
+    if (sp.failed || dp.failed || sbody.failed) {
+        text_free(&sp), text_free(&dp), text_free(&sbody);
+        set_fail_kind(kind_out, ARCHIVE_FAIL_OOM);
+        *res = S_DAMAGED;
+        return false;
+    }
+    uint64_t dmt = 0;
+    p_result dchk = p_file_mtime(dp.data, &dmt);
+    if (dchk == P_OK) {
+        text_free(&sp), text_free(&dp), text_free(&sbody);
+        return false;
+    }
+    if (dchk != P_MISSING) {
+        text_free(&sp), text_free(&dp), text_free(&sbody);
+        set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
+        *res = S_DAMAGED;
+        return false;
+    }
+    p_result sw = p_create_excl(sp.data, sbody.data, sbody.length);
+#ifdef HELIO_TEST_HOOKS
+    if (archive_fail_slot_claim_unflushed && sw == P_OK) {
+        archive_fail_slot_claim_unflushed = false;
+        sw = P_UNFLUSHED;
+    }
+#endif
+    text_free(&sbody);
+    if (sw == P_EXISTS) {
+        text_free(&sp), text_free(&dp);
+        return false;
+    }
+    if (sw != P_OK) {
+        if (sw == P_UNFLUSHED) {
+            p_result rm = p_remove(sp.data);
+            if (rm != P_OK && rm != P_MISSING) set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
+        }
+        text_free(&sp), text_free(&dp);
+        set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
+        *res = S_DAMAGED;
+        return false;
+    }
+    /* Dekker barrier post-claim check (reverse of publisher's p_move_excl(.pub.<u'>, .archived)):
+       check closing.<g> FIRST, then .archived SECOND. */
+    bool cls_live2 = false;
+    s_result cls_r2 = closing_probe(sdir, day, p_now(), unique, &cls_live2, NULL, kind_out);
+    if (cls_r2 != S_OK || cls_live2) {
+        p_result rm = p_remove(sp.data);
+        text_free(&sp), text_free(&dp);
+        if (cls_r2 != S_OK) {
+            if (rm != P_OK && rm != P_MISSING) set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
+            *res = cls_r2;
+        } else if (rm != P_OK && rm != P_MISSING) {
+            set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
+            *res = S_DAMAGED;
+        } else {
+            *owner_expired = true;
+        }
+        return false;
+    }
+    uint64_t mmt = 0;
+    p_result mchk = p_file_mtime(mark_path, &mmt);
+    if (mchk != P_MISSING) {
+        p_result rm = p_remove(sp.data);
+        text_free(&sp), text_free(&dp);
+        if (mchk == P_OK) {
+            p_result msr = p_sync(mark_path);
+            if (rm != P_OK && rm != P_MISSING) {
+                set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
+                *res = S_DAMAGED;
+            } else if (msr != P_OK && msr != P_MISSING) {
+                set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
+                *res = S_DAMAGED;
+            } else {
+                *owner_expired = true;
+            }
+        } else {
+            set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
+            if (rm != P_OK && rm != P_MISSING) set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
+            *res = S_DAMAGED;
+        }
+        return false;
+    }
+    *sp_out = sp;
+    *dp_out = dp;
+    *claim_now_out = claim_now;
+    return true;
+}
+
 s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *kind_out,
                           void (*pause)(void *user, const char *stage), void *pause_user) {
     if (kind_out) *kind_out = ARCHIVE_FAIL_NONE;
@@ -2816,108 +3040,32 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
     bool owner_expired = false;
     msg_snap_state daily_snap = {0};
     moved_list daily_moved = {0};
-    for (unsigned slot = start_slot; slot < end_slot; slot++) {
-        uint64_t claim_now = p_now();
-        if (claim_now < day_start || claim_now >= day_end) {
-            owner_expired = true;
-            break;
-        }
-        bool cls_live = false;
-        s_result cls_r = closing_probe(sdir.data, day.data, claim_now, unique.data, &cls_live, NULL, kind_out);
-        if (cls_r != S_OK) {
-            res = cls_r;
-            break;
-        }
-        if (cls_live) {
-            owner_expired = true;
-            break;
-        }
-        text sp = {0}, dp = {0}, sbody = {0};
-        add_slot_gen(&sp, sdir.data, day.data, ".slot.", slot, 0);
-        add_slot_gen(&dp, sdir.data, day.data, ".done.", slot, 0);
-        add_number(&sbody, claim_now, 0), add(&sbody, "\n");
-        if (sp.failed || dp.failed || sbody.failed) {
-            text_free(&sp), text_free(&dp), text_free(&sbody);
-            set_fail_kind(kind_out, ARCHIVE_FAIL_OOM);
-            res = S_DAMAGED;
-            break;
-        }
-        /* Honor any pre-existing .done.<slot> (e.g. left by a same-day predecessor) before claiming .slot.<slot>. */
-        uint64_t dmt = 0;
-        p_result dchk = p_file_mtime(dp.data, &dmt);
-        if (dchk == P_OK) {
-            text_free(&sp), text_free(&dp), text_free(&sbody);
-            continue;
-        }
-        if (dchk != P_MISSING) {
-            text_free(&sp), text_free(&dp), text_free(&sbody);
-            set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
-            res = S_DAMAGED;
-            break;
-        }
-        p_result sw = p_create_excl(sp.data, sbody.data, sbody.length);
-#ifdef HELIO_TEST_HOOKS
-        if (archive_fail_slot_claim_unflushed && sw == P_OK) {
-            archive_fail_slot_claim_unflushed = false;
-            sw = P_UNFLUSHED;
-        }
-#endif
-        text_free(&sbody);
-        if (sw == P_EXISTS) {
-            text_free(&sp), text_free(&dp);
-            continue;
-        }
-        if (sw != P_OK) {
-            if (sw == P_UNFLUSHED) {
-                p_result rm = p_remove(sp.data);
-                if (rm != P_OK && rm != P_MISSING) set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
-            }
-            text_free(&sp), text_free(&dp);
-            set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
-            res = S_DAMAGED;
-            break;
-        }
-        /* Dekker barrier post-claim check (reverse of publisher's p_move_excl(closing.<g>, .archived)):
-           check closing.<g> FIRST, then .archived SECOND. Because p_move_excl exposes .archived before
-           closing.<g> vanishes, a claimant cannot miss both signals. */
-        bool cls_live2 = false;
-        s_result cls_r2 = closing_probe(sdir.data, day.data, p_now(), unique.data, &cls_live2, NULL, kind_out);
-        if (cls_r2 != S_OK || cls_live2) {
-            p_result rm = p_remove(sp.data);
-            text_free(&sp), text_free(&dp);
-            if (cls_r2 != S_OK) {
-                if (rm != P_OK && rm != P_MISSING) set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
-                res = cls_r2;
-            } else if (rm != P_OK && rm != P_MISSING) {
-                set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
-                res = S_DAMAGED;
-            } else {
-                owner_expired = true;
-            }
-            break;
-        }
-        uint64_t mmt = 0;
-        p_result mchk = p_file_mtime(mark.data, &mmt);
-        if (mchk != P_MISSING) {
-            p_result rm = p_remove(sp.data);
-            text_free(&sp), text_free(&dp);
-            if (mchk == P_OK) {
-                p_result msr = p_sync(mark.data);
-                if (rm != P_OK && rm != P_MISSING) {
-                    set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
-                    res = S_DAMAGED;
-                } else if (msr != P_OK && msr != P_MISSING) {
-                    set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
-                    res = S_DAMAGED;
-                } else {
-                    owner_expired = true;
+    arch_seen_cache daily_acache = {0};
+    bool have_held = false;
+    unsigned held_slot = 0;
+    text held_sp = {0}, held_dp = {0};
+    uint64_t held_claim_now = 0;
+    unsigned next_scan = start_slot;
+    for (;;) {
+        unsigned slot = 0;
+        text sp = {0}, dp = {0};
+        uint64_t claim_now = 0;
+        if (have_held) {
+            slot = held_slot, sp = held_sp, dp = held_dp, claim_now = held_claim_now;
+            have_held = false, held_sp = (text){0}, held_dp = (text){0};
+        } else {
+            bool claimed = false;
+            while (next_scan < end_slot) {
+                unsigned cand = next_scan++;
+                if (try_claim_daily_slot(sdir.data, day.data, cand, day_start, day_end, unique.data, mark.data,
+                                         kind_out, &sp, &dp, &claim_now, &owner_expired, &res)) {
+                    slot = cand;
+                    claimed = true;
+                    break;
                 }
-            } else {
-                set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
-                if (rm != P_OK && rm != P_MISSING) set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
-                res = S_DAMAGED;
+                if (owner_expired || res != S_OK) break;
             }
-            break;
+            if (!claimed) break;
         }
         if (pause) pause(pause_user, "after-slot-claim");
         /* This process exclusively owns slot `slot` for at most slot_cap (<= 20) jobs; run its batch with
@@ -2943,10 +3091,10 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
             p_test_note_hold();
             ar = S_DAMAGED;
         } else {
-            ar = archive_store_ex(folder, slot_cap, &moved, report, kind_out, &ctl, &daily_snap, &daily_moved, pause, pause_user);
+            ar = archive_store_ex(folder, slot_cap, &moved, report, kind_out, &ctl, &daily_snap, &daily_moved, &daily_acache, pause, pause_user);
         }
 #else
-        s_result ar = archive_store_ex(folder, slot_cap, &moved, report, kind_out, &ctl, &daily_snap, &daily_moved, pause, pause_user);
+        s_result ar = archive_store_ex(folder, slot_cap, &moved, report, kind_out, &ctl, &daily_snap, &daily_moved, &daily_acache, pause, pause_user);
 #endif
         if (ar == S_DAMAGED) {
             if (p_holds_held() != holds_before) set_fail_kind(kind_out, ARCHIVE_FAIL_HELD);
@@ -3005,25 +3153,26 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
             text_free(&sp), text_free(&dp);
             break;
         }
-        /* Run the late-tail scan under this live slot controller BEFORE writing .done.<slot> whenever this is the
-           final slot we will claim (store exhausted or no later slot is unclaimed), so .archived and UTC midnight
-           fencing hold throughout every late-tail removal. */
+        /* Pre-claim the next free slot BEFORE deferring sweep_late_tails and writing .done.<slot>. If no later slot
+           is won, we still hold `slot` live and fenced, so we sweep all daily_moved right now before writing .done.<slot>. */
         bool snap_done = (ar == S_NOTHING) || (daily_snap.loaded && daily_snap.cursor >= daily_snap.snap.count);
-        bool has_next_slot = false;
-        if (!snap_done && slot + 1 < end_slot) {
-            for (unsigned ns = slot + 1; ns < end_slot; ns++) {
-                text nsp = {0}, ndp = {0};
-                add_slot_gen(&nsp, sdir.data, day.data, ".slot.", ns, 0);
-                add_slot_gen(&ndp, sdir.data, day.data, ".done.", ns, 0);
-                uint64_t mt = 0;
-                bool free_s = !nsp.failed && !ndp.failed
-                    && p_file_mtime(nsp.data, &mt) == P_MISSING
-                    && p_file_mtime(ndp.data, &mt) == P_MISSING;
-                text_free(&nsp), text_free(&ndp);
-                if (free_s) { has_next_slot = true; break; }
+        if (daily_moved.count > 0 && !snap_done) {
+            while (next_scan < end_slot) {
+                unsigned cand = next_scan++;
+                if (try_claim_daily_slot(sdir.data, day.data, cand, day_start, day_end, unique.data, mark.data,
+                                         kind_out, &held_sp, &held_dp, &held_claim_now, &owner_expired, &res)) {
+                    held_slot = cand;
+                    have_held = true;
+                    break;
+                }
+                if (owner_expired || res != S_OK) break;
+            }
+            if (owner_expired || res != S_OK) {
+                text_free(&sp), text_free(&dp);
+                break;
             }
         }
-        if (daily_moved.count > 0 && !has_next_slot) {
+        if (daily_moved.count > 0 && !have_held) {
             s_result sr = sweep_late_tails(folder, &daily_moved, &ctl, pause, pause_user, report, kind_out);
             moved_list_free(&daily_moved);
             if (ctl.expired || ctl.beat_failed || sr != S_OK) {
@@ -3073,8 +3222,14 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
             break;
         }
     }
+    if (have_held) {
+        p_result rm = p_remove(held_sp.data);
+        if (rm != P_OK && rm != P_MISSING) set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
+        text_free(&held_sp), text_free(&held_dp);
+    }
     dir_snap_free(&daily_snap.snap);
     moved_list_free(&daily_moved);
+    arch_seen_cache_free(&daily_acache);
     uint64_t fin_now = p_now();
     if (res == S_OK && !owner_expired && fin_now >= day_start && fin_now < day_end) {
         /* Publish .archived through a single exclusive .closing.<gen> Dekker barrier and per-publisher
@@ -3388,9 +3543,38 @@ static bool gather_months(void *user, const char *name) {
     return true;
 }
 
-static bool was_emitted(char *const *emitted, size_t count, const char *id) {
-    for (size_t i = 0; i < count; i++)
-        if (same(emitted[i], id)) return true;
+static void sift_cstr(const char **items, size_t root, size_t count) {
+    while (root * 2 + 1 < count) {
+        size_t child = root * 2 + 1;
+        if (child + 1 < count && compare(items[child], items[child + 1]) < 0) child++;
+        if (compare(items[root], items[child]) >= 0) return;
+        const char *swap = items[root];
+        items[root] = items[child], items[child] = swap;
+        root = child;
+    }
+}
+
+static void sort_cstrs(const char **items, size_t count) {
+    for (size_t i = count / 2; i-- > 0;) sift_cstr(items, i, count);
+    for (size_t n = count; n > 1;) {
+        const char *swap = items[0];
+        items[0] = items[--n], items[n] = swap;
+        sift_cstr(items, 0, n);
+    }
+}
+
+static bool was_emitted_sorted(const char *const *sorted, size_t count, const char *id) {
+    size_t low = 0, high = count;
+    while (low < high) {
+        size_t mid = low + (high - low) / 2;
+#ifdef HELIO_TEST_HOOKS
+        archive_emitted_cmps++;
+#endif
+        int ord = compare(sorted[mid], id);
+        if (!ord) return true;
+        if (ord < 0) low = mid + 1;
+        else high = mid;
+    }
     return false;
 }
 
@@ -3666,6 +3850,16 @@ size_t archive_every(store *s, char *const *emitted, size_t emitted_count,
     }
     size_t damaged = ml.bad.count;
     sort_list(&ml.months);
+    const char **sorted_emitted = NULL;
+    if (emitted_count > 0) {
+        sorted_emitted = p_alloc(emitted_count * sizeof *sorted_emitted);
+        if (!sorted_emitted) {
+            list_free(&ml.months), list_free(&ml.bad);
+            return damaged + 1;
+        }
+        for (size_t i = 0; i < emitted_count; i++) sorted_emitted[i] = emitted[i];
+        sort_cstrs(sorted_emitted, emitted_count);
+    }
     /* Iterate newest month first (descending YYYY-MM). */
     for (size_t mi = ml.months.count; mi-- > 0;) {
         const char *month = ml.months.items[mi];
@@ -3704,7 +3898,7 @@ size_t archive_every(store *s, char *const *emitted, size_t emitted_count,
                     damaged++;
                     continue;
                 }
-                if (was_emitted(emitted, emitted_count, id)) continue;
+                if (sorted_emitted && was_emitted_sorted(sorted_emitted, emitted_count, id)) continue;
                 message m = {0};
                 s_result mr = archive_read_message(s, id, &m);
                 if (mr == S_OK) {
@@ -3738,6 +3932,7 @@ size_t archive_every(store *s, char *const *emitted, size_t emitted_count,
         }
         dir_snap_free(&msnap);
     }
+    p_free(sorted_emitted);
     list_free(&ml.months), list_free(&ml.bad);
     return damaged;
 }

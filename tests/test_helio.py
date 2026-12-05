@@ -4368,19 +4368,12 @@ class Archive(Base):
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=st, env=clean_env,
             )
             try:
-                for step in range(5):
-                    self.wait_for(pdir / "paused.before-remove-post")
-                    if step == 0:
-                        sr = run(st, "show", ids[0], me="os/userland")
-                        self.assertEqual(sr.returncode, 0, sr.stderr)
-                        self.assertTrue((st / f"messages/{ids[0]}.seen.os+userland").exists())
-                    (pdir / "paused.before-remove-post").unlink(missing_ok=True)
-                    put(pdir / "resume.before-remove-post", "go")
-                    if step < 4:
-                        # Wait for racer to consume resume before next pause, or let next wait_for catch it
-                        deadline = time.monotonic() + 10
-                        while (pdir / "resume.before-remove-post").exists() and not (pdir / "paused.before-remove-post").exists() and time.monotonic() < deadline:
-                            time.sleep(0.01)
+                self.wait_for(pdir / "paused.before-remove-post")
+                sr = run(st, "show", ids[0], me="os/userland")
+                self.assertEqual(sr.returncode, 0, sr.stderr)
+                self.assertTrue((st / f"messages/{ids[0]}.seen.os+userland").exists())
+                # Writing resume once releases job 0 and all subsequent jobs without a race.
+                put(pdir / "resume.before-remove-post", "go")
                 _, err = p.communicate(timeout=30)
             finally:
                 if p.poll() is None:
@@ -4484,6 +4477,44 @@ class Archive(Base):
             self.assertIn(p_f.returncode, (0, 1), err_f)
             self.assertTrue((st / f"messages/{jid}.seen.os+userland").exists(), "fenced late-tail sweep must not remove live mark after .archived")
 
+        # (b3) Overlapping daily inboxes race for the last free slot while a late .seen.* mark is outstanding:
+        # owner 1 loses slot.1 to a peer, so it sweeps its late mark under slot.0's live ctl BEFORE writing .done.0.
+        with tempfile.TemporaryDirectory() as tmp:
+            st = Path(tmp)
+            put(st / "helio.conf", "project: os\n")
+            self.assertEqual(run(st, "init", me=None).returncode, 0)
+            self.assertEqual(run(st, "summary", me=None).returncode, 0)
+            day_name = next(p.name.split(".")[0] for p in (st / "summary").iterdir() if len(p.name.split(".")[0]) == 10)
+            for k in range(2, 10):
+                put(st / f"summary/{day_name}.slot.{k}", "1\n")
+                put(st / f"summary/{day_name}.done.{k}", "done\n")
+            ids_r = [f"{old_us + 200 + i:016d}-be{i:04d}" for i in range(1, 26)]
+            for jid in ids_r:
+                make_job(st, jid)
+            pdir_r = st.parent / f"p38r_{os.getpid()}"
+            pdir_r.mkdir(exist_ok=True)
+            p_r = subprocess.Popen(
+                [str(RACER), "--pause-cli", "before-remove-post", str(pdir_r),
+                 "inbox", "--store", str(st), "--as", "os/userland"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=st, env=clean_env,
+            )
+            try:
+                self.wait_for(pdir_r / "paused.before-remove-post")
+                self.assertEqual(run(st, "show", ids_r[0], me="os/userland").returncode, 0)
+                self.assertTrue((st / f"messages/{ids_r[0]}.seen.os+userland").exists())
+                # Peer claims slot.1 (the last remaining slot) before owner 1 finishes slot.0.
+                put(st / f"summary/{day_name}.slot.1", "9999999999999999\n")
+                put(pdir_r / "resume.before-remove-post", "go")
+                _, err_r = p_r.communicate(timeout=30)
+            finally:
+                if p_r.poll() is None:
+                    p_r.kill()
+            self.assertIn(p_r.returncode, (0, 1), err_r)
+            self.assertTrue((st / f"summary/{day_name}.done.0").exists())
+            self.assertFalse((st / f"messages/{ids_r[0]}.seen.os+userland").exists(),
+                             "owner 1 must sweep its late mark under slot.0 before writing .done.0 when slot.1 is taken")
+            self.assertEqual((st / f"archive/2025-02/{ids_r[0]}.seen.os+userland").read_bytes(), b"seen\n")
+
         # (c) Multi-batch helio check (--batch-size 2) detects damaged chain in last batch with single arch_list scan.
         with tempfile.TemporaryDirectory() as tmp:
             st = Path(tmp)
@@ -4544,20 +4575,35 @@ class Archive(Base):
             self.assertEqual(p.returncode, 1, err)
             self.assertTrue((st / f"messages/{bid_ref}.post").exists(), "broadcast must remain live when new lane joined before unlink")
 
-            # Recovery case: live duplicate of an already-archived /all broadcast whose only qualifying seen mark is archived and sessions/ is empty.
+            # Recovery case: 15 live duplicates of already-archived /all broadcasts in a populated 100-message month,
+            # with archived-only seen marks and empty sessions/: archive/2025-02 is listed AT MOST ONCE (not per duplicate).
             with tempfile.TemporaryDirectory() as tmp2:
                 st2 = Path(tmp2)
                 put(st2 / "helio.conf", "project: os\n")
                 self.assertEqual(run(st2, "init", me=None).returncode, 0)
-                bid_rec = f"{old_us + 101:016d}-dd0101"
-                post_body = f"id: {bid_rec}\ntime: {old_iso}\nfrom: os/main\nto: os/all\nkind: headsup\nabout: \nurgency: next\nre: \ndue: \nlength: 4\nsubject: bcast-rec\n\nbody"
+                self.assertEqual(run(st2, "summary", me=None).returncode, 0)
                 (st2 / "archive/2025-02").mkdir(parents=True, exist_ok=True)
-                put(st2 / f"messages/{bid_rec}.post", post_body)
-                put(st2 / f"archive/2025-02/{bid_rec}.post", post_body)
-                put(st2 / f"archive/2025-02/{bid_rec}.seen.os+alpha", "seen\n")
-                r_rec = run(st2, "archive", me=None)
+                for i in range(1, 101):
+                    uid = f"{old_us + i:016d}-de{i:04d}"
+                    ubody = f"id: {uid}\ntime: {old_iso}\nfrom: os/main\nto: os/all\nkind: headsup\nabout: \nurgency: next\nre: \ndue: \nlength: 2\nsubject: u\n\nok"
+                    put(st2 / f"archive/2025-02/{uid}.post", ubody)
+                    put(st2 / f"archive/2025-02/{uid}.seen.os+alpha", "seen\n")
+                dup_ids = []
+                for i in range(1, 16):
+                    bid_rec = f"{old_us + 200 + i:016d}-df{i:04d}"
+                    dup_ids.append(bid_rec)
+                    post_body = f"id: {bid_rec}\ntime: {old_iso}\nfrom: os/main\nto: os/all\nkind: headsup\nabout: \nurgency: next\nre: \ndue: \nlength: 4\nsubject: bcast-rec\n\nbody"
+                    put(st2 / f"messages/{bid_rec}.post", post_body)
+                    put(st2 / f"archive/2025-02/{bid_rec}.post", post_body)
+                    put(st2 / f"archive/2025-02/{bid_rec}.seen.os+alpha", "seen\n")
+                r_rec = subprocess.run([str(RACER), "--count-list-cli", "archive", "--store", str(st2)],
+                                       capture_output=True, timeout=30)
                 self.assertEqual(r_rec.returncode, 0, r_rec.stderr)
-                self.assertFalse((st2 / f"messages/{bid_rec}.post").exists(), "archived-mark broadcast duplicate must be cleaned up")
+                for bid_rec in dup_ids:
+                    self.assertFalse((st2 / f"messages/{bid_rec}.post").exists(), "archived-mark broadcast duplicate must be cleaned up")
+                calls, entries = self._parse_list_counts(r_rec.stderr)
+                # 15 initial messages + 0 final + 1 single arch_list(2025-02) of 230 files = ~260 entries; per-duplicate listing would exceed 6900.
+                self.assertLess(entries, 400, f"broadcast recovery listed archive/2025-02 per duplicate: {entries} entries in {calls} calls")
 
         # (e) Multi-slot daily inbox past many ineligible messages stays bounded across slots.
         with tempfile.TemporaryDirectory() as tmp:
@@ -4580,6 +4626,38 @@ class Archive(Base):
             calls, entries = self._parse_list_counts(r_in.stderr)
             # Initial inbox + 1 initial archive snap (195) + 1 late-tail scan (60) + small summary/sessions = <500; per-slot re-listing would exceed 1000.
             self.assertLess(entries, 600, f"multi-slot daily inbox re-listed messages/ per slot: {entries} entries in {calls} calls")
+
+        # (f) helio log --all on mixed live + archived stores: duplicate suppression grows O((L+A) log L), never quadratic O(L*A).
+        def run_log_all(n_each):
+            with tempfile.TemporaryDirectory() as tmp:
+                st = Path(tmp)
+                put(st / "helio.conf", "project: os\n")
+                self.assertEqual(run(st, "init", me=None).returncode, 0)
+                (st / "archive/2025-02").mkdir(parents=True, exist_ok=True)
+                for i in range(n_each):
+                    lid = f"{old_us + 100000 + i:016d}-a{i:05x}"
+                    put(st / f"messages/{lid}.post", f"id: {lid}\ntime: 2099-01-01T00:00:00Z\nfrom: os/main\nto: os/userland\nkind: headsup\nabout: \nurgency: next\nre: \ndue: \nlength: 2\nsubject: lv\n\nok")
+                    aid = f"{old_us + i:016d}-b{i:05x}"
+                    put(st / f"archive/2025-02/{aid}.post", f"id: {aid}\ntime: {old_iso}\nfrom: os/main\nto: os/userland\nkind: headsup\nabout: \nurgency: next\nre: \ndue: \nlength: 2\nsubject: ar\n\nok")
+                # Include one overlapping ID present in both live and archive to verify dedup still works.
+                dup_id = f"{old_us + n_each + 5:016d}-c00001"
+                dup_body = f"id: {dup_id}\ntime: {old_iso}\nfrom: os/main\nto: os/userland\nkind: headsup\nabout: \nurgency: next\nre: \ndue: \nlength: 2\nsubject: dp\n\nok"
+                put(st / f"messages/{dup_id}.post", dup_body)
+                put(st / f"archive/2025-02/{dup_id}.post", dup_body)
+                r_log = subprocess.run([str(RACER), "--count-list-cli", "log", "--all", "--store", str(st), "--as", "os/userland"],
+                                       capture_output=True, timeout=60, env=clean_env)
+                self.assertEqual(r_log.returncode, 0, r_log.stderr)
+                lines = [ln for ln in r_log.stdout.splitlines() if ln.startswith(b"| ")]
+                self.assertEqual(len(lines), n_each * 2 + 1, f"expected {n_each * 2 + 1} deduplicated log rows, got {len(lines)}")
+                m_cmp = re.search(rb"emitted_cmps=(\d+)", r_log.stderr)
+                self.assertIsNotNone(m_cmp, f"missing emitted_cmps in stderr: {r_log.stderr!r}")
+                return int(m_cmp.group(1))
+
+        cmps_200 = run_log_all(200)
+        cmps_400 = run_log_all(400)
+        self.assertGreater(cmps_200, 0)
+        # Binary search: 400*log2(400) / (200*log2(200)) ~= 2.26x <= 2.5x; linear scan would be 4.00x.
+        self.assertLessEqual(cmps_400, cmps_200 * 2.5, f"log --all emitted_cmps grew quadratically: {cmps_200} -> {cmps_400}")
 
     def test_archive_time_grows_linearly(self):
         """D01 T01 §38: archiving across 40,000 valid store files (with proportionally scaled eligible backlog) takes at most 2.5x the time of 20,000."""
