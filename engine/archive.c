@@ -532,7 +532,6 @@ typedef struct {
     size_t count;
     bool failed;
     struct archive_slot_ctl *ctl;
-    size_t seen;
 } batch_events;
 
 static int find_batch_id(const batch_events *be, const char *id, size_t id_len) {
@@ -835,7 +834,7 @@ typedef struct {
     const char *after;
     bool truncated;
     archive_slot_ctl *ctl;
-    size_t seen;
+    bool paused_gather;
 } batch_ctx;
 
 static bool list_contains(const str_list *l, const char *s, size_t n) {
@@ -847,6 +846,10 @@ static bool list_contains(const str_list *l, const char *s, size_t n) {
 static bool gather_batch(void *user, const char *name) {
     batch_ctx *b = user;
     if (b->ctl && !slot_ctl_beat(b->ctl)) return false;
+    if (b->ctl && b->ctl->pause && !b->paused_gather && b->ctl->beat_writes >= 4) {
+        b->paused_gather = true;
+        b->ctl->pause(b->ctl->pause_user, "during-gather-batch");
+    }
     size_t n = len(name);
     if (n > 5 && same(name + n - 5, ".part") && !is_post_part_name(name, n)) return true;
     const char *dot = name;
@@ -1914,7 +1917,6 @@ static s_result archive_store_ex(const char *folder, size_t limit, size_t *moved
             }
             /* One single post-unlink scan collects any late .seen.* marks for all moved jobs in this batch! */
             if (batch_post_removed > 0 && slot_ctl_beat(ctl)) {
-                be.seen = 0;
                 if (!populate_batch_events(folder, &be)) {
                     if (ctl && (ctl->expired || ctl->beat_failed)) {
                         if (ctl->beat_failed) had_damage = true;
@@ -2774,7 +2776,10 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
                         } else {
                             if (pw == P_UNFLUSHED) {
                                 p_result prm = p_remove(pub.data);
-                                if (prm != P_OK && prm != P_MISSING) set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
+                                if (prm != P_OK && prm != P_MISSING) {
+                                    pub_created = true;
+                                    set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
+                                }
                             }
                             set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
                             res = S_DAMAGED;

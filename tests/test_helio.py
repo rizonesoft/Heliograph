@@ -4306,7 +4306,7 @@ class Archive(Base):
                 put(st / f"messages/{jid}.link.0000", l0)
                 put(st / f"messages/{jid}.link.0001", l1)
             p_enum = subprocess.Popen(
-                [str(RACER), "--now-step", str(day_us), "2000000", "--pause-cli", "after-slot-claim,before-remove-post", str(pdir),
+                [str(RACER), "--now-step", str(day_us), "2000000", "--pause-cli", "after-slot-claim,during-gather-batch", str(pdir),
                  "inbox", "--store", str(st), "--as", "os/userland"],
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=st, env=clean,
             )
@@ -4314,18 +4314,17 @@ class Archive(Base):
                 self.wait_for(pdir / "paused.after-slot-claim")
                 initial_ts = int((st / f"summary/{day_iso}.slot.9").read_text().strip())
                 put(pdir / "resume.after-slot-claim", "go")
-                self.wait_for(pdir / "paused.before-remove-post")
+                self.wait_for(pdir / "paused.during-gather-batch")
                 renewed_ts = int((st / f"summary/{day_iso}.slot.9").read_text().strip())
                 self.assertGreaterEqual(renewed_ts, initial_ts + 60_000_000,
-                                        f"slow enumeration must renew slot.9 past 60s before first unlink: {initial_ts} -> {renewed_ts}")
-                # Peer runs strictly AFTER renewed_ts (not before it) and past initial_ts + 60s, proving a past-but-live
-                # renewed timestamp blocks premature .archived publication.
+                                        f"slow enumeration must renew slot.9 past 60s inside gather_batch: {initial_ts} -> {renewed_ts}")
+                # Peer runs strictly AFTER renewed_ts (and past initial_ts + 60s) WHILE owner is paused inside gather_batch.
                 peer_now = renewed_ts + 1_000_000
                 self.assertGreater(peer_now, initial_ts + 60_000_000)
                 r_peer = run_at(st, peer_now, "inbox", me="os/userland")
                 self.assertIn(r_peer.returncode, (0, 1), r_peer.stderr)
                 self.assertFalse((st / f"summary/{day_iso}.archived").exists(), "peer must not publish .archived during slow enumeration")
-                put(pdir / "resume.before-remove-post", "go")
+                put(pdir / "resume.during-gather-batch", "go")
                 out, err = p_enum.communicate(timeout=30)
             finally:
                 if p_enum.poll() is None:
