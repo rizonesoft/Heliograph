@@ -5670,7 +5670,7 @@ class FolderHolds(HoldBase):
     @unittest.skipUnless(ON_WINDOWS, "a sharing refusal is Windows'")
     def test_a_take_waits_out_a_short_hold(self):
         job = self.send(subject="short")
-        holder = self.hold(self.store / "archive", 500)
+        holder = self.hold(self.store / "archive", 1200)
         r, refused, given_up = self.take(job)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertGreater(refused, 0, "the take must meet the hold, or it proves nothing")
