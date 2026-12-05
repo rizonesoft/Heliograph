@@ -1444,7 +1444,9 @@ static bool arch_post_exists(const char *folder, const char *id) {
 }
 
 static s_result archive_expiry_ex(store *s, const message *m, char *const *seen_live, size_t live_count, uint64_t now,
-                                  const archive_posts *known, arch_seen_cache *acache, archive_slot_ctl *ctl, expiry *out) {
+                                  const archive_posts *known, arch_seen_cache *acache, archive_slot_ctl *ctl,
+                                  void (*cache_pause)(void *user, const char *stage), void *cache_pause_user,
+                                  expiry *out) {
     *out = EXPIRY_NOT_YET;
     if (archive_expiry(m, seen_live, live_count, NULL, 0, now) == EXPIRY_NOT_YET) return S_OK;
     size_t to_n = len(m->to);
@@ -1475,7 +1477,7 @@ static s_result archive_expiry_ex(store *s, const message *m, char *const *seen_
     str_list all = {0};
     for (size_t i = 0; i < live_count; i++) list_push(&all, seen_live[i], len(seen_live[i]));
     s_result ar = all.failed ? S_DAMAGED
-        : (acache ? arch_seen_cache_marks(acache, s->folder, m->id, ctl, s->pause, s->pause_user, &all)
+        : (acache ? arch_seen_cache_marks(acache, s->folder, m->id, ctl, cache_pause, cache_pause_user, &all)
                   : archived_marks(s->folder, m->id, &all));
     if (ar == S_DAMAGED) {
         life_list_free(&l);
@@ -1497,7 +1499,7 @@ static s_result archive_expiry_ex(store *s, const message *m, char *const *seen_
 
 s_result archive_expiry_known(store *s, const message *m, char *const *seen_live, size_t live_count, uint64_t now,
                               const archive_posts *known, expiry *out) {
-    return archive_expiry_ex(s, m, seen_live, live_count, now, known, NULL, NULL, out);
+    return archive_expiry_ex(s, m, seen_live, live_count, now, known, NULL, NULL, NULL, NULL, out);
 }
 
 static bool marks_cover_lane(const str_list *marks, const char *lane, const char *for_s) {
@@ -1557,7 +1559,7 @@ static s_result last_decision(store *s, const message *m, const str_list *first,
                               arch_seen_cache *acache, archive_slot_ctl *ctl, expiry *out) {
     size_t to_n = len(m->to);
     if (!(to_n > 4 && same(m->to + to_n - 4, "/all")))
-        return archive_expiry_ex(s, m, first->items, first->count, now, NULL, acache, ctl, out);
+        return archive_expiry_ex(s, m, first->items, first->count, now, NULL, acache, ctl, s->pause, s->pause_user, out);
     life_list l = {.repository = m->repository ? m->repository : ""};
     p_result lr = *l.repository ? place_lane_sessions_repo(s, NULL, l.repository, life_each, &l) : place_each_session(s, life_each, &l);
     if (lr == P_MISSING) l.count = 0;
@@ -1760,9 +1762,9 @@ static s_result move_non_job(const char *folder, batch_item *it, const message *
             return S_DAMAGED;
         }
     }
-    store tmp = {.folder = folder, .pause = pause, .pause_user = pause_user};
+    store tmp = {.folder = folder};
     expiry e = EXPIRY_NOT_YET;
-    s_result er = archive_expiry_ex(&tmp, m, present.items, present.count, now, NULL, acache, ctl, &e);
+    s_result er = archive_expiry_ex(&tmp, m, present.items, present.count, now, NULL, acache, ctl, pause, pause_user, &e);
     if (er != S_OK || e != EXPIRY_READY) {
         list_free(&present);
         if (er == S_OK) return S_NOTHING;
