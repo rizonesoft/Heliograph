@@ -3804,6 +3804,34 @@ class Archive(Base):
             self.assertTrue((st / f"messages/{jid}.post").exists(), "batch crossing UTC midnight must not unlink under yesterday's slot")
             self.assertFalse((st / f"summary/{day_iso}.archived").exists())
 
+        # (e2) Prior-day incomplete slots reserve 1 post each from today's 200-post ceiling (ignoring completed/voided prior slots)
+        #      so any thread suspended between p_now() and rename/MoveFileExW on a prior UTC day cannot push today over 200.
+        with tempfile.TemporaryDirectory() as tmp:
+            st = Path(tmp)
+            put(st / "helio.conf", "project: os\n")
+            self.assertEqual(run_at(st, day_us, "init", me=None).returncode, 0)
+            self.assertEqual(run_at(st, day_us, "summary", me=None).returncode, 0)
+            prev_iso = time.strftime("%Y-%m-%d", time.gmtime(base_day - 86400))
+            prev2_iso = time.strftime("%Y-%m-%d", time.gmtime(base_day - 2 * 86400))
+            put(st / f"summary/{prev_iso}.slot.0", f"{day_us - 10_000_000}\n")
+            put(st / f"summary/{prev_iso}.slot.1", f"{day_us - 10_000_000}\n")
+            put(st / f"summary/{prev2_iso}.slot.4", f"{day_us - 90_000_000_000}\n")
+            # Completed and voided prior-day slots must NOT reduce today's budget.
+            put(st / f"summary/{prev_iso}.slot.2", f"{day_us - 10_000_000}\n")
+            put(st / f"summary/{prev_iso}.done.2", "done\n")
+            put(st / f"summary/{prev_iso}.slot.3", f"{day_us - 10_000_000}\n")
+            put(st / f"summary/{prev_iso}.void.3", "void\n")
+            for idx in range(205):
+                jid = f"{old_us + 500 + idx:016d}-{idx:06x}"
+                put(st / f"messages/{jid}.post", f"id: {jid}\ntime: {old_iso}\nfrom: os/main\nto: os/userland\nkind: request\nabout: \nurgency: next\nre: \ndue: \nlength: 4\nsubject: s{idx}\n\nbody")
+                put(st / f"messages/{jid}.link.0000", l0)
+                put(st / f"messages/{jid}.link.0001", l1)
+            r_spill = run_at(st, day_us + 1, "inbox", me="os/userland")
+            self.assertIn(r_spill.returncode, (0, 1), r_spill.stderr)
+            remaining = len(list((st / "messages").glob("*.post")))
+            self.assertEqual(205 - remaining, 197, f"expected 200 - 3 = 197 archived with 3 incomplete prior slots, got {205 - remaining}")
+            self.assertTrue((st / f"summary/{day_iso}.archived").exists())
+
         # (f) Same-day read-only upgrade compatibility: old-format <ts> 1\n slots and live pre-existing .slot.0.1 (with .debit.0 == void\n) are honored.
         with tempfile.TemporaryDirectory() as tmp:
             st = Path(tmp)
@@ -4130,6 +4158,32 @@ class Archive(Base):
             self.assertIn(r_bt3_ok.returncode, (0, 1), r_bt3_ok.stderr)
             self.assertEqual((st / f"summary/{day_iso}.done.0").read_text(), "done\n")
             self.assertTrue((st / f"summary/{day_iso}.archived").exists())
+
+        # (e) Exclusive .closing Dekker barrier: while .closing is present, a concurrent claimant neither claims a slot nor
+        #     strands any .slot/.done file; once .closing clears, the next inbox archives normally and leaves no .closing behind.
+        with tempfile.TemporaryDirectory() as tmp:
+            st = Path(tmp)
+            put(st / "helio.conf", "project: os\n")
+            self.assertEqual(run_at(st, day_us, "init", me=None).returncode, 0)
+            self.assertEqual(run_at(st, day_us, "summary", me=None).returncode, 0)
+            jid = f"{old_us + 90:016d}-f00090"
+            put(st / f"messages/{jid}.post", f"id: {jid}\ntime: {old_iso}\nfrom: os/main\nto: os/userland\nkind: request\nabout: \nurgency: next\nre: \ndue: \nlength: 4\nsubject: cls\n\nbody")
+            put(st / f"messages/{jid}.link.0000", l0)
+            put(st / f"messages/{jid}.link.0001", l1)
+            closing_file = st / f"summary/{day_iso}.closing"
+            put(closing_file, f"{day_us}\n")
+            r_cls = run_at(st, day_us + 1, "inbox", me="os/userland")
+            self.assertIn(r_cls.returncode, (0, 1), r_cls.stderr)
+            self.assertTrue((st / f"messages/{jid}.post").exists(), "claimant must not archive while .closing barrier is held")
+            self.assertEqual(list((st / "summary").glob(f"{day_iso}.slot.*")), [])
+            self.assertEqual(list((st / "summary").glob(f"{day_iso}.done.*")), [])
+            self.assertFalse((st / f"summary/{day_iso}.archived").exists())
+            closing_file.unlink()
+            r_after = run_at(st, day_us + 2, "inbox", me="os/userland")
+            self.assertIn(r_after.returncode, (0, 1), r_after.stderr)
+            self.assertFalse((st / f"messages/{jid}.post").exists())
+            self.assertTrue((st / f"summary/{day_iso}.archived").exists())
+            self.assertFalse(closing_file.exists(), ".closing must be removed after publishing .archived")
 
 
 class HoldBase(Base):
