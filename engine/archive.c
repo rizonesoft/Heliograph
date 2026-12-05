@@ -10,12 +10,15 @@ bool archive_fail_batch_oom_persist;
 bool archive_fail_sync_oom;
 bool archive_fail_daily_hold;
 bool archive_fail_slot_remove;
+bool archive_fail_pub_remove;
+bool archive_fail_pub_list;
 int archive_fail_slot_done;
 bool archive_fail_slot_claim_unflushed;
 bool archive_fail_unlink_ambiguous;
 bool archive_fail_slot_beat;
 size_t archive_fail_slot_beat_after;
 size_t archive_emitted_cmps;
+size_t archive_month_cache_cmps;
 extern size_t plat_fail_alloc_after;
 #endif
 
@@ -1331,9 +1334,19 @@ typedef struct {
 } arch_seen_cache;
 
 static void arch_seen_cache_free(arch_seen_cache *c) {
-    for (size_t i = 0; i < c->count; i++) dir_snap_free(&c->items[i].snap);
+    for (size_t i = 0; i < c->cap; i++)
+        if (c->items[i].month[0]) dir_snap_free(&c->items[i].snap);
     p_free(c->items);
     c->items = NULL, c->count = 0, c->cap = 0;
+}
+
+static size_t arch_month_hash(const char month[8]) {
+    uint64_t h = 14695981039346656037ull;
+    for (size_t i = 0; i < 7 && month[i]; i++) h = (h ^ (unsigned char)month[i]) * 1099511628211ull;
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdull;
+    h ^= h >> 33;
+    return (size_t)h;
 }
 
 typedef struct {
@@ -1352,9 +1365,10 @@ static bool gather_arch_seen_snap(void *user, const char *name) {
     return dir_snap_push(ctx->snap, name);
 }
 
-/* Cached per-month lookup of archived .seen.* marks for one message: lists each archive month at most once per run
-   (renewing `ctl` during enumeration and surfacing any vanished/unreadable month as S_DAMAGED) and finds the target
-   ID's marks in O(log N) via binary search on the heapsorted month snapshot. */
+/* Cached per-month lookup of archived .seen.* marks for one message: stores months in an O(1) amortized
+   open-addressed hash table (<= 50% load factor), lists each archive month at most once per run (renewing `ctl`
+   during enumeration and surfacing any vanished/unreadable month as S_DAMAGED), and finds the target ID's marks
+   in O(log N) via binary search on the heapsorted month snapshot. */
 static s_result arch_seen_cache_marks(arch_seen_cache *c, const char *folder, const char *id,
                                       archive_slot_ctl *ctl,
                                       void (*pause)(void *user, const char *stage), void *pause_user,
@@ -1367,36 +1381,66 @@ static s_result arch_seen_cache_marks(arch_seen_cache *c, const char *folder, co
     message_free(&am);
     if (mr != S_OK) return mr;
     arch_month_entry *ent = NULL;
-    for (size_t i = 0; i < c->count; i++) {
-        if (same(c->items[i].month, month)) {
-            ent = &c->items[i];
-            break;
+    size_t mh = arch_month_hash(month);
+    if (c->cap > 0) {
+        size_t mask = c->cap - 1;
+        for (size_t idx = mh & mask;; idx = (idx + 1) & mask) {
+#ifdef HELIO_TEST_HOOKS
+            archive_month_cache_cmps++;
+#endif
+            if (!c->items[idx].month[0]) break;
+            if (same(c->items[idx].month, month)) {
+                ent = &c->items[idx];
+                break;
+            }
         }
     }
     if (!ent) {
-        if (c->count == c->cap) {
-            size_t cap = c->cap ? c->cap * 2 : 8;
-            arch_month_entry *ni = p_alloc(cap * sizeof *ni);
-            if (!ni) return S_DAMAGED;
-            for (size_t i = 0; i < c->count; i++) ni[i] = c->items[i];
-            p_free(c->items);
-            c->items = ni, c->cap = cap;
-        }
-        ent = &c->items[c->count];
-        for (size_t i = 0; i < 8; i++) ent->month[i] = month[i];
-        ent->snap = (dir_snap){0};
+        dir_snap fresh = {0};
         if (pause) pause(pause_user, "before-arch-cache-list");
-        arch_seen_gather_ctx gctx = {.snap = &ent->snap, .ctl = ctl};
+        arch_seen_gather_ctx gctx = {.snap = &fresh, .ctl = ctl};
         p_result lr = arch_list(folder, month, gather_arch_seen_snap, &gctx, NULL);
         if (ctl && (ctl->expired || ctl->beat_failed)) {
-            dir_snap_free(&ent->snap);
+            dir_snap_free(&fresh);
             return ctl->beat_failed ? S_DAMAGED : S_NOTHING;
         }
-        if (lr != P_OK || ent->snap.failed) {
-            dir_snap_free(&ent->snap);
+        if (lr != P_OK || fresh.failed) {
+            dir_snap_free(&fresh);
             return S_DAMAGED;
         }
-        dir_snap_sort(&ent->snap);
+        dir_snap_sort(&fresh);
+        if ((c->count + 1) * 2 > c->cap) {
+            size_t ncap = c->cap ? c->cap * 2 : 16;
+            arch_month_entry *ni = p_alloc(ncap * sizeof *ni);
+            if (!ni) {
+                dir_snap_free(&fresh);
+                return S_DAMAGED;
+            }
+            for (size_t i = 0; i < ncap; i++) ni[i] = (arch_month_entry){0};
+            size_t nmask = ncap - 1;
+            for (size_t i = 0; i < c->cap; i++) {
+                if (!c->items[i].month[0]) continue;
+                size_t idx = arch_month_hash(c->items[i].month) & nmask;
+                while (ni[idx].month[0]) idx = (idx + 1) & nmask;
+                ni[idx] = c->items[i];
+            }
+            p_free(c->items);
+            c->items = ni, c->cap = ncap;
+        }
+        size_t mask = c->cap - 1;
+        size_t idx = mh & mask;
+        while (c->items[idx].month[0]) {
+#ifdef HELIO_TEST_HOOKS
+            archive_month_cache_cmps++;
+#endif
+            idx = (idx + 1) & mask;
+        }
+#ifdef HELIO_TEST_HOOKS
+        if (c->count == 0) archive_month_cache_cmps++;
+#endif
+        ent = &c->items[idx];
+        for (size_t i = 0; i < 8; i++) ent->month[i] = month[i];
+        ent->snap = fresh;
         c->count++;
     }
     size_t id_n = len(id);
@@ -3000,6 +3044,217 @@ static void cleanup_aborted_daily_slot(const archive_slot_ctl *ctl, const char *
     }
 }
 
+static bool is_day_prefix(const char *s) {
+    for (int i = 0; i < 10; i++) {
+        if (i == 4 || i == 7) {
+            if (s[i] != '-') return false;
+        } else if (s[i] < '0' || s[i] > '9') return false;
+    }
+    return true;
+}
+
+typedef struct {
+    str_list pubs;
+    str_list closings;
+    bool oom;
+} orphan_pub_scan;
+
+static bool gather_orphan_pub_cb(void *user, const char *name) {
+    orphan_pub_scan *sc = user;
+    size_t n = len(name);
+    if (n < 16 || !is_day_prefix(name)) return true;
+    if (starts(name + 10, ".pub.") && name[15]) {
+        if (!list_push(&sc->pubs, name, n)) { sc->oom = true; return false; }
+    } else if (starts(name + 10, ".closing.") && name[19]) {
+        bool all_digits = true;
+        for (size_t i = 19; i < n; i++)
+            if (name[i] < '0' || name[i] > '9') { all_digits = false; break; }
+        if (all_digits && !list_push(&sc->closings, name, n)) { sc->oom = true; return false; }
+    }
+    return true;
+}
+
+/* Sweep orphan summary/<day>.pub.<unique> files across all days (including prior days after UTC rollover):
+   - If <day>.archived exists: remove immediately (no age delay), preserving <day>.archived.
+   - If an unrevoked <day>.closing.<gen> names <unique>: preserve the live publisher's move source.
+   - Otherwise (unowned): read stored close_ts (falling back to p_file_mtime) and remove when now > ts && now - ts >= 60s.
+   - Concurrent disappearance (P_MISSING) succeeds; read/list/unlink faults surface as S_DAMAGED with ARCHIVE_FAIL_READ/WRITE. */
+static s_result sweep_orphan_pubs(const char *sdir, uint64_t now, archive_fail_kind *kind_out) {
+    orphan_pub_scan sc = {0};
+#ifdef HELIO_TEST_HOOKS
+    p_result lr = archive_fail_pub_list ? P_FAILED : p_list(sdir, gather_orphan_pub_cb, &sc);
+#else
+    p_result lr = p_list(sdir, gather_orphan_pub_cb, &sc);
+#endif
+    if (sc.oom) {
+        list_free(&sc.pubs), list_free(&sc.closings);
+        set_fail_kind(kind_out, ARCHIVE_FAIL_OOM);
+        return S_DAMAGED;
+    }
+    if (lr == P_MISSING) {
+        list_free(&sc.pubs), list_free(&sc.closings);
+        return S_OK;
+    }
+    if (lr != P_OK) {
+        list_free(&sc.pubs), list_free(&sc.closings);
+        set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
+        return S_DAMAGED;
+    }
+    s_result res = S_OK;
+    for (size_t i = 0; i < sc.pubs.count && res == S_OK; i++) {
+        const char *pname = sc.pubs.items[i];
+        char cand_day[11];
+        for (int k = 0; k < 10; k++) cand_day[k] = pname[k];
+        cand_day[10] = 0;
+        const char *tok = pname + 15;
+        text pp = {0}, amark = {0};
+        add(&pp, sdir), add(&pp, "/"), add(&pp, pname);
+        add(&amark, sdir), add(&amark, "/"), add(&amark, cand_day), add(&amark, ".archived");
+        if (pp.failed || amark.failed) {
+            text_free(&pp), text_free(&amark);
+            set_fail_kind(kind_out, ARCHIVE_FAIL_OOM);
+            res = S_DAMAGED;
+            break;
+        }
+        uint64_t amt = 0;
+        p_result ar = p_file_mtime(amark.data, &amt);
+        text_free(&amark);
+        if (ar == P_OK) {
+#ifdef HELIO_TEST_HOOKS
+            p_result rm = archive_fail_pub_remove ? P_FAILED : p_remove(pp.data);
+#else
+            p_result rm = p_remove(pp.data);
+#endif
+            if (rm != P_OK && rm != P_MISSING) {
+                set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
+                res = S_DAMAGED;
+            }
+            text_free(&pp);
+            continue;
+        }
+        if (ar != P_MISSING) {
+            set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
+            res = S_DAMAGED;
+            text_free(&pp);
+            break;
+        }
+        bool owned = false;
+        for (size_t j = 0; j < sc.closings.count && !owned && res == S_OK; j++) {
+            const char *cname = sc.closings.items[j];
+            bool same_day = true;
+            for (int k = 0; k < 10; k++) if (cname[k] != cand_day[k]) { same_day = false; break; }
+            if (!same_day) continue;
+            text cp = {0}, vp = {0};
+            add(&cp, sdir), add(&cp, "/"), add(&cp, cname);
+            add(&vp, sdir), add(&vp, "/"), add(&vp, cname), add(&vp, ".void");
+            if (cp.failed || vp.failed) {
+                text_free(&cp), text_free(&vp);
+                set_fail_kind(kind_out, ARCHIVE_FAIL_OOM);
+                res = S_DAMAGED;
+                break;
+            }
+            uint64_t vmt = 0;
+            p_result vr = p_file_mtime(vp.data, &vmt);
+            text_free(&vp);
+            if (vr == P_OK) {
+                text_free(&cp);
+                continue;
+            }
+            if (vr != P_MISSING) {
+                text_free(&cp);
+                set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
+                res = S_DAMAGED;
+                break;
+            }
+            char *cd = NULL;
+            size_t cl = 0;
+            p_result cr = p_read(cp.data, 128, &cd, &cl);
+            text_free(&cp);
+            if (cr == P_MISSING) {
+                p_free(cd);
+                continue;
+            }
+            if (cr != P_OK) {
+                p_free(cd);
+                set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
+                res = S_DAMAGED;
+                break;
+            }
+            uint64_t cts = 0;
+            text ctok = {0};
+            bool parsed = parse_closing_file(cd, cl, &cts, &ctok);
+            p_free(cd);
+            if (ctok.failed) {
+                text_free(&ctok);
+                set_fail_kind(kind_out, ARCHIVE_FAIL_OOM);
+                res = S_DAMAGED;
+                break;
+            }
+            if (parsed && ctok.length > 0 && same(ctok.data, tok)) owned = true;
+            text_free(&ctok);
+        }
+        if (res != S_OK || owned) {
+            text_free(&pp);
+            continue;
+        }
+        char *pd = NULL;
+        size_t pl = 0;
+        p_result pr = p_read(pp.data, 64, &pd, &pl);
+        if (pr == P_MISSING) {
+            p_free(pd);
+            text_free(&pp);
+            continue;
+        }
+        if (pr != P_OK) {
+            p_free(pd);
+            text_free(&pp);
+            set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
+            res = S_DAMAGED;
+            break;
+        }
+        uint64_t ts = 0;
+        bool ts_ok = false;
+        if (pl > 0 && pd[0] >= '0' && pd[0] <= '9') {
+            size_t k = 0;
+            while (k < pl && pd[k] >= '0' && pd[k] <= '9') {
+                ts = ts * 10 + (uint64_t)(pd[k] - '0');
+                k++;
+            }
+            if (k == pl || pd[k] == '\n' || pd[k] == '\r') ts_ok = true;
+        }
+        p_free(pd);
+        if (!ts_ok) {
+            uint64_t mt = 0;
+            p_result mr = p_file_mtime(pp.data, &mt);
+            if (mr == P_MISSING) {
+                text_free(&pp);
+                continue;
+            }
+            if (mr != P_OK) {
+                text_free(&pp);
+                set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
+                res = S_DAMAGED;
+                break;
+            }
+            ts = mt;
+        }
+        if (ts > 0 && now > ts && now - ts >= SLOT_STALE_US) {
+#ifdef HELIO_TEST_HOOKS
+            p_result rm = archive_fail_pub_remove ? P_FAILED : p_remove(pp.data);
+#else
+            p_result rm = p_remove(pp.data);
+#endif
+            if (rm != P_OK && rm != P_MISSING) {
+                set_fail_kind_cleanup(kind_out, ARCHIVE_FAIL_WRITE);
+                res = S_DAMAGED;
+            }
+        }
+        text_free(&pp);
+    }
+    list_free(&sc.pubs), list_free(&sc.closings);
+    return res;
+}
+
 s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *kind_out,
                           void (*pause)(void *user, const char *stage), void *pause_user) {
     if (kind_out) *kind_out = ARCHIVE_FAIL_NONE;
@@ -3023,8 +3278,9 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
     if (got == P_OK) {
         p_result sr = p_sync(mark.data);
         if (sr == P_OK) {
+            s_result sw = sweep_orphan_pubs(sdir.data, now, kind_out);
             text_free(&day), text_free(&sdir), text_free(&mark), text_free(&unique);
-            return S_OK;
+            return sw;
         }
         if (sr != P_MISSING) {
             set_fail_kind(kind_out, p_oom() ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_WRITE);
@@ -3273,10 +3529,14 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
     arch_seen_cache_free(&daily_acache);
     uint64_t fin_now = p_now();
     if (res == S_OK && !owner_expired && fin_now >= day_start && fin_now < day_end) {
-        /* Publish .archived through a single exclusive .closing.<gen> Dekker barrier and per-publisher
-           unique .pub.<unique> source file: pre-check slots, create .pub.<unique>, acquire .closing.<gen>
-           exclusively (storing `<close_ts> <unique>\n`), re-verify all 10 slots [start_slot..10), move
-           .pub.<unique> -> .archived via kernel-atomic p_move_excl, and release .closing.<gen>. */
+        /* Publish .archived through a monotonic .closing.<gen> barrier/revocation record and a per-publisher
+           .pub.<unique> p_move_excl source: (1) pre-check slots, (2) acquire .closing.<gen> exclusively
+           (storing `<close_ts> <unique>\n`), (3) check .closing.<gen>.void, (4) create .pub.<unique>
+           (storing `<close_ts>\n`), (5) re-check .closing.<gen>.void in case retirement raced creation,
+           (6) re-verify all slots [start_slot..10), (7) kernel-atomically move .pub.<unique> -> .archived
+           via p_move_excl, and (8) release .closing.<gen>. Stale barriers are retired via .void + .pub unlink
+           + .closing unlink, and sweep_orphan_pubs recovers any post-retirement orphan .pub.<unique> left if
+           the publisher died between (4) and (5) or across UTC rollover. */
         bool all_finished = false;
         res = slots_all_finished(sdir.data, day.data, start_slot, end_slot, exhausted, fin_now, &all_finished, kind_out);
         if (res == S_OK && all_finished) {
@@ -3292,8 +3552,10 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
                 add_number(&pbody, close_ts, 0), add(&pbody, "\n");
                 add_number(&cbody, close_ts, 0), add(&cbody, " "), add(&cbody, unique.data), add(&cbody, "\n");
                 bool oom = cg.failed || cv.failed || pub.failed || pbody.failed || cbody.failed;
-                /* Acquire .closing.<gen> (naming <unique>) BEFORE creating .pub.<unique> so any crash after
-                   .pub.<unique> creation is always discoverable and cleaned up by closing_probe. */
+                /* Acquire .closing.<gen> (naming <unique>) before creating .pub.<unique> so normal retirement
+                   discovers and unlinks .pub.<unique> through .closing.<gen>; any post-retirement orphan created
+                   by a publisher that dies between .pub.<unique> creation and its second .void check is cleaned
+                   up by sweep_orphan_pubs once stale (>= 60s) or once .archived exists. */
                 p_result cw = oom ? P_FAILED : p_create_excl(cg.data, cbody.data, cbody.length);
                 text_free(&cbody);
                 if (cw == P_OK) {
@@ -3311,9 +3573,11 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
                     bool published = false;
                     bool expired_by_peer = false;
                     if (res == S_OK && !retired) {
+                        if (pause) pause(pause_user, "before-pub-create");
                         p_result pw = p_create_excl(pub.data, pbody.data, pbody.length);
                         if (pw == P_OK) {
                             pub_created = true;
+                            if (pause) pause(pause_user, "after-pub-create");
                             /* Re-check .void in case retirement raced .pub.<unique> creation. */
                             p_result vr2 = p_file_mtime(cv.data, &vmt);
                             if (vr2 == P_OK) retired = true;
@@ -3396,6 +3660,7 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
             }
         }
     }
+    if (res == S_OK) res = sweep_orphan_pubs(sdir.data, p_now(), kind_out);
     text_free(&day), text_free(&sdir), text_free(&mark), text_free(&unique);
     return res;
 }

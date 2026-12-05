@@ -37,12 +37,15 @@ extern bool archive_fail_batch_oom_persist;
 extern bool archive_fail_sync_oom;
 extern bool archive_fail_daily_hold;
 extern bool archive_fail_slot_remove;
+extern bool archive_fail_pub_remove;
+extern bool archive_fail_pub_list;
 extern int archive_fail_slot_done;
 extern bool archive_fail_slot_claim_unflushed;
 extern bool archive_fail_unlink_ambiguous;
 extern bool archive_fail_slot_beat;
 extern size_t archive_fail_slot_beat_after;
 extern size_t archive_emitted_cmps;
+extern size_t archive_month_cache_cmps;
 extern bool helio_fail_snapshot_hold;
 extern bool watch_fail_session_oom;
 extern size_t plat_fail_alloc_after;
@@ -522,6 +525,18 @@ int racer(int count, char **args) {
             return racer(count - 1, args + 1);
         return helio(count - 1, args + 1);
     }
+    if (count >= 3 && same(args[1], "--fail-pub-remove-cli")) {
+        archive_fail_pub_remove = true;
+        if (same(args[2], "--pause-cli") || same(args[2], "--batch-size") || same(args[2], "--now"))
+            return racer(count - 1, args + 1);
+        return helio(count - 1, args + 1);
+    }
+    if (count >= 3 && same(args[1], "--fail-pub-list-cli")) {
+        archive_fail_pub_list = true;
+        if (same(args[2], "--pause-cli") || same(args[2], "--batch-size") || same(args[2], "--now"))
+            return racer(count - 1, args + 1);
+        return helio(count - 1, args + 1);
+    }
     if (count >= 3 && same(args[1], "--fail-slot-done-cli")) {
         archive_fail_slot_done = 1;
         return helio(count - 1, args + 1);
@@ -609,7 +624,7 @@ int racer(int count, char **args) {
         return helio(count - 2, args + 2);
     }
     if (count >= 3 && same(args[1], "--count-list-cli")) {
-        plat_list_calls = 0, plat_list_entries = 0, archive_emitted_cmps = 0;
+        plat_list_calls = 0, plat_list_entries = 0, archive_emitted_cmps = 0, archive_month_cache_cmps = 0;
         bool chain = same(args[2], "--batch-size") || same(args[2], "--pause-cli") || same(args[2], "--now")
             || same(args[2], "--now-step") || same(args[2], "--now-list-step")
             || (starts(args[2], "--fail-") && len(args[2]) > 10 && same(args[2] + len(args[2]) - 4, "-cli"));
@@ -617,7 +632,8 @@ int racer(int count, char **args) {
         text line = {0};
         add(&line, "list_calls="), add_number(&line, plat_list_calls, 0);
         add(&line, " list_entries="), add_number(&line, plat_list_entries, 0);
-        add(&line, " emitted_cmps="), add_number(&line, archive_emitted_cmps, 0), add(&line, "\n");
+        add(&line, " emitted_cmps="), add_number(&line, archive_emitted_cmps, 0);
+        add(&line, " month_cache_cmps="), add_number(&line, archive_month_cache_cmps, 0), add(&line, "\n");
         if (!line.failed) p_error(line.data);
         text_free(&line);
         return rc;

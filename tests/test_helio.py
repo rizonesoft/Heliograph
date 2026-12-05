@@ -5145,6 +5145,234 @@ class Archive(Base):
             t_40k = sorted(t40_samples)[1]
         self.assertLessEqual(t_40k, t_20k * 2.5, f"40,000 files median ({t_40k:.3f}s) exceeded 2.5x of 20,000 files median ({t_20k:.3f}s)")
 
+    def test_orphan_pub_after_retirement_is_cleaned(self):
+        """D01 T01 §42: live .closing protects .pub, post-retirement orphan survives <60s and sweeps at >=60s,
+        already-archived day and UTC rollover sweep immediately, and read/write faults surface cleanly."""
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith("HELIO_")}
+        day_us = 1750000000_000_000  # 2025-06-15T15:06:40Z
+        day_iso = "2025-06-15"
+        next_day_us = day_us + 86400 * 1_000_000  # 2025-06-16T15:06:40Z
+        next_day_iso = "2025-06-16"
+
+        def init_day(st, ts):
+            put(st / "helio.conf", "project: os\n")
+            self.assertEqual(subprocess.run([str(RACER), "--now", str(ts), "init", "--store", str(st)],
+                                            capture_output=True, timeout=30, cwd=st, env=clean_env).returncode, 0)
+            self.assertEqual(subprocess.run([str(RACER), "--now", str(ts), "summary", "--store", str(st)],
+                                            capture_output=True, timeout=30, cwd=st, env=clean_env).returncode, 0)
+
+        def pubs_for(st, d):
+            return sorted(p.name for p in (st / "summary").glob(f"{d}.pub.*"))
+
+        # (a) Live unrevoked .closing.0 protects its .pub.<unique>; concurrent inbox preserves it and publisher finishes .archived.
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as ptmp:
+            st, pdir = Path(tmp), Path(ptmp)
+            init_day(st, day_us)
+            p1 = subprocess.Popen(
+                [str(RACER), "--now", str(day_us), "--pause-cli", "after-pub-create", str(pdir),
+                 "inbox", "--store", str(st), "--as", "os/userland"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=st, env=clean_env,
+            )
+            try:
+                self.wait_for(pdir / "paused.after-pub-create")
+                self.assertTrue((st / f"summary/{day_iso}.closing.0").exists())
+                live_pubs = pubs_for(st, day_iso)
+                self.assertEqual(len(live_pubs), 1, live_pubs)
+                self.assertFalse((st / f"summary/{day_iso}.archived").exists())
+                # Concurrent inbox 10s later MUST preserve the live publisher's .pub.<unique>.
+                r_conc = subprocess.run(
+                    [str(RACER), "--now", str(day_us + 10_000_000), "inbox", "--store", str(st), "--as", "os/userland"],
+                    capture_output=True, timeout=30, cwd=st, env=clean_env,
+                )
+                self.assertIn(r_conc.returncode, (0, 1), r_conc.stderr)
+                self.assertEqual(pubs_for(st, day_iso), live_pubs, "live unrevoked .closing.0 must protect .pub.<unique>")
+                put(pdir / "resume.after-pub-create", "go\n")
+                _, err1 = p1.communicate(timeout=30)
+            finally:
+                if p1.poll() is None:
+                    p1.kill()
+            self.assertIn(p1.returncode, (0, 1), err1)
+            self.assertTrue((st / f"summary/{day_iso}.archived").exists(), "resumed publisher must publish .archived")
+            self.assertEqual(pubs_for(st, day_iso), [])
+
+        # (b) Post-retirement .pub.<unique> creation race: publisher pauses after first .void check, peer retires
+        # .closing.0 while .archived stays absent, publisher creates .pub.<unique> and exits before second .void check.
+        # Unowned .pub.<unique> survives at +59s and is cleaned up at +60s while .archived stays absent.
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as ptmp1, tempfile.TemporaryDirectory() as ptmp2:
+            st, pdir1, pdir2 = Path(tmp), Path(ptmp1), Path(ptmp2)
+            init_day(st, day_us)
+            p1 = subprocess.Popen(
+                [str(RACER), "--now", str(day_us), "--pause-cli", "before-pub-create,after-pub-create", str(pdir1),
+                 "inbox", "--store", str(st), "--as", "os/userland"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=st, env=clean_env,
+            )
+            try:
+                self.wait_for(pdir1 / "paused.before-pub-create")
+                self.assertTrue((st / f"summary/{day_iso}.closing.0").exists())
+                self.assertEqual(pubs_for(st, day_iso), [])
+                self.assertFalse((st / f"summary/{day_iso}.archived").exists())
+                # Peer runs at +65s, retires and unlinks .closing.0, pauses at after-closing-claim before .archived exists.
+                p2 = subprocess.Popen(
+                    [str(RACER), "--now", str(day_us + 65_000_000), "--pause-cli", "after-closing-claim", str(pdir2),
+                     "inbox", "--store", str(st), "--as", "os/userland"],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=st, env=clean_env,
+                )
+                try:
+                    self.wait_for(pdir2 / "paused.after-closing-claim")
+                finally:
+                    p2.kill()
+                    p2.communicate(timeout=15)
+                self.assertTrue((st / f"summary/{day_iso}.closing.0.void").exists())
+                self.assertFalse((st / f"summary/{day_iso}.closing.0").exists())
+                self.assertFalse((st / f"summary/{day_iso}.archived").exists())
+                # Clear peer's .closing.1 so no live closing record remains, then resume p1 to create orphan .pub.<u1>.
+                c1 = st / f"summary/{day_iso}.closing.1"
+                if c1.exists():
+                    c1.unlink()
+                put(pdir1 / "resume.before-pub-create", "go\n")
+                self.wait_for(pdir1 / "paused.after-pub-create")
+            finally:
+                p1.kill()
+                p1.communicate(timeout=15)
+            orphans = pubs_for(st, day_iso)
+            self.assertEqual(len(orphans), 1, orphans)
+            self.assertFalse((st / f"summary/{day_iso}.closing.0").exists())
+            self.assertFalse((st / f"summary/{day_iso}.archived").exists())
+            # Hold an active slot so subsequent inboxes do not publish .archived (testing the stale-without-.archived path).
+            put(st / f"summary/{day_iso}.slot.9", f"{day_us + 59_000_000}\n")
+            r59 = subprocess.run(
+                [str(RACER), "--now", str(day_us + 59_000_000), "inbox", "--store", str(st), "--as", "os/userland"],
+                capture_output=True, timeout=30, cwd=st, env=clean_env,
+            )
+            self.assertIn(r59.returncode, (0, 1), r59.stderr)
+            self.assertEqual(pubs_for(st, day_iso), orphans, "unowned .pub must survive below 60s")
+            self.assertFalse((st / f"summary/{day_iso}.archived").exists())
+            # Fault injection: failed unlink preserves .pub and exits 3 with write diagnostic.
+            put(st / f"summary/{day_iso}.slot.9", f"{day_us + 60_000_000}\n")
+            r_wfail = subprocess.run(
+                [str(RACER), "--now", str(day_us + 60_000_000), "--fail-pub-remove-cli",
+                 "inbox", "--store", str(st), "--as", "os/userland"],
+                capture_output=True, timeout=30, cwd=st, env=clean_env,
+            )
+            self.assertEqual(r_wfail.returncode, 3, r_wfail.stderr)
+            self.assertIn(b"daily archive failed:", r_wfail.stderr)
+            self.assertIn(b"write error", r_wfail.stderr)
+            self.assertEqual(pubs_for(st, day_iso), orphans, "failed unlink must preserve .pub")
+            # Retry once fault clears: at +60s, unowned orphan .pub.<unique> is removed while .archived stays absent.
+            r60 = subprocess.run(
+                [str(RACER), "--now", str(day_us + 60_000_000), "inbox", "--store", str(st), "--as", "os/userland"],
+                capture_output=True, timeout=30, cwd=st, env=clean_env,
+            )
+            self.assertIn(r60.returncode, (0, 1), r60.stderr)
+            self.assertEqual(pubs_for(st, day_iso), [], "unowned .pub must be removed at >=60s")
+            self.assertFalse((st / f"summary/{day_iso}.archived").exists())
+
+        # (c) Already-archived day removes .pub.<unique> immediately (+0s) without changing .archived,
+        # (d) UTC rollover cleans yesterday's orphan alongside today's .archived leaving today's .archived unchanged,
+        # and (e) failed listing preserves .pub and exits 3 with read diagnostic while clean retry succeeds.
+        with tempfile.TemporaryDirectory() as tmp:
+            st = Path(tmp)
+            init_day(st, next_day_us)
+            today_mark = st / f"summary/{next_day_iso}.archived"
+            put(today_mark, "today-mark\n")
+            put(st / f"summary/{next_day_iso}.pub.fresh", f"{next_day_us}\n")
+            put(st / f"summary/{day_iso}.pub.yest", f"{day_us}\n")
+            # Listing failure on summary/ preserves both .pub files and reports read failure.
+            r_rfail = subprocess.run(
+                [str(RACER), "--now", str(next_day_us), "--fail-pub-list-cli",
+                 "inbox", "--store", str(st), "--as", "os/userland"],
+                capture_output=True, timeout=30, cwd=st, env=clean_env,
+            )
+            self.assertEqual(r_rfail.returncode, 3, r_rfail.stderr)
+            self.assertIn(b"daily archive failed:", r_rfail.stderr)
+            self.assertIn(b"unreadable archive metadata", r_rfail.stderr)
+            self.assertEqual(pubs_for(st, next_day_iso), [f"{next_day_iso}.pub.fresh"])
+            self.assertEqual(pubs_for(st, day_iso), [f"{day_iso}.pub.yest"])
+            # Clean inbox sweeps both today's +0s orphan (already archived) and yesterday's rollover orphan.
+            r_ok = subprocess.run(
+                [str(RACER), "--now", str(next_day_us), "inbox", "--store", str(st), "--as", "os/userland"],
+                capture_output=True, timeout=30, cwd=st, env=clean_env,
+            )
+            self.assertIn(r_ok.returncode, (0, 1), r_ok.stderr)
+            self.assertEqual(pubs_for(st, next_day_iso), [])
+            self.assertEqual(pubs_for(st, day_iso), [])
+            self.assertEqual(today_mark.read_bytes(), b"today-mark\n")
+            # Second sweep with no orphans left (concurrent disappearance / clean state) succeeds cleanly.
+            r_again = subprocess.run(
+                [str(RACER), "--now", str(next_day_us), "inbox", "--store", str(st), "--as", "os/userland"],
+                capture_output=True, timeout=30, cwd=st, env=clean_env,
+            )
+            self.assertIn(r_again.returncode, (0, 1), r_again.stderr)
+
+    def test_multi_month_broadcast_recovery_is_linear(self):
+        """D01 T01 §42: arch_seen_cache_marks hash table recovers archived-only multi-month broadcasts in O(1)
+        amortized per month while preserving held broadcasts awaiting a reader."""
+        import calendar
+        now_us = 1750000000_000_000  # 2025-06-15T15:06:40Z
+
+        def run_months(n_months):
+            with tempfile.TemporaryDirectory() as tmp:
+                st = Path(tmp)
+                put(st / "helio.conf", "project: os\n")
+                self.assertEqual(run(st, "init", me=None).returncode, 0)
+                self.assertEqual(run(st, "summary", me=None).returncode, 0)
+                # Two active readers for os/all: os/a and os/b.
+                self.assertEqual(run(st, "hello", "claude", "--session", "sa", me="os/a").returncode, 0)
+                self.assertEqual(run(st, "hello", "claude", "--session", "sb", me="os/b").returncode, 0)
+                elig_ids = []
+                for idx in range(n_months):
+                    year = 2020 + idx // 12
+                    month = 1 + idx % 12
+                    ym = f"{year:04d}-{month:02d}"
+                    ts_s = calendar.timegm((year, month, 15, 0, 0, 0, 0, 0, 0))
+                    ts_us = ts_s * 1_000_000 + 100 + idx
+                    iso = f"{ym}-15T00:00:00Z"
+                    mid = f"{ts_us:016d}-aa{idx:04x}"
+                    elig_ids.append((mid, ym))
+                    body = f"id: {mid}\ntime: {iso}\nfrom: os/main\nto: os/all\nkind: headsup\nabout: \nurgency: next\nre: \ndue: \nlength: 2\nsubject: m{idx}\n\nok".encode("utf-8")
+                    # Live duplicate post (NO live .seen.* marks) + archived copy with qualifying .seen.* marks ONLY in archive/<ym>/.
+                    (st / f"messages/{mid}.post").write_bytes(body)
+                    adir = st / f"archive/{ym}"
+                    adir.mkdir(parents=True, exist_ok=True)
+                    (adir / f"{mid}.post").write_bytes(body)
+                    (adir / f"{mid}.seen.os+a").write_bytes(b"seen\n")
+                    (adir / f"{mid}.seen.os+b").write_bytes(b"seen\n")
+                # Also add a held broadcast in 2020-01 awaiting os/b (only os/a archived seen mark): MUST remain live!
+                held_us = calendar.timegm((2020, 1, 16, 0, 0, 0, 0, 0, 0)) * 1_000_000 + 50
+                held_id = f"{held_us:016d}-bb0001"
+                held_body = f"id: {held_id}\ntime: 2020-01-16T00:00:00Z\nfrom: os/main\nto: os/all\nkind: headsup\nabout: \nurgency: next\nre: \ndue: \nlength: 4\nsubject: held\n\nhold".encode("utf-8")
+                (st / f"messages/{held_id}.post").write_bytes(held_body)
+                (st / f"archive/2020-01/{held_id}.post").write_bytes(held_body)
+                (st / f"archive/2020-01/{held_id}.seen.os+a").write_bytes(b"seen\n")
+
+                r = subprocess.run(
+                    [str(RACER), "--count-list-cli", "--now", str(now_us), "archive", "--store", str(st)],
+                    capture_output=True, timeout=60,
+                )
+                self.assertEqual(r.returncode, 0, r.stderr)
+                m = re.search(rb"month_cache_cmps=(\d+)", r.stderr)
+                self.assertIsNotNone(m, r.stderr)
+                cmps = int(m.group(1))
+                # Exact live IDs removed vs retained.
+                remaining = sorted(p.name for p in (st / "messages").glob("*.post"))
+                self.assertEqual(remaining, [f"{held_id}.post"], f"expected only held broadcast to remain, got {remaining}")
+                # Read back archived posts and marks intact.
+                for mid, ym in (elig_ids[0], elig_ids[-1]):
+                    shown = run(st, "show", mid, "--json", me="os/a")
+                    self.assertEqual(shown.returncode, 0, shown.stderr)
+                    sj = json.loads(shown.stdout.decode())
+                    self.assertTrue(sj["archived"], sj)
+                    self.assertTrue((st / f"archive/{ym}/{mid}.seen.os+a").exists())
+                    self.assertTrue((st / f"archive/{ym}/{mid}.seen.os+b").exists())
+                return cmps
+
+        cmps_16 = run_months(16)
+        cmps_32 = run_months(32)
+        self.assertGreaterEqual(cmps_16, 16, f"expected >= 1 probe per month for 16 months, got {cmps_16}")
+        self.assertGreaterEqual(cmps_32, 32, f"expected >= 1 probe per month for 32 months, got {cmps_32}")
+        self.assertLessEqual(cmps_32, cmps_16 * 2.5,
+                             f"month_cache_cmps grew super-linearly: 16 months={cmps_16}, 32 months={cmps_32}")
+
 
 class HoldBase(Base):
     """A second process that holds a store folder, and probes of what the platform met (D01 T01 §24, §25)."""
