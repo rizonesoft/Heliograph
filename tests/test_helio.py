@@ -4289,8 +4289,9 @@ class Archive(Base):
             self.assertFalse((st / f"messages/{jid}.post").exists())
             self.assertTrue((st / f"summary/{day_iso}.archived").exists())
 
-        # (f) Slow progressing enumeration (2s per callback across 35 posts = 70s+ before first unlink) renews .slot.9
-        #     during gather_batch/attach_events so a peer checking past 60s from claim leaves .archived absent.
+        # (f) Slow progressing enumeration (2s per directory entry callback via --now-list-step, NOT per clock read):
+        #     at entry 32 (initial_ts + 64s), paused inside gather_batch, .slot.9 has already been renewed (< initial_ts + 65s)
+        #     so a peer scheduled independently at initial_ts + 65s sees a past-but-live renewal and leaves .archived absent.
         with tempfile.TemporaryDirectory() as tmp:
             st, pdir = Path(tmp) / "store", Path(tmp) / "pause"
             st.mkdir(), pdir.mkdir()
@@ -4306,7 +4307,7 @@ class Archive(Base):
                 put(st / f"messages/{jid}.link.0000", l0)
                 put(st / f"messages/{jid}.link.0001", l1)
             p_enum = subprocess.Popen(
-                [str(RACER), "--now-step", str(day_us), "2000000", "--pause-cli", "after-slot-claim,during-gather-batch", str(pdir),
+                [str(RACER), "--now-list-step", str(day_us), "2000000", "--pause-cli", "after-slot-claim,during-gather-batch", str(pdir),
                  "inbox", "--store", str(st), "--as", "os/userland"],
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=st, env=clean,
             )
@@ -4316,11 +4317,12 @@ class Archive(Base):
                 put(pdir / "resume.after-slot-claim", "go")
                 self.wait_for(pdir / "paused.during-gather-batch")
                 renewed_ts = int((st / f"summary/{day_iso}.slot.9").read_text().strip())
+                peer_now = initial_ts + 65_000_000
                 self.assertGreaterEqual(renewed_ts, initial_ts + 60_000_000,
-                                        f"slow enumeration must renew slot.9 past 60s inside gather_batch: {initial_ts} -> {renewed_ts}")
-                # Peer runs strictly AFTER renewed_ts (and past initial_ts + 60s) WHILE owner is paused inside gather_batch.
-                peer_now = renewed_ts + 1_000_000
-                self.assertGreater(peer_now, initial_ts + 60_000_000)
+                                        f"slow enumeration must renew slot.9 past 60s by entry 32: {initial_ts} -> {renewed_ts}")
+                self.assertLess(renewed_ts, peer_now,
+                                f"renewed timestamp {renewed_ts} must be strictly earlier than scheduled peer check {peer_now}")
+                # Peer runs at the independently scheduled instant initial_ts + 65s while owner is paused inside gather_batch.
                 r_peer = run_at(st, peer_now, "inbox", me="os/userland")
                 self.assertIn(r_peer.returncode, (0, 1), r_peer.stderr)
                 self.assertFalse((st / f"summary/{day_iso}.archived").exists(), "peer must not publish .archived during slow enumeration")

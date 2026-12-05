@@ -834,7 +834,7 @@ typedef struct {
     const char *after;
     bool truncated;
     archive_slot_ctl *ctl;
-    bool paused_gather;
+    size_t entries;
 } batch_ctx;
 
 static bool list_contains(const str_list *l, const char *s, size_t n) {
@@ -846,8 +846,7 @@ static bool list_contains(const str_list *l, const char *s, size_t n) {
 static bool gather_batch(void *user, const char *name) {
     batch_ctx *b = user;
     if (b->ctl && !slot_ctl_beat(b->ctl)) return false;
-    if (b->ctl && b->ctl->pause && !b->paused_gather && b->ctl->beat_writes >= 4) {
-        b->paused_gather = true;
+    if (b->ctl && b->ctl->pause && ++b->entries == 32) {
         b->ctl->pause(b->ctl->pause_user, "during-gather-batch");
     }
     size_t n = len(name);

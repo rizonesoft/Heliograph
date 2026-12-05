@@ -20,6 +20,7 @@ extern bool plat_fail_write_flush;
 extern bool plat_fail_sync;
 extern uint64_t plat_now_override;
 extern uint64_t plat_now_step;
+extern uint64_t plat_list_step;
 extern void (*plat_pause)(const char *stage);
 extern unsigned long plat_last_hold_error;
 extern unsigned long plat_last_hold_tries;
@@ -78,8 +79,8 @@ static void on_pause(void *user, const char *stage) {
     add(&paused, ctx->folder), add(&paused, "/paused."), add(&paused, stage);
     add(&resume, ctx->folder), add(&resume, "/resume."), add(&resume, stage);
     if (!paused.failed && !resume.failed) {
-        uint64_t saved_now = plat_now_override, saved_step = plat_now_step;
-        plat_now_override = 0, plat_now_step = 0;
+        uint64_t saved_now = plat_now_override, saved_step = plat_now_step, saved_list_step = plat_list_step;
+        plat_now_override = 0, plat_now_step = 0, plat_list_step = 0;
         p_write(paused.data, "x", 1, true, "p");
         for (uint64_t until = p_now() + 30000000;;) {
             if (p_now() > until) {
@@ -107,7 +108,7 @@ static void on_pause(void *user, const char *stage) {
                 break;
             }
         }
-        plat_now_override = saved_now, plat_now_step = saved_step;
+        plat_now_override = saved_now, plat_now_step = saved_step, plat_list_step = saved_list_step;
     }
     text_free(&paused);
     text_free(&resume);
@@ -565,6 +566,16 @@ int racer(int count, char **args) {
             || (starts(args[3], "--fail-") && len(args[3]) > 10 && same(args[3] + len(args[3]) - 4, "-cli")))
             return racer(count - 2, args + 2);
         return helio(count - 2, args + 2);
+    }
+    if (count >= 5 && same(args[1], "--now-list-step")) { /* --now-list-step <us> <step> <helio args>: clock moves on by step at each p_list entry */
+        uint64_t v = 0, step = 0;
+        for (const char *p = args[2]; *p >= '0' && *p <= '9'; p++) v = v * 10 + (uint64_t)(*p - '0');
+        for (const char *p = args[3]; *p >= '0' && *p <= '9'; p++) step = step * 10 + (uint64_t)(*p - '0');
+        plat_now_override = v, plat_now_step = 0, plat_list_step = step;
+        if (same(args[4], "--pause-cli") || same(args[4], "--inbox-budget-cli")
+            || (starts(args[4], "--fail-") && len(args[4]) > 10 && same(args[4] + len(args[4]) - 4, "-cli")))
+            return racer(count - 3, args + 3);
+        return helio(count - 3, args + 3);
     }
     if (count >= 5 && same(args[1], "--now-step")) { /* --now-step <us> <step> <helio args>: a clock that moves on by step at each reading */
         uint64_t v = 0, step = 0;

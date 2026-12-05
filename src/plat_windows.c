@@ -15,6 +15,7 @@ bool plat_fail_write_flush = false;
 bool plat_fail_sync = false;
 uint64_t plat_now_override = 0;
 uint64_t plat_now_step = 0; /* when set, each reading of the clock moves it on by this much, for a test that crosses midnight */
+uint64_t plat_list_step = 0; /* when set, each directory entry callback moves the clock on by this much, for slow-enumeration tests */
 void (*plat_pause)(const char *stage) = NULL; /* called between steps of a platform call, for a test to act */
 unsigned long plat_last_hold_error = 0; /* the Windows error of the last refused folder hold, for a test to report */
 unsigned long plat_last_hold_tries = 0; /* how many opens of that hold were refused */
@@ -638,6 +639,9 @@ p_result p_list(const char *path, bool (*each)(void *user, const char *name), vo
                 result = P_FAILED;
                 break;
             }
+#ifdef HELIO_TEST_HOOKS
+            if (plat_now_override && plat_list_step) plat_now_override += plat_list_step;
+#endif
             more = each(user, name);
             im_free(name);
             if (!more) break;
