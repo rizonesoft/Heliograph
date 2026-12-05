@@ -435,7 +435,7 @@ p_result p_file_mtime(const char *path, uint64_t *mtime_us) {
     return P_OK;
 }
 
-p_result p_claim_remove(const char *path, const char *unique) {
+p_result p_claim_remove(const char *path, const char *unique, uint64_t deadline_us) {
     im_text temp_t = {0};
     im_add(&temp_t, path), im_add(&temp_t, "."), im_add(&temp_t, unique), im_add(&temp_t, ".rm.part");
     wchar_t *from = im_wide(path);
@@ -449,13 +449,18 @@ p_result p_claim_remove(const char *path, const char *unique) {
     bool moved = false;
     uint64_t wall_start = p_now();
     for (p_wait wait = {0};;) {
+        /* Refuse before the first MoveFileExW and before every retry if wall-clock time reached the deadline
+           (e.g. machine sleep across UTC midnight between engine check and platform rename). */
+        if (deadline_us && p_now() >= deadline_us) {
+            im_free(from), im_free(to);
+            return P_EXPIRED;
+        }
         if (MoveFileExW(from, to, MOVEFILE_WRITE_THROUGH)) {
             moved = true;
             break;
         }
         err = GetLastError();
         if (!passing_win(&wait, err)) break;
-        /* Stop retrying if wall-clock time advanced >= 2s (e.g. machine sleep across UTC midnight). */
         uint64_t wall_now = p_now();
         if (wall_now > wall_start && wall_now - wall_start >= 2000000ull) break;
     }

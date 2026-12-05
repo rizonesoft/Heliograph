@@ -6,7 +6,7 @@
 
 /* P_HELD: a folder another program held (a sharing or lock refusal) for the whole wait of a hold; nothing is damaged,
    and a later call may succeed. Only Windows has it. */
-typedef enum { P_OK, P_EXISTS, P_MISSING, P_TOO_LARGE, P_FAILED, P_UNFLUSHED, P_HELD } p_result;
+typedef enum { P_OK, P_EXISTS, P_MISSING, P_TOO_LARGE, P_FAILED, P_UNFLUSHED, P_HELD, P_EXPIRED } p_result;
 
 void *p_alloc(size_t bytes); /* zeroed */
 void p_free(void *memory);
@@ -22,7 +22,7 @@ p_result p_create_excl(const char *path, const char *data, size_t length);
 p_result p_file_mtime(const char *path, uint64_t *mtime_us);
 p_result p_remove(const char *path);
 /* Atomically claim and remove path via a unique per-caller rename before unlink. */
-p_result p_claim_remove(const char *path, const char *unique);
+p_result p_claim_remove(const char *path, const char *unique, uint64_t deadline_us);
 p_result p_sync(const char *path);
 p_result p_folder(const char *path);
 /* One look at path: P_OK when it is a real directory (never a symlink or reparse point), P_MISSING when

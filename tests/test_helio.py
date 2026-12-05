@@ -3760,6 +3760,20 @@ class Archive(Base):
             self.assertIn(r_spu_ok.returncode, (0, 1), r_spu_ok.stderr)
             self.assertTrue((st / f"summary/{day_iso}.archived").exists())
 
+        # (d5) Surviving .archived from an unflushed publication whose rollback failed never gives false S_OK while flush fails.
+        with tempfile.TemporaryDirectory() as tmp:
+            st = Path(tmp)
+            put(st / "helio.conf", "project: os\n")
+            self.assertEqual(run_at(st, day_us, "init", me=None).returncode, 0)
+            self.assertEqual(run_at(st, day_us, "summary", me=None).returncode, 0)
+            put(st / f"summary/{day_iso}.archived", "0\n")
+            r_unflushed = subprocess.run([str(RACER), "--now", str(day_us + 1), "--fail-flush-cli",
+                                          "inbox", "--store", str(st), "--as", "os/userland"], capture_output=True, timeout=60)
+            self.assertEqual(r_unflushed.returncode, 3, r_unflushed.stderr)
+            self.assertIn(b"daily archive failed: write error; run helio archive or helio check", r_unflushed.stderr)
+            r_healed = run_at(st, day_us + 2, "inbox", me="os/userland")
+            self.assertIn(r_healed.returncode, (0, 1), r_healed.stderr)
+
         # (e) UTC midnight rollover: batch started 15s before UTC midnight pauses before unlink, advances +20s past 00:00:00Z,
         #     and stops without spending yesterday's slot on the new day.
         with tempfile.TemporaryDirectory() as tmp:

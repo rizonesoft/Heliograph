@@ -241,11 +241,12 @@ p_result p_file_mtime(const char *path, uint64_t *mtime_us) {
     return P_OK;
 }
 
-p_result p_claim_remove(const char *path, const char *unique) {
+p_result p_claim_remove(const char *path, const char *unique, uint64_t deadline_us) {
     const int dir = AT_FDCWD;
     char temp[4096];
     if ((size_t)snprintf(temp, sizeof temp, "%s.%s.rm.part", path, unique) >= sizeof temp) return P_FAILED;
     for (int attempt = 0;; attempt++) {
+        if (deadline_us && p_now() >= deadline_us) return P_EXPIRED;
         if (!rename(path, temp)) break;
         if (!passing_linux(attempt, errno)) return why();
     }
