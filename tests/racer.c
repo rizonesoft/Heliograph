@@ -33,7 +33,9 @@ extern bool archive_fail_batch_oom_persist;
 extern bool archive_fail_sync_oom;
 extern bool archive_fail_daily_hold;
 extern bool archive_fail_slot_remove;
-extern bool archive_fail_slot_done;
+extern int archive_fail_slot_done;
+extern bool archive_fail_slot_claim_unflushed;
+extern bool archive_fail_unlink_ambiguous;
 extern bool archive_fail_slot_beat;
 extern size_t archive_fail_slot_beat_after;
 extern bool helio_fail_snapshot_hold;
@@ -514,7 +516,19 @@ int racer(int count, char **args) {
         return helio(count - 1, args + 1);
     }
     if (count >= 3 && same(args[1], "--fail-slot-done-cli")) {
-        archive_fail_slot_done = true;
+        archive_fail_slot_done = 1;
+        return helio(count - 1, args + 1);
+    }
+    if (count >= 3 && same(args[1], "--fail-slot-done-unflushed-cli")) {
+        archive_fail_slot_done = 2;
+        return helio(count - 1, args + 1);
+    }
+    if (count >= 3 && same(args[1], "--fail-slot-claim-unflushed-cli")) {
+        archive_fail_slot_claim_unflushed = true;
+        return helio(count - 1, args + 1);
+    }
+    if (count >= 3 && same(args[1], "--fail-unlink-ambiguous-cli")) {
+        archive_fail_unlink_ambiguous = true;
         return helio(count - 1, args + 1);
     }
     if (count >= 3 && same(args[1], "--fail-slot-beat-cli")) {

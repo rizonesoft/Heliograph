@@ -3628,6 +3628,28 @@ class Archive(Base):
             self.assertLessEqual(removed_from_messages, 200, f"daily 200 ceiling exceeded: {removed_from_messages}")
             self.assertEqual(removed_from_messages, 200)
 
+        # (b2) Ambiguous unlink failure (rename succeeded then flush failed): stops batch immediately, charges slot.0,
+        #      preserves next eligible post, and keeps slot.0 on disk (never refunded).
+        with tempfile.TemporaryDirectory() as tmp:
+            st = Path(tmp)
+            put(st / "helio.conf", "project: os\n")
+            self.assertEqual(run_at(st, day_us, "init", me=None).returncode, 0)
+            self.assertEqual(run_at(st, day_us, "summary", me=None).returncode, 0)
+            j1 = f"{old_us + 200:016d}-b90001"
+            j2 = f"{old_us + 201:016d}-b90002"
+            for jid in (j1, j2):
+                put(st / f"messages/{jid}.post", f"id: {jid}\ntime: {old_iso}\nfrom: os/main\nto: os/userland\nkind: request\nabout: \nurgency: next\nre: \ndue: \nlength: 4\nsubject: amb\n\nbody")
+                put(st / f"messages/{jid}.link.0000", l0)
+                put(st / f"messages/{jid}.link.0001", l1)
+            r_amb = subprocess.run([str(RACER), "--now", str(day_us + 1), "--fail-unlink-ambiguous-cli",
+                                    "--store", str(st), "--as", "os/userland"], capture_output=True, timeout=60)
+            self.assertEqual(r_amb.returncode, 3, r_amb.stderr)
+            self.assertFalse((st / f"messages/{j1}.post").exists(), "first post was removed before ambiguous failure")
+            self.assertTrue((st / f"messages/{j2}.post").exists(), "batch must stop after ambiguous unlink so j2 survives")
+            self.assertTrue((st / f"summary/{day_iso}.slot.0").exists(), "slot with ambiguous unlink must not be refunded")
+            self.assertFalse((st / f"summary/{day_iso}.done.0").exists())
+            self.assertFalse((st / f"summary/{day_iso}.archived").exists())
+
         # (c) Injected p_remove failure surfaces write error (not masked by damage), leaves slot.0 untouched by peers, and remaining slots continue cleanly.
         with tempfile.TemporaryDirectory() as tmp:
             st = Path(tmp)
@@ -3691,6 +3713,28 @@ class Archive(Base):
             self.assertFalse((st / f"summary/{day_iso}.archived").exists())
             r_dn0_ok = run_at(st, day_us + 2, "inbox", me="os/userland")
             self.assertIn(r_dn0_ok.returncode, (0, 1), r_dn0_ok.stderr)
+            self.assertEqual((st / f"summary/{day_iso}.done.0").read_text(), "done\n")
+            self.assertTrue((st / f"summary/{day_iso}.archived").exists())
+
+        # (d3) P_UNFLUSHED on initial claim and on zero-spend .done write removes the visible marker(s) and recovers on slot.0.
+        with tempfile.TemporaryDirectory() as tmp:
+            st = Path(tmp)
+            put(st / "helio.conf", "project: os\n")
+            self.assertEqual(run_at(st, day_us, "init", me=None).returncode, 0)
+            self.assertEqual(run_at(st, day_us, "summary", me=None).returncode, 0)
+            r_cu = subprocess.run([str(RACER), "--now", str(day_us + 1), "--fail-slot-claim-unflushed-cli",
+                                   "--store", str(st), "--as", "os/userland"], capture_output=True, timeout=60)
+            self.assertEqual(r_cu.returncode, 3, r_cu.stderr)
+            self.assertIn(b"daily archive failed: write error; run helio archive or helio check", r_cu.stderr)
+            self.assertFalse((st / f"summary/{day_iso}.slot.0").exists(), "P_UNFLUSHED claim must remove visible slot.0")
+            r_du = subprocess.run([str(RACER), "--now", str(day_us + 2), "--fail-slot-done-unflushed-cli",
+                                   "--store", str(st), "--as", "os/userland"], capture_output=True, timeout=60)
+            self.assertEqual(r_du.returncode, 3, r_du.stderr)
+            self.assertIn(b"daily archive failed: write error; run helio archive or helio check", r_du.stderr)
+            self.assertFalse((st / f"summary/{day_iso}.done.0").exists(), "P_UNFLUSHED zero-spend .done must remove visible .done.0")
+            self.assertFalse((st / f"summary/{day_iso}.slot.0").exists(), "P_UNFLUSHED zero-spend .done must release slot.0")
+            r_uok = run_at(st, day_us + 3, "inbox", me="os/userland")
+            self.assertIn(r_uok.returncode, (0, 1), r_uok.stderr)
             self.assertEqual((st / f"summary/{day_iso}.done.0").read_text(), "done\n")
             self.assertTrue((st / f"summary/{day_iso}.archived").exists())
 
@@ -4041,7 +4085,7 @@ class Archive(Base):
             put(st / "helio.conf", "project: os\n")
             self.assertEqual(run_at(st, day_us, "init", me=None).returncode, 0)
             self.assertEqual(run_at(st, day_us, "summary", me=None).returncode, 0)
-            r_bt3 = subprocess.run([str(RACER), "--now-step", str(day_us), str(10_000_000), "--fail-slot-beat-cli",
+            r_bt3 = subprocess.run([str(RACER), "--now-step", str(day_us), str(10_000_000), "--fail-slot-beat-after-cli", "2",
                                     "--store", str(st), "--as", "os/userland"], capture_output=True, timeout=60)
             self.assertEqual(r_bt3.returncode, 3, r_bt3.stderr)
             self.assertIn(b"daily archive failed: write error; run helio archive or helio check", r_bt3.stderr)
