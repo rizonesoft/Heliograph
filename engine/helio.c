@@ -1433,30 +1433,21 @@ static int take_next(store *s, const options *o, actor me) {
 }
 
 static int post(store *s, options *o, const char *kind, const char *to, const char *repository, const char *re) {
-    char *body = NULL;
-    size_t length = 0;
-    p_result got = p_input(MOST_BODY, &body, &length);
-    if (got != P_OK) return fail(got == P_TOO_LARGE ? "the body is over 16384 bytes" : "the message cannot be read from standard input", got == P_TOO_LARGE ? 2 : 3);
-    if (o->due_flag && !*o->due) {
-        p_free(body);
-        return fail("--due is a number of minutes", 2);
-    }
+    if (o->due_flag && !*o->due) return fail("--due is a number of minutes", 2);
     uint64_t minutes = 0;
     bool due_over = false;
     for (const char *d = o->due; *d; d++) {
-        if (*d < '0' || *d > '9') {
-            p_free(body);
-            return fail("--due is a number of minutes", 2);
-        }
+        if (*d < '0' || *d > '9') return fail("--due is a number of minutes", 2);
         if (!due_over) {
             minutes = minutes * 10 + (uint64_t)(*d - '0');
             if (minutes > 1000000) due_over = true;
         }
     }
-    if (due_over) {
-        p_free(body);
-        return fail("--due is at most 1000000 minutes", 2);
-    }
+    if (due_over) return fail("--due is at most 1000000 minutes", 2);
+    char *body = NULL;
+    size_t length = 0;
+    p_result got = p_input(MOST_BODY, &body, &length);
+    if (got != P_OK) return fail(got == P_TOO_LARGE ? "the body is over 16384 bytes" : "the message cannot be read from standard input", got == P_TOO_LARGE ? 2 : 3);
     message m = {.due = *o->due ? p_now() + minutes * 60000000 : 0, .from = o->me, .to = to, .for_session = o->for_session, .repository = repository ? repository : "", .kind = kind, .about = o->about, .urgency = o->urgency, .re = re, .subject = o->words[2], .body = body};
     text id = {0};
     s_result result = len(body) == length ? store_post(s, &m, o->key, &id) : (s->why = "the message is not text", S_REFUSED);

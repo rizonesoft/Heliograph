@@ -1051,15 +1051,19 @@ class Messages(Base):
             shown = json.loads(self.helio("show", mid, "--json", me="os/apps").stdout.decode())
             self.assertEqual(shown["subject"], subj)
             self.assertEqual(shown["body"], "nonempty body\n")
-        # Valued option consuming -- as its value preserves option parsing afterward (--now still parsed).
-        r_key = subprocess.run(
-            [str(PROGRAM), "ask", "os/apps", "--store", str(self.store), "--as", "os/main", "--key", "--", "after key", "--now"],
-            input=b"urgent body\n", capture_output=True, timeout=30,
-        )
+        # Valued option consuming -- as its value preserves option parsing afterward (--now still parsed) and stores the key.
+        key_cmd = [str(PROGRAM), "ask", "os/apps", "--store", str(self.store), "--as", "os/main", "--key", "--", "after key", "--now"]
+        r_key = subprocess.run(key_cmd, input=b"urgent body\n", capture_output=True, timeout=30)
         self.assertEqual(r_key.returncode, 0, r_key.stderr)
-        shown_key = json.loads(self.helio("show", r_key.stdout.decode().strip(), "--json", me="os/apps").stdout.decode())
+        key_id = r_key.stdout.decode().strip()
+        shown_key = json.loads(self.helio("show", key_id, "--json", me="os/apps").stdout.decode())
         self.assertEqual((shown_key["subject"], shown_key["urgency"]), ("after key", "now"))
-        # command_word after --: --json -- check extra gets structured check refusal (ok: false + problems).
+        ids_after_key = sorted(p.name for p in (self.store / "messages").glob("*.post"))
+        r_key2 = subprocess.run(key_cmd, input=b"urgent body\n", capture_output=True, timeout=30)
+        self.assertEqual(r_key2.returncode, 0, r_key2.stderr)
+        self.assertEqual(r_key2.stdout.decode().strip(), key_id)
+        self.assertEqual(sorted(p.name for p in (self.store / "messages").glob("*.post")), ids_after_key)
+        # command_word after --: --json -- check extra gets structured check refusal (ok: false + exact arity problem).
         r_chk = subprocess.run(
             [str(PROGRAM), "--json", "--store", str(self.store), "--", "check", "extra"],
             input=b"", capture_output=True, timeout=30,
@@ -1068,7 +1072,7 @@ class Messages(Base):
         chk_j = json.loads(r_chk.stdout.decode())
         self.assertIs(chk_j.get("ok"), False, chk_j)
         self.assertEqual(chk_j.get("code"), 2, chk_j)
-        self.assertTrue(chk_j.get("problems"), chk_j)
+        self.assertEqual(chk_j.get("problems"), ["that command needs other words: see helio help"], chk_j)
         # command_word after --: --json -- --unknown check must NOT skip --unknown and misidentify check.
         r_unk = subprocess.run(
             [str(PROGRAM), "--json", "--store", str(self.store), "--", "--unknown", "check"],
@@ -1104,7 +1108,7 @@ class Messages(Base):
             self.assertNotIn("id", dj, (label, dj))
             self.assertEqual(stored_ids(), before, label)
         # Direct store_post body-limit check (independent of CLI stdin cap).
-        r_direct = subprocess.run([str(RACER), "--post-body-bytes", str(self.store), "16385"],
+        r_direct = subprocess.run([str(RACER), "--post-overlong-body", str(self.store)],
                                   capture_output=True, timeout=30)
         self.assertEqual(r_direct.returncode, 2, r_direct.stderr)
         self.assertEqual(r_direct.stderr.decode(), "helio: the body is over 16384 bytes\n")
@@ -1296,6 +1300,20 @@ class Jobs(Base):
             self.assertEqual((dj.get("error"), dj.get("code")), (expected, 2), (val, dj))
             self.assertNotIn("id", dj, (val, dj))
             self.assertEqual(stored_ids(), before, val)
+        # Invalid --due refuses immediately without blocking on an open stdin pipe.
+        p_pipe = subprocess.Popen(
+            [str(PROGRAM), "ask", "os/apps", "bad due", "--due", "1000001", "--store", str(self.store), "--as", "os/main"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        try:
+            self.assertEqual(p_pipe.wait(timeout=10), 2)
+            self.assertEqual(p_pipe.stderr.read().decode(), f"helio: {over_msg}\n")
+        finally:
+            if p_pipe.poll() is None:
+                p_pipe.kill()
+            for stream in (p_pipe.stdin, p_pipe.stdout, p_pipe.stderr):
+                if stream:
+                    stream.close()
 
 
 class Watching(Base):

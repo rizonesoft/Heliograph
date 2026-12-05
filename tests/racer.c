@@ -962,9 +962,8 @@ int racer(int count, char **args) {
         p_error("helio: "), p_error(s.why ? s.why : "(no reason)"), p_error("\n");
         return r == S_REFUSED ? 2 : 3;
     }
-    if (count >= 4 && same(args[1], "--post-body-bytes")) {
-        size_t n = 0;
-        for (const char *p = args[3]; *p >= '0' && *p <= '9'; p++) n = n * 10 + (size_t)(*p - '0');
+    if (count >= 3 && same(args[1], "--post-overlong-body")) {
+        size_t n = MOST_BODY + 1;
         char *buf = p_alloc(n + 1);
         if (!buf) return 3;
         for (size_t i = 0; i < n; i++) buf[i] = 'a';
