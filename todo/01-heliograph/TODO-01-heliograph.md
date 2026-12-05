@@ -1272,7 +1272,7 @@ Found 2026-12-04 in a bug scan for Derick (measured: 20,000 files 3.3 s, 40,000 
 
 ## 39. Sending refusals that say what is wrong
 
-Found 2026-12-04 in a bug scan for Derick (each reproduced). Three refusals mislead the sender: `--due` checks `minutes > 1000000` before adding the digit (`engine/helio.c` about lines 1117 to 1121), so `--due 9999999` is accepted and `--due 99999999` is refused with "--due is a number of minutes", which is untrue; a subject that starts with `--` (for example `---`) is read as an option (`starts(args[i], "--")`, about line 249) and refused with "there is no such option", with no `--` to end the options; and the subject limit counts bytes (`len(m->subject) > 120`, `engine/store.c:686`), so a 61-character `é` subject is refused with the generic "the message is too long".
+Found 2026-12-04 in a bug scan for Derick (each reproduced). Three refusals mislead the sender: `--due` checks `minutes > 1000000` before adding the digit (`engine/helio.c:1434-1440`), so `--due 9999999` is accepted and `--due 99999999` is refused with "--due is a number of minutes", which is untrue; a subject that starts with `--` (for example `---`) is read as an option (`starts(args[i], "--")`, `engine/helio.c:261`) and refused with "there is no such option", with no `--` to end the options (and pre-scans `json_flag` at `1987` and `command_word` at `2000` also need to stop at `--`); and the subject, about, and body byte limits (`len(m->subject) > 120 || len(m->about) > 1000 || len(m->body) > MOST_BODY` at `engine/store.c:729`, plus `p_input(MOST_BODY)` at `engine/helio.c:1432`) share the generic "the message is too long", so a 61-character `é` subject does not tell the sender which limit it crossed.
 
 **Phase:** 3
 **Needs:** none
@@ -1280,13 +1280,13 @@ Found 2026-12-04 in a bug scan for Derick (each reproduced). Three refusals misl
 
 **Build order:**
 
-1. `--due`. Done when: the limit is checked after the digit and the refusal names the limit.
-2. `--`. Done when: `--` ends the options, so a later word starting with `--` is a subject or body word.
-3. Subject length. Done when: the refusal says the subject is over 120 bytes.
+1. `--due`. Done when: the limit is checked after each digit without overflow (while still checking every character is a digit) and the refusal names the limit.
+2. `--`. Done when: `--` ends the options in `parse`, `json_flag`, and `command_word`, so a later word starting with `--` (including `---` or `--json`) is a positional word, and `--` is documented in `helio help`, `README.md`, and `docs/specs/2026-11-23-heliograph-design.md`.
+3. Subject, about, and body byte limits. Done when: `engine/store.c:729` and `engine/helio.c:1432` name the exact field and byte limit ("the subject is over 120 bytes", "the --about list is over 1000 bytes", "the body is over 16384 bytes").
 
-- [ ] In `engine/helio.c`, check `--due` after adding each digit and refuse over the limit with "--due is at most 1000000 minutes". Done when: `Jobs.test_due_has_one_limit` accepts `--due 1000000`, refuses `--due 1000001` and `--due 99999999` with that message, and still refuses `--due 1x` with "--due is a number of minutes". Cheaper substitute: none.
-- [ ] Accept `--` as the end of options in the argument loop of `engine/helio.c`, and list it in the help and `README.md`. Done when: `Messages.test_a_subject_after_double_dash_may_start_with_dashes` sends `ask p/b -- "---"` with exit 0 and subject `---`, and the help comparison test passes. Cheaper substitute: none.
-- [ ] Refuse a long subject in `engine/store.c` with "the subject is over 120 bytes" (and the same for other byte limits that share the generic message). Done when: `Messages.test_a_long_subject_names_its_limit` reads that message for a 61-character `é` subject. Cheaper substitute: none.
+- [ ] In `engine/helio.c`, track `due_flag`, check every character of `--due` is a digit (refusing empty `--due ""` and any non-digit such as `--due 1x` or `--due 99999999x` with "--due is a number of minutes"), check the `1000000` cap after adding each digit without `uint64_t` overflow, and refuse over the limit with "--due is at most 1000000 minutes". Done when: `Jobs.test_due_has_one_limit` accepts `--due 1000000`, refuses `--due 1000001`, `--due 9999999`, and `--due 99999999` with that message, and still refuses `--due 1x`, `--due 99999999x`, and `--due ""` with "--due is a number of minutes". Cheaper substitute: none.
+- [ ] Accept `--` as the end of options in `parse`, `json_flag`, and `command_word` of `engine/helio.c`, and list `--` in `helio help`, `README.md`, and `docs/specs/2026-11-23-heliograph-design.md`. Done when: `Messages.test_a_subject_after_double_dash_may_start_with_dashes` sends `ask p/b -- "---"` and `ask p/b -- "--json"` with exit 0 and literal subjects `---` and `--json` (without enabling JSON mode), and `DocsMatchProgram` passes. Cheaper substitute: none.
+- [ ] Refuse a long subject in `engine/store.c` with "the subject is over 120 bytes", a long `--about` list with "the --about list is over 1000 bytes", and an over-limit body in both `engine/store.c` and `engine/helio.c` with "the body is over 16384 bytes". Done when: `Messages.test_a_long_subject_names_its_limit` reads those exact messages for a 61-character `é` subject, a 1001-byte `--about`, and a 16385-byte body. Cheaper substitute: none.
 - [ ] Commit: `send: refusals that say what is wrong`
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0.
