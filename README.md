@@ -145,7 +145,7 @@ helio: it is already taken
 | `helio version` | The program's version and the wiring version it writes (`--json`: `version`, `wiring`) |
 | `helio help` | Lists the commands |
 
-When neither `--session` nor `HELIO_SESSION` is set and only one nonempty integration variable supplies the session ID (`CODEX_THREAD_ID` for `codex`, `ANTIGRAVITY_CONVERSATION_ID` for `antigravity`, or `CLAUDE_CODE_SESSION_ID` for `claude`), `helio` infers that agent; an explicit `helio hello` or `helio hook claude` always outranks an inferred agent for the same session across repositories.
+When `--session` is omitted, `HELIO_SESSION` is unset or empty, and only one nonempty integration variable supplies the session ID (`CODEX_THREAD_ID` for `codex`, `ANTIGRAVITY_CONVERSATION_ID` for `antigravity`, or `CLAUDE_CODE_SESSION_ID` for `claude`), `helio` infers that agent; an explicit `helio hello` or `helio hook claude` always outranks an inferred agent for the same session across repositories.
 
 | Option | What it does |
 | --- | --- |
