@@ -975,6 +975,27 @@ int racer(int count, char **args) {
             took++;
         }
     }
+    if (count >= 2 && same(args[1], "--place-wiring")) {
+        place p = {0};
+        const char *why = NULL;
+        if (place_open(&p, &why) != S_OK) {
+            text err = {0};
+            add(&err, why ? why : "helio.conf error"), add(&err, "\n");
+            if (!err.failed) p_error(err.data);
+            text_free(&err);
+            place_close(&p);
+            return 2;
+        }
+        text out = {0};
+        add(&out, "found="), add_number(&out, p.found ? 1 : 0, 0);
+        add(&out, " wiring="), add_number(&out, p.wiring, 0);
+        add(&out, " silent="), add_number(&out, p.silent_minutes, 0);
+        add(&out, "\n");
+        if (!out.failed) p_print(out.data);
+        text_free(&out);
+        place_close(&p);
+        return 0;
+    }
     if (count >= 4 && same(args[1], "--post-subject")) {
         store s = {.folder = args[2]};
         message m = {.from = "os/main", .to = "os/apps", .kind = "headsup", .about = "", .urgency = "next", .re = "", .subject = args[3], .body = "b"};

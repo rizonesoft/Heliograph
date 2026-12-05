@@ -198,8 +198,11 @@ A message goes to `project/lane`, to `project/all`, or to `path:<file>`. A path 
 project: impossible
 lane: apps
 repository: heliograph
+wiring: 2
 path: ui/ userland
 ```
+
+An optional `wiring: <n>` line in `helio.conf` accepts a whole number from 1 to 2 and records the wiring version; an absent stamp means unversioned wiring 1. Both hosts need the `wiring:` reader installed before `helio setup` writes the stamp, because older programs refuse an unknown key.
 
 ## Repository layout
 

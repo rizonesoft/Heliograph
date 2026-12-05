@@ -5,6 +5,7 @@
      lane: apps                 the lane of a session here that names none
      repository: heliograph     optional repository identity
      silent: 120                optional minutes before a taker is silent (default 120)
+     wiring: 2                  optional wiring version from 1 to HELIO_WIRING
      path: ui/ apps             this lane owns what is under ui/ (any number) */
 #pragma once
 #include "store.h"
@@ -16,6 +17,7 @@ typedef struct place {
     bool found;
     char project[36], lane[36], repository[36];
     uint64_t silent_minutes;
+    uint64_t wiring;
     char why[128];
 } place;
 

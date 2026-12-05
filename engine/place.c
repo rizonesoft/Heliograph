@@ -41,6 +41,24 @@ static void copy_str(char *to, size_t room, const char *from) {
 
 static const uint64_t MAX_SILENT_MINUTES = (~(uint64_t)0) / 60000000ull;
 
+#if !defined(HELIO_WIRING)
+#error "the build defines HELIO_WIRING"
+#endif
+
+static bool parse_wiring(const char *word, uint64_t *out) {
+    if (!word || !*word || *word == '0') return false;
+    uint64_t v = 0;
+    for (const char *c = word; *c; c++) {
+        if (*c < '0' || *c > '9') return false;
+        uint64_t d = (uint64_t)(*c - '0');
+        if (v > (~(uint64_t)0 - d) / 10) return false;
+        v = v * 10 + d;
+        if (v > (uint64_t)HELIO_WIRING) return false;
+    }
+    *out = v;
+    return true;
+}
+
 static bool parse_silent_minutes(const char *word, uint64_t *out) {
     if (!word || !*word) return false;
     uint64_t v = 0;
@@ -163,10 +181,22 @@ s_result place_open(place *p, const char **why) {
             }
             p->silent_minutes = mins;
         }
+        else if (starts(line, "wiring:")) {
+            value += 7;
+            uint64_t wiring = 0;
+            if (!take_word(word, sizeof word, &value) || !parse_wiring(word, &wiring) || !line_end(value)) {
+                text detail = {0};
+                add(&detail, "wiring must be a whole number from 1 to "), add_number(&detail, (uint64_t)HELIO_WIRING, 0);
+                format_line_error(p->why, sizeof p->why, lineno, detail.failed ? "wiring must be a valid version" : detail.data);
+                text_free(&detail);
+                return *why = p->why, S_DAMAGED;
+            }
+            p->wiring = wiring;
+        }
         else if (starts(line, "path:")) value += 5, good = take_word(path, sizeof path, &value) && take_word(lane, sizeof lane, &value) && pair_ok("x", lane) && line_end(value);
         else if (*line != '\n' && *line != '\r' && *line != '#') good = false;
         if (!good) {
-            format_line_error(p->why, sizeof p->why, lineno, "expected project, lane, repository, silent or path");
+            format_line_error(p->why, sizeof p->why, lineno, "expected project, lane, repository, silent, wiring or path");
             return *why = p->why, S_DAMAGED;
         }
     }

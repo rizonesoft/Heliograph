@@ -1578,6 +1578,103 @@ class Places(Base):
         result = self.helio("hook", "claude", me=None, cwd=self.repo)
         self.assertEqual((result.returncode, b"run helio check" in result.stdout), (0, True))
 
+    def test_wiring_line_is_read(self):
+        def probe_place(cwd):
+            r = subprocess.run([str(RACER), "--place-wiring"], capture_output=True, timeout=60, cwd=cwd)
+            self.assertEqual(r.returncode, 0, r.stderr.decode())
+            return dict(part.split("=", 1) for part in r.stdout.decode().strip().split())
+
+        # Direct place_open field inspection: absent is 0, wiring: 1 is 1, wiring: 2 is 2.
+        self.conf("project: os\nlane: apps\n")
+        self.assertEqual(probe_place(self.repo)["wiring"], "0")
+        self.conf("project: os\nlane: apps\nwiring: 1\n")
+        self.assertEqual(probe_place(self.repo)["wiring"], "1")
+        self.conf("project: os\nlane: apps\nwiring: 2\n")
+        self.assertEqual(probe_place(self.repo)["wiring"], "2")
+
+        # Empty inbox with valid wiring: 2 returns normal exit 1.
+        empty = self.helio("inbox", me=None, cwd=self.repo)
+        self.assertEqual(empty.returncode, 1, empty.stderr.decode())
+
+        # Seeded message: helio inbox exits 0 and names its ID for wiring: 1 and wiring: 2.
+        msg_id = self.send("tell", to="os/apps", subject="Wired")
+        for ver in (1, 2):
+            self.conf(f"project: os\nlane: apps\nwiring: {ver}\n")
+            res = self.helio("inbox", me=None, cwd=self.repo)
+            self.assertEqual(res.returncode, 0, (ver, res.stderr.decode()))
+            self.assertIn(msg_id, res.stdout.decode(), ver)
+
+        # Invalid wiring lines refuse with exit 2 and exact line + range diagnostic in text and JSON.
+        expected = "helio.conf line 3: wiring must be a whole number from 1 to 2"
+        for bad in ("wiring:", "wiring: 0", "wiring: x", "wiring: 3", "wiring: 18446744073709551617", "wiring: 2 extra"):
+            self.conf(f"project: os\nlane: apps\n{bad}\n")
+            with self.subTest(bad=bad):
+                text_res = self.helio("inbox", me=None, cwd=self.repo)
+                self.assertEqual(text_res.returncode, 2)
+                self.assertEqual(text_res.stderr.decode().strip(), f"helio: {expected}")
+                json_res = self.helio("inbox", "--json", me=None, cwd=self.repo)
+                self.assertEqual(json_res.returncode, 2)
+                payload = json.loads(json_res.stdout.decode())
+                self.assertEqual(payload["error"], expected)
+                self.assertEqual(payload["code"], 2)
+
+        # Unknown key names all six accepted keys including wiring.
+        self.conf("project: os\nnonsense: 1\n")
+        unk = self.helio("inbox", me=None, cwd=self.repo)
+        self.assertEqual(unk.returncode, 2)
+        self.assertEqual(unk.stderr.decode().strip(), "helio: helio.conf line 2: expected project, lane, repository, silent, wiring or path")
+
+    def test_wiring_line_changes_no_routing(self):
+        # Two-repository routing and repository scope must match with and without wiring: 2.
+        def route_two_repos(wiring_line):
+            store = Path(tempfile.mkdtemp(dir=self.store))
+            self.assertEqual(run(store, "init", me=None).returncode, 0)
+            repo_a = store / "repo-a"
+            repo_b = store / "repo-b"
+            repo_a.mkdir()
+            repo_b.mkdir()
+            put(repo_a / "helio.conf", f"project: os\nlane: apps\nrepository: repo-a\n{wiring_line}path: ui/ userland\n")
+            put(repo_b / "helio.conf", f"project: os\nlane: apps\nrepository: repo-b\n{wiring_line}")
+
+            def headers(path_arg, cwd):
+                r = run(store, "ask", f"path:{path_arg}", "Sub", me=None, body="b", cwd=cwd)
+                self.assertEqual(r.returncode, 0, r.stderr.decode())
+                mid = r.stdout.decode().strip()
+                lines = (store / f"messages/{mid}.post").read_text().splitlines()
+                to_hdr = next((l[4:] for l in lines if l.startswith("to: ")), None)
+                repo_hdr = next((l[12:] for l in lines if l.startswith("repository: ")), None)
+                return (to_hdr, repo_hdr)
+
+            owned = headers("ui/draw.c", repo_a)
+            self.assertEqual(run(store, "hook", "claude", me="os/neon-b", cwd=repo_b).returncode, 0)
+            cross_repo = headers("docs/a.md", repo_a)
+            self.assertEqual(run(store, "hook", "claude", me="os/neon-a", cwd=repo_a).returncode, 0)
+            same_repo = headers("docs/a.md", repo_a)
+            return (owned, cross_repo, same_repo)
+
+        without_wiring = route_two_repos("")
+        with_wiring = route_two_repos("wiring: 2\n")
+        self.assertEqual(with_wiring, without_wiring)
+        self.assertEqual(with_wiring, (("os/userland", None), ("os/owner", None), ("os/all", "repo-a")))
+
+        # Put wiring: 2 AFTER silent: 60 and prove silent_minutes stays 60 (direct + clock-controlled alert).
+        self.conf("project: os\nlane: apps\nsilent: 60\nwiring: 2\n")
+        probe = subprocess.run([str(RACER), "--place-wiring"], capture_output=True, timeout=60, cwd=self.repo)
+        self.assertEqual(probe.returncode, 0, probe.stderr.decode())
+        fields = dict(part.split("=", 1) for part in probe.stdout.decode().strip().split())
+        self.assertEqual((fields["wiring"], fields["silent"]), ("2", "60"))
+
+        t0 = 1_800_000_000_000_000
+        minute = 60_000_000
+        job = run_at(self.store, t0, "ask", "os/userland", "Watch", me="os/main", body=b"b", cwd=self.repo).stdout.decode().strip()
+        self.assertEqual(run_at(self.store, t0, "take", job, "--session", "u1", me="os/userland", cwd=self.repo).returncode, 0)
+        at_30 = run_at(self.store, t0 + 30 * minute, "inbox", "--json", me="os/main", cwd=self.repo)
+        self.assertEqual(at_30.returncode, 1, at_30.stdout.decode())
+        at_61 = run_at(self.store, t0 + 61 * minute, "inbox", "--json", me="os/main", cwd=self.repo)
+        self.assertEqual(at_61.returncode, 0, at_61.stderr.decode())
+        rows = json.loads(at_61.stdout.decode())["messages"]
+        self.assertEqual([(m["id"], m["silent"]) for m in rows], [(job, True)])
+
 
 class Damage(Base):
     def test_a_writer_that_died_left_nothing(self):
@@ -13067,6 +13164,13 @@ exec {shlex.quote(str(PROGRAM))} "$@"
                 self.assertIn("helio show <id>", text)
         self.assertIn(f"`silent: <minutes>` (a line of `helio.conf`, {silent} by default)", self.readme())
         self.assertIn(f"`silent: <minutes>` (a line of `helio.conf`, {silent} by default)", self.design())
+        wiring = int(re.search(r"set\(HELIO_WIRING (\d+)\)", (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")).group(1))
+        for where, text in (("README", self.readme()), ("design", self.design())):
+            with self.subTest(where=where, check="wiring"):
+                self.assertIn("`wiring: <n>`", text)
+                self.assertIn(f"from 1 to {wiring}", text)
+                self.assertIn("absent stamp means unversioned wiring 1", text)
+                self.assertIn("Both hosts need the `wiring:` reader installed before `helio setup` writes the stamp", text)
 
     def test_only_the_first_inbox_of_the_day_archives_by_itself(self):
         start = 1_800_000_000_000_000
