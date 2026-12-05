@@ -113,6 +113,8 @@ The console shows the program version and compares each folder's wiring with the
 
 ## 3. Hosts recorded in session records
 
+> **Started:** 2026-12-05T20:32:00Z
+
 The signal map puts each lane on the Windows or the WSL side by where its sessions run, and the session record does not say.
 
 **Phase:** 4
@@ -122,12 +124,12 @@ The signal map puts each lane on the Windows or the WSL side by where its sessio
 **Build order:**
 
 1. Name the host in the platform layer. Done when: `p_host()` in `engine/plat.h` returns `windows` from `src/plat_windows.c` and `linux` from `src/plat_linux.c`.
-2. Record it. Done when: every session record written carries `host:`, a record merged from both hosts keeps both, and a record from before this section reads with no host.
+2. Record it. Done when: every session record written carries `host:`, a record merged from both hosts keeps both (across keys and across generation updates of one key), and a record from before this section reads with no host.
 
-- [ ] Declare `const char *p_host(void)` in `engine/plat.h` and define it in `src/plat_windows.c` and `src/plat_linux.c`. Done when: both builds link. Cheaper substitute: an `#ifdef _WIN32` in the engine, which breaks its rule of no system knowledge.
-- [ ] Write `host: <p_host()>` in `format_session` of `engine/place.c`, read it in `place_parse_session` into a new `hosts` field of `session_info` (a set of at most two), and union the sets where records of one session are merged. Done when: `Sessions.test_a_session_names_its_host` sees `linux` after a WSL call. Cheaper substitute: a host guessed from the repository path.
-- [ ] Prove the Windows value and the union in the Windows proof run (`python3 ../SDK/tools/prove.py .`), where `Sessions.test_a_session_names_its_host` sees `windows` and `Sessions.test_hosts_union_across_hosts` sees both after a call from each. Done when: the proof passes on Windows. Cheaper substitute: proving Linux only.
-- [ ] Prove an old record without `host:` still reads, with no hosts, in `Sessions.test_a_record_without_host_still_reads`. Done when: the test passes on a record written by the program before this section. Cheaper substitute: none.
+- [ ] Declare `const char *p_host(void)` in `engine/plat.h` and define it in `src/plat_windows.c` (`"windows"`) and `src/plat_linux.c` (`"linux"`). Done when: both builds link with zero warnings. Cheaper substitute: an `#ifdef _WIN32` in the engine, which breaks its rule of no system knowledge.
+- [ ] Write `host: <name>` lines in `format_session` of `engine/place.c` (preserving any existing hosts on generation updates in `publish_session_key` and adding `p_host()`), read `host:` in `place_parse_session` into a `hosts` bitmask field of `session_info` (`PLACE_HOST_LINUX`, `PLACE_HOST_WINDOWS`, rejecting any unknown or empty `host:` value), and union the bitmasks in `merge_record` (`place_session`) and `place_session_repo`. Done when: `racer --session-hosts` and `Sessions.test_a_session_names_its_host` see `linux` on Linux/WSL and `windows` on Windows after `helio hello`, and an unknown `host:` value is refused as damaged. Cheaper substitute: a host guessed from the repository path, or overwriting existing hosts on a same-key generation update.
+- [ ] Prove the Windows value and the union in the Windows proof run (`python3 ../SDK/tools/prove.py .`), where `Sessions.test_a_session_names_its_host` sees `windows` and `Sessions.test_hosts_union_across_hosts` sees both `linux` and `windows` after a call from each (running real `helio` + `helio.exe` on WSL, and merging native + peer-host records on single-OS CI hosts). Done when: the proof passes on Windows and WSL. Cheaper substitute: proving Linux only.
+- [ ] Prove an old record without `host:` (both key-value format and legacy timestamp-only format) still reads, with no hosts, in `Sessions.test_a_record_without_host_still_reads`. Done when: the test passes on pre-§3 records and `helio check` exits 0. Cheaper substitute: none.
 - [ ] Commit: `sessions: a session record names its host`
 
 **Test checkpoint:** `python3 ../SDK/tools/prove.py .` exits 0, and `Sessions.test_a_session_names_its_host` fails with the `host:` write removed.
