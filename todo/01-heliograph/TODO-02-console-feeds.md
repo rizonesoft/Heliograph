@@ -86,6 +86,8 @@ The console shows the program version and compares each folder's wiring with the
 
 ## 2. A wiring line accepted in helio.conf
 
+> **Started:** 2026-12-05T19:31:00Z
+
 `helio setup` stamps `wiring: <n>` into `helio.conf` (owner decision 2026-11-30). Every older program refuses an unknown line as damage, so the parser ships here in phase 4 and its closeout installs it on both hosts before phase 5 adds any writer.
 
 **Phase:** 4
@@ -97,8 +99,8 @@ The console shows the program version and compares each folder's wiring with the
 1. Accept the line. Done when: `wiring: <n>` with n from 1 to `HELIO_WIRING` is read into the place, and any other value refuses with the line number.
 2. Leave routing untouched, and document. Done when: a `helio.conf` with the line routes and scopes as without it, and the design's `helio.conf` description names the key.
 
-- [ ] Parse `wiring:` in the `helio.conf` loop of `engine/place.c` into a new `wiring` field of the place, refusing a missing, zero, non-numeric or too-large value with `format_line_error` and `wiring must be a whole number from 1 to <n>`. Done when: `Places.test_wiring_line_is_read` sees `helio inbox` succeed with `wiring: 2`, and exit 3 naming the line for `wiring: 0`, `wiring: x` and `wiring: 3`. Cheaper substitute: skipping unknown lines, which would accept every typo.
-- [ ] Add `wiring` to the "expected project, lane, repository, silent or path" message in `engine/place.c`. Done when: an unknown key names all six keys. Cheaper substitute: none.
+- [ ] Parse `wiring:` in the `helio.conf` loop of `engine/place.c` into a new `wiring` field of the place, refusing a missing, zero, non-numeric or too-large value with `format_line_error` and `wiring must be a whole number from 1 to <n>`. Done when: `Places.test_wiring_line_is_read` sees `helio inbox` succeed with `wiring: 1` and `wiring: 2`, and exit 2 naming the line for `wiring:` (empty), `wiring: 0`, `wiring: x`, `wiring: 3`, and trailing words (`wiring: 2 extra`). Cheaper substitute: skipping unknown lines, which would accept every typo. **Corrected 2026-12-05:** said "exit 3"; `parse` in `engine/helio.c` returns `fail(o.why, 2)` (exit 2) for every `place_open` refusal, matching `Places.test_a_wrong_helio_conf_is_refused`.
+- [ ] Add `wiring` to the "expected project, lane, repository, silent or path" message in `engine/place.c` (so it reads `expected project, lane, repository, silent, wiring or path`). Done when: an unknown key names all six keys. Cheaper substitute: none.
 - [ ] Prove routing unchanged in `Places.test_wiring_line_changes_no_routing` with the existing path-routing fixture plus the line. Done when: the test passes, and fails if the parser assigns the value to `silent_minutes`.
 - [ ] Describe `wiring:` where `docs/specs/2026-11-23-heliograph-design.md` and `README.md` describe `helio.conf`, with the install-order note. Done when: `DocsMatchProgram` passes and both name the key. Cheaper substitute: none.
 - [ ] Commit: `place: helio.conf accepts a wiring line`
