@@ -2594,16 +2594,18 @@ static bool parse_closing_file(const char *data, size_t n, uint64_t *ts_out, tex
         v = v * 10ull + d;
     }
     if (i == 0 || v == 0) return false;
+    size_t tok_start = 0, tok_len = 0;
     if (i < n && data[i] == ' ') {
         i++;
-        size_t start = i;
+        tok_start = i;
         while (i < n && ((data[i] >= '0' && data[i] <= '9') || (data[i] >= 'a' && data[i] <= 'z') ||
                          (data[i] >= 'A' && data[i] <= 'Z') || data[i] == '-' || data[i] == '_'))
             i++;
-        if (i == start) return false;
-        if (tok_out) add_bytes(tok_out, data + start, i - start);
+        if (i == tok_start) return false;
+        tok_len = i - tok_start;
     }
     if (i >= n || data[i] != '\n' || i + 1 != n) return false;
+    if (tok_out && tok_len) add_bytes(tok_out, data + tok_start, tok_len);
     *ts_out = v;
     return true;
 }

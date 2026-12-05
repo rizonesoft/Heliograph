@@ -5343,6 +5343,19 @@ class Archive(Base):
             self.assertIn(r_fin.returncode, (0, 1), r_fin.stderr)
             self.assertFalse((st / f"summary/{day_iso}.closing.1").exists(), "one inbox must remove interrupted prior-day .closing.1")
             self.assertTrue((st / f"summary/{day_iso}.closing.1.void").exists(), ".closing.1.void revocation marker must be preserved")
+            # Malformed closing record (trailing '!') MUST NOT supply a token to unlink another publisher's fresh .pub.
+            mal_c = st / f"summary/{day_iso}.closing.2"
+            put(mal_c, f"{day_us} freshpub!\n")
+            os.utime(mal_c, (day_us // 1_000_000, day_us // 1_000_000))
+            put(st / f"summary/{day_iso}.pub.freshpub", f"{next_day_us}\n")
+            r_mal = subprocess.run(
+                [str(RACER), "--now", str(next_day_us), "inbox", "--store", str(st), "--as", "os/userland"],
+                capture_output=True, timeout=30, cwd=st, env=clean_env,
+            )
+            self.assertIn(r_mal.returncode, (0, 1), r_mal.stderr)
+            self.assertFalse(mal_c.exists(), "stale malformed prior-day .closing.2 should still be retired")
+            self.assertTrue((st / f"summary/{day_iso}.closing.2.void").exists())
+            self.assertTrue((st / f"summary/{day_iso}.pub.freshpub").exists(), "malformed closing record must not unlink another publisher's fresh .pub")
 
     def test_multi_month_broadcast_recovery_is_linear(self):
         """D01 T01 §42: arch_seen_cache_marks hash table recovers archived-only multi-month broadcasts in O(1)
