@@ -75,7 +75,7 @@ title: "TODO-01 -- Heliograph"
 | 38 | §38 | Archive batches read in time linear in the store | §37 | [x] |
 | 39 | §39 | Sending refusals that say what is wrong | -- | [x] |
 | 40 | §40 | Message times that are real calendar dates | -- | [x] |
-| 41 | §41 | Session-variable README note and legacy inference docs | §30 | [ ] |
+| 41 | §41 | Session-variable README note and legacy inference docs | §30 | [x] |
 | 42 | §42 | Orphan .pub cleanup and closing-barrier doc note | §37 | [ ] |
 
 ## 1. Steps that notice an archived job
@@ -1335,9 +1335,12 @@ Filed 2026-12-04 from Reconciliation 3 of `§30` (`docs/reviews/01-heliograph/D0
 
 - [x] Add a one-line prose note directly below the command table in `README.md` naming `CODEX_THREAD_ID` (`codex`), `ANTIGRAVITY_CONVERSATION_ID` (`antigravity`), `CLAUDE_CODE_SESSION_ID` (`claude`), the single-source condition (when neither `--session` nor `HELIO_SESSION` is set and only one nonempty integration variable is set), both explicit naming paths (`helio hello` and `helio hook claude`), and explicit-outranks-inferred precedence for the same session across repositories, while keeping rows 62 and 138 within 120 characters. Done when: `Sessions.test_help_and_readme_name_agent_found_from_session_variable` asserts the rendered `helio help` precedence direction (`like hook claude, outranks CODEX_THREAD_ID, ANTIGRAVITY_CONVERSATION_ID, CLAUDE_CODE_SESSION_ID`), extracts the first prose paragraph directly after the command table in `README.md` and asserts both commands, all three variable-to-agent mappings, the single-source condition, and explicit-outranks-inferred precedence across repositories within that paragraph, and asserts both table rows `<= 120` chars. Cheaper substitute: widening table rows past 120 characters.
 - [x] Add a concise comment at the `legacy_agent_found` translation in `place_parse_session` of `engine/place.c` explaining that the un-shipped `agent-found: yes` format receives `found_agent_when = 0` because that intermediate writer overwrote `agent-time` on refresh, so the original inference time cannot be recovered and another repository's inferred agent can win. Done when: the comment is present and `python3 ../SDK/tools/app_build.py . --no-test` compiles cleanly. Cheaper substitute: none.
-- [ ] Commit: `docs: session-variable README note and legacy inference comment`
+- [x] Commit: `docs: session-variable README note and legacy inference comment`
 
 **Test checkpoint:** `IMPOSSIBLE_BUILD="$PWD/build/linux" IMPOSSIBLE_SDK_DIR="$(cd ../SDK && pwd)" python3 -m unittest tests.test_helio.Sessions tests.test_helio.DocsMatchProgram` (run against the checkout's own build from step 2) exits 0 and fails if the README prose note or help precedence wording is removed.
+
+> **Verified:** 2026-12-05 | §41 | b9a3a2bac88f0cc97531074008c0dff1684daf37
+> **Review:** `docs/reviews/d01-t01-s41.json`
 
 ## 42. Orphan .pub cleanup and closing-barrier doc note
 

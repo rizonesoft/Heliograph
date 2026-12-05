@@ -1,0 +1,87 @@
+{
+  "ref": "D01 T01 \u00a741",
+  "title": "Session-variable README note and legacy inference docs",
+  "implementation_sha": "b9a3a2bac88f0cc97531074008c0dff1684daf37",
+  "date": "2026-12-05",
+  "reviews": [
+    {
+      "round": 1,
+      "report": "docs/reviews/01-heliograph/D01-T01-s41.md",
+      "verdict": "fixed"
+    }
+  ],
+  "checks": [
+    "app_build.py --no-test exit 0; Sessions+DocsMatchProgram Ran 30 tests in 5.355s OK"
+  ],
+  "completion": {
+    "report": "docs/reviews/01-heliograph/D01-T01-s41.md",
+    "verdict": "reconciled",
+    "candidate": "b9a3a2bac88f0cc97531074008c0dff1684daf37",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "filed": []
+  },
+  "rounds_spent": 1,
+  "round_cap": 33,
+  "plan": {
+    "report": "docs/reviews/01-heliograph/D01-T01-s41.md",
+    "candidate": "08175f9411bc6d3070b88c433e86e80e97e8d7a8",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "effort": "medium",
+    "lenses": [
+      "plan"
+    ]
+  },
+  "schedule_sha": "08175f9411bc6d3070b88c433e86e80e97e8d7a8",
+  "schedule": {
+    "policy": "three-pass",
+    "pass_cap": 33,
+    "blocking": [
+      "P1",
+      "P2"
+    ],
+    "plan": {
+      "effort": "medium",
+      "lenses": [
+        "plan"
+      ]
+    },
+    "rounds": [
+      {
+        "effort": "medium",
+        "lenses": [
+          "adversarial",
+          "integration",
+          "source-defect",
+          "consistency",
+          "quality",
+          "optimization",
+          "design"
+        ]
+      }
+    ],
+    "completion": {
+      "effort": "low",
+      "lenses": [
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "reconciliation": {
+      "effort": "low",
+      "lenses": [
+        "adversarial",
+        "integration",
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "lenses": {
+      "thread-safety": "Which state is reached from two threads (UI, worker, callback, timer) without one lock or atomic owning it, and which lock order, wait, cancellation or teardown can deadlock or run after its owner is gone?",
+      "memory-safety": "Which pointer, reference, view, handle or iterator can outlive what it refers to, and which size, index or cast is trusted unchecked?"
+    }
+  },
+  "passes_spent": 4,
+  "pass_cap": 33
+}
