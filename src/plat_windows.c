@@ -16,6 +16,9 @@ bool plat_fail_sync = false;
 uint64_t plat_now_override = 0;
 uint64_t plat_now_step = 0; /* when set, each reading of the clock moves it on by this much, for a test that crosses midnight */
 uint64_t plat_list_step = 0; /* when set, each directory entry callback moves the clock on by this much, for slow-enumeration tests */
+size_t plat_list_calls = 0;
+size_t plat_list_entries = 0;
+size_t plat_fail_list_after = 0;
 void (*plat_pause)(const char *stage) = NULL; /* called between steps of a platform call, for a test to act */
 unsigned long plat_last_hold_error = 0; /* the Windows error of the last refused folder hold, for a test to report */
 unsigned long plat_last_hold_tries = 0; /* how many opens of that hold were refused */
@@ -629,6 +632,13 @@ p_result p_list(const char *path, bool (*each)(void *user, const char *name), vo
     im_free(wide);
     if (search == INVALID_HANDLE_VALUE)
         return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND ? P_MISSING : P_FAILED;
+#ifdef HELIO_TEST_HOOKS
+    plat_list_calls++;
+    if (plat_fail_list_after && plat_list_calls == plat_fail_list_after) {
+        FindClose(search);
+        return P_FAILED;
+    }
+#endif
     p_result result = P_OK;
     bool more = true;
     while (more) {
@@ -640,6 +650,7 @@ p_result p_list(const char *path, bool (*each)(void *user, const char *name), vo
                 break;
             }
 #ifdef HELIO_TEST_HOOKS
+            plat_list_entries++;
             if (plat_now_override && plat_list_step) plat_now_override += plat_list_step;
 #endif
             more = each(user, name);

@@ -13,6 +13,9 @@
 static bool oom_seen;
 #ifdef HELIO_TEST_HOOKS
 uint64_t plat_list_step;
+size_t plat_list_calls;
+size_t plat_list_entries;
+size_t plat_fail_list_after;
 size_t plat_fail_alloc_after;
 bool plat_fail_alloc_fired;
 bool plat_alloc_in_reply;
@@ -362,10 +365,18 @@ static p_result list_at(int dir, const char *path, bool (*each)(void *user, cons
         errno = saved;
         return why();
     }
+#ifdef HELIO_TEST_HOOKS
+    plat_list_calls++;
+    if (plat_fail_list_after && plat_list_calls == plat_fail_list_after) {
+        closedir(folder);
+        return P_FAILED;
+    }
+#endif
     errno = 0;
     for (struct dirent *entry; (entry = readdir(folder)); errno = 0) {
         if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
 #ifdef HELIO_TEST_HOOKS
+        plat_list_entries++;
         if (plat_now_override && plat_list_step) plat_now_override += plat_list_step;
 #endif
         if (!each(user, entry->d_name)) break;

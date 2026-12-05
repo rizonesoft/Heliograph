@@ -511,12 +511,139 @@ static void sort_list(str_list *l) {
 }
 
 typedef struct {
+    char *buf;
+    size_t buf_len, buf_cap;
+    size_t *offs;
+    size_t count, cap;
+    bool failed;
+} dir_snap;
+
+static void dir_snap_free(dir_snap *s) {
+    p_free(s->buf);
+    p_free(s->offs);
+    s->buf = NULL, s->buf_len = 0, s->buf_cap = 0;
+    s->offs = NULL, s->count = 0, s->cap = 0, s->failed = false;
+}
+
+static bool dir_snap_push(dir_snap *s, const char *name) {
+    size_t n = len(name);
+    if (n >= (size_t)-1 - s->buf_len) return s->failed = true, false;
+    size_t need = s->buf_len + n + 1;
+    if (need > s->buf_cap) {
+        size_t cap = s->buf_cap ? s->buf_cap : 4096;
+        while (cap < need) {
+            if (cap > ((size_t)-1) / 2) return s->failed = true, false;
+            cap *= 2;
+        }
+        char *nb = p_alloc(cap);
+        if (!nb) return s->failed = true, false;
+        for (size_t i = 0; i < s->buf_len; i++) nb[i] = s->buf[i];
+        p_free(s->buf);
+        s->buf = nb, s->buf_cap = cap;
+    }
+    if (s->count == s->cap) {
+        size_t cap = s->cap ? s->cap * 2 : 256;
+        if (cap < s->cap || cap > ((size_t)-1) / sizeof *s->offs) return s->failed = true, false;
+        size_t *no = p_alloc(cap * sizeof *no);
+        if (!no) return s->failed = true, false;
+        for (size_t i = 0; i < s->count; i++) no[i] = s->offs[i];
+        p_free(s->offs);
+        s->offs = no, s->cap = cap;
+    }
+    size_t off = s->buf_len;
+    for (size_t i = 0; i <= n; i++) s->buf[off + i] = name[i];
+    s->buf_len = need;
+    s->offs[s->count++] = off;
+    return true;
+}
+
+/* Compare two `<id>.<event>` names by `(id, event)` so all events for one ID sort contiguously in ascending ID order. */
+static int snap_cmp(const char *a, const char *b) {
+    const char *da = a, *db = b;
+    while (*da && *da != '.') da++;
+    while (*db && *db != '.') db++;
+    size_t la = (size_t)(da - a), lb = (size_t)(db - b);
+    size_t m = la < lb ? la : lb;
+    for (size_t i = 0; i < m; i++)
+        if (a[i] != b[i]) return (unsigned char)a[i] < (unsigned char)b[i] ? -1 : 1;
+    if (la != lb) return la < lb ? -1 : 1;
+    return compare(da, db);
+}
+
+static void sift_snap(const char *buf, size_t *offs, size_t root, size_t count) {
+    while (root * 2 + 1 < count) {
+        size_t child = root * 2 + 1;
+        if (child + 1 < count && snap_cmp(buf + offs[child], buf + offs[child + 1]) < 0) child++;
+        if (snap_cmp(buf + offs[root], buf + offs[child]) >= 0) return;
+        size_t swap = offs[root];
+        offs[root] = offs[child], offs[child] = swap;
+        root = child;
+    }
+}
+
+/* In-engine heapsort (O(N log N) worst-case, O(1) extra space, no libc qsort). */
+static void dir_snap_sort(dir_snap *s) {
+    for (size_t i = s->count / 2; i-- > 0;) sift_snap(s->buf, s->offs, i, s->count);
+    for (size_t n = s->count; n > 1;) {
+        size_t swap = s->offs[0];
+        s->offs[0] = s->offs[--n], s->offs[n] = swap;
+        sift_snap(s->buf, s->offs, 0, n);
+    }
+}
+
+typedef struct {
+    dir_snap snap;
+    size_t cursor;
+    bool loaded;
+} msg_snap_state;
+
+typedef struct {
+    char *id;
+    char month[8];
+    unsigned arch_links;
+    bool non_job;
+} moved_rec;
+
+typedef struct {
+    moved_rec *items;
+    size_t count, cap;
+    bool failed;
+} moved_list;
+
+static void moved_list_free(moved_list *ml) {
+    for (size_t i = 0; i < ml->count; i++) p_free(ml->items[i].id);
+    p_free(ml->items);
+    ml->items = NULL, ml->count = 0, ml->cap = 0, ml->failed = false;
+}
+
+static bool moved_list_push(moved_list *ml, const char *id, const char month[8], unsigned arch_links, bool non_job) {
+    if (ml->count == ml->cap) {
+        size_t cap = ml->cap ? ml->cap * 2 : 64;
+        if (cap < ml->cap || cap > ((size_t)-1) / sizeof *ml->items) return ml->failed = true, false;
+        moved_rec *ni = p_alloc(cap * sizeof *ni);
+        if (!ni) return ml->failed = true, false;
+        for (size_t i = 0; i < ml->count; i++) ni[i] = ml->items[i];
+        p_free(ml->items);
+        ml->items = ni, ml->cap = cap;
+    }
+    char *cid = copy(id, len(id));
+    if (!cid) return ml->failed = true, false;
+    moved_rec *r = &ml->items[ml->count++];
+    r->id = cid;
+    for (size_t i = 0; i < 8; i++) r->month[i] = month[i];
+    r->arch_links = arch_links;
+    r->non_job = non_job;
+    return true;
+}
+
+typedef struct {
     char *id;
     char month[8];
     str_list seen;
     str_list landed;
     str_list links;
     str_list rm_parts;
+    size_t snap_end;
     unsigned arch_links;
     bool post_removed;
     bool did_unlink;
@@ -586,25 +713,108 @@ static bool attach_events(void *user, const char *name) {
     return true;
 }
 
-static bool populate_batch_events(const char *folder, batch_events *be) {
+static bool id_same(const char *a, size_t la, const char *b, size_t lb) {
+    if (la != lb) return false;
+    for (size_t i = 0; i < la; i++)
+        if (a[i] != b[i]) return false;
+    return true;
+}
+
+static size_t name_id_len(const char *name) {
+    const char *dot = name;
+    while (*dot && *dot != '.') dot++;
+    return (size_t)(dot - name);
+}
+
+/* Slice up to `batch_cap` distinct IDs from a sorted `dir_snap` starting at `cursor`.
+   When `require_post` is true, skips IDs without a `.post` entry.
+   When `record_post_flag` is true, sets `post_removed = true` on items that have a `.post` entry (used by archive_check).
+   Returns false on allocation failure; sets `*next_cursor_out` to the snap index after the last sliced ID. */
+static bool slice_snap_batch(const dir_snap *snap, size_t cursor, size_t batch_cap,
+                             bool require_post, bool record_post_flag,
+                             batch_events *be_out, size_t *next_cursor_out) {
+    be_out->items = NULL, be_out->count = 0, be_out->failed = false;
+    *next_cursor_out = cursor;
+    /* Pass 1: count distinct qualifying IDs up to batch_cap. */
+    size_t pos = cursor, n_ids = 0;
+    while (pos < snap->count && n_ids < batch_cap) {
+        const char *first = snap->buf + snap->offs[pos];
+        size_t flen = name_id_len(first);
+        bool has_post = false;
+        size_t end = pos;
+        while (end < snap->count) {
+            const char *cur = snap->buf + snap->offs[end];
+            size_t clen = name_id_len(cur);
+            if (!id_same(first, flen, cur, clen)) break;
+            if (cur[clen] == '.' && same(cur + clen + 1, "post")) has_post = true;
+            end++;
+        }
+        pos = end;
+        if (!require_post || has_post) n_ids++;
+    }
+    *next_cursor_out = pos;
+    if (n_ids == 0) return true;
+#ifdef HELIO_TEST_HOOKS
+    if (archive_fail_batch_oom && archive_fail_batch_oom_persist) plat_fail_alloc_after = 1;
+    be_out->items = archive_fail_batch_oom ? NULL : p_alloc(n_ids * sizeof *be_out->items);
+#else
+    be_out->items = p_alloc(n_ids * sizeof *be_out->items);
+#endif
+    if (!be_out->items) return be_out->failed = true, false;
+    be_out->count = n_ids;
+    /* Pass 2: populate each item's id and already-sorted event lists directly from the contiguous slice. */
+    pos = cursor;
+    size_t idx = 0;
+    while (pos < *next_cursor_out && idx < n_ids) {
+        const char *first = snap->buf + snap->offs[pos];
+        size_t flen = name_id_len(first);
+        bool has_post = false;
+        size_t end = pos;
+        while (end < *next_cursor_out) {
+            const char *cur = snap->buf + snap->offs[end];
+            size_t clen = name_id_len(cur);
+            if (!id_same(first, flen, cur, clen)) break;
+            if (cur[clen] == '.' && same(cur + clen + 1, "post")) has_post = true;
+            end++;
+        }
+        if (require_post && !has_post) {
+            pos = end;
+            continue;
+        }
+        batch_item *it = &be_out->items[idx++];
+        it->id = copy(first, flen);
+        it->snap_end = end;
+        if (!it->id) return be_out->failed = true, false;
+        for (size_t k = pos; k < end; k++) {
+            const char *cur = snap->buf + snap->offs[k];
+            const char *ev = cur + flen + 1;
+            if (same(ev, "post")) {
+                if (record_post_flag) it->post_removed = true;
+                continue;
+            }
+            if (starts(ev, "seen.")) list_push(&it->seen, ev, len(ev));
+            else if (same(ev, "landed") || starts(ev, "landed.")) list_push(&it->landed, ev, len(ev));
+            else if (starts(ev, "link.")) list_push(&it->links, ev, len(ev));
+            else if (is_post_part_ev(ev, len(ev))) list_push(&it->rm_parts, ev, len(ev));
+            if (it->seen.failed || it->landed.failed || it->links.failed || it->rm_parts.failed)
+                return be_out->failed = true, false;
+        }
+        pos = end;
+    }
+    return true;
+}
+
+static void free_batch_events(batch_events *be) {
+    if (!be->items) return;
     for (size_t i = 0; i < be->count; i++) {
+        p_free(be->items[i].id);
         list_free(&be->items[i].seen);
         list_free(&be->items[i].landed);
         list_free(&be->items[i].links);
         list_free(&be->items[i].rm_parts);
     }
-    be->failed = false;
-    text dir = {0};
-    add(&dir, folder), add(&dir, "/messages");
-    p_result r = dir.failed ? P_FAILED : p_list(dir.data, attach_events, be);
-    text_free(&dir);
-    if (r != P_OK || be->failed) return false;
-    for (size_t i = 0; i < be->count; i++) {
-        sort_list(&be->items[i].seen);
-        sort_list(&be->items[i].landed);
-        sort_list(&be->items[i].links);
-    }
-    return true;
+    p_free(be->items);
+    be->items = NULL, be->count = 0;
 }
 
 static void add_report(text *report, const char *id, const char *why) {
@@ -830,24 +1040,16 @@ static s_result sweep_item_tail(const char *folder, const batch_item *it, archiv
 }
 
 typedef struct {
-    str_list ids;
-    const char *after;
-    bool truncated;
+    dir_snap *snap;
     archive_slot_ctl *ctl;
     size_t entries;
-} batch_ctx;
+} msg_gather_ctx;
 
-static bool list_contains(const str_list *l, const char *s, size_t n) {
-    for (size_t i = 0; i < l->count; i++)
-        if (len(l->items[i]) == n && !compare(l->items[i], s)) return true;
-    return false;
-}
-
-static bool gather_batch(void *user, const char *name) {
-    batch_ctx *b = user;
-    if (b->ctl && !slot_ctl_beat(b->ctl)) return false;
-    if (b->ctl && b->ctl->pause && ++b->entries == 32) {
-        b->ctl->pause(b->ctl->pause_user, "during-gather-batch");
+static bool gather_msg_snap(void *user, const char *name) {
+    msg_gather_ctx *mg = user;
+    if (mg->ctl && !slot_ctl_beat(mg->ctl)) return false;
+    if (mg->ctl && mg->ctl->pause && ++mg->entries == 32) {
+        mg->ctl->pause(mg->ctl->pause_user, "during-gather-batch");
     }
     size_t n = len(name);
     if (n > 5 && same(name + n - 5, ".part") && !is_post_part_name(name, n)) return true;
@@ -856,32 +1058,72 @@ static bool gather_batch(void *user, const char *name) {
     if (!*dot) return true;
     size_t id_len = (size_t)(dot - name);
     if (id_len == 3 && starts(name, "key")) return true;
-    char *id = copy(name, id_len);
-    if (!id) return b->ids.failed = true, false;
-    if (b->after && compare(id, b->after) <= 0) {
-        p_free(id);
-        return true;
+    return dir_snap_push(mg->snap, name);
+}
+
+/* One post-unlink scan of messages/ reconciles any late seen, landed, link, or post-part files written after the
+   initial snapshot for IDs moved in this run, matched in O(log M) via binary search on sorted moved IDs. */
+static s_result sweep_late_tails(const char *folder, const moved_list *moved, archive_slot_ctl *ctl,
+                                 void (*pause)(void *user, const char *stage), void *pause_user,
+                                 text *report, archive_fail_kind *kind_out) {
+    if (!moved || moved->count == 0) return S_OK;
+    if (!slot_ctl_beat(ctl)) {
+        if (ctl && ctl->beat_failed) return S_DAMAGED;
+        return S_OK;
     }
-    if (!list_contains(&b->ids, id, id_len)) {
-        if (b->ids.count < b->ids.cap_limit) {
-            if (!list_push(&b->ids, id, id_len)) {
-                p_free(id);
-                return false;
+    batch_events be = {.items = p_alloc(moved->count * sizeof *be.items), .count = moved->count, .ctl = ctl};
+    if (!be.items) {
+        set_fail_kind(kind_out, ARCHIVE_FAIL_OOM);
+        if (report) add(report, "out of memory\n");
+        return S_DAMAGED;
+    }
+    for (size_t i = 0; i < moved->count; i++) {
+        be.items[i].id = moved->items[i].id;
+        for (size_t j = 0; j < 8; j++) be.items[i].month[j] = moved->items[i].month[j];
+        be.items[i].arch_links = moved->items[i].arch_links;
+        be.items[i].non_job = moved->items[i].non_job;
+        be.items[i].post_removed = true;
+    }
+    text dir = {0};
+    add(&dir, folder), add(&dir, "/messages");
+    p_result lr = dir.failed ? P_FAILED : p_list(dir.data, attach_events, &be);
+    text_free(&dir);
+    s_result res = S_OK;
+    if (ctl && (ctl->expired || ctl->beat_failed)) {
+        if (ctl->beat_failed) res = S_DAMAGED;
+    } else if (lr != P_OK || be.failed) {
+        bool oom = be.failed || p_oom();
+        set_fail_kind(kind_out, oom ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
+        if (report) add(report, oom ? "out of memory\n" : "the store cannot be read\n");
+        res = S_DAMAGED;
+    } else {
+        for (size_t i = 0; i < be.count; i++) {
+            batch_item *it = &be.items[i];
+            if (!it->seen.count && !it->landed.count && !it->links.count && !it->rm_parts.count) continue;
+            if (!slot_ctl_beat(ctl)) {
+                if (ctl && ctl->beat_failed) res = S_DAMAGED;
+                break;
             }
-        } else {
-            b->truncated = true;
-            size_t max_i = 0;
-            for (size_t i = 1; i < b->ids.count; i++)
-                if (compare(b->ids.items[i], b->ids.items[max_i]) > 0) max_i = i;
-            if (compare(id, b->ids.items[max_i]) < 0) {
-                p_free(b->ids.items[max_i]);
-                b->ids.items[max_i] = id;
-                return true;
+            sort_list(&it->seen);
+            sort_list(&it->landed);
+            sort_list(&it->links);
+            const char *why = NULL;
+            s_result sw = sweep_item_tail(folder, it, ctl, pause, pause_user, &why, kind_out);
+            if (sw != S_OK) {
+                add_report(report, it->id, why);
+                res = S_DAMAGED;
             }
+            if (ctl && (ctl->expired || ctl->beat_failed)) break;
         }
     }
-    p_free(id);
-    return true;
+    for (size_t i = 0; i < be.count; i++) {
+        list_free(&be.items[i].seen);
+        list_free(&be.items[i].landed);
+        list_free(&be.items[i].links);
+        list_free(&be.items[i].rm_parts);
+    }
+    p_free(be.items);
+    return res;
 }
 
 static p_result remove_post_exclusive(const char *path, uint64_t min_us, uint64_t max_us) {
@@ -894,22 +1136,37 @@ static p_result remove_post_exclusive(const char *path, uint64_t min_us, uint64_
 
 typedef struct {
     expiry_life *items;
+    char **sessions;
     size_t count, cap;
     const char *repository;
     bool failed;
 } life_list;
+
+static void life_list_free(life_list *l) {
+    for (size_t i = 0; i < l->count; i++) p_free(l->sessions[i]);
+    p_free(l->sessions);
+    p_free(l->items);
+    l->items = NULL, l->sessions = NULL, l->count = 0, l->cap = 0;
+}
 
 static bool life_each(void *user, const session_info *info) {
     life_list *l = user;
     if (l->count == l->cap) {
         size_t cap = l->cap ? l->cap * 2 : 16;
         expiry_life *next = p_alloc(cap * sizeof *next);
-        if (!next) return l->failed = true, false;
-        for (size_t i = 0; i < l->count; i++) next[i] = l->items[i];
-        p_free(l->items);
-        l->items = next, l->cap = cap;
+        char **next_s = next ? p_alloc(cap * sizeof *next_s) : NULL;
+        if (!next || !next_s) {
+            p_free(next), p_free(next_s);
+            return l->failed = true, false;
+        }
+        for (size_t i = 0; i < l->count; i++) next[i] = l->items[i], next_s[i] = l->sessions[i];
+        p_free(l->items), p_free(l->sessions);
+        l->items = next, l->sessions = next_s, l->cap = cap;
     }
-    expiry_life *e = &l->items[l->count++];
+    char *sname = info->session[0] ? copy(info->session, len(info->session)) : NULL;
+    if (info->session[0] && !sname) return l->failed = true, false;
+    expiry_life *e = &l->items[l->count];
+    l->sessions[l->count++] = sname;
     size_t n = 0;
     for (; info->lane[n] && n + 1 < sizeof e->lane; n++) e->lane[n] = info->lane[n];
     e->lane[n] = 0;
@@ -1044,24 +1301,23 @@ s_result archive_expiry_of(store *s, const message *m, char *const *seen_live, s
     return archive_expiry_known(s, m, seen_live, live_count, now, NULL, out);
 }
 
+static bool arch_post_exists(const char *folder, const char *id) {
+    char month[8];
+    if (!archive_month(id, month)) return false;
+    arch_at ap = {0};
+    arch_at_of(&ap, folder, month, id, "post");
+    char *data = NULL;
+    size_t length = 0;
+    p_result r = ap.name.failed ? P_FAILED : arch_read(&ap, MOST_FILE, &data, &length);
+    p_free(data);
+    arch_at_free(&ap);
+    return r != P_MISSING;
+}
+
 s_result archive_expiry_known(store *s, const message *m, char *const *seen_live, size_t live_count, uint64_t now,
                               const archive_posts *known, expiry *out) {
     *out = EXPIRY_NOT_YET;
-    char *const *seen = seen_live;
-    size_t seen_count = live_count;
-    str_list all = {0};
-    if (archive_expiry(m, seen_live, live_count, NULL, 0, now) != EXPIRY_NOT_YET) {
-        /* When a copy of the post is in the archive, so may be some marks. A mark leaves the live store only after
-           its archive copy is durable, so the live marks and then the archived ones miss none. */
-        for (size_t i = 0; i < live_count; i++) list_push(&all, seen_live[i], len(seen_live[i]));
-        s_result ar = all.failed ? S_DAMAGED : known && !archive_posts_has(known, m->id) ? S_OK : archived_marks(s->folder, m->id, &all);
-        if (ar == S_DAMAGED) {
-            list_free(&all);
-            s->why = "a seen mark in the archive cannot be read";
-            return S_DAMAGED;
-        }
-        seen = all.items, seen_count = all.count;
-    }
+    if (archive_expiry(m, seen_live, live_count, NULL, 0, now) == EXPIRY_NOT_YET) return S_OK;
     size_t to_n = len(m->to);
     bool to_all = to_n > 4 && same(m->to + to_n - 4, "/all");
     life_list l = {.repository = m->repository ? m->repository : ""};
@@ -1070,62 +1326,90 @@ s_result archive_expiry_known(store *s, const message *m, char *const *seen_live
         p_result r = *l.repository ? place_lane_sessions_repo(s, NULL, l.repository, life_each, &l) : place_each_session(s, life_each, &l);
         if (r == P_MISSING) l.count = 0;
         else if (r != P_OK || l.failed) {
-            p_free(l.items);
-            list_free(&all);
+            life_list_free(&l);
             s->why = "the sessions cannot be read, so who should see it is not known";
             return S_DAMAGED;
         }
     }
-    *out = archive_expiry(m, seen, seen_count, l.items, l.count, now);
-    p_free(l.items);
+    expiry live_e = archive_expiry(m, seen_live, live_count, l.items, l.count, now);
+    if (live_e == EXPIRY_READY) {
+        *out = EXPIRY_READY;
+        life_list_free(&l);
+        return S_OK;
+    }
+    /* Only check archived marks when live marks did not already satisfy expiry AND an archive copy of the post exists. */
+    if ((known && !archive_posts_has(known, m->id)) || (!known && !arch_post_exists(s->folder, m->id))) {
+        *out = live_e;
+        life_list_free(&l);
+        return S_OK;
+    }
+    str_list all = {0};
+    for (size_t i = 0; i < live_count; i++) list_push(&all, seen_live[i], len(seen_live[i]));
+    s_result ar = all.failed ? S_DAMAGED : archived_marks(s->folder, m->id, &all);
+    if (ar == S_DAMAGED) {
+        life_list_free(&l);
+        list_free(&all);
+        s->why = "a seen mark in the archive cannot be read";
+        return S_DAMAGED;
+    }
+    *out = archive_expiry(m, all.items, all.count, l.items, l.count, now);
+    life_list_free(&l);
     list_free(&all);
     return S_OK;
 }
 
-typedef struct {
-    const char *id;
-    size_t id_n;
-    str_list marks;
-} live_marks_ctx;
-
-static bool collect_live_mark(void *user, const char *name) {
-    live_marks_ctx *c = user;
-    for (size_t i = 0; i < c->id_n; i++)
-        if (name[i] != c->id[i]) return true;
-    if (name[c->id_n] != '.' || !starts(name + c->id_n + 1, "seen.")) return true;
-    size_t n = len(name);
-    if (n > 5 && same(name + n - 5, ".part")) return true;
-    const char *ev = name + c->id_n + 1;
-    return list_push(&c->marks, ev, len(ev)) || (c->marks.failed = true, false);
-}
-
-/* The live seen marks of one message as they are now, each read and checked: for the last decision when the
-   audience grew since the first, so a read acknowledged meanwhile is not missed. */
-static s_result relist_live_marks(const char *folder, const char *id, str_list *out) {
-    text dir = {0};
-    add(&dir, folder), add(&dir, "/messages");
-    live_marks_ctx c = {.id = id, .id_n = len(id)};
-    p_result lr = dir.failed ? P_FAILED : p_list(dir.data, collect_live_mark, &c);
-    text_free(&dir);
-    bool ok = lr == P_OK && !c.marks.failed;
-    for (size_t i = 0; ok && i < c.marks.count; i++) {
-        text sp = {0};
-        live_path(folder, &sp, id, c.marks.items[i]);
-        char *sd = NULL;
-        size_t sl = 0;
-        p_result sr = sp.failed ? P_FAILED : p_read(sp.data, MOST_FILE, &sd, &sl);
-        text_free(&sp);
-        if (sr == P_MISSING) continue;
-        ok = sr == P_OK && store_valid_seen_event(c.marks.items[i]) && sl == len(ARCHIVE_SEEN) && same(sd, ARCHIVE_SEEN);
-        p_free(sd);
-        if (ok) ok = list_push(out, c.marks.items[i], len(c.marks.items[i]));
+static bool marks_cover_lane(const str_list *marks, const char *lane, const char *for_s) {
+    for (size_t i = 0; i < marks->count; i++) {
+        char mlane[72];
+        const char *rest = NULL;
+        if (!seen_mark_lane(marks->items[i], mlane, &rest) || *rest == '~' || !same(mlane, lane)) continue;
+        if (!*for_s) return true;
+        text want = {0};
+        bool match = store_seen_event_name(&want, (actor){.lane = lane, .session = for_s}) && same(want.data, marks->items[i]);
+        text_free(&want);
+        if (match) return true;
     }
-    list_free(&c.marks);
-    return ok ? S_OK : S_DAMAGED;
+    return false;
 }
 
-/* The decision just before the removal. For a broadcast the heartbeats are listed first and the marks read after,
-   live then archived: a read acknowledged before the listing is always seen, and the listing is the cutoff. A lane
+/* Direct O(1) probe of one seen mark (live then archive), avoiding full directory listings per broadcast. */
+static s_result probe_seen_mark(const char *folder, const char *id, const char *month, bool has_month,
+                                const char *ev, str_list *out, bool *found_out) {
+    *found_out = false;
+    text lp = {0};
+    live_path(folder, &lp, id, ev);
+    char *sd = NULL;
+    size_t sl = 0;
+    p_result sr = lp.failed ? P_FAILED : p_read(lp.data, MOST_FILE, &sd, &sl);
+    text_free(&lp);
+    if (sr == P_OK) {
+        bool ok = store_valid_seen_event(ev) && sl == len(ARCHIVE_SEEN) && same(sd, ARCHIVE_SEEN);
+        p_free(sd);
+        if (!ok || !list_push(out, ev, len(ev))) return S_DAMAGED;
+        *found_out = true;
+        return S_OK;
+    }
+    p_free(sd);
+    if (sr != P_MISSING) return S_DAMAGED;
+    if (!has_month) return S_OK;
+    arch_at ap = {0};
+    arch_at_of(&ap, folder, month, id, ev);
+    sd = NULL, sl = 0;
+    sr = ap.name.failed ? P_FAILED : arch_read(&ap, MOST_FILE, &sd, &sl);
+    arch_at_free(&ap);
+    if (sr == P_OK) {
+        bool ok = store_valid_seen_event(ev) && sl == len(ARCHIVE_SEEN) && same(sd, ARCHIVE_SEEN);
+        p_free(sd);
+        if (!ok || !list_push(out, ev, len(ev))) return S_DAMAGED;
+        *found_out = true;
+        return S_OK;
+    }
+    p_free(sd);
+    return sr == P_MISSING ? S_OK : S_DAMAGED;
+}
+
+/* The decision just before the removal. For a broadcast the heartbeats are listed first and any uncovered lane's
+   seen mark is probed directly (live then archived) in O(1), with no per-broadcast directory scan. A lane
    message has no listing; its marks only grow, so the marks read first still hold. */
 static s_result last_decision(store *s, const message *m, const str_list *first, uint64_t now, expiry *out) {
     size_t to_n = len(m->to);
@@ -1134,17 +1418,40 @@ static s_result last_decision(store *s, const message *m, const str_list *first,
     p_result lr = *l.repository ? place_lane_sessions_repo(s, NULL, l.repository, life_each, &l) : place_each_session(s, life_each, &l);
     if (lr == P_MISSING) l.count = 0;
     else if (lr != P_OK || l.failed) {
-        p_free(l.items);
+        life_list_free(&l);
         s->why = "the sessions cannot be read, so who should see it is not known";
         return S_DAMAGED;
     }
     str_list marks = {0};
-    s_result r = relist_live_marks(s->folder, m->id, &marks);
-    if (r == S_OK) r = archived_marks(s->folder, m->id, &marks) == S_DAMAGED ? S_DAMAGED : S_OK;
+    s_result r = S_OK;
+    for (size_t i = 0; r == S_OK && i < first->count; i++)
+        if (!list_push(&marks, first->items[i], len(first->items[i]))) r = S_DAMAGED;
+    uint64_t sent = message_time(m);
+    const char *for_s = m->for_session ? m->for_session : "";
+    char month[8];
+    bool has_month = archive_month(m->id, month);
+    for (size_t k = 0; r == S_OK && k < l.count; k++) {
+        if (l.items[k].when < sent || !all_reaches(m, l.items[k].lane)) continue;
+        if (marks_cover_lane(&marks, l.items[k].lane, for_s)) continue;
+        bool found = false;
+        if (!*for_s) {
+            text ev = {0};
+            if (!store_seen_event_name(&ev, (actor){.lane = l.items[k].lane, .session = ""})) r = S_DAMAGED;
+            else r = probe_seen_mark(s->folder, m->id, month, has_month, ev.data, &marks, &found);
+            text_free(&ev);
+        }
+        const char *sess = *for_s ? for_s : (l.sessions[k] ? l.sessions[k] : "");
+        if (r == S_OK && !found && *sess) {
+            text ev = {0};
+            if (!store_seen_event_name(&ev, (actor){.lane = l.items[k].lane, .session = sess})) r = S_DAMAGED;
+            else r = probe_seen_mark(s->folder, m->id, month, has_month, ev.data, &marks, &found);
+            text_free(&ev);
+        }
+    }
     if (r == S_OK) *out = archive_expiry(m, marks.items, marks.count, l.items, l.count, now);
     else s->why = "a seen mark cannot be read";
     list_free(&marks);
-    p_free(l.items);
+    life_list_free(&l);
     return r;
 }
 
@@ -1806,6 +2113,7 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
 
 static s_result archive_store_ex(const char *folder, size_t limit, size_t *moved, text *report,
                                  archive_fail_kind *kind_out, archive_slot_ctl *ctl,
+                                 msg_snap_state *shared_snap, moved_list *shared_moved,
                                  void (*pause)(void *user, const char *stage), void *pause_user) {
     if (moved) *moved = 0;
     size_t total_moved = 0, total_peer = 0, total_removed = 0;
@@ -1817,9 +2125,46 @@ static s_result archive_store_ex(const char *folder, size_t limit, size_t *moved
         return S_DAMAGED;
     }
 
+    msg_snap_state local_snap = {0};
+    msg_snap_state *snap_state = shared_snap ? shared_snap : &local_snap;
+    moved_list local_moved = {0};
+    moved_list *moved_out = shared_moved ? shared_moved : &local_moved;
+
     uint64_t now = p_now();
-    char *cursor = NULL;
-    for (;;) {
+    if (!snap_state->loaded) {
+        if (!slot_ctl_beat(ctl)) {
+            if (ctl && ctl->beat_failed) had_damage = true;
+            text_free(&msg_dir);
+            return had_damage ? S_DAMAGED : S_NOTHING;
+        }
+        msg_gather_ctx mg = {.snap = &snap_state->snap, .ctl = ctl};
+        p_result lr = p_list(msg_dir.data, gather_msg_snap, &mg);
+        if (ctl && (ctl->expired || ctl->beat_failed)) {
+            dir_snap_free(&snap_state->snap);
+            text_free(&msg_dir);
+            return ctl->beat_failed ? S_DAMAGED : S_NOTHING;
+        }
+        if (lr == P_MISSING) {
+            dir_snap_free(&snap_state->snap);
+            text_free(&msg_dir);
+            if (report) add(report, "there is no store here: run helio init\n");
+            set_fail_kind(kind_out, ARCHIVE_FAIL_READ);
+            return S_DAMAGED;
+        }
+        if (lr != P_OK || snap_state->snap.failed) {
+            bool oom = snap_state->snap.failed || p_oom();
+            dir_snap_free(&snap_state->snap);
+            text_free(&msg_dir);
+            if (report) add(report, oom ? "out of memory\n" : "the store cannot be read\n");
+            set_fail_kind(kind_out, oom ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
+            return S_DAMAGED;
+        }
+        dir_snap_sort(&snap_state->snap);
+        snap_state->cursor = 0;
+        snap_state->loaded = true;
+    }
+
+    while (snap_state->cursor < snap_state->snap.count) {
         if (!slot_ctl_beat(ctl)) {
             if (ctl && ctl->beat_failed) had_damage = true;
             break;
@@ -1829,145 +2174,88 @@ static s_result archive_store_ex(const char *folder, size_t limit, size_t *moved
 #else
         size_t batch_cap = 2048;
 #endif
-        batch_ctx b = {.ids = {.cap_limit = batch_cap}, .after = cursor, .truncated = false, .ctl = ctl};
-        p_result lr = p_list(msg_dir.data, gather_batch, &b);
-        if (ctl && (ctl->expired || ctl->beat_failed)) {
-            list_free(&b.ids);
-            if (ctl->beat_failed) had_damage = true;
-            break;
-        }
-        if (lr == P_MISSING) {
-            list_free(&b.ids);
-            p_free(cursor);
-            text_free(&msg_dir);
-            if (report) add(report, "there is no store here: run helio init\n");
-            set_fail_kind(kind_out, ARCHIVE_FAIL_READ);
-            return S_DAMAGED;
-        }
-        if (lr != P_OK || b.ids.failed) {
-            bool oom = b.ids.failed || p_oom();
-            list_free(&b.ids);
-            p_free(cursor);
-            text_free(&msg_dir);
-            if (report) add(report, oom ? "out of memory\n" : "the store cannot be read\n");
-            set_fail_kind(kind_out, oom ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
-            return S_DAMAGED;
-        }
-        if (b.ids.count == 0) {
-            list_free(&b.ids);
-            break;
-        }
-        sort_list(&b.ids);
-#ifdef HELIO_TEST_HOOKS
-        if (archive_fail_batch_oom && archive_fail_batch_oom_persist) plat_fail_alloc_after = 1;
-        batch_events be = {.items = archive_fail_batch_oom ? NULL : p_alloc(b.ids.count * sizeof *be.items), .count = b.ids.count};
-#else
-        batch_events be = {.items = p_alloc(b.ids.count * sizeof *be.items), .count = b.ids.count};
-#endif
-        if (!be.items) {
-            list_free(&b.ids);
+        batch_events be = {.ctl = ctl};
+        size_t batch_end = snap_state->cursor;
+        if (!slice_snap_batch(&snap_state->snap, snap_state->cursor, batch_cap, false, false, &be, &batch_end)) {
+            free_batch_events(&be);
             set_fail_kind(kind_out, ARCHIVE_FAIL_OOM);
+            if (report) add(report, "out of memory\n");
             had_damage = true;
             break;
         }
-        for (size_t i = 0; i < b.ids.count; i++) be.items[i].id = b.ids.items[i];
-        be.ctl = ctl;
-
-        /* One directory pass collects all .link.* and .seen.* for the entire batch! */
-        if (!populate_batch_events(folder, &be)) {
+        if (be.count == 0) {
+            free_batch_events(&be);
+            snap_state->cursor = batch_end;
+            break;
+        }
+        size_t batch_post_removed = 0;
+        for (size_t i = 0; i < be.count; i++) {
+            if (!slot_ctl_beat(ctl)) {
+                if (ctl && ctl->beat_failed) had_damage = true;
+                break;
+            }
+            s_result r = copy_and_unlink_post(folder, &be.items[i], now, report, kind_out, ctl, pause, pause_user);
+            if (r == S_DAMAGED) had_damage = true;
+            if (ctl && ctl->ambiguous_unlink) {
+                total_removed++;
+                snap_state->cursor = be.items[i].snap_end;
+                break;
+            }
             if (ctl && (ctl->expired || ctl->beat_failed)) {
                 if (ctl->beat_failed) had_damage = true;
-            } else {
-                bool oom = p_oom();
-                had_damage = true;
-                set_fail_kind(kind_out, oom ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
-                if (report) add(report, oom ? "out of memory\n" : "the store cannot be read\n");
+                break;
             }
-        } else {
-            size_t batch_post_removed = 0;
+            snap_state->cursor = be.items[i].snap_end;
+            if (be.items[i].post_removed) {
+                batch_post_removed++;
+                if (!moved_list_push(moved_out, be.items[i].id, be.items[i].month, be.items[i].arch_links, be.items[i].non_job)) {
+                    set_fail_kind(kind_out, ARCHIVE_FAIL_OOM);
+                    if (report) add(report, "out of memory\n");
+                    had_damage = true;
+                }
+                if (!be.items[i].peer_moved) {
+                    total_moved++;
+                    total_removed++;
+                } else {
+                    total_peer++;
+                    if (be.items[i].did_unlink) total_removed++;
+                }
+            } else if (be.items[i].peer_moved) {
+                total_peer++;
+            }
+            if (limit && (total_moved >= limit || total_removed >= limit)) break;
+        }
+        /* Immediately sweep known tails (links, seen, landed, rm_parts from the initial snapshot) per batch. */
+        if (batch_post_removed > 0 && slot_ctl_beat(ctl)) {
             for (size_t i = 0; i < be.count; i++) {
+                if (!be.items[i].post_removed) continue;
                 if (!slot_ctl_beat(ctl)) {
                     if (ctl && ctl->beat_failed) had_damage = true;
                     break;
                 }
-                s_result r = copy_and_unlink_post(folder, &be.items[i], now, report, kind_out, ctl, pause, pause_user);
-                if (r == S_DAMAGED) had_damage = true;
-                if (ctl && ctl->ambiguous_unlink) {
-                    total_removed++;
-                    break;
+                const char *why = NULL;
+                s_result sw = sweep_item_tail(folder, &be.items[i], ctl, pause, pause_user, &why, kind_out);
+                if (sw != S_OK) {
+                    add_report(report, be.items[i].id, why);
+                    had_damage = true;
                 }
-                if (ctl && (ctl->expired || ctl->beat_failed)) {
-                    if (ctl->beat_failed) had_damage = true;
-                    break;
-                }
-                if (be.items[i].post_removed) {
-                    batch_post_removed++;
-                    if (!be.items[i].peer_moved) {
-                        total_moved++;
-                        total_removed++;
-                    } else {
-                        total_peer++;
-                        if (be.items[i].did_unlink) total_removed++;
-                    }
-                } else if (be.items[i].peer_moved) {
-                    total_peer++;
-                }
-                if (limit && (total_moved >= limit || total_removed >= limit)) break;
+                if (ctl && (ctl->expired || ctl->beat_failed)) break;
             }
-            /* One single post-unlink scan collects any late .seen.* marks for all moved jobs in this batch! */
-            if (batch_post_removed > 0 && slot_ctl_beat(ctl)) {
-                if (!populate_batch_events(folder, &be)) {
-                    if (ctl && (ctl->expired || ctl->beat_failed)) {
-                        if (ctl->beat_failed) had_damage = true;
-                    } else {
-                        bool oom = p_oom();
-                        had_damage = true;
-                        set_fail_kind(kind_out, oom ? ARCHIVE_FAIL_OOM : ARCHIVE_FAIL_READ);
-                        if (report) add(report, oom ? "out of memory\n" : "the store cannot be read\n");
-                    }
-                } else {
-                    for (size_t i = 0; i < be.count; i++) {
-                        if (!be.items[i].post_removed) continue;
-                        if (!slot_ctl_beat(ctl)) {
-                            if (ctl && ctl->beat_failed) had_damage = true;
-                            break;
-                        }
-                        const char *why = NULL;
-                        s_result sw = sweep_item_tail(folder, &be.items[i], ctl, pause, pause_user, &why, kind_out);
-                        if (sw != S_OK) {
-                            add_report(report, be.items[i].id, why);
-                            had_damage = true;
-                        }
-                        if (ctl && (ctl->expired || ctl->beat_failed)) break;
-                    }
-                }
-            } else if (batch_post_removed > 0 && ctl && ctl->beat_failed) {
-                had_damage = true;
-            }
-        }
-        for (size_t i = 0; i < be.count; i++) {
-            list_free(&be.items[i].seen);
-            list_free(&be.items[i].landed);
-            list_free(&be.items[i].links);
-            list_free(&be.items[i].rm_parts);
-        }
-        p_free(be.items);
-
-        if ((ctl && (ctl->expired || ctl->beat_failed || ctl->ambiguous_unlink)) || (limit && (total_moved >= limit || total_removed >= limit)) || !b.truncated) {
-            list_free(&b.ids);
-            break;
-        }
-        char *next_cursor = copy(b.ids.items[b.ids.count - 1], len(b.ids.items[b.ids.count - 1]));
-        list_free(&b.ids);
-        p_free(cursor);
-        cursor = next_cursor;
-        if (!cursor) {
-            set_fail_kind(kind_out, ARCHIVE_FAIL_OOM);
+        } else if (batch_post_removed > 0 && ctl && ctl->beat_failed) {
             had_damage = true;
+        }
+        free_batch_events(&be);
+
+        if ((ctl && (ctl->expired || ctl->beat_failed || ctl->ambiguous_unlink)) || (limit && (total_moved >= limit || total_removed >= limit))) {
             break;
         }
     }
-    p_free(cursor);
+    if (!shared_moved && local_moved.count > 0 && !(ctl && (ctl->expired || ctl->beat_failed || ctl->ambiguous_unlink))) {
+        if (sweep_late_tails(folder, &local_moved, ctl, pause, pause_user, report, kind_out) != S_OK)
+            had_damage = true;
+    }
+    if (!shared_snap) dir_snap_free(&local_snap.snap);
+    if (!shared_moved) moved_list_free(&local_moved);
     text_free(&msg_dir);
     if (moved) *moved = total_moved;
     if (had_damage) return S_DAMAGED;
@@ -1976,7 +2264,7 @@ static s_result archive_store_ex(const char *folder, size_t limit, size_t *moved
 
 s_result archive_store(const char *folder, size_t limit, size_t *moved, text *report,
                        void (*pause)(void *user, const char *stage), void *pause_user) {
-    return archive_store_ex(folder, limit, moved, report, NULL, NULL, pause, pause_user);
+    return archive_store_ex(folder, limit, moved, report, NULL, NULL, NULL, NULL, pause, pause_user);
 }
 
 /* Count incomplete slots from yesterday (UTC day - 1) in O(1): probe only slots 0..9 directly without
@@ -2499,6 +2787,8 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
     s_result res = S_OK;
     bool exhausted = false;
     bool owner_expired = false;
+    msg_snap_state daily_snap = {0};
+    moved_list daily_moved = {0};
     for (unsigned slot = start_slot; slot < end_slot; slot++) {
         uint64_t claim_now = p_now();
         if (claim_now < day_start || claim_now >= day_end) {
@@ -2626,10 +2916,10 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
             p_test_note_hold();
             ar = S_DAMAGED;
         } else {
-            ar = archive_store_ex(folder, slot_cap, &moved, report, kind_out, &ctl, pause, pause_user);
+            ar = archive_store_ex(folder, slot_cap, &moved, report, kind_out, &ctl, &daily_snap, &daily_moved, pause, pause_user);
         }
 #else
-        s_result ar = archive_store_ex(folder, slot_cap, &moved, report, kind_out, &ctl, pause, pause_user);
+        s_result ar = archive_store_ex(folder, slot_cap, &moved, report, kind_out, &ctl, &daily_snap, &daily_moved, pause, pause_user);
 #endif
         if (ar == S_DAMAGED) {
             if (p_holds_held() != holds_before) set_fail_kind(kind_out, ARCHIVE_FAIL_HELD);
@@ -2722,6 +3012,12 @@ s_result archive_daily_ex(const char *folder, text *report, archive_fail_kind *k
             break;
         }
     }
+    dir_snap_free(&daily_snap.snap);
+    if (res == S_OK && !owner_expired && daily_moved.count > 0) {
+        if (sweep_late_tails(folder, &daily_moved, NULL, pause, pause_user, report, kind_out) != S_OK)
+            res = S_DAMAGED;
+    }
+    moved_list_free(&daily_moved);
     uint64_t fin_now = p_now();
     if (res == S_OK && !owner_expired && fin_now >= day_start && fin_now < day_end) {
         /* Publish .archived through a single exclusive .closing.<gen> Dekker barrier and per-publisher
@@ -3041,40 +3337,15 @@ static bool was_emitted(char *const *emitted, size_t count, const char *id) {
     return false;
 }
 
-static bool gather_arch_post_batch(void *user, const char *name) {
-    batch_ctx *b = user;
+static bool gather_arch_snap(void *user, const char *name) {
+    dir_snap *snap = user;
     size_t n = len(name);
-    if (n <= 5 || !same(name + n - 5, ".post")) return true;
-    size_t id_len = n - 5;
-    char *id = copy(name, id_len);
-    if (!id) return b->ids.failed = true, false;
-    if (b->after && compare(id, b->after) <= 0) {
-        p_free(id);
-        return true;
-    }
-    if (!list_contains(&b->ids, id, id_len)) {
-        if (b->ids.count < b->ids.cap_limit) {
-            if (!list_push(&b->ids, id, id_len)) {
-                p_free(id);
-                return false;
-            }
-        } else {
-            b->truncated = true;
-            size_t max_i = 0;
-            for (size_t i = 1; i < b->ids.count; i++)
-                if (compare(b->ids.items[i], b->ids.items[max_i]) > 0) max_i = i;
-            if (compare(id, b->ids.items[max_i]) < 0) {
-                p_free(b->ids.items[max_i]);
-                b->ids.items[max_i] = id;
-                return true;
-            }
-        }
-    }
-    p_free(id);
-    return true;
+    if (n > 5 && same(name + n - 5, ".part")) return true;
+    const char *dot = name;
+    while (*dot && *dot != '.') dot++;
+    if (!*dot) return true;
+    return dir_snap_push(snap, name);
 }
-
-static bool attach_arch_events(void *user, const char *name);
 
 s_result archive_read_landed_one(const char *folder, const char *id, const char *commit) {
     char month[8];
@@ -3345,96 +3616,70 @@ size_t archive_every(store *s, char *const *emitted, size_t emitted_count,
             damaged++;
             continue;
         }
-        char *cursor = NULL;
-        for (;;) {
+        dir_snap msnap = {0};
+        p_result lr = arch_list(s->folder, month, gather_arch_snap, &msnap, NULL);
+        if (lr != P_OK || msnap.failed) {
+            damaged++;
+            dir_snap_free(&msnap);
+            continue;
+        }
+        dir_snap_sort(&msnap);
+        size_t cursor = 0;
+        bool keep_going = true;
+        while (keep_going && cursor < msnap.count) {
 #ifdef HELIO_TEST_HOOKS
             size_t batch_cap = archive_batch_size ? archive_batch_size : 2048;
 #else
             size_t batch_cap = 2048;
 #endif
-            batch_ctx b = {.ids = {.cap_limit = batch_cap}, .after = cursor, .truncated = false};
-            p_result lr = arch_list(s->folder, month, gather_arch_post_batch, &b, NULL);
-            if (lr != P_OK || b.ids.failed) {
+            batch_events be = {0};
+            size_t next_cursor = cursor;
+            if (!slice_snap_batch(&msnap, cursor, batch_cap, true, false, &be, &next_cursor)) {
+                free_batch_events(&be);
                 damaged++;
-                list_free(&b.ids);
                 break;
             }
-            if (b.ids.count == 0) {
-                list_free(&b.ids);
-                break;
-            }
-            sort_list(&b.ids);
-            /* Single batch scan collects all .link.* for every job in this batch (O(N), zero per-job p_list!). */
-            batch_events be = {.items = p_alloc(b.ids.count * sizeof *be.items), .count = b.ids.count};
-            if (!be.items) {
-                damaged++;
-            } else {
-                for (size_t i = 0; i < b.ids.count; i++) be.items[i].id = b.ids.items[i];
-                if (arch_list(s->folder, month, attach_arch_events, &be, NULL) != P_OK || be.failed) {
+            cursor = next_cursor;
+            for (size_t i = 0; keep_going && i < be.count; i++) {
+                const char *id = be.items[i].id;
+                char derived[8];
+                if (!valid_id(id) || !archive_month(id, derived) || !same(derived, month)) {
                     damaged++;
-                } else {
-                    bool keep_going = true;
-                    for (size_t i = 0; keep_going && i < be.count; i++) {
-                        const char *id = be.items[i].id;
-                        char derived[8];
-                        if (!valid_id(id) || !archive_month(id, derived) || !same(derived, month)) {
-                            damaged++;
-                            continue;
-                        }
-                        if (was_emitted(emitted, emitted_count, id)) continue;
-                        message m = {0};
-                        s_result mr = archive_read_message(s, id, &m);
-                        if (mr == S_OK) {
-                            if (visible && !visible(&m, user)) {
-                                message_free(&m);
-                                continue;
-                            }
-                            if (is_job(&m)) {
-                                job known = {0};
-                                s_result jr = archive_read_job_ex(s, &m, &be.items[i].links, &known);
-                                text landed_t = {0};
-                                const char *lwhy = NULL;
-                                s_result lr2 = jr == S_OK ? format_arch_landed_events(s, month, id, &be.items[i].landed, &landed_t, &lwhy) : S_OK;
-                                if (jr == S_OK) {
-                                    if (lr2 != S_OK) damaged++;
-                                    keep_going = each(s, &m, &known, lr2 == S_OK ? (landed_t.data ? landed_t.data : "") : NULL, user);
-                                } else {
-                                    keep_going = each(s, &m, NULL, NULL, user);
-                                    damaged++;
-                                }
-                                text_free(&landed_t);
-                            } else {
-                                keep_going = each(s, &m, NULL, NULL, user);
-                            }
-                        } else if (mr != S_NOTHING) {
-                            damaged++;
-                        }
+                    continue;
+                }
+                if (was_emitted(emitted, emitted_count, id)) continue;
+                message m = {0};
+                s_result mr = archive_read_message(s, id, &m);
+                if (mr == S_OK) {
+                    if (visible && !visible(&m, user)) {
                         message_free(&m);
+                        continue;
                     }
-                    if (!keep_going) b.truncated = false;
+                    if (is_job(&m)) {
+                        job known = {0};
+                        s_result jr = archive_read_job_ex(s, &m, &be.items[i].links, &known);
+                        text landed_t = {0};
+                        const char *lwhy = NULL;
+                        s_result lr2 = jr == S_OK ? format_arch_landed_events(s, month, id, &be.items[i].landed, &landed_t, &lwhy) : S_OK;
+                        if (jr == S_OK) {
+                            if (lr2 != S_OK) damaged++;
+                            keep_going = each(s, &m, &known, lr2 == S_OK ? (landed_t.data ? landed_t.data : "") : NULL, user);
+                        } else {
+                            keep_going = each(s, &m, NULL, NULL, user);
+                            damaged++;
+                        }
+                        text_free(&landed_t);
+                    } else {
+                        keep_going = each(s, &m, NULL, NULL, user);
+                    }
+                } else if (mr != S_NOTHING) {
+                    damaged++;
                 }
-                for (size_t i = 0; i < be.count; i++) {
-                    list_free(&be.items[i].seen);
-                    list_free(&be.items[i].landed);
-                    list_free(&be.items[i].links);
-                    list_free(&be.items[i].rm_parts);
-                }
-                p_free(be.items);
+                message_free(&m);
             }
-            if (!b.truncated) {
-                list_free(&b.ids);
-                break;
-            }
-            char *next = copy(b.ids.items[b.ids.count - 1], len(b.ids.items[b.ids.count - 1]));
-            list_free(&b.ids);
-            p_free(cursor);
-            cursor = next;
-            if (!cursor) {
-                damaged++;
-                break;
-            }
+            free_batch_events(&be);
         }
-        p_free(cursor);
+        dir_snap_free(&msnap);
     }
     list_free(&ml.months), list_free(&ml.bad);
     return damaged;
@@ -3443,9 +3688,8 @@ size_t archive_every(store *s, char *const *emitted, size_t emitted_count,
 typedef struct {
     const char *month;
     text *report;
-    batch_ctx ids;
+    dir_snap snap;
     bool had_bad;
-    bool check_bad;
 } arch_check_ctx;
 
 static bool valid_arch_event(const char *ev) {
@@ -3467,73 +3711,29 @@ static void report_arch(text *report, const char *month, const char *name, const
     text_free(&clean_m), text_free(&clean_n);
 }
 
-static bool gather_arch_check_batch(void *user, const char *name) {
+static bool gather_arch_check_snap(void *user, const char *name) {
     arch_check_ctx *c = user;
     size_t n = len(name);
     if (n > 5 && same(name + n - 5, ".part")) return true;
     const char *dot = name;
     while (*dot && *dot != '.') dot++;
     if (!*dot) {
-        if (c->check_bad) {
-            report_arch(c->report, c->month, name, "unexpected file in archive");
-            c->had_bad = true;
-        }
+        report_arch(c->report, c->month, name, "unexpected file in archive");
+        c->had_bad = true;
         return true;
     }
     size_t id_len = (size_t)(dot - name);
     char *id = copy(name, id_len);
-    if (!id) return c->ids.ids.failed = true, false;
-    if (!valid_id(id) || !valid_arch_event(dot + 1)) {
-        if (c->check_bad) {
-            report_arch(c->report, c->month, name, !valid_id(id) ? "that is not a message id" : "unexpected file in archive");
-            c->had_bad = true;
-        }
+    if (!id) return c->snap.failed = true, false;
+    bool ok = valid_id(id) && valid_arch_event(dot + 1);
+    if (!ok) {
+        report_arch(c->report, c->month, name, !valid_id(id) ? "that is not a message id" : "unexpected file in archive");
+        c->had_bad = true;
         p_free(id);
         return true;
-    }
-    if (c->ids.after && compare(id, c->ids.after) <= 0) {
-        p_free(id);
-        return true;
-    }
-    if (!list_contains(&c->ids.ids, id, id_len)) {
-        if (c->ids.ids.count < c->ids.ids.cap_limit) {
-            if (!list_push(&c->ids.ids, id, id_len)) {
-                p_free(id);
-                return false;
-            }
-        } else {
-            c->ids.truncated = true;
-            size_t max_i = 0;
-            for (size_t i = 1; i < c->ids.ids.count; i++)
-                if (compare(c->ids.ids.items[i], c->ids.ids.items[max_i]) > 0) max_i = i;
-            if (compare(id, c->ids.ids.items[max_i]) < 0) {
-                p_free(c->ids.ids.items[max_i]);
-                c->ids.ids.items[max_i] = id;
-                return true;
-            }
-        }
     }
     p_free(id);
-    return true;
-}
-
-static bool attach_arch_events(void *user, const char *name) {
-    batch_events *be = user;
-    size_t n = len(name);
-    if (n > 5 && same(name + n - 5, ".part")) return true;
-    const char *dot = name;
-    while (*dot && *dot != '.') dot++;
-    if (!*dot) return true;
-    size_t id_len = (size_t)(dot - name);
-    int idx = find_batch_id(be, name, id_len);
-    if (idx < 0) return true;
-    const char *ev = dot + 1;
-    if (same(ev, "post")) be->items[idx].post_removed = true; /* reuse flag to record archived .post presence */
-    else if (starts(ev, "seen.")) list_push(&be->items[idx].seen, ev, len(ev));
-    else if (same(ev, "landed") || starts(ev, "landed.")) list_push(&be->items[idx].landed, ev, len(ev));
-    else if (starts(ev, "link.")) list_push(&be->items[idx].links, ev, len(ev));
-    if (be->items[idx].seen.failed || be->items[idx].landed.failed || be->items[idx].links.failed) return be->failed = true, false;
-    return true;
+    return dir_snap_push(&c->snap, name);
 }
 
 /* Returns S_OK if equal, S_NOTHING if live file b vanished concurrently, S_DAMAGED if mismatched or unreadable. */
@@ -3585,51 +3785,34 @@ s_result archive_check(store *s, text *report) {
             all = S_DAMAGED;
             continue;
         }
-        char *cursor = NULL;
-        bool first_pass = true;
-        for (;;) {
+        arch_check_ctx ac = {.month = month, .report = report};
+        p_result lr = arch_list(s->folder, month, gather_arch_check_snap, &ac, NULL);
+        if (ac.had_bad) all = S_DAMAGED;
+        if (lr != P_OK || ac.snap.failed) {
+            report_arch(report, month, "", "the archive month cannot be read");
+            all = S_DAMAGED;
+            dir_snap_free(&ac.snap);
+            continue;
+        }
+        dir_snap_sort(&ac.snap);
+        size_t cursor = 0;
+        while (cursor < ac.snap.count) {
 #ifdef HELIO_TEST_HOOKS
             size_t batch_cap = archive_batch_size ? archive_batch_size : 2048;
 #else
             size_t batch_cap = 2048;
 #endif
-            arch_check_ctx ac = {
-                .month = month,
-                .report = report,
-                .ids = {.ids = {.cap_limit = batch_cap}, .after = cursor, .truncated = false},
-                .had_bad = false,
-                .check_bad = first_pass,
-            };
-            first_pass = false;
-            p_result lr = arch_list(s->folder, month, gather_arch_check_batch, &ac, NULL);
-            if (ac.had_bad) all = S_DAMAGED;
-            if (lr != P_OK || ac.ids.ids.failed) {
-                report_arch(report, month, "", "the archive month cannot be read");
-                all = S_DAMAGED;
-                list_free(&ac.ids.ids);
-                break;
-            }
-            if (ac.ids.ids.count == 0) {
-                list_free(&ac.ids.ids);
-                break;
-            }
-            sort_list(&ac.ids.ids);
-            batch_events be = {.items = p_alloc(ac.ids.ids.count * sizeof *be.items), .count = ac.ids.ids.count};
-            if (!be.items) {
-                list_free(&ac.ids.ids);
+            batch_events be = {0};
+            size_t next_cursor = cursor;
+            if (!slice_snap_batch(&ac.snap, cursor, batch_cap, false, true, &be, &next_cursor)) {
+                free_batch_events(&be);
                 all = S_DAMAGED;
                 break;
             }
-            for (size_t i = 0; i < ac.ids.ids.count; i++) be.items[i].id = ac.ids.ids.items[i];
-            if (arch_list(s->folder, month, attach_arch_events, &be, NULL) != P_OK || be.failed) {
-                report_arch(report, month, "", "the archive month cannot be read");
-                all = S_DAMAGED;
-            } else {
+            cursor = next_cursor;
+            if (true) {
                 for (size_t i = 0; i < be.count; i++) {
                     batch_item *it = &be.items[i];
-                    sort_list(&it->links);
-                    sort_list(&it->seen);
-                    sort_list(&it->landed);
                     char derived[8];
                     bool month_ok = archive_month(it->id, derived) && same(derived, month);
                     if (!month_ok) {
@@ -3767,27 +3950,9 @@ s_result archive_check(store *s, text *report) {
                     }
                 }
             }
-            for (size_t i = 0; i < be.count; i++) {
-                list_free(&be.items[i].seen);
-                list_free(&be.items[i].landed);
-                list_free(&be.items[i].links);
-                list_free(&be.items[i].rm_parts);
-            }
-            p_free(be.items);
-            if (!ac.ids.truncated) {
-                list_free(&ac.ids.ids);
-                break;
-            }
-            char *next = copy(ac.ids.ids.items[ac.ids.ids.count - 1], len(ac.ids.ids.items[ac.ids.ids.count - 1]));
-            list_free(&ac.ids.ids);
-            p_free(cursor);
-            cursor = next;
-            if (!cursor) {
-                all = S_DAMAGED;
-                break;
-            }
+            free_batch_events(&be);
         }
-        p_free(cursor);
+        dir_snap_free(&ac.snap);
     }
     list_free(&ml.months), list_free(&ml.bad);
     return all;

@@ -21,6 +21,9 @@ extern bool plat_fail_sync;
 extern uint64_t plat_now_override;
 extern uint64_t plat_now_step;
 extern uint64_t plat_list_step;
+extern size_t plat_list_calls;
+extern size_t plat_list_entries;
+extern size_t plat_fail_list_after;
 extern void (*plat_pause)(const char *stage);
 extern unsigned long plat_last_hold_error;
 extern unsigned long plat_last_hold_tries;
@@ -597,6 +600,30 @@ int racer(int count, char **args) {
         size_t lim = 0;
         for (const char *p = args[2]; *p >= '0' && *p <= '9'; p++) lim = lim * 10 + (size_t)(*p - '0');
         archive_batch_size = lim;
+        if (same(args[3], "--pause-cli") || same(args[3], "--count-list-cli")
+            || (starts(args[3], "--fail-") && len(args[3]) > 10 && same(args[3] + len(args[3]) - 4, "-cli")))
+            return racer(count - 2, args + 2);
+        return helio(count - 2, args + 2);
+    }
+    if (count >= 3 && same(args[1], "--count-list-cli")) {
+        plat_list_calls = 0, plat_list_entries = 0;
+        bool chain = same(args[2], "--batch-size") || same(args[2], "--pause-cli") || same(args[2], "--now")
+            || same(args[2], "--now-step") || same(args[2], "--now-list-step")
+            || (starts(args[2], "--fail-") && len(args[2]) > 10 && same(args[2] + len(args[2]) - 4, "-cli"));
+        int rc = chain ? racer(count - 1, args + 1) : helio(count - 1, args + 1);
+        text line = {0};
+        add(&line, "list_calls="), add_number(&line, plat_list_calls, 0);
+        add(&line, " list_entries="), add_number(&line, plat_list_entries, 0), add(&line, "\n");
+        if (!line.failed) p_error(line.data);
+        text_free(&line);
+        return rc;
+    }
+    if (count >= 4 && same(args[1], "--fail-list-after-cli")) {
+        size_t v = 0;
+        for (const char *p = args[2]; *p >= '0' && *p <= '9'; p++) v = v * 10 + (size_t)(*p - '0');
+        plat_list_calls = 0, plat_fail_list_after = v;
+        if (same(args[3], "--batch-size") || same(args[3], "--pause-cli") || same(args[3], "--count-list-cli"))
+            return racer(count - 2, args + 2);
         return helio(count - 2, args + 2);
     }
 #endif
