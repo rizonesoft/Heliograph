@@ -1584,11 +1584,13 @@ class Places(Base):
             self.assertEqual(r.returncode, 0, r.stderr.decode())
             return dict(part.split("=", 1) for part in r.stdout.decode().strip().split())
 
-        # Direct place_open field inspection: absent is 0, wiring: 1 is 1, wiring: 2 is 2.
+        # Direct place_open field inspection: absent is 0, wiring: 1 is 1, wiring: 2 and zero-padded wiring: 02 are 2.
         self.conf("project: os\nlane: apps\n")
         self.assertEqual(probe_place(self.repo)["wiring"], "0")
         self.conf("project: os\nlane: apps\nwiring: 1\n")
         self.assertEqual(probe_place(self.repo)["wiring"], "1")
+        self.conf("project: os\nlane: apps\nwiring: 02\n")
+        self.assertEqual(probe_place(self.repo)["wiring"], "2")
         self.conf("project: os\nlane: apps\nwiring: 2\n")
         self.assertEqual(probe_place(self.repo)["wiring"], "2")
 
@@ -1596,9 +1598,9 @@ class Places(Base):
         empty = self.helio("inbox", me=None, cwd=self.repo)
         self.assertEqual(empty.returncode, 1, empty.stderr.decode())
 
-        # Seeded message: helio inbox exits 0 and names its ID for wiring: 1 and wiring: 2.
+        # Seeded message: helio inbox exits 0 and names its ID for wiring: 1, wiring: 02, and wiring: 2.
         msg_id = self.send("tell", to="os/apps", subject="Wired")
-        for ver in (1, 2):
+        for ver in ("1", "02", "2"):
             self.conf(f"project: os\nlane: apps\nwiring: {ver}\n")
             res = self.helio("inbox", me=None, cwd=self.repo)
             self.assertEqual(res.returncode, 0, (ver, res.stderr.decode()))
@@ -1606,7 +1608,7 @@ class Places(Base):
 
         # Invalid wiring lines refuse with exit 2 and exact line + range diagnostic in text and JSON.
         expected = "helio.conf line 3: wiring must be a whole number from 1 to 2"
-        for bad in ("wiring:", "wiring: 0", "wiring: x", "wiring: 3", "wiring: 18446744073709551617", "wiring: 2 extra"):
+        for bad in ("wiring:", "wiring: 0", "wiring: 00", "wiring: x", "wiring: 3", "wiring: 18446744073709551617", "wiring: 2 extra"):
             self.conf(f"project: os\nlane: apps\n{bad}\n")
             with self.subTest(bad=bad):
                 text_res = self.helio("inbox", me=None, cwd=self.repo)
@@ -1617,6 +1619,18 @@ class Places(Base):
                 payload = json.loads(json_res.stdout.decode())
                 self.assertEqual(payload["error"], expected)
                 self.assertEqual(payload["code"], 2)
+
+        # Embedded NUL after a valid wiring line refuses with exit 2 and never silently drops later rules.
+        (self.repo / "helio.conf").write_bytes(b"project: os\nlane: apps\nwiring: 2\x00\npath: ui/ userland\n")
+        nul_expected = "helio.conf line 3: unexpected NUL byte"
+        nul_text = self.helio("inbox", me=None, cwd=self.repo)
+        self.assertEqual(nul_text.returncode, 2)
+        self.assertEqual(nul_text.stderr.decode().strip(), f"helio: {nul_expected}")
+        nul_json = self.helio("inbox", "--json", me=None, cwd=self.repo)
+        self.assertEqual(nul_json.returncode, 2)
+        nul_payload = json.loads(nul_json.stdout.decode())
+        self.assertEqual(nul_payload["error"], nul_expected)
+        self.assertEqual(nul_payload["code"], 2)
 
         # Unknown key names all six accepted keys including wiring.
         self.conf("project: os\nnonsense: 1\n")

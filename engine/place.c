@@ -45,16 +45,22 @@ static const uint64_t MAX_SILENT_MINUTES = (~(uint64_t)0) / 60000000ull;
 #error "the build defines HELIO_WIRING"
 #endif
 
-static bool parse_wiring(const char *word, uint64_t *out) {
-    if (!word || !*word || *word == '0') return false;
+static bool parse_u64(const char *s, size_t n, uint64_t *out) {
+    if (!n) return false;
     uint64_t v = 0;
-    for (const char *c = word; *c; c++) {
-        if (*c < '0' || *c > '9') return false;
-        uint64_t d = (uint64_t)(*c - '0');
-        if (v > (~(uint64_t)0 - d) / 10) return false;
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] < '0' || s[i] > '9') return false;
+        uint64_t d = (uint64_t)(s[i] - '0');
+        if (v > (UINT64_MAX - d) / 10) return false;
         v = v * 10 + d;
-        if (v > (uint64_t)HELIO_WIRING) return false;
     }
+    *out = v;
+    return true;
+}
+
+static bool parse_wiring(const char *word, uint64_t *out) {
+    uint64_t v = 0;
+    if (!word || !parse_u64(word, len(word), &v) || v < 1 || v > (uint64_t)HELIO_WIRING) return false;
     *out = v;
     return true;
 }
@@ -146,13 +152,14 @@ s_result place_open(place *p, const char **why) {
     }
     size_t dir_len = len(cwd);
     while (dir_len > root && is_sep_for(cwd[dir_len - 1], win)) dir_len--;
+    size_t file_len = 0;
     for (;;) {
         text file = {0};
         add_bytes(&file, cwd, dir_len);
         if (dir_len && !is_sep_for(cwd[dir_len - 1], win)) add(&file, win ? "\\" : "/");
         add(&file, "helio.conf");
-        size_t length = 0;
-        p_result result = file.failed ? P_FAILED : p_read(file.data, 65536, &p->file, &length);
+        file_len = 0;
+        p_result result = file.failed ? P_FAILED : p_read(file.data, 65536, &p->file, &file_len);
         text_free(&file);
         if (result != P_OK && result != P_MISSING) {
             p_free(cwd);
@@ -164,6 +171,14 @@ s_result place_open(place *p, const char **why) {
     }
     p_free(cwd);
     if (!p->file) return S_OK;
+    size_t nul_line = 1;
+    for (size_t i = 0; i < file_len; i++) {
+        if (p->file[i] == '\0') {
+            format_line_error(p->why, sizeof p->why, nul_line, "unexpected NUL byte");
+            return *why = p->why, S_DAMAGED;
+        }
+        if (p->file[i] == '\n') nul_line++;
+    }
     size_t lineno = 1;
     for (const char *line = p->file; *line; line = next_line(line), lineno++) {
         const char *value = line;
@@ -329,19 +344,6 @@ static void legacy_session_base(text *out, const char *lane, const char *session
 static void session_seq_path(const store *s, text *out, const char *base, uint64_t seq) {
     add(out, s->folder), add(out, "/sessions/"), add(out, base);
     if (seq > 0) add(out, "~"), add_number(out, seq, 0);
-}
-
-static bool parse_u64(const char *s, size_t n, uint64_t *out) {
-    if (!n) return false;
-    uint64_t v = 0;
-    for (size_t i = 0; i < n; i++) {
-        if (s[i] < '0' || s[i] > '9') return false;
-        uint64_t d = (uint64_t)(s[i] - '0');
-        if (v > (UINT64_MAX - d) / 10) return false;
-        v = v * 10 + d;
-    }
-    *out = v;
-    return true;
 }
 
 static void copy_slice(char *to, size_t room, const char *from, size_t n) {
