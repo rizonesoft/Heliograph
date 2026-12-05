@@ -42,7 +42,7 @@ title: "TODO-02 -- Console feeds and setup in the engine"
 | Order | Section | Deliverable | Depends On | Status |
 | ----- | ------- | ----------- | ---------- | ------ |
 | 1 | §1 | Program and wiring version command | -- | [x] |
-| 2 | §2 | A wiring line accepted in helio.conf | §1 | [ ] |
+| 2 | §2 | A wiring line accepted in helio.conf | §1 | [x] |
 | 3 | §3 | Hosts recorded in session records | -- | [ ] |
 | 4 | §4 | Lanes with sessions and counts | §3 | [ ] |
 | 5 | §5 | Steps, seen marks and unread targets in the operator log | -- | [ ] |
@@ -54,6 +54,7 @@ title: "TODO-02 -- Console feeds and setup in the engine"
 | 11 | §11 | Setup that adds missing wiring | §10 | [ ] |
 | 12 | §12 | Setup upgrade of old wiring | §11 | [ ] |
 | 13 | §13 | Feeds and setup docs reconciled | §4, §6, §12 | [ ] |
+| 14 | §14 | Unbounded zero-padded wiring token | §2 | [ ] |
 
 ## 1. Program and wiring version command
 
@@ -103,9 +104,12 @@ The console shows the program version and compares each folder's wiring with the
 - [x] Add `wiring` to the "expected project, lane, repository, silent or path" message in `engine/place.c` (so it reads `expected project, lane, repository, silent, wiring or path`). Done when: an unknown key names all six keys. Cheaper substitute: none.
 - [x] Prove routing, repository scope and silence threshold unchanged in `Places.test_wiring_line_changes_no_routing`: run the two-repository routing fixture (`repository: repo-a` and `repo-b`, owned path and unowned path) with and without `wiring: 2` comparing both `to:` and `repository:`, and put `wiring: 2` after `silent: 60` verifying both `racer --place-wiring` reports `silent=60` and the clock-controlled silence alert does not fire at 30 minutes and fires at 61 minutes. Done when: the test passes, and fails if the parser assigns `wiring` to `silent_minutes`. **Corrected 2026-12-05 (plan review):** expanded from default fixture alone to two-repository scope plus `silent: 60` followed by `wiring: 2` with clock-controlled silence check.
 - [x] Describe `wiring:` where `docs/specs/2026-11-23-heliograph-design.md` and `README.md` describe `helio.conf`, stating the accepted range (`1` to `2`), that an absent stamp means unversioned wiring 1, and that both hosts need the reader installed before setup writes the stamp; assert these in `DocsMatchProgram`. Done when: `DocsMatchProgram` passes and checks all three facts in both files. Cheaper substitute: none. **Corrected 2026-12-05 (plan review):** added explicit `DocsMatchProgram` assertions for range, absent meaning, and install order.
-- [ ] Commit: `place: helio.conf accepts a wiring line`
+- [x] Commit: `place: helio.conf accepts a wiring line`
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0, and `Places.test_wiring_line_is_read` fails both when the `wiring:` branch is removed and when only the `p->wiring` assignment is removed from `engine/place.c`.
+
+> **Verified:** 2026-12-05 | §2 | d23e5a60791eb2497f0ebc680bf46164cf29933a
+> **Review:** `docs/reviews/d01-t02-s2.json`
 
 ## 3. Hosts recorded in session records
 
@@ -338,6 +342,25 @@ Each command was documented in its own section; this one reads the whole set aga
 - [ ] Commit: `docs: console feeds and setup reconciled`
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0 with `DocsMatchProgram` passing, and failing when the `feed` README row is removed.
+
+## 14. Unbounded zero-padded wiring token
+
+Completion review of `D01 T02 §2` (`docs/reviews/01-heliograph/D01-T02-s2.md`) noted a P3 width limit: `place_open` reads `wiring:` into a 32-byte `word` buffer via `take_word`, rejecting a valid zero-padded token of 32 or more digits (such as 31 zeros followed by `2`) before numeric validation.
+
+**Phase:** 4
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Parse `wiring:` directly from the line slice without the 31-byte `take_word` cap. Done when: a 32-digit zero-padded `2` reads back as `wiring=2` while a 32-digit zero-padded `3` refuses with the line-numbered range diagnostic.
+2. Prove the 32-digit boundary in `Places.test_wiring_line_is_read`. Done when: the test passes and fails when `take_word` with a 32-byte buffer is restored.
+
+- [ ] Parse `wiring:` in `engine/place.c` directly from the trimmed token slice (stripping leading spaces, scanning digits until whitespace/line end without the 32-byte `take_word` limit) into `p->wiring` using `parse_u64` and `HELIO_WIRING` range validation. Done when: `racer --place-wiring` reads `wiring: 00000000000000000000000000000002` (32 digits) as `wiring=2` and refuses `wiring: 00000000000000000000000000000003` with exit 2 and `helio.conf line 3: wiring must be a whole number from 1 to 2`. Cheaper substitute: widening the stack buffer to 64 bytes, which only moves the arbitrary limit.
+- [ ] Add the 32-digit zero-padded `2` (accepted) and 32-digit zero-padded `3` (refused, text and JSON) cases to `Places.test_wiring_line_is_read` in `tests/test_helio.py`. Done when: the test passes, and fails when `place_open` uses the 32-byte `take_word` buffer. Cheaper substitute: none.
+- [ ] Commit: `place: parse wiring without 31-digit token cap`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0, and `Places.test_wiring_line_is_read` fails when `wiring:` goes back through the 32-byte `take_word` buffer.
 
 ## Verification
 
