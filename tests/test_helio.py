@@ -13927,12 +13927,17 @@ class Lanes(Base):
 
         # 5. Held folder on Windows -> exit 3 with held=True and no false damaged flag.
         if ON_WINDOWS:
+            marker = self.store / f"held-marker-{time.monotonic_ns()}"
             holder = subprocess.Popen(
-                [str(RACER), "--hold", str(self.store / "messages"), "10000"],
-                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                [str(RACER), "--hold", str(self.store / "messages"), "10000", str(marker)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
             try:
-                self.assertEqual(holder.stdout.readline().strip(), b"held")
+                deadline = time.monotonic() + 30
+                while not marker.exists():
+                    self.assertIsNone(holder.poll(), f"holder exited {holder.returncode} before holding messages")
+                    self.assertLess(time.monotonic(), deadline, "holder never held messages")
+                    time.sleep(0.005)
                 r_held = self.lanes_at(t0 + 300, "--json")
                 self.assertEqual(r_held.returncode, 3)
                 vh = json.loads(r_held.stdout)
@@ -13942,7 +13947,8 @@ class Lanes(Base):
             finally:
                 if holder.poll() is None:
                     holder.kill()
-                holder.communicate(timeout=10)
+                holder.wait(timeout=10)
+                marker.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
