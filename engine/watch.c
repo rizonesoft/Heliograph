@@ -289,6 +289,34 @@ static bool overlap(const char *a, const char *b, text *which) {
 
 typedef struct { store *s; const char *project, *me, *paths; uint64_t now; text *said; s_result result; working_out *out; } look;
 
+static void record_feed_working(const char *store_folder, const char *lane, uint64_t when, const char *paths) {
+    text dir = {0}, p = {0}, body = {0}, uniq = {0};
+    add(&dir, store_folder), add(&dir, "/feed");
+    if (dir.failed || p_folder(dir.data) != P_OK) { text_free(&dir); return; }
+    uint64_t tk = p_tick();
+    add(&p, dir.data), add(&p, "/"), add_number(&p, when, 0), add(&p, "-"), add_number(&p, tk, 0), add(&p, ".working");
+    add(&body, "lane: "), add(&body, lane), add(&body, "\ntime: "), add_number(&body, when, 0);
+    add(&body, "\npaths: "), add(&body, paths ? paths : ""), add(&body, "\nend: yes\n");
+    add_number(&uniq, tk, 0);
+    if (!p.failed && !body.failed && !uniq.failed) (void)p_write(p.data, body.data, body.length, false, uniq.data);
+    text_free(&dir), text_free(&p), text_free(&body), text_free(&uniq);
+}
+
+static void record_feed_overlap(const char *store_folder, const char *a, const char *b, uint64_t when, const char *paths) {
+    text dir = {0}, p = {0}, body = {0}, uniq = {0};
+    add(&dir, store_folder), add(&dir, "/feed");
+    if (dir.failed || p_folder(dir.data) != P_OK) { text_free(&dir); return; }
+    const char *la = compare(a, b) <= 0 ? a : b;
+    const char *lb = compare(a, b) <= 0 ? b : a;
+    uint64_t tk = p_tick();
+    add(&p, dir.data), add(&p, "/"), add_number(&p, when, 0), add(&p, "-"), add_number(&p, tk, 0), add(&p, ".overlap");
+    add(&body, "lane_a: "), add(&body, la), add(&body, "\nlane_b: "), add(&body, lb);
+    add(&body, "\ntime: "), add_number(&body, when, 0), add(&body, "\npaths: "), add(&body, paths ? paths : ""), add(&body, "\nend: yes\n");
+    add_number(&uniq, tk, 0);
+    if (!p.failed && !body.failed && !uniq.failed) (void)p_write(p.data, body.data, body.length, false, uniq.data);
+    text_free(&dir), text_free(&p), text_free(&body), text_free(&uniq);
+}
+
 static bool other_lane(void *user, const char *name) {
     look *l = user;
     size_t n = len(l->project);
@@ -319,6 +347,7 @@ static bool other_lane(void *user, const char *name) {
                          .subject = "We are working on the same files", .body = body.data ? body.data : ""};
             s_result sent = key.failed || body.failed || which.failed ? S_DAMAGED : store_post(l->s, &m, key.data, &id);
             if (sent != S_OK) l->result = sent;
+            else record_feed_overlap(l->s->folder, l->me, them.data, l->now, which.data ? which.data : "");
         }
         p_free(data);
     }
@@ -339,9 +368,11 @@ s_result watch_working(store *s, const place *p, const char *me, const char *pat
         add(&folder, s->folder), add(&folder, "/working");
         add(&path, folder.data ? folder.data : ""), add(&path, "/");
         for (const char *c = me; *c; c++) add_bytes(&path, *c == '/' ? "+" : c, 1);
-        add_number(&data, p_now(), 0), add(&data, "\n"), add(&data, line.data ? line.data : ""), add(&data, "\n"), add_number(&unique, p_tick(), 0);
+        uint64_t work_now = p_now();
+        add_number(&data, work_now, 0), add(&data, "\n"), add(&data, line.data ? line.data : ""), add(&data, "\n"), add_number(&unique, p_tick(), 0);
         bool full = unspelled.failed || line.failed || folder.failed || path.failed || data.failed || unique.failed;
         p_result wrote = full || p_folder(folder.data) != P_OK ? P_FAILED : p_write(path.data, data.data, data.length, true, unique.data);
+        if (wrote == P_OK || wrote == P_UNFLUSHED) record_feed_working(s->folder, me, work_now, line.data ? line.data : "");
         text stored = {0};
         const char *declared = line.data ? line.data : "";
         if (wrote == P_OK && s->pause) s->pause(s->pause_user, "working-written"); /* test pause: the file may change now */

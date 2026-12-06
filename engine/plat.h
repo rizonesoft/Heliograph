@@ -46,6 +46,7 @@ p_result p_dir_mtime(p_dir *dir, const char *name, uint64_t *mtime_us);
 p_result p_dir_sync(p_dir *dir, const char *name);
 p_result p_dir_folder(p_dir *dir, const char *name);
 p_result p_dir_list(p_dir *dir, bool (*each)(void *user, const char *name), void *user);
+p_result p_dir_list_times(p_dir *dir, bool (*each)(void *user, const char *name, uint64_t mtime_us), void *user);
 /* How many holds of this process ended P_HELD (p_dir_open and p_dir_folder), so a caller can tell a failure a held
    folder caused from damage: read it before and after a call. Always 0 on Linux. */
 unsigned long p_holds_held(void);
@@ -58,6 +59,7 @@ void p_test_note_hold(void);
 /* Current working directory as newly allocated UTF-8 string, or P_FAILED. */
 p_result p_cwd(char **path_out);
 p_result p_list(const char *path, bool (*each)(void *user, const char *name), void *user);
+p_result p_list_times(const char *path, bool (*each)(void *user, const char *name, uint64_t mtime_us), void *user);
 p_result p_input(size_t most, char **data, size_t *length);
 uint64_t p_now(void); /* microseconds since 1970 */
 uint64_t p_tick(void); /* differs between programs started together */

@@ -23,6 +23,8 @@ typedef struct store {
     const char *why; /* after S_REFUSED or S_DAMAGED */
     void (*pause)(void *user, const char *stage);
     void *pause_user;
+    bool read_snapshot;
+    bool no_archive;
 } store;
 
 /* Who acts. A lane may have several sessions after each other; when both the

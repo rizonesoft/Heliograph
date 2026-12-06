@@ -420,7 +420,38 @@ static s_result make(store *s, const char *id, const char *event, const char *da
 }
 
 /* Read from the disk and not from the listing, because others write meanwhile. */
+static bool snapshot_has_event(const store *s, const char *id, const char *event) {
+    if (!s->count) return false;
+    size_t id_len = len(id), ev_len = len(event);
+    size_t lo = 0, hi = s->count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        const char *name = s->names[mid];
+        int cmp = 0;
+        size_t i = 0;
+        for (; i < id_len && name[i]; i++) {
+            if ((unsigned char)name[i] != (unsigned char)id[i]) {
+                cmp = (unsigned char)name[i] < (unsigned char)id[i] ? -1 : 1;
+                break;
+            }
+        }
+        if (cmp == 0) {
+            if (i < id_len) cmp = -1;
+            else if (name[i] != '.') cmp = (unsigned char)name[i] < (unsigned char)'.' ? -1 : 1;
+            else cmp = compare(name + id_len + 1, event);
+        }
+        if (cmp == 0 && len(name) == id_len + 1 + ev_len) return true;
+        if (cmp < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    return false;
+}
+
 static s_result event_of_len(store *s, const char *id, const char *event, char **data, size_t *length_out) {
+    if (s->read_snapshot && !snapshot_has_event(s, id, event)) {
+        if (length_out) *length_out = 0;
+        return S_NOTHING;
+    }
     text at = {0};
     path(s, &at, id, event);
     size_t length = 0;
@@ -824,6 +855,18 @@ s_result store_post(store *s, const message *m, const char *key, text *id) {
             if (*key && s->pause) s->pause(s->pause_user, "post-write");
             bool published = false;
             result = out.failed ? say(s, S_DAMAGED, "out of memory") : make_ex(s, id->data, "post", out.data, &published);
+            if (published && *for_s) {
+                text fdir = {0}, fp = {0}, fbody = {0}, funiq = {0};
+                add(&fdir, s->folder), add(&fdir, "/feed");
+                if (!fdir.failed && p_folder(fdir.data) == P_OK) {
+                    add(&fp, fdir.data), add(&fp, "/"), add(&fp, id->data), add(&fp, ".target");
+                    add(&fbody, "to: "), add(&fbody, m->to), add(&fbody, "\nfor: "), add(&fbody, for_s);
+                    add(&fbody, "\nkind: "), add(&fbody, m->kind), add(&fbody, "\ntime: "), add_number(&fbody, stamp, 0), add(&fbody, "\nend: yes\n");
+                    add_number(&funiq, p_tick(), 0);
+                    if (!fp.failed && !fbody.failed && !funiq.failed) (void)p_write(fp.data, fbody.data, fbody.length, false, funiq.data);
+                }
+                text_free(&fdir), text_free(&fp), text_free(&fbody), text_free(&funiq);
+            }
             if (published && *key) {
                 if (s->pause) s->pause(s->pause_user, "after-post-write");
                 /* Second look after publication: if the keyed message was archived while we raced, remove our
@@ -1034,6 +1077,27 @@ static s_result change_job(store *s, const char *id, actor me, change what, cons
                 }
             }
             if (result == S_OK && jc) result = read_back_step(s, &m, &now, jc);
+            if (result == S_OK && published) {
+                text fdir = {0}, fp = {0};
+                add(&fdir, s->folder), add(&fdir, "/feed");
+                add(&fp, fdir.data ? fdir.data : ""), add(&fp, "/"), add(&fp, id), add(&fp, ".taken");
+                if (!fdir.failed && !fp.failed) {
+                    if (what == TAKE) {
+                        if (p_folder(fdir.data) == P_OK) {
+                            text fb = {0}, fu = {0};
+                            add(&fb, "by: "), add(&fb, me.lane), add(&fb, "\nsession: "), add(&fb, nz(me.session));
+                            if (*nz(m.repository)) add(&fb, "\nrepository: "), add(&fb, m.repository);
+                            add(&fb, "\nwhen: "), add_number(&fb, p_now(), 0), add(&fb, "\nend: yes\n");
+                            add_number(&fu, p_tick(), 0);
+                            if (!fb.failed && !fu.failed) (void)p_write(fp.data, fb.data, fb.length, true, fu.data);
+                            text_free(&fb), text_free(&fu);
+                        }
+                    } else {
+                        (void)p_remove(fp.data);
+                    }
+                }
+                text_free(&fdir), text_free(&fp);
+            }
         }
         if (result != S_NOTHING) break;
         result = S_OK; /* the chain grew: decide again from the new end */
@@ -1725,7 +1789,7 @@ s_result store_seen(store *s, const char *id, actor me) { return write_seen_ex(s
 
 s_result store_message_seen(store *s, const message *m, actor me, bool *seen_out) {
     s_result r = store_was_seen(s, m->id, me, false, 0, seen_out);
-    if (r != S_OK || *seen_out) return r; /* the live mark is absent: the archive may hold it (moved meanwhile, or recovered) */
+    if (r != S_OK || *seen_out || s->no_archive) return r; /* the live mark is absent: the archive may hold it (moved meanwhile, or recovered) */
     text event = {0};
     seen_name_ex(&event, me, false, 0);
     if (event.failed) return text_free(&event), say(s, S_DAMAGED, "out of memory");
@@ -1771,6 +1835,7 @@ s_result store_lane_any_seen(store *s, const message *m, const char *lane, bool 
         return S_OK;
     }
     text_free(&pfx);
+    if (s->no_archive) return S_OK;
     return archive_lane_any_seen(s, m->id, lane, seen_out);
 }
 
@@ -1839,6 +1904,19 @@ s_result store_seen_archived(store *s, const char *id, actor me) {
     seen_name_ex(&event, me, false, 0);
     if (event.failed) return text_free(&event), say(s, S_DAMAGED, "out of memory");
     s_result result = archive_write_seen(s, id, event.data);
+    if (result == S_OK) {
+        text fdir = {0}, fp = {0}, fb = {0}, fu = {0};
+        add(&fdir, s->folder), add(&fdir, "/feed");
+        if (!fdir.failed && p_folder(fdir.data) == P_OK) {
+            uint64_t when = p_now(), tk = p_tick();
+            add(&fp, fdir.data), add(&fp, "/"), add_number(&fp, when, 0), add(&fp, "-"), add_number(&fp, tk, 0), add(&fp, ".aseen");
+            add(&fb, "id: "), add(&fb, id), add(&fb, "\nevent: "), add(&fb, event.data);
+            add(&fb, "\ntime: "), add_number(&fb, when, 0), add(&fb, "\nend: yes\n");
+            add_number(&fu, tk, 0);
+            if (!fp.failed && !fb.failed && !fu.failed) (void)p_write(fp.data, fb.data, fb.length, false, fu.data);
+        }
+        text_free(&fdir), text_free(&fp), text_free(&fb), text_free(&fu);
+    }
     text_free(&event);
     return result;
 }

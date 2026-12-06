@@ -167,7 +167,29 @@ static p_result read_handle(HANDLE h, p_wait *wait, size_t most, char **data, si
     return P_OK;
 }
 
+#ifdef HELIO_TEST_HOOKS
+size_t plat_read_calls = 0;
+const char *plat_read_log_path = NULL;
+static void log_read_name_win(const char *path) {
+    plat_read_calls++;
+    if (!plat_read_log_path) return;
+    wchar_t *wlog = im_wide(plat_read_log_path);
+    if (!wlog) return;
+    HANDLE h = CreateFileW(wlog, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    im_free(wlog);
+    if (h != INVALID_HANDLE_VALUE) {
+        DWORD wrote = 0;
+        WriteFile(h, path, (DWORD)im_length(path), &wrote, NULL);
+        WriteFile(h, "\n", 1, &wrote, NULL);
+        CloseHandle(h);
+    }
+}
+#endif
+
 p_result p_read(const char *path, size_t most, char **data, size_t *length) {
+#ifdef HELIO_TEST_HOOKS
+    log_read_name_win(path);
+#endif
     wchar_t *wide = wide_alloc(path);
     if (!wide) return P_FAILED;
     HANDLE file;
@@ -615,6 +637,58 @@ uint64_t p_tick(void) {
     return mixed;
 }
 
+p_result p_list_times(const char *path, bool (*each)(void *user, const char *name, uint64_t mtime_us), void *user) {
+    im_text pattern = {0};
+    im_add(&pattern, path), im_add(&pattern, "\\*");
+    if (pattern.failed) {
+        oom_seen = true;
+        im_text_free(&pattern);
+        return P_FAILED;
+    }
+    wchar_t *wide = wide_alloc(pattern.data);
+    im_text_free(&pattern);
+    if (!wide) return P_FAILED;
+    WIN32_FIND_DATAW found;
+    HANDLE search = FindFirstFileW(wide, &found);
+    DWORD err = search == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+    im_free(wide);
+    if (search == INVALID_HANDLE_VALUE)
+        return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND ? P_MISSING : P_FAILED;
+#ifdef HELIO_TEST_HOOKS
+    plat_list_calls++;
+    if (plat_fail_list_after && plat_list_calls == plat_fail_list_after) {
+        FindClose(search);
+        return P_FAILED;
+    }
+#endif
+    p_result result = P_OK;
+    bool more = true;
+    while (more) {
+        const wchar_t *n = found.cFileName;
+        if (!(n[0] == L'.' && (!n[1] || (n[1] == L'.' && !n[2])))) {
+            char *name = utf8_alloc(n);
+            if (!name) {
+                result = P_FAILED;
+                break;
+            }
+            uint64_t ticks = ((uint64_t)found.ftLastWriteTime.dwHighDateTime << 32) | (uint64_t)found.ftLastWriteTime.dwLowDateTime;
+            uint64_t us = ticks / 10ull;
+            uint64_t mtime_us = us >= 11644473600000000ull ? us - 11644473600000000ull : 0;
+#ifdef HELIO_TEST_HOOKS
+            plat_list_entries++;
+            if (plat_now_override && plat_list_step) plat_now_override += plat_list_step;
+#endif
+            bool keep = each(user, name, mtime_us);
+            im_free(name);
+            if (!keep) break;
+        }
+        more = FindNextFileW(search, &found);
+        if (!more && GetLastError() != ERROR_NO_MORE_FILES) result = P_FAILED;
+    }
+    FindClose(search);
+    return result;
+}
+
 p_result p_list(const char *path, bool (*each)(void *user, const char *name), void *user) {
     im_text pattern = {0};
     im_add(&pattern, path), im_add(&pattern, "\\*");
@@ -859,6 +933,9 @@ static p_result open_inside(const char *path, DWORD access, HANDLE *out, p_wait 
 p_result p_dir_read(p_dir *dir, const char *name, size_t most, char **data, size_t *length) {
     char *path = inside(dir, name);
     if (!path) return P_FAILED;
+#ifdef HELIO_TEST_HOOKS
+    log_read_name_win(path);
+#endif
     HANDLE h;
     p_wait wait = {0}; /* one wait from the open to the end of the read, as the SDK's im_read */
     p_result r = open_inside(path, GENERIC_READ, &h, &wait);
@@ -958,5 +1035,6 @@ p_result p_dir_folder(p_dir *dir, const char *name) {
 }
 
 p_result p_dir_list(p_dir *dir, bool (*each)(void *user, const char *name), void *user) { return p_list(dir->path, each, user); }
+p_result p_dir_list_times(p_dir *dir, bool (*each)(void *user, const char *name, uint64_t mtime_us), void *user) { return p_list_times(dir->path, each, user); }
 
 const char *p_host(void) { return "windows"; }

@@ -143,6 +143,7 @@ helio: it is already taken
 | `helio init` | Makes the store |
 | `helio summary` | The operator's command (no lane): the day's saved snapshot, every project |
 | `helio lanes` | The operator's command (no lane): every lane with its sessions and counts |
+| `helio feed [--since <us>]` | The operator's command (no lane): every change since a microsecond cursor |
 | `helio version` | The program's version and the wiring version it writes (`--json`: `version`, `wiring`) |
 | `helio help` | Lists the commands |
 
@@ -160,6 +161,7 @@ When `--session` is omitted, `HELIO_SESSION` is unset or empty, and only one non
 | `--for-session <target-session>` | Limits a sent message to one session |
 | `--all` | Shows everything, not only what is new |
 | `--kind <request\|handoff>`, `--lane <lane>` | For `take` without an id only: the next job, as that lane |
+| `--since <us>` | For `feed` only: changes strictly newer than this Unix microsecond cursor |
 | `--json` | Gives one JSON value |
 | `--` | End of options (later words starting with `--` are positional) |
 
@@ -176,6 +178,8 @@ A closed job (done or refused) is archived 30 days after it closed. A heads-up, 
 `helio lanes` is also the operator's (no `--as`, no `HELIO_AS`, no lane from `helio.conf`, read-only): it lists every lane with a session or live message in sorted order. Text mode prints `<lane>  <unread> unread  <open> open  <silent> silent` per line; `--json` gives `{"lanes": [{"lane", "sessions": [{"session", "agent", "hosts", "repository", "live", "last"}], "unread", "now", "open", "silent", "overdue"}]}` (exit 1 with `{"lanes": []}` when empty).
 
 The operator form of `helio log --all --json` (no `--as`, no `HELIO_AS`, and run outside any `helio.conf` folder; read-only) adds `seen_by: [{"lane", "session"}]` and `unread_targets: [{"lane", "session"}]` to every message, and `steps: [{"n", "what", "lane", "session", "time", "commit"}]` to jobs only (omitted on non-jobs; the initial `sent` step has `session: ""` because posts do not record the sender's session). A healthy message with no marks or no unread readers gives `[]`; an unreadable or damaged chain, seen mark, or audience gives `null` for the affected field and exits 3. Scoped `helio log` (with `--as`, `HELIO_AS`, or inside a `helio.conf` folder) omits these fields.
+
+`helio feed [--since <us>]` is the operator's read-only change feed (no `--as`, no `HELIO_AS`, no lane from `helio.conf`): it returns posts, job steps, landed marks, seen marks, working and overlap records, and silent crossings strictly newer than `--since <us>` (default `0`), oldest first by `(time, identity)`. `--json` gives `{"changes": [{"identity", "kind", "time", "payload"}], "next": <us>}` where `next` overlaps 2 minutes behind the newest change (`newest > 120s ? newest - 120s : 0`), stays at `<cursor>` with exit 1 when nothing is newer, and stays at `<cursor>` with exit 3 (`damaged` or `held`) on partial failure so a retry never skips an unread event.
 
 Exit codes: 0 done, 1 nothing, 2 refused, 3 something failed or is damaged. On Windows a store folder another program holds for more than 2 s is reported as `a store folder is held by another program; try again`, with exit 3, never as damage; the hook says `Heliograph: a store folder is held by another program.` and gives `held` in its JSON, and a `summary` deferred by a hold gives the reason in `warnings`.
 

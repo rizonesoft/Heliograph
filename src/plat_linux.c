@@ -84,7 +84,27 @@ static bool passing_linux(int attempt, int err) {
     return true;
 }
 
+#ifdef HELIO_TEST_HOOKS
+size_t plat_read_calls = 0;
+const char *plat_read_log_path = NULL;
+static void log_read_name(const char *path) {
+    plat_read_calls++;
+    if (!plat_read_log_path) return;
+    int fd = open(plat_read_log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+        size_t n = strlen(path);
+        ssize_t w1 = write(fd, path, n);
+        ssize_t w2 = write(fd, "\n", 1);
+        (void)w1, (void)w2;
+        close(fd);
+    }
+}
+#endif
+
 static p_result read_at(int dir, const char *path, size_t most, char **data, size_t *length) {
+#ifdef HELIO_TEST_HOOKS
+    log_read_name(path);
+#endif
     struct stat info;
     for (int attempt = 0;; attempt++) {
         int file = openat(dir, path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK); /* never a pipe, a link or a device */
@@ -168,6 +188,15 @@ static p_result write_at(int dir, const char *path, const char *data, size_t len
     if (plat_fail_sync) good = false;
 #endif
     good = good && !fsync(file);
+#ifdef HELIO_TEST_HOOKS
+    if (good && plat_now_override) {
+        struct timespec ts[2] = {
+            {(time_t)(plat_now_override / 1000000ull), (long)((plat_now_override % 1000000ull) * 1000ull)},
+            {(time_t)(plat_now_override / 1000000ull), (long)((plat_now_override % 1000000ull) * 1000ull)},
+        };
+        (void)futimens(file, ts);
+    }
+#endif
     good = !close(file) && good;
     p_result result = P_FAILED;
     if (good && replace) result = renameat(dir, temp, dir, path) ? why() : P_OK;
@@ -388,6 +417,50 @@ static p_result list_at(int dir, const char *path, bool (*each)(void *user, cons
 
 p_result p_list(const char *path, bool (*each)(void *user, const char *name), void *user) { return list_at(AT_FDCWD, path, each, user); }
 
+static p_result list_times_at(int dir, const char *path, bool (*each)(void *user, const char *name, uint64_t mtime_us), void *user) {
+    int fd = openat(dir, path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return why();
+    DIR *folder = fdopendir(fd);
+    if (!folder) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return why();
+    }
+#ifdef HELIO_TEST_HOOKS
+    plat_list_calls++;
+    if (plat_fail_list_after && plat_list_calls == plat_fail_list_after) {
+        closedir(folder);
+        return P_FAILED;
+    }
+#endif
+    int dfd = dirfd(folder);
+    errno = 0;
+    for (struct dirent *entry; (entry = readdir(folder)); errno = 0) {
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        struct stat st;
+        if (fstatat(dfd, entry->d_name, &st, AT_SYMLINK_NOFOLLOW) < 0) {
+            if (errno == ENOENT) { errno = 0; continue; }
+            p_result err = why();
+            closedir(folder);
+            return err;
+        }
+        uint64_t mtime_us = st.st_mtim.tv_sec >= 0 ? (uint64_t)st.st_mtim.tv_sec * 1000000ull + (uint64_t)st.st_mtim.tv_nsec / 1000ull : 0;
+#ifdef HELIO_TEST_HOOKS
+        plat_list_entries++;
+        if (plat_now_override && plat_list_step) plat_now_override += plat_list_step;
+#endif
+        if (!each(user, entry->d_name, mtime_us)) break;
+    }
+    p_result result = errno ? why() : P_OK;
+    closedir(folder);
+    return result;
+}
+
+p_result p_list_times(const char *path, bool (*each)(void *user, const char *name, uint64_t mtime_us), void *user) {
+    return list_times_at(AT_FDCWD, path, each, user);
+}
+
 /* A folder held by its descriptor. Each folder of rel is opened from the one before with O_NOFOLLOW, so
    a symlink anywhere below root is refused, and every name inside is then reached through the held
    descriptor, never through a path that could be swapped meanwhile. */
@@ -475,6 +548,7 @@ p_result p_dir_mtime(p_dir *dir, const char *name, uint64_t *mtime_us) {
 p_result p_dir_sync(p_dir *dir, const char *name) { return plain_name(name) ? sync_at(dir->fd, name) : P_FAILED; }
 p_result p_dir_folder(p_dir *dir, const char *name) { return plain_name(name) ? folder_at(dir->fd, name) : P_FAILED; }
 p_result p_dir_list(p_dir *dir, bool (*each)(void *user, const char *name), void *user) { return list_at(dir->fd, ".", each, user); }
+p_result p_dir_list_times(p_dir *dir, bool (*each)(void *user, const char *name, uint64_t mtime_us), void *user) { return list_times_at(dir->fd, ".", each, user); }
 
 uint64_t p_now(void) {
 #ifdef HELIO_TEST_HOOKS

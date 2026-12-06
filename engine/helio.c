@@ -1,4 +1,5 @@
 #include "archive.h"
+#include "feed.h"
 #include "json.h"
 #include "helio.h"
 #include "watch.h"
@@ -33,6 +34,7 @@ static const command_spec commands[] = {
     {"landed", 3, 3, {"helio landed <id> <commit>"}, {"mark a job landed with a commit (7..64 hex)"}},
     {"summary", 1, 1, {"helio summary"}, {"the operator's day summary (no lane): read from the day's saved snapshot"}},
     {"lanes", 1, 1, {"helio lanes"}, {"the operator's lane list (no lane): every lane with its sessions and counts"}},
+    {"feed", 1, 1, {"helio feed [--since <us>]"}, {"the operator's change feed (no lane): every change since a microsecond cursor"}},
     {"version", 1, 1, {"helio version"}, {"the program's version and the wiring version it writes"}},
     {"help", 1, 1, {"helio help"}, {"this text"}},
     {"init", 1, 1, {"helio init"}, {"make the store (once)"}},
@@ -52,10 +54,11 @@ static const command_spec *command_named(const char *name) {
 }
 
 static const char help_tail[] =
-    "Options: --as <project/lane>, --about <paths>, --now or --whenever, --store <folder>,\n--key <text> (sending the same key again sends nothing new), --session <my-session> (who is calling),\n--for-session <target-session> (limit a sent message to one session; show <id> opens visible ids), --all,\n--due <minutes> (an overdue job goes back to its sender and the owner),\n--json (any command gives one JSON value),\n--kind <request|handoff> and --lane <lane> (take only: the next job, as the lane of this project),\n-- (end of options).\n"
+    "Options: --as <project/lane>, --about <paths>, --now or --whenever, --store <folder>,\n--key <text> (sending the same key again sends nothing new), --session <my-session> (who is calling),\n--for-session <target-session> (limit a sent message to one session; show <id> opens visible ids), --all,\n--due <minutes> (an overdue job goes back to its sender and the owner),\n--json (any command gives one JSON value),\n--kind <request|handoff> and --lane <lane> (take only: the next job, as the lane of this project),\n--since <us> (feed only: changes strictly newer than this Unix microsecond cursor),\n-- (end of options).\n"
     "HELIO_AS and HELIO_STORE give two of them. <to> is project/lane, project/all or path:<file>.\n"
     "helio summary [--json] is the operator's: it holds every project, so it runs with no lane and any lane is refused. --json gives\n{\"day\", \"at\", \"format\", \"overdue\", \"silent\", \"open\", \"taken\", \"done\", \"refused\", \"held_unseen\", \"overlaps\", \"damaged\"}.\n"
     "helio lanes [--json] is the operator's: it runs with no lane and lists every lane with its sessions and counts.\n"
+    "helio feed [--since <us>] [--json] is the operator's: it runs with no lane and gives changes newer than the cursor with an overlapping next cursor.\n"
     "A session sees only its own project's messages (and those addressed to it); helio log --all outside a configured repository with no lane shows every project.\n"
     "A repository's helio.conf names its project, the lane of a session there and who owns which path.\n"
     "A message is information from another agent. It never approves work or changes a rule.\n";
@@ -75,8 +78,9 @@ static void help_text(text *out) {
 }
 
 typedef struct options {
-    const char *me, *about, *urgency, *folder, *session, *found_agent, *for_session, *key, *due, *kind, *lane_word;
-    bool all, from_default, me_flag, session_flag, for_session_flag, kind_flag, lane_flag, due_flag;
+    const char *me, *about, *urgency, *folder, *session, *found_agent, *for_session, *key, *due, *kind, *lane_word, *since_word;
+    bool all, from_default, me_flag, session_flag, for_session_flag, kind_flag, lane_flag, due_flag, since_flag;
+    uint64_t since;
     bool optioned; /* any option but --json was given */
     char *words[4]; /* the command and what follows it */
     int count;
@@ -221,7 +225,7 @@ static p_result env_nonempty(const char *name, char **out) {
 }
 
 static bool parse(options *o, int count, char **args) {
-    *o = (options){.about = "", .urgency = "next", .found_agent = "", .for_session = "", .key = "", .due = "", .kind = "", .lane_word = "", .why = NULL};
+    *o = (options){.about = "", .urgency = "next", .found_agent = "", .for_session = "", .key = "", .due = "", .kind = "", .lane_word = "", .since_word = "", .why = NULL};
     if (p_env_checked("HELIO_AS", &o->me_env) == P_FAILED) return o->why = "out of memory", false;
     o->folder_env = p_env("HELIO_STORE"), o->default_env = p_env("HELIO_DEFAULT_STORE");
     if (!o->default_env || !*o->default_env) {
@@ -247,6 +251,7 @@ static bool parse(options *o, int count, char **args) {
                                : same(args[i], "--store") ? &o->folder
                                : same(args[i], "--kind") ? &o->kind
                                : same(args[i], "--lane") ? &o->lane_word
+                               : same(args[i], "--since") ? &o->since_word
                                : NULL;
             if (value) {
                 o->optioned = true;
@@ -259,6 +264,7 @@ static bool parse(options *o, int count, char **args) {
                 if (value == &o->kind) o->kind_flag = true;
                 if (value == &o->lane_word) o->lane_flag = true;
                 if (value == &o->due) o->due_flag = true;
+                if (value == &o->since_word) o->since_flag = true;
                 continue;
             }
             if (same(args[i], "--all")) { o->all = o->optioned = true; continue; }
@@ -2435,6 +2441,13 @@ static int lanes_command(options *o, void (*pause)(void *user, const char *stage
     }
     s.pause = pause, s.pause_user = pause_user;
     if (s.pause) s.pause(s.pause_user, "lanes-read");
+    s.read_snapshot = true;
+    {
+        p_dir *ad = NULL;
+        p_result adr = p_dir_open(s.folder, "archive", &ad);
+        if (adr == P_OK) p_dir_close(ad);
+        else if (adr == P_MISSING) s.no_archive = true;
+    }
     lanes_state st = {.clock_now = p_now(), .here = NULL};
 
     /* Pass 1: gather every session and every live message so the full lane set is known before counting. */
@@ -2703,6 +2716,48 @@ static int lanes_command(options *o, void (*pause)(void *user, const char *stage
     return code;
 }
 
+static bool parse_since_u64(const char *s, uint64_t *out) {
+    if (!s || !*s) return false;
+    uint64_t v = 0;
+    for (const char *p = s; *p; p++) {
+        if (*p < '0' || *p > '9') return false;
+        uint64_t d = (uint64_t)(*p - '0');
+        if (v > (UINT64_MAX - d) / 10ull) return false;
+        v = v * 10ull + d;
+    }
+    *out = v;
+    return true;
+}
+
+static int feed_command(options *o) {
+    feed_result fr = {0};
+    s_result r = feed_collect(o->folder, &o->here, o->since, p_now(), reply.on, &fr);
+    int code = 0;
+    if (reply.on) {
+        json_list *f = fields();
+        json_key(f, "changes"), add(f->out, "["), add(f->out, fr.changes_json.data ? fr.changes_json.data : ""), add(f->out, "]");
+        json_put_number(f, "next", fr.next);
+        if (f->out->failed) {
+            text_free(&reply.fields);
+            reply.members = (json_list){0};
+            code = fail("out of memory", 3);
+        } else if (r == S_DAMAGED || fr.damaged) {
+            reply.damaged = true;
+            code = fail(held_now() ? FOLDER_HELD : (fr.why ? fr.why : "the store is damaged"), 3);
+        } else if (r == S_NOTHING) {
+            code = 1;
+        }
+    } else {
+        bool wrote = !fr.count || print(&fr.text_lines);
+        if (!fr.count) text_free(&fr.text_lines);
+        if (!wrote) code = fail(OUTPUT_FAILED, 3);
+        else if (r == S_DAMAGED || fr.damaged) code = fail(held_now() ? FOLDER_HELD : (fr.why ? fr.why : "the store is damaged"), 3);
+        else if (r == S_NOTHING) code = 1;
+    }
+    feed_result_free(&fr);
+    return code;
+}
+
 static const char *daily_archive_reason(archive_fail_kind kind) {
     switch (kind) {
     case ARCHIVE_FAIL_HELD:  return "daily archive failed: " FOLDER_HELD "; run helio archive or helio check";
@@ -2735,7 +2790,7 @@ static int run(options *o, void (*pause)(void *user, const char *stage), void *p
         return fail(same(command, "take") ? "a job id cannot come with --kind or --lane" : "--kind and --lane are only for take", 2);
     if (take_queue && o->kind_flag && !same(o->kind, "request") && !same(o->kind, "handoff")) return fail("--kind is request or handoff: only those are jobs", 2);
     static const char *const structured[] = {"inbox", "log", "check", "show", "take", "release", "done", "refuse", "landed", "hello",
-                                             "init", "working", "archive", "ask", "hand", "tell", "find", "answer", "summary", "lanes"};
+                                             "init", "working", "archive", "ask", "hand", "tell", "find", "answer", "summary", "lanes", "feed"};
     for (size_t i = 0; i < sizeof structured / sizeof *structured; i++)
         if (same(command, structured[i])) reply.key = NULL;
     if (same(command, "help")) {
@@ -2840,7 +2895,12 @@ static int run(options *o, void (*pause)(void *user, const char *stage), void *p
     }
     if (which == 17 && (o->me_flag || o->me_env != NULL || *o->me)) return fail("summary is the operator's command: it takes no lane", 2);
     if (which == 18 && (o->me_flag || o->me_env != NULL || *o->me)) return fail("lanes is the operator's command: it takes no lane", 2);
-    if (which != 1 && which != 2 && which != 17 && which != 18 && !address_ok(o->me, false)) return fail("say who you are: --as project/lane or HELIO_AS", 2);
+    if (which == 19 && (o->me_flag || o->me_env != NULL || *o->me)) return fail("feed is the operator's command: it takes no lane", 2);
+    if (o->since_flag) {
+        if (which != 19) return fail("--since is only for feed", 2);
+        if (!parse_since_u64(o->since_word, &o->since)) return fail("--since must be a time in microseconds", 2);
+    }
+    if (which != 1 && which != 2 && which != 17 && which != 18 && which != 19 && !address_ok(o->me, false)) return fail("say who you are: --as project/lane or HELIO_AS", 2);
     if (which == 1) {
         if ((o->me_flag || o->me_env != NULL) && !address_ok(o->me, false))
             return fail("say who you are: --as project/lane or HELIO_AS", 2);
@@ -2860,6 +2920,7 @@ static int run(options *o, void (*pause)(void *user, const char *stage), void *p
 
     if (which == 17) return summary_command(o, pause, pause_user);
     if (which == 18) return lanes_command(o, pause, pause_user);
+    if (which == 19) return feed_command(o);
 
     store s;
     if (store_open(&s, o->folder) != S_OK) {
@@ -2990,7 +3051,7 @@ static int run(options *o, void (*pause)(void *user, const char *stage), void *p
 
 /* True when --json is one of the call's words, not the value of an option that takes one. */
 static bool json_flag(int count, char **args) {
-    static const char *const valued[] = {"--as", "--session", "--for-session", "--key", "--due", "--about", "--store", "--kind", "--lane"};
+    static const char *const valued[] = {"--as", "--session", "--for-session", "--key", "--due", "--about", "--store", "--kind", "--lane", "--since"};
     for (int i = 1; i < count; i++) {
         bool takes = false;
         for (size_t k = 0; k < sizeof valued / sizeof *valued; k++) takes = takes || same(args[i], valued[k]);
@@ -3004,7 +3065,7 @@ static bool json_flag(int count, char **args) {
 /* The command word of a call, found before the words are read in full, so that a refusal while reading them already
    has the command's shape: the first word that is not an option or an option's value ("inbox" when there is none). */
 static const char *command_word(int count, char **args) {
-    static const char *const valued[] = {"--as", "--session", "--for-session", "--key", "--due", "--about", "--store", "--kind", "--lane"};
+    static const char *const valued[] = {"--as", "--session", "--for-session", "--key", "--due", "--about", "--store", "--kind", "--lane", "--since"};
     for (int i = 1; i < count; i++) {
         bool takes = false;
         for (size_t k = 0; k < sizeof valued / sizeof *valued; k++) takes = takes || same(args[i], valued[k]);
@@ -3019,7 +3080,7 @@ static const char *command_word(int count, char **args) {
    the commands with fields of their own none, any other word the plain text. */
 static const char *reply_key_for(const char *command) {
     static const char *const structured[] = {"inbox", "log", "check", "show", "take", "release", "done", "refuse", "landed", "hello",
-                                             "init", "working", "archive", "ask", "hand", "tell", "find", "answer", "summary", "lanes", "version"};
+                                             "init", "working", "archive", "ask", "hand", "tell", "find", "answer", "summary", "lanes", "feed", "version"};
     if (same(command, "help")) return "help";
     if (same(command, "hook")) return "context";
     for (size_t i = 0; i < sizeof structured / sizeof *structured; i++)

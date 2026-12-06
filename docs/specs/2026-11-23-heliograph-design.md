@@ -87,6 +87,7 @@ helio archive                                           move what has expired to
 helio init                                              make the store
 helio summary                                           the operator's day snapshot
 helio lanes                                             the operator's lane list (sessions and counts)
+helio feed [--since <us>]                               the operator's change feed since a cursor
 helio version                                           the program's version and wiring version
 helio help                                              the command list
 ```
@@ -104,6 +105,7 @@ Options:
 --for-session <target-session>            limits a sent message to one session
 --all                                     everything, not only what is new
 --kind <request|handoff> --lane <lane>    for take without an id only: the next job, as that lane
+--since <us>                              for feed only: changes newer than this microsecond cursor
 --json                                    one JSON value
 --                                        end of options
 ```
