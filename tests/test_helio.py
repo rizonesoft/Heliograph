@@ -15284,7 +15284,7 @@ class Feed(Base):
         kt_ids = [p.name[:-5] for p in (s14 / "messages").glob("*.post")]
         self.assertEqual(len(kt_ids), 1)
         kt_id = kt_ids[0]
-        self.assertTrue((s14 / "feed" / f"{kt_id}.target").exists())
+        self.assertTrue((s14 / "feed" / f"{kt_id}.pending").exists())
         r_13b = run_at(s14, t0 + 7_212_000_000, "feed", "--since", str(t0 + 10_000_000), "--json")
         self.assertEqual(r_13b.returncode, 0, (r_13b.stdout, r_13b.stderr))
         self.assertIn(f"silent:{kt_id}:{t0 + 7_210_000_000}", [c["identity"] for c in json.loads(r_13b.stdout)["changes"]])
@@ -15310,7 +15310,7 @@ class Feed(Base):
         self.assertIn(r_g9.returncode, (0, 1), (r_g9.stdout, r_g9.stderr))
         self.assertEqual([c for c in json.loads(r_g9.stdout)["changes"] if c["kind"] == "silent"], [])
 
-        # 2. Gap 27: two-writer keyed race with same (from, to, key) and different --for-session (or untargeted winner).
+        # 2. Gap 27: two-writer keyed race with same (from, to, key) and different --for-session (or untargeted winner), checked DURING after-post-write pause.
         s_g27 = self.neutral / "store_gap27"
         s_g27.mkdir()
         self.assertEqual(run_at(s_g27, t0, "init").returncode, 0)
@@ -15320,28 +15320,119 @@ class Feed(Base):
         self.assertEqual(r_pre1.returncode, 0, (r_pre1.stdout, r_pre1.stderr))
         race_id1 = r_pre1.stdout.decode().strip()
         (s_g27 / "messages" / f"{race_id1}.post").unlink()
-        self.assertIn("for: sA\n", (s_g27 / "feed" / f"{race_id1}.target").read_text())
+        (s_g27 / "feed" / f"{race_id1}.target").unlink()
+        put(s_g27 / "feed" / f"{race_id1}.pending", "pending\n")
 
-        r_win1 = run_at(s_g27, t0 + 10_000_000, "tell", "os/dev", "--key", "k-race-1", "--for-session", "sB", "SubjB", me="os/lead", body=b"B")
-        self.assertEqual(r_win1.returncode, 0, (r_win1.stdout, r_win1.stderr))
-        self.assertEqual(r_win1.stdout.decode().strip(), race_id1)
+        p_win1 = subprocess.Popen(
+            [str(RACER), "--now", str(t0 + 10_000_000), "--pause-cli", "after-post-write", str(s_g27), "tell", "os/dev", "--key", "k-race-1", "--for-session", "sB", "SubjB", "--as", "os/lead", "--store", str(s_g27)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=str(s_g27),
+        )
+        p_win1.stdin.write(b"B")
+        p_win1.stdin.close()
+        try:
+            deadline = time.monotonic() + 30
+            while not (s_g27 / "paused.after-post-write").exists():
+                self.assertIsNone(p_win1.poll())
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+            r_mid = run_at(s_g27, t0 + 7_212_000_000, "feed", "--since", str(t0 + 10_000_000), "--json")
+            self.assertEqual(r_mid.returncode, 0, (r_mid.stdout, r_mid.stderr))
+            self.assertEqual([c["payload"]["session"] for c in json.loads(r_mid.stdout)["changes"] if c["kind"] == "silent"], ["sB"])
+            put(s_g27 / "resume.after-post-write", "go")
+            out_w1, err_w1 = p_win1.communicate(timeout=30)
+            self.assertEqual(p_win1.returncode, 0, (out_w1, err_w1))
+        finally:
+            if p_win1.poll() is None:
+                p_win1.kill()
+                p_win1.communicate(timeout=10)
+            for fn in ("paused.after-post-write", "resume.after-post-write"):
+                (s_g27 / fn).unlink(missing_ok=True)
         self.assertIn("for: sB\n", (s_g27 / "feed" / f"{race_id1}.target").read_text())
+        self.assertFalse((s_g27 / "feed" / f"{race_id1}.pending").exists())
         r_lose1 = run_at(s_g27, t0 + 10_000_000, "tell", "os/dev", "--key", "k-race-1", "--for-session", "sA", "SubjA", me="os/lead", body=b"A")
         self.assertNotEqual(r_lose1.returncode, 0)
         self.assertIn("for: sB\n", (s_g27 / "feed" / f"{race_id1}.target").read_text())
         r_f27 = run_at(s_g27, t0 + 7_212_000_000, "feed", "--since", str(t0 + 10_000_000), "--json")
         self.assertEqual(r_f27.returncode, 0, (r_f27.stdout, r_f27.stderr))
-        sil27 = [c for c in json.loads(r_f27.stdout)["changes"] if c["kind"] == "silent"]
-        self.assertEqual([c["payload"]["session"] for c in sil27], ["sB"])
+        self.assertEqual([c["payload"]["session"] for c in json.loads(r_f27.stdout)["changes"] if c["kind"] == "silent"], ["sB"])
 
         r_pre2 = run_at(s_g27, t0 + 10_000_000, "tell", "os/dev", "--key", "k-race-2", "--for-session", "sA", "SubjA2", me="os/lead", body=b"A2")
         self.assertEqual(r_pre2.returncode, 0, (r_pre2.stdout, r_pre2.stderr))
         race_id2 = r_pre2.stdout.decode().strip()
         (s_g27 / "messages" / f"{race_id2}.post").unlink()
-        self.assertTrue((s_g27 / "feed" / f"{race_id2}.target").exists())
-        r_win2 = run_at(s_g27, t0 + 10_000_000, "tell", "os/dev", "--key", "k-race-2", "SubjB2", me="os/lead", body=b"B2")
-        self.assertEqual(r_win2.returncode, 0, (r_win2.stdout, r_win2.stderr))
+        (s_g27 / "feed" / f"{race_id2}.target").unlink()
+        put(s_g27 / "feed" / f"{race_id2}.pending", "pending\n")
+        p_win2 = subprocess.Popen(
+            [str(RACER), "--now", str(t0 + 10_000_000), "--pause-cli", "after-post-write", str(s_g27), "tell", "os/dev", "--key", "k-race-2", "SubjB2", "--as", "os/lead", "--store", str(s_g27)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=str(s_g27),
+        )
+        p_win2.stdin.write(b"B2")
+        p_win2.stdin.close()
+        try:
+            deadline = time.monotonic() + 30
+            while not (s_g27 / "paused.after-post-write").exists():
+                self.assertIsNone(p_win2.poll())
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+            r_mid2 = run_at(s_g27, t0 + 7_212_000_000, "feed", "--since", str(t0 + 10_000_000), "--json")
+            self.assertEqual(r_mid2.returncode, 0, (r_mid2.stdout, r_mid2.stderr))
+            self.assertEqual([c["payload"]["session"] for c in json.loads(r_mid2.stdout)["changes"] if c["kind"] == "silent"], ["sB"])
+            put(s_g27 / "resume.after-post-write", "go")
+            out_w2, err_w2 = p_win2.communicate(timeout=30)
+            self.assertEqual(p_win2.returncode, 0, (out_w2, err_w2))
+        finally:
+            if p_win2.poll() is None:
+                p_win2.kill()
+                p_win2.communicate(timeout=10)
+            for fn in ("paused.after-post-write", "resume.after-post-write"):
+                (s_g27 / fn).unlink(missing_ok=True)
+        self.assertFalse((s_g27 / "feed" / f"{race_id2}.pending").exists())
         self.assertFalse((s_g27 / "feed" / f"{race_id2}.target").exists())
+
+        # 2b. Gap 34: refused untargeted retry when archiving finishes between first archive check and make_ex never erases archived winner's .target.
+        s_g34 = self.neutral / "store_gap34"
+        s_g34.mkdir()
+        self.assertEqual(run_at(s_g34, t0, "init").returncode, 0)
+        self.assertEqual(run_at(s_g34, t0, "hello", "claude", "--session", "s34", me="os/dev").returncode, 0)
+        r_g34_w = run_at(s_g34, t0 + 10_000_000, "tell", "os/dev", "--key", "k-g34", "--for-session", "s34", "SubjT", me="os/lead", body=b"T")
+        self.assertEqual(r_g34_w.returncode, 0, (r_g34_w.stdout, r_g34_w.stderr))
+        g34_id = r_g34_w.stdout.decode().strip()
+        self.assertEqual(run_at(s_g34, t0 + 7_215_000_000, "show", g34_id, "--session", "s34", me="os/dev").returncode, 0)
+        self.assertEqual(run_at(s_g34, t0 + 35 * 86_400_000_000, "archive").returncode, 0)
+        arch_months = [p for p in (s_g34 / "archive").iterdir() if p.is_dir()]
+        self.assertEqual(len(arch_months), 1)
+        arch_mon = arch_months[0]
+        arch_bak = s_g34 / "archive" / f"{arch_mon.name}.bak"
+        arch_mon.rename(arch_bak)
+        p_g34 = subprocess.Popen(
+            [str(RACER), "--now", str(t0 + 10_000_000), "--pause-cli", "after-post-write", str(s_g34), "tell", "os/dev", "--key", "k-g34", "SubjU", "--as", "os/lead", "--store", str(s_g34)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=str(s_g34),
+        )
+        p_g34.stdin.write(b"U")
+        p_g34.stdin.close()
+        try:
+            deadline = time.monotonic() + 30
+            while not (s_g34 / "paused.after-post-write").exists():
+                self.assertIsNone(p_g34.poll())
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+            arch_bak.rename(arch_mon)
+            put(s_g34 / "resume.after-post-write", "go")
+            out_g34, err_g34 = p_g34.communicate(timeout=30)
+            self.assertNotEqual(p_g34.returncode, 0)
+        finally:
+            if arch_bak.exists() and not arch_mon.exists():
+                arch_bak.rename(arch_mon)
+            if p_g34.poll() is None:
+                p_g34.kill()
+                p_g34.communicate(timeout=10)
+            for fn in ("paused.after-post-write", "resume.after-post-write"):
+                (s_g34 / fn).unlink(missing_ok=True)
+        self.assertFalse((s_g34 / "messages" / f"{g34_id}.post").exists())
+        self.assertIn("for: s34\n", (s_g34 / "feed" / f"{g34_id}.target").read_text())
+        r_g34_f = run_at(s_g34, t0 + 7_212_000_000, "feed", "--since", str(t0 + 10_000_000), "--json")
+        self.assertEqual(r_g34_f.returncode, 0, (r_g34_f.stdout, r_g34_f.stderr))
+        self.assertEqual([c["identity"] for c in json.loads(r_g34_f.stdout)["changes"] if c["kind"] == "silent"], [f"silent:{g34_id}:{t0 + 7_210_000_000}"])
 
         # 3. Gap 33: archived repository-scoped job taken by an actor with NO repository configured, with legacy repo-less take marker.
         cfg_a = self.neutral / "cfg_g33_a"

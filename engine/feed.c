@@ -1000,19 +1000,8 @@ static bool check_archived_post_and_seen(feed_ctx *c, const char *id, const char
     return true;
 }
 
-static void check_target_silence(feed_ctx *c, const char *id, char *data, size_t length) {
-    if (len(data) != length) { p_free(data); feed_note_damage(c, "a feed record is damaged"); return; }
-    char to[72], for_s[72], repo[40] = {0}, kind[16], time_s[32], end[8];
-    uint64_t sent_us = 0;
-    bool ok = kv_field(data, "to", to, sizeof to) && address_ok(to, false)
-              && kv_field(data, "for", for_s, sizeof for_s) && *for_s && session_ok(for_s)
-              && kv_field(data, "kind", kind, sizeof kind)
-              && kv_field(data, "time", time_s, sizeof time_s) && parse_u64_prefix(time_s, &sent_us, NULL)
-              && kv_field(data, "end", end, sizeof end) && same(end, "yes");
-    (void)kv_field(data, "repository", repo, sizeof repo);
-    p_free(data);
-    if (!ok) { feed_note_damage(c, "a feed record is damaged"); return; }
-
+static void check_target_silence_fields(feed_ctx *c, const char *id, const char *to, const char *for_s,
+                                        const char *repo, const char *kind, uint64_t sent_us) {
     char proj[36] = {0};
     size_t pn = 0;
     while (to[pn] && to[pn] != '/' && pn + 1 < sizeof proj) proj[pn] = to[pn], pn++;
@@ -1122,6 +1111,76 @@ static void check_target_silence(feed_ctx *c, const char *id, char *data, size_t
         if (!cap_target_alert_end(c, id, proj, 0, &end_us, &skip) || skip) return;
         emit_silence_episodes(c, id, to, for_s, repo, sent_us, end_us, silent_us, true);
     }
+}
+
+static void check_target_silence(feed_ctx *c, const char *id, char *data, size_t length) {
+    if (len(data) != length) { p_free(data); feed_note_damage(c, "a feed record is damaged"); return; }
+    char to[72], for_s[72], repo[40] = {0}, kind[16], time_s[32], end[8];
+    uint64_t sent_us = 0;
+    bool ok = kv_field(data, "to", to, sizeof to) && address_ok(to, false)
+              && kv_field(data, "for", for_s, sizeof for_s) && *for_s && session_ok(for_s)
+              && kv_field(data, "kind", kind, sizeof kind)
+              && kv_field(data, "time", time_s, sizeof time_s) && parse_u64_prefix(time_s, &sent_us, NULL)
+              && kv_field(data, "end", end, sizeof end) && same(end, "yes");
+    (void)kv_field(data, "repository", repo, sizeof repo);
+    p_free(data);
+    if (!ok) { feed_note_damage(c, "a feed record is damaged"); return; }
+    check_target_silence_fields(c, id, to, for_s, repo, kind, sent_us);
+}
+
+static void check_pending_target(feed_ctx *c, const char *id) {
+    text pnm = {0};
+    add(&pnm, id), add(&pnm, ".post");
+    if (pnm.failed) { text_free(&pnm); c->oom = true, c->damaged = true; return; }
+    char *data = NULL;
+    size_t length = 0;
+    p_result rr = P_MISSING;
+    if (has_msg_name(c, pnm.data)) {
+        text mp = {0};
+        add(&mp, c->folder), add(&mp, "/messages/"), add(&mp, pnm.data);
+        rr = mp.failed ? P_FAILED : p_read(mp.data, MOST_FILE, &data, &length);
+        text_free(&mp);
+    } else {
+        char mon[8];
+        if (archive_month_from_id(id, mon)) {
+            text rel = {0};
+            add(&rel, "archive/"), add(&rel, mon);
+            p_dir *mdir = NULL;
+            p_result mr = rel.failed ? P_FAILED : p_dir_open(c->folder, rel.data, &mdir);
+            text_free(&rel);
+            if (mr == P_OK) {
+                rr = p_dir_read(mdir, pnm.data, MOST_FILE, &data, &length);
+                p_dir_close(mdir);
+            } else if (mr != P_MISSING) {
+                text_free(&pnm);
+                feed_note_damage(c, mr == P_HELD ? FOLDER_HELD : "the archive folder is not a real directory");
+                return;
+            }
+        }
+    }
+    text_free(&pnm);
+    if (rr == P_MISSING) return;
+    if (rr != P_OK) {
+        feed_note_damage(c, rr == P_HELD ? FOLDER_HELD : "a message cannot be read");
+        return;
+    }
+    char to[72] = {0}, for_s[72] = {0}, repo[40] = {0}, kind[16] = {0}, time_s[32] = {0};
+    uint64_t sent_us = 0;
+    bool len_ok = len(data) == length;
+    bool has_for = len_ok && kv_field(data, "for", for_s, sizeof for_s);
+    bool has_to = len_ok && kv_field(data, "to", to, sizeof to);
+    bool has_kind = len_ok && kv_field(data, "kind", kind, sizeof kind);
+    bool has_time = len_ok && kv_field(data, "time", time_s, sizeof time_s) && read_time(time_s, &sent_us);
+    (void)kv_field(data, "repository", repo, sizeof repo);
+    p_free(data);
+    if (!len_ok) { feed_note_damage(c, "a message is damaged"); return; }
+    if (!has_for || !*for_s) return;
+    if (!has_time && !parse_id_us(id, &sent_us)) sent_us = 0;
+    if (!has_to || !address_ok(to, false) || !session_ok(for_s) || !has_kind || !*kind || !sent_us) {
+        feed_note_damage(c, "a message is damaged");
+        return;
+    }
+    check_target_silence_fields(c, id, to, for_s, repo, kind, sent_us);
 }
 
 static void scan_feed_dir(feed_ctx *c) {
@@ -1263,10 +1322,11 @@ static void scan_feed_dir(feed_ctx *c) {
         if (ends_with(nm, ".part") || same(nm, ".seeded") || same(nm, ".seeded2")) continue;
         size_t n = len(nm);
         bool is_target = n > 7 && same(nm + n - 7, ".target");
+        bool is_pending = n > 8 && same(nm + n - 8, ".pending");
         const char *dot = nm;
         while (*dot && *dot != '.') dot++;
         bool is_take = *dot == '.' && starts(dot + 1, "take.") && len(dot + 6) == 4;
-        if (!is_take && !is_target) continue;
+        if (!is_take && !is_target && !is_pending) continue;
         if (is_take) {
             char *id = copy(nm, (size_t)(dot - nm));
             const char *kkkk = dot + 6;
@@ -1290,6 +1350,18 @@ static void scan_feed_dir(feed_ctx *c) {
             size_t length = 0;
             if (read_feed_rel(c, nm, &data, &length))
                 check_take_span(c, id, kkkk, data, length);
+            p_free(id);
+        } else if (is_pending) {
+            char *id = copy(nm, n - 8);
+            if (!id) { c->oom = true, c->damaged = true; break; }
+            text tnm = {0}, e0_nm = {0};
+            add(&tnm, id), add(&tnm, ".target");
+            add(&e0_nm, id), add(&e0_nm, ".end.0000");
+            uint64_t e0_mt = 0;
+            bool has_target = !tnm.failed && find_feed_entry(c, tnm.data, NULL);
+            bool skip_early = !e0_nm.failed && find_feed_entry(c, e0_nm.data, &e0_mt) && e0_mt <= c->cursor;
+            text_free(&tnm), text_free(&e0_nm);
+            if (!has_target && !skip_early) check_pending_target(c, id);
             p_free(id);
         } else {
             char *id = copy(nm, n - 7);
