@@ -15267,7 +15267,7 @@ class Feed(Base):
         self.assertEqual(run_at(s14, t0, "init").returncode, 0)
         self.assertEqual(run_at(s14, t0, "hello", "claude", "--session", "s14", me="os/dev").returncode, 0)
         p_kt = subprocess.Popen(
-            [str(RACER), "--now", str(t0 + 10_000_000), "--pause-cli", "after-post-write", str(s14), "tell", "os/dev", "--key", "k-target-aw", "--for-session", "s14", "KeyedTargetAW", "--as", "os/lead", "--store", str(s14)],
+            [str(RACER), "--now", str(t0 + 10_123_456), "--pause-cli", "after-post-write", str(s14), "tell", "os/dev", "--key", "k-target-aw", "--for-session", "s14", "KeyedTargetAW", "--as", "os/lead", "--store", str(s14)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=str(s14),
         )
         p_kt.stdin.write(b"body")
@@ -15285,9 +15285,17 @@ class Feed(Base):
         self.assertEqual(len(kt_ids), 1)
         kt_id = kt_ids[0]
         self.assertTrue((s14 / "feed" / f"{kt_id}.pending").exists())
-        r_13b = run_at(s14, t0 + 7_212_000_000, "feed", "--since", str(t0 + 10_000_000), "--json")
+        r_13b = run_at(s14, t0 + 7_212_000_000, "feed", "--since", str(t0 + 10_123_456), "--json")
         self.assertEqual(r_13b.returncode, 0, (r_13b.stdout, r_13b.stderr))
-        self.assertIn(f"silent:{kt_id}:{t0 + 7_210_000_000}", [c["identity"] for c in json.loads(r_13b.stdout)["changes"]])
+        self.assertEqual([c["identity"] for c in json.loads(r_13b.stdout)["changes"] if c["kind"] == "silent"], [f"silent:{kt_id}:{t0 + 7_210_123_456}"])
+        # Retry completes .target and keeps the exact same microsecond silence identity (Gap 30).
+        r_13_retry = run_at(s14, t0 + 11_000_000, "tell", "os/dev", "--key", "k-target-aw", "--for-session", "s14", "KeyedTargetAW", me="os/lead", body=b"body")
+        self.assertEqual(r_13_retry.returncode, 0, (r_13_retry.stdout, r_13_retry.stderr))
+        self.assertTrue((s14 / "feed" / f"{kt_id}.target").exists())
+        self.assertFalse((s14 / "feed" / f"{kt_id}.pending").exists())
+        r_13c = run_at(s14, t0 + 7_212_000_000, "feed", "--since", str(t0 + 10_123_456), "--json")
+        self.assertEqual(r_13c.returncode, 0, (r_13c.stdout, r_13c.stderr))
+        self.assertEqual([c["identity"] for c in json.loads(r_13c.stdout)["changes"] if c["kind"] == "silent"], [f"silent:{kt_id}:{t0 + 7_210_123_456}"])
 
     def test_reconciliation_7_regressions(self):
         t0 = 1_801_000_000_000_000
@@ -15366,7 +15374,7 @@ class Feed(Base):
             [str(RACER), "--now", str(t0 + 10_000_000), "--pause-cli", "after-post-write", str(s_g27), "tell", "os/dev", "--key", "k-race-2", "SubjB2", "--as", "os/lead", "--store", str(s_g27)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=str(s_g27),
         )
-        p_win2.stdin.write(b"B2")
+        p_win2.stdin.write(b"B2\nfor: sA\n")
         p_win2.stdin.close()
         try:
             deadline = time.monotonic() + 30
@@ -15433,6 +15441,12 @@ class Feed(Base):
         r_g34_f = run_at(s_g34, t0 + 7_212_000_000, "feed", "--since", str(t0 + 10_000_000), "--json")
         self.assertEqual(r_g34_f.returncode, 0, (r_g34_f.stdout, r_g34_f.stderr))
         self.assertEqual([c["identity"] for c in json.loads(r_g34_f.stdout)["changes"] if c["kind"] == "silent"], [f"silent:{g34_id}:{t0 + 7_210_000_000}"])
+        # Gap 36: pending-only post archived before/during read still recovers crossing from archive/<YYYY-MM>/<id>.post.
+        (s_g34 / "feed" / f"{g34_id}.target").unlink()
+        put(s_g34 / "feed" / f"{g34_id}.pending", "pending\n")
+        r_g36_f = run_at(s_g34, t0 + 7_212_000_000, "feed", "--since", str(t0 + 10_000_000), "--json")
+        self.assertEqual(r_g36_f.returncode, 0, (r_g36_f.stdout, r_g36_f.stderr))
+        self.assertEqual([c["identity"] for c in json.loads(r_g36_f.stdout)["changes"] if c["kind"] == "silent"], [f"silent:{g34_id}:{t0 + 7_210_000_000}"])
 
         # 3. Gap 33: archived repository-scoped job taken by an actor with NO repository configured, with legacy repo-less take marker.
         cfg_a = self.neutral / "cfg_g33_a"

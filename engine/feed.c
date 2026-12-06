@@ -749,6 +749,17 @@ static bool resolve_job_step_when(feed_ctx *c, const char *id, unsigned k, uint6
     return true;
 }
 
+static bool truncate_post_headers(char *data, size_t length) {
+    if (len(data) != length) return false;
+    for (size_t i = 0; i + 1 < length; i++) {
+        if (data[i] == '\n' && data[i + 1] == '\n') {
+            data[i + 1] = 0;
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool archive_month_from_id(const char *id, char mon_out[8]);
 
 static bool read_archived_link_repo(feed_ctx *c, const char *id, const char *kkkk, char *repo_out, size_t repo_room) {
@@ -782,7 +793,7 @@ static bool read_archived_link_repo(feed_ctx *c, const char *id, const char *kkk
         p_result pr = pnm.failed ? P_FAILED : p_dir_read(mdir, pnm.data, MOST_FILE, &pdata, &plen);
         text_free(&pnm);
         if (pr == P_OK) {
-            if (len(pdata) == plen) (void)kv_field(pdata, "repository", repo_out, repo_room);
+            if (truncate_post_headers(pdata, plen)) (void)kv_field(pdata, "repository", repo_out, repo_room);
             p_free(pdata);
         } else if (pr != P_MISSING) {
             p_dir_close(mdir);
@@ -833,7 +844,7 @@ static void check_take_span(feed_ctx *c, const char *id, const char *kkkk, char 
                 p_result pr = mp.failed ? P_FAILED : p_read(mp.data, MOST_FILE, &pdata, &plen);
                 text_free(&mp);
                 if (pr == P_OK) {
-                    if (len(pdata) == plen) (void)kv_field(pdata, "repository", repo, sizeof repo);
+                    if (truncate_post_headers(pdata, plen)) (void)kv_field(pdata, "repository", repo, sizeof repo);
                     p_free(pdata);
                 } else if (pr != P_MISSING) {
                     text_free(&pnm);
@@ -1140,7 +1151,8 @@ static void check_pending_target(feed_ctx *c, const char *id) {
         add(&mp, c->folder), add(&mp, "/messages/"), add(&mp, pnm.data);
         rr = mp.failed ? P_FAILED : p_read(mp.data, MOST_FILE, &data, &length);
         text_free(&mp);
-    } else {
+    }
+    if (rr == P_MISSING) {
         char mon[8];
         if (archive_month_from_id(id, mon)) {
             text rel = {0};
@@ -1166,16 +1178,18 @@ static void check_pending_target(feed_ctx *c, const char *id) {
     }
     char to[72] = {0}, for_s[72] = {0}, repo[40] = {0}, kind[16] = {0}, time_s[32] = {0};
     uint64_t sent_us = 0;
-    bool len_ok = len(data) == length;
-    bool has_for = len_ok && kv_field(data, "for", for_s, sizeof for_s);
-    bool has_to = len_ok && kv_field(data, "to", to, sizeof to);
-    bool has_kind = len_ok && kv_field(data, "kind", kind, sizeof kind);
-    bool has_time = len_ok && kv_field(data, "time", time_s, sizeof time_s) && read_time(time_s, &sent_us);
-    (void)kv_field(data, "repository", repo, sizeof repo);
+    bool hdr_ok = truncate_post_headers(data, length);
+    bool has_for = hdr_ok && kv_field(data, "for", for_s, sizeof for_s);
+    bool has_to = hdr_ok && kv_field(data, "to", to, sizeof to);
+    bool has_kind = hdr_ok && kv_field(data, "kind", kind, sizeof kind);
+    bool has_time = hdr_ok && kv_field(data, "time", time_s, sizeof time_s);
+    if (hdr_ok) (void)kv_field(data, "repository", repo, sizeof repo);
     p_free(data);
-    if (!len_ok) { feed_note_damage(c, "a message is damaged"); return; }
+    if (!hdr_ok) { feed_note_damage(c, "a message is damaged"); return; }
     if (!has_for || !*for_s) return;
-    if (!has_time && !parse_id_us(id, &sent_us)) sent_us = 0;
+    if (!parse_id_us(id, &sent_us)) {
+        if (!has_time || !read_time(time_s, &sent_us)) sent_us = 0;
+    }
     if (!has_to || !address_ok(to, false) || !session_ok(for_s) || !has_kind || !*kind || !sent_us) {
         feed_note_damage(c, "a message is damaged");
         return;
