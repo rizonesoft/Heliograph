@@ -116,6 +116,7 @@ typedef struct {
     char repository[40];
     uint64_t prev_us;
     uint64_t resumed_us;
+    uint64_t silent_us;
 } feed_gap;
 
 typedef struct {
@@ -626,8 +627,7 @@ static void ensure_named_session(feed_ctx *c, const char *lane, const char *sess
 }
 
 static void emit_silence_episodes(feed_ctx *c, const char *id, const char *lane, const char *session, const char *repo, uint64_t start_us, uint64_t end_us, uint64_t silent_us, bool target) {
-    if (end_us <= c->cursor) return;
-    if (silent_us > UINT64_MAX - start_us || start_us + silent_us > end_us) return;
+    if (end_us <= c->cursor || end_us <= start_us) return;
     if (session && *session) ensure_named_session(c, lane, session);
     else ensure_lane_sessions(c, lane);
     /* 1. Historical episodes closed by a later heartbeat (.gap records) within [start_us, end_us]. */
@@ -640,8 +640,9 @@ static void emit_silence_episodes(feed_ctx *c, const char *id, const char *lane,
         if (g->resumed_us <= start_us) continue;
         uint64_t base = g->prev_us > start_us ? g->prev_us : start_us;
         uint64_t limit = g->resumed_us < end_us ? g->resumed_us : end_us;
-        if (silent_us <= UINT64_MAX - base && base + silent_us <= limit)
-            emit_one_silent(c, id, lane, session, base + silent_us, target);
+        uint64_t g_sil = g->silent_us ? g->silent_us : silent_us;
+        if (g_sil <= UINT64_MAX - base && base + g_sil <= limit)
+            emit_one_silent(c, id, lane, session, base + g_sil, target);
         if (g->resumed_us <= end_us && g->resumed_us > last) last = g->resumed_us;
     }
     /* 2. Final sub-span up to end_us against session heartbeats <= end_us. */
@@ -1263,7 +1264,7 @@ static void scan_feed_dir(feed_ctx *c) {
         bool is_gap = n > 4 && same(nm + n - 4, ".gap");
         bool is_silent = n > 7 && same(nm + n - 7, ".silent");
         if (!is_work && !is_ov && !is_aseen && !is_gap && !is_silent) continue;
-        if (!is_gap) {
+        {
             uint64_t when = 0;
             bool have_w = parse_u64_prefix(nm, &when, NULL);
             if (mt <= c->cursor && (!have_w || when <= c->cursor)) continue;
@@ -1286,17 +1287,21 @@ static void scan_feed_dir(feed_ctx *c) {
             p_free(data);
             if (!ok) { text_free(&paths); feed_note_damage(c, "a feed record is damaged"); continue; }
             if (when > c->cursor) {
-                text ident = {0}, pay = {0}, iso = {0};
-                add(&ident, "working:"), add(&ident, lane), add(&ident, ":"), add_number(&ident, when, 0);
+                text ident = {0}, pay = {0}, iso = {0}, ph = {0};
+                const char *ps = paths.data ? paths.data : "";
+                add_sha256_hex(&ph, ps, len(ps));
+                add(&ident, "working:"), add(&ident, lane), add(&ident, ":"), add_number(&ident, when, 0), add(&ident, ":");
+                if (!ph.failed && ph.length >= 8) add_bytes(&ident, ph.data, 8);
+                else ident.failed = true;
                 add_time(&iso, when);
                 json_list o = json_object(&pay);
                 json_put_text(&o, "lane", lane);
-                json_put_text(&o, "paths", paths.data ? paths.data : "");
+                json_put_text(&o, "paths", ps);
                 json_put_text(&o, "time", iso.data ? iso.data : "");
                 json_object_end(&o);
-                if (ident.failed || pay.failed || iso.failed) c->oom = true, c->damaged = true;
+                if (ident.failed || pay.failed || iso.failed || ph.failed) c->oom = true, c->damaged = true;
                 else feed_add(c, when, ident.data, "working", pay.data, 2);
-                text_free(&ident), text_free(&pay), text_free(&iso);
+                text_free(&ident), text_free(&pay), text_free(&iso), text_free(&ph);
             }
             text_free(&paths);
         } else if (is_ov) {
@@ -1310,8 +1315,12 @@ static void scan_feed_dir(feed_ctx *c) {
             p_free(data);
             if (!ok) { text_free(&paths); feed_note_damage(c, "a feed record is damaged"); continue; }
             if (when > c->cursor) {
-                text ident = {0}, pay = {0}, iso = {0};
-                add(&ident, "overlap:"), add(&ident, la), add(&ident, ":"), add(&ident, lb), add(&ident, ":"), add_number(&ident, when, 0);
+                text ident = {0}, pay = {0}, iso = {0}, ph = {0};
+                const char *ps = paths.data ? paths.data : "";
+                add_sha256_hex(&ph, ps, len(ps));
+                add(&ident, "overlap:"), add(&ident, la), add(&ident, ":"), add(&ident, lb), add(&ident, ":"), add_number(&ident, when, 0), add(&ident, ":");
+                if (!ph.failed && ph.length >= 8) add_bytes(&ident, ph.data, 8);
+                else ident.failed = true;
                 add_time(&iso, when);
                 json_list o = json_object(&pay);
                 json_key(&o, "lanes");
@@ -1319,12 +1328,12 @@ static void scan_feed_dir(feed_ctx *c) {
                 json_key(&a, NULL), json_text(&pay, la);
                 json_key(&a, NULL), json_text(&pay, lb);
                 json_array_end(&a);
-                json_put_text(&o, "paths", paths.data ? paths.data : "");
+                json_put_text(&o, "paths", ps);
                 json_put_text(&o, "time", iso.data ? iso.data : "");
                 json_object_end(&o);
-                if (ident.failed || pay.failed || iso.failed) c->oom = true, c->damaged = true;
+                if (ident.failed || pay.failed || iso.failed || ph.failed) c->oom = true, c->damaged = true;
                 else feed_add(c, when, ident.data, "overlap", pay.data, 2);
-                text_free(&ident), text_free(&pay), text_free(&iso);
+                text_free(&ident), text_free(&pay), text_free(&iso), text_free(&ph);
             }
             text_free(&paths);
         } else if (is_aseen) {
@@ -1343,13 +1352,14 @@ static void scan_feed_dir(feed_ctx *c) {
             }
         } else if (is_gap) {
             feed_gap g = {0};
-            char prev_s[32], res_s[32], end[8];
+            char prev_s[32], res_s[32], sil_s[32] = {0}, end[8];
             bool ok = len(data) == length && kv_field(data, "lane", g.lane, sizeof g.lane) && address_ok(g.lane, false)
                       && kv_field(data, "session", g.session, sizeof g.session) && session_ok(g.session)
                       && kv_field(data, "prev", prev_s, sizeof prev_s) && parse_u64_prefix(prev_s, &g.prev_us, NULL)
                       && kv_field(data, "resumed", res_s, sizeof res_s) && parse_u64_prefix(res_s, &g.resumed_us, NULL)
                       && kv_field(data, "end", end, sizeof end) && same(end, "yes");
             (void)kv_field(data, "repository", g.repository, sizeof g.repository);
+            if (kv_field(data, "silent_us", sil_s, sizeof sil_s)) (void)parse_u64_prefix(sil_s, &g.silent_us, NULL);
             p_free(data);
             if (!ok) { feed_note_damage(c, "a feed record is damaged"); continue; }
             feed_add_gap(c, &g);
@@ -1719,18 +1729,22 @@ static void scan_working_fallback(feed_ctx *c) {
             const char *end = at;
             while (*end && *end != '\n') end++;
             if (when > c->cursor) {
-                text ident = {0}, pay = {0}, iso = {0}, paths = {0};
+                text ident = {0}, pay = {0}, iso = {0}, paths = {0}, ph = {0};
                 add_bytes(&paths, at, (size_t)(end - at));
-                add(&ident, "working:"), add(&ident, lane), add(&ident, ":"), add_number(&ident, when, 0);
+                const char *ps = paths.data ? paths.data : "";
+                add_sha256_hex(&ph, ps, len(ps));
+                add(&ident, "working:"), add(&ident, lane), add(&ident, ":"), add_number(&ident, when, 0), add(&ident, ":");
+                if (!ph.failed && ph.length >= 8) add_bytes(&ident, ph.data, 8);
+                else ident.failed = true;
                 add_time(&iso, when);
                 json_list o = json_object(&pay);
                 json_put_text(&o, "lane", lane);
-                json_put_text(&o, "paths", paths.data ? paths.data : "");
+                json_put_text(&o, "paths", ps);
                 json_put_text(&o, "time", iso.data ? iso.data : "");
                 json_object_end(&o);
-                if (ident.failed || pay.failed || iso.failed || paths.failed) c->oom = true, c->damaged = true;
+                if (ident.failed || pay.failed || iso.failed || paths.failed || ph.failed) c->oom = true, c->damaged = true;
                 else feed_add(c, when, ident.data, "working", pay.data, 2);
-                text_free(&ident), text_free(&pay), text_free(&iso), text_free(&paths);
+                text_free(&ident), text_free(&pay), text_free(&iso), text_free(&paths), text_free(&ph);
             }
         } else {
             feed_note_damage(c, "a working record is damaged");

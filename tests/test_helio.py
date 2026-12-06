@@ -14610,9 +14610,11 @@ class Feed(Base):
         opened = [line.strip() for line in read_log.read_text(encoding="utf-8").splitlines() if line.strip()]
         msg_reads = [p for p in opened if "/messages/" in p]
         work_reads = [p for p in opened if "/working/" in p]
+        feed_reads = [p for p in opened if "/feed/" in p and p.endswith((".gap", ".working", ".overlap", ".aseen"))]
         self.assertEqual(len(msg_reads), 1, opened)
         self.assertTrue(msg_reads[0].endswith(f"{new_id}.post"), msg_reads)
         self.assertEqual(work_reads, [], opened)
+        self.assertEqual(feed_reads, [], opened)
 
         # 3. Verify all 7 change kinds with exact identities and payloads.
         t2 = t1 + 60_000_000
@@ -14630,10 +14632,12 @@ class Feed(Base):
         w1_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(w1_t // 1_000_000))
         w2_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(w2_t // 1_000_000))
         w3_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(w3_t // 1_000_000))
-        self.assertEqual(w_by_id[f"working:os/a:{w1_t}"], {"identity": f"working:os/a:{w1_t}", "kind": "working", "time": w1_t, "payload": {"lane": "os/a", "paths": "engine/a.c", "time": w1_iso}})
-        self.assertEqual(w_by_id[f"working:os/b:{w2_t}"], {"identity": f"working:os/b:{w2_t}", "kind": "working", "time": w2_t, "payload": {"lane": "os/b", "paths": "engine/a.c", "time": w2_iso}})
-        self.assertEqual(w_by_id[f"working:os/a:{w3_t}"], {"identity": f"working:os/a:{w3_t}", "kind": "working", "time": w3_t, "payload": {"lane": "os/a", "paths": "engine/other.c", "time": w3_iso}})
-        self.assertEqual(w_by_id[f"overlap:os/a:os/b:{w2_t}"], {"identity": f"overlap:os/a:os/b:{w2_t}", "kind": "overlap", "time": w2_t, "payload": {"lanes": ["os/a", "os/b"], "paths": "engine/a.c", "time": w2_iso}})
+        h_a = hashlib.sha256(b"engine/a.c").hexdigest()[:8]
+        h_o = hashlib.sha256(b"engine/other.c").hexdigest()[:8]
+        self.assertEqual(w_by_id[f"working:os/a:{w1_t}:{h_a}"], {"identity": f"working:os/a:{w1_t}:{h_a}", "kind": "working", "time": w1_t, "payload": {"lane": "os/a", "paths": "engine/a.c", "time": w1_iso}})
+        self.assertEqual(w_by_id[f"working:os/b:{w2_t}:{h_a}"], {"identity": f"working:os/b:{w2_t}:{h_a}", "kind": "working", "time": w2_t, "payload": {"lane": "os/b", "paths": "engine/a.c", "time": w2_iso}})
+        self.assertEqual(w_by_id[f"working:os/a:{w3_t}:{h_o}"], {"identity": f"working:os/a:{w3_t}:{h_o}", "kind": "working", "time": w3_t, "payload": {"lane": "os/a", "paths": "engine/other.c", "time": w3_iso}})
+        self.assertEqual(w_by_id[f"overlap:os/a:os/b:{w2_t}:{h_a}"], {"identity": f"overlap:os/a:os/b:{w2_t}:{h_a}", "kind": "overlap", "time": w2_t, "payload": {"lanes": ["os/a", "os/b"], "paths": "engine/a.c", "time": w2_iso}})
 
         # step + landed + seen exact identity and payload assertions (live).
         r_sj = run_at(self.store, t2 + 5_000_000, "ask", "os/dev", "Silent job", me="os/lead", body=b"s")
@@ -14947,6 +14951,8 @@ class Feed(Base):
         self.assertEqual(r_bad.returncode, 3, (r_bad.stdout, r_bad.stderr))
         vb = json.loads(r_bad.stdout)
         self.assertIs(vb.get("damaged"), True)
+        self.assertEqual(vb.get("code"), 3)
+        self.assertTrue(isinstance(vb.get("error"), str) and vb["error"])
         self.assertEqual(vb["next"], t0)  # retry-safe: did NOT advance past unreadable event!
         self.assertIn(f"post:{gid}", [c["identity"] for c in vb["changes"]])
 
@@ -14961,9 +14967,15 @@ class Feed(Base):
         self.assertEqual([c["identity"] for c in vr["changes"]], [f"post:{repaired_id}", f"post:{gid}"])
         self.assertEqual(vr["next"], (t0 + 2_000_000) - 120_000_000)
 
-        # 3. Windows held archive folder -> exit 3, held=True, retry-safe next == cursor, recovery after release.
+        # 3. Windows held archive folder with a real qualifying archived post behind the lock -> exit 3, held=True, code=3, error, retry-safe next == cursor, recovery after release.
         if ON_WINDOWS:
-            (self.store / "archive").mkdir(exist_ok=True)
+            t_old = t0 - 35 * 86_400_000_000
+            r_ap = run_at(self.store, t_old, "tell", "os/dev", "ArchivedBehindHold", me="os/lead", body=b"behind-hold")
+            self.assertEqual(r_ap.returncode, 0, (r_ap.stdout, r_ap.stderr))
+            ap_id = r_ap.stdout.decode().strip()
+            self.assertEqual(run_at(self.store, t_old + 1_000_000, "show", ap_id, me="os/dev").returncode, 0)
+            self.assertEqual(run_at(self.store, t0 + 4_500_000, "archive").returncode, 0)
+            self.assertFalse((self.store / "messages" / f"{ap_id}.post").exists())
             marker = self.neutral / "held-archive"
             holder = subprocess.Popen(
                 [str(RACER), "--hold", str(self.store / "archive"), "60000", str(marker)],
@@ -14975,17 +14987,24 @@ class Feed(Base):
                     self.assertIsNone(holder.poll())
                     self.assertLess(time.monotonic(), deadline)
                     time.sleep(0.01)
-                r_held = self.feed_at(t0 + 5_000_000, "--since", str(t0), "--json")
+                r_held = self.feed_at(t0 + 5_000_000, "--since", str(t_old - 1_000_000), "--json")
                 self.assertEqual(r_held.returncode, 3, (r_held.stdout, r_held.stderr))
                 vh = json.loads(r_held.stdout)
                 self.assertIs(vh.get("held"), True)
-                self.assertEqual(vh["next"], t0)
+                self.assertEqual(vh.get("code"), 3)
+                self.assertTrue(isinstance(vh.get("error"), str) and vh["error"])
+                self.assertEqual(vh["next"], t_old - 1_000_000)
+                held_ids = [c["identity"] for c in vh["changes"]]
+                self.assertIn(f"post:{gid}", held_ids)
+                self.assertNotIn(f"post:{ap_id}", held_ids)
             finally:
                 holder.kill()
                 holder.communicate(timeout=10)
-            r_after = self.feed_at(t0 + 6_000_000, "--since", str(t0), "--json")
+            r_after = self.feed_at(t0 + 6_000_000, "--since", str(vh["next"]), "--json")
             self.assertEqual(r_after.returncode, 0, (r_after.stdout, r_after.stderr))
-            self.assertIn(f"post:{gid}", [c["identity"] for c in json.loads(r_after.stdout)["changes"]])
+            after_ids = [c["identity"] for c in json.loads(r_after.stdout)["changes"]]
+            self.assertIn(f"post:{gid}", after_ids)
+            self.assertIn(f"post:{ap_id}", after_ids)
 
     def test_reconciliation_2_silence_and_seeding_regressions(self):
         # 1. Gap 1: targeted non-job message crosses silence (120m default), is read, then archived -> completed silence retained.
@@ -15509,6 +15528,88 @@ class Feed(Base):
         r_g33 = run_at(s_g33, t0 + 35 * 86_400_000_000 + 1_000_000, "feed", "--since", str(t0 + 2_000_000), "--json")
         self.assertEqual(r_g33.returncode, 0, (r_g33.stdout, r_g33.stderr))
         self.assertEqual([c["identity"] for c in json.loads(r_g33.stdout)["changes"] if c["kind"] == "silent"], [f"silent:{j33}:{t0 + 7_202_000_000}"])
+
+    def test_chain2_plan_regressions(self):
+        t0 = 1_802_000_000_000_000
+        # 1. Plan #1: two readers open an archive-eligible message, archive moves it between polls -> both seen receipts appear once at original times.
+        s1 = self.neutral / "store_plan1"
+        s1.mkdir()
+        self.assertEqual(run_at(s1, t0, "init").returncode, 0)
+        r_p1 = run_at(s1, t0 + 1_000_000, "tell", "os/all", "TwoReaders", me="os/lead", body=b"hi")
+        self.assertEqual(r_p1.returncode, 0, (r_p1.stdout, r_p1.stderr))
+        p1 = r_p1.stdout.decode().strip()
+        self.assertEqual(run_at(s1, t0 + 10_000_000, "show", p1, me="os/dev").returncode, 0)
+        self.assertEqual(run_at(s1, t0 + 20_000_000, "show", p1, me="os/qa").returncode, 0)
+        self.assertEqual(run_at(s1, t0 + 35 * 86_400_000_000, "archive").returncode, 0)
+        self.assertFalse((s1 / "messages" / f"{p1}.post").exists())
+        r_f1 = run_at(s1, t0 + 35 * 86_400_000_000 + 1_000_000, "feed", "--since", str(t0 + 5_000_000), "--json")
+        self.assertEqual(r_f1.returncode, 0, (r_f1.stdout, r_f1.stderr))
+        seens1 = {c["identity"]: c["time"] for c in json.loads(r_f1.stdout)["changes"] if c["kind"] == "seen"}
+        self.assertEqual(seens1, {f"seen:{p1}:os/dev": t0 + 10_000_000, f"seen:{p1}:os/qa": t0 + 20_000_000})
+
+        # 2. Plan #2: archived seen retry restores missing .aseen without losing the original event time.
+        for f in (s1 / "feed").glob("*.aseen"):
+            f.unlink()
+        self.assertEqual(run_at(s1, t0 + 35 * 86_400_000_000 + 2_000_000, "show", p1, me="os/dev").returncode, 0)
+        r_f2 = run_at(s1, t0 + 35 * 86_400_000_000 + 3_000_000, "feed", "--since", str(t0 + 5_000_000), "--json")
+        self.assertEqual(r_f2.returncode, 0, (r_f2.stdout, r_f2.stderr))
+        seens2 = {c["identity"]: c["time"] for c in json.loads(r_f2.stdout)["changes"] if c["kind"] == "seen"}
+        self.assertIn(f"seen:{p1}:os/dev", seens2)
+
+        # 3. Plan #3: completed silence episode keeps its original crossing time across a silent: threshold change, while a subsequent episode uses the new setting.
+        s3 = self.neutral / "store_plan3"
+        s3.mkdir()
+        self.assertEqual(run_at(s3, t0, "init").returncode, 0)
+        (s3 / "silent").mkdir(exist_ok=True)
+        put(s3 / "silent" / "os", "60\n")
+        self.assertEqual(run_at(s3, t0, "hello", "claude", "--session", "s3", me="os/dev").returncode, 0)
+        r_p3 = run_at(s3, t0 + 1_000_000, "tell", "os/dev", "--for-session", "s3", "ThreshChange", me="os/lead", body=b"b")
+        p3 = r_p3.stdout.decode().strip()
+        # Cross at +60m (t0 + 3_601_000_000), resume at +70m (t0 + 4_201_000_000).
+        t_res = t0 + 4_201_000_000
+        self.assertEqual(run_at(s3, t_res, "hello", "claude", "--session", "s3", me="os/dev").returncode, 0)
+        # Change silent threshold to 240m!
+        put(s3 / "silent" / "os", "240\n")
+        # Poll at t_res + 120m: completed episode MUST keep original +60m identity, and NO new crossing yet (240m not reached).
+        r_f3a = run_at(s3, t_res + 7_200_000_000, "feed", "--since", str(t0 + 1_000_000), "--json")
+        self.assertEqual(r_f3a.returncode, 0, (r_f3a.stdout, r_f3a.stderr))
+        self.assertEqual([c["identity"] for c in json.loads(r_f3a.stdout)["changes"] if c["kind"] == "silent"], [f"silent:{p3}:{t0 + 3_601_000_000}"])
+        # Poll at t_res + 245m: subsequent episode uses new 240m threshold!
+        r_f3b = run_at(s3, t_res + 14_700_000_000, "feed", "--since", str(t0 + 1_000_000), "--json")
+        self.assertEqual(r_f3b.returncode, 0, (r_f3b.stdout, r_f3b.stderr))
+        self.assertEqual(
+            [c["identity"] for c in json.loads(r_f3b.stdout)["changes"] if c["kind"] == "silent"],
+            [f"silent:{p3}:{t0 + 3_601_000_000}", f"silent:{p3}:{t_res + 14_400_000_000}"],
+        )
+
+        # 4. Plan #4: equal-time working declarations on same lane with different paths and equal-time overlaps both survive with distinct identities.
+        s4 = self.neutral / "store_plan4"
+        s4.mkdir()
+        repo4 = self.neutral / "repo_plan4"
+        repo4.mkdir()
+        put(repo4 / "helio.conf", "project: os\nlane: a\n")
+        self.assertEqual(run_at(s4, t0, "init").returncode, 0)
+        t_eq = t0 + 5_000_000
+        self.assertEqual(run_at(s4, t_eq, "working", "src/a.c", me="os/a", cwd=repo4).returncode, 0)
+        self.assertEqual(run_at(s4, t_eq, "working", "src/b.c", me="os/a", cwd=repo4).returncode, 0)
+        self.assertEqual(run_at(s4, t_eq, "working", "src/a.c", me="os/b", cwd=repo4).returncode, 0)
+        self.assertEqual(run_at(s4, t_eq, "working", "src/b.c", me="os/b", cwd=repo4).returncode, 0)
+        r_f4 = run_at(s4, t_eq + 1_000_000, "feed", "--since", str(t0), "--json")
+        self.assertEqual(r_f4.returncode, 0, (r_f4.stdout, r_f4.stderr))
+        ch4 = json.loads(r_f4.stdout)["changes"]
+        w_ids4 = sorted(c["identity"] for c in ch4 if c["kind"] == "working")
+        ha = hashlib.sha256(b"src/a.c").hexdigest()[:8]
+        hb = hashlib.sha256(b"src/b.c").hexdigest()[:8]
+        self.assertEqual(w_ids4, sorted([f"working:os/a:{t_eq}:{ha}", f"working:os/a:{t_eq}:{hb}", f"working:os/b:{t_eq}:{ha}", f"working:os/b:{t_eq}:{hb}"]))
+        # 5. Plan #5: old .gap records in feed/ are NOT opened on an unchanged poll.
+        rlog5 = self.neutral / "reads_plan5.log"
+        r_f5 = subprocess.run(
+            [str(RACER), "--now", str(t_res + 15_000_000_000), "--log-reads", str(rlog5), "feed", "--since", str(t_res + 14_800_000_000), "--json", "--store", str(s3)],
+            capture_output=True, cwd=str(s3),
+        )
+        self.assertEqual(r_f5.returncode, 1, (r_f5.stdout, r_f5.stderr))
+        gap_reads = [ln for ln in (rlog5.read_text().splitlines() if rlog5.exists() else []) if ln.endswith(".gap")]
+        self.assertEqual(gap_reads, [], gap_reads)
 
 
 if __name__ == "__main__":

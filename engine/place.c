@@ -728,6 +728,38 @@ static s_result publish_session_key(store *s, const char *lane, const char *base
             return s->why = "out of memory", S_DAMAGED;
         }
 
+        if (lane && *lane) {
+            char proj[36] = {0};
+            size_t pn = 0;
+            while (lane[pn] && lane[pn] != '/' && pn + 1 < sizeof proj) proj[pn] = lane[pn], pn++;
+            uint64_t silent_us = (uint64_t)PLACE_SILENT_DEFAULT * 60000000ull;
+            bool gap = !have_existing;
+            if (!gap && place_silent_us(s, NULL, proj, &silent_us) == P_OK && now > existing.when && (now - existing.when) >= silent_us)
+                gap = true;
+            else if (gap)
+                (void)place_silent_us(s, NULL, proj, &silent_us);
+            if (gap) {
+                text fdir = {0}, fp = {0}, fb = {0}, fu = {0};
+                add(&fdir, s->folder), add(&fdir, "/feed");
+                uint64_t tk = p_tick();
+                add(&fp, fdir.data ? fdir.data : ""), add(&fp, "/"), add_number(&fp, now, 0), add(&fp, "-"), add_number(&fp, tk, 0), add(&fp, ".gap");
+                add(&fb, "lane: "), add(&fb, lane), add(&fb, "\nsession: "), add(&fb, ss ? ss : "");
+                if (rp && *rp) add(&fb, "\nrepository: "), add(&fb, rp);
+                add(&fb, "\nprev: "), add_number(&fb, have_existing ? existing.when : 0, 0);
+                add(&fb, "\nresumed: "), add_number(&fb, now, 0);
+                add(&fb, "\nsilent_us: "), add_number(&fb, silent_us, 0), add(&fb, "\nend: yes\n");
+                add_number(&fu, tk, 0);
+                p_result fr = (fdir.failed || fp.failed || fb.failed || fu.failed || p_folder(fdir.data) != P_OK)
+                                  ? P_FAILED
+                                  : p_write(fp.data, fb.data, fb.length, false, fu.data);
+                text_free(&fdir), text_free(&fp), text_free(&fb), text_free(&fu);
+                if (fr != P_OK && fr != P_EXISTS) {
+                    text_free(&next_path), text_free(&data);
+                    return s->why = "the feed history cannot be written", S_DAMAGED;
+                }
+            }
+        }
+
         if (s->pause) s->pause(s->pause_user, "hello-create");
 
         p_result cr = p_create_excl(next_path.data, data.data, data.length);
@@ -771,32 +803,6 @@ static s_result publish_session_key(store *s, const char *lane, const char *base
             text_free(&next_path);
             if (written) *written = chk_info; /* the generation this call wrote, as the verification read it back */
             if (cr == P_UNFLUSHED) return s->why = "the session was written, but its folder could not be flushed", S_DAMAGED;
-            if (lane && *lane) {
-                char proj[36] = {0};
-                size_t pn = 0;
-                while (lane[pn] && lane[pn] != '/' && pn + 1 < sizeof proj) proj[pn] = lane[pn], pn++;
-                uint64_t silent_us = (uint64_t)PLACE_SILENT_DEFAULT * 60000000ull;
-                bool gap = !have_existing;
-                if (!gap && place_silent_us(s, NULL, proj, &silent_us) == P_OK && now > existing.when && (now - existing.when) >= silent_us)
-                    gap = true;
-                if (gap) {
-                    text fdir = {0}, fp = {0}, fb = {0}, fu = {0};
-                    add(&fdir, s->folder), add(&fdir, "/feed");
-                    uint64_t tk = p_tick();
-                    add(&fp, fdir.data ? fdir.data : ""), add(&fp, "/"), add_number(&fp, now, 0), add(&fp, "-"), add_number(&fp, tk, 0), add(&fp, ".gap");
-                    add(&fb, "lane: "), add(&fb, lane), add(&fb, "\nsession: "), add(&fb, ss ? ss : "");
-                    if (rp && *rp) add(&fb, "\nrepository: "), add(&fb, rp);
-                    add(&fb, "\nprev: "), add_number(&fb, have_existing ? existing.when : 0, 0);
-                    add(&fb, "\nresumed: "), add_number(&fb, now, 0), add(&fb, "\nend: yes\n");
-                    add_number(&fu, tk, 0);
-                    p_result fr = (fdir.failed || fp.failed || fb.failed || fu.failed || p_folder(fdir.data) != P_OK)
-                                      ? P_FAILED
-                                      : p_write(fp.data, fb.data, fb.length, false, fu.data);
-                    text_free(&fdir), text_free(&fp), text_free(&fb), text_free(&fu);
-                    if (fr != P_OK && fr != P_EXISTS)
-                        return s->why = "the feed history cannot be written", S_DAMAGED;
-                }
-            }
             return S_OK;
         }
         text_free(&next_path);

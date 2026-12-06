@@ -890,6 +890,25 @@ static bool archive_preserve_seen_time(const char *folder, const char *id, const
     return ok;
 }
 
+static bool archive_preserve_seen_event(const char *folder, const char *id, const char *event_name, const char *src_path) {
+    uint64_t mt = 0;
+    p_result mr = p_file_mtime(src_path, &mt);
+    if (mr == P_MISSING) return true;
+    if (mr != P_OK) return false;
+    text key = {0}, h = {0}, fnm = {0}, fbody = {0};
+    add(&key, id), add(&key, "\n"), add(&key, event_name);
+    if (!key.failed) add_sha256_hex(&h, key.data, key.length);
+    add_number(&fnm, mt, 0), add(&fnm, "-");
+    if (!h.failed && h.length >= 16) add_bytes(&fnm, h.data, 16);
+    else fnm.failed = true;
+    add(&fnm, ".aseen");
+    add(&fbody, "id: "), add(&fbody, id), add(&fbody, "\nevent: "), add(&fbody, event_name);
+    add(&fbody, "\ntime: "), add_number(&fbody, mt, 0), add(&fbody, "\nend: yes\n");
+    bool ok = !key.failed && !h.failed && !fnm.failed && !fbody.failed && archive_write_feed_imm(folder, fnm.data, fbody.data, fbody.length);
+    text_free(&key), text_free(&h), text_free(&fnm), text_free(&fbody);
+    return ok;
+}
+
 /* Verifies and removes live .seen.* (copying valid late marks first) and live .link.* (last-to-first,
    verifying byte-equality against archive copies before removing). */
 static s_result sweep_item_tail(const char *folder, const batch_item *it, archive_slot_ctl *ctl,
@@ -917,6 +936,13 @@ static s_result sweep_item_tail(const char *folder, const batch_item *it, archiv
                 set_fail_kind(kind_out, ARCHIVE_FAIL_DAMAGED);
                 res = S_DAMAGED;
             } else {
+                if (!archive_preserve_seen_event(folder, it->id, it->seen.items[i], src.data)) {
+                    *why = "the feed history cannot be written";
+                    set_fail_kind(kind_out, ARCHIVE_FAIL_WRITE);
+                    res = S_DAMAGED;
+                    text_free(&src), arch_at_free(&dst);
+                    break;
+                }
                 s_result cr = copy_durable(src.data, &dst, why, kind_out);
                 if (cr == S_DAMAGED) {
                     res = S_DAMAGED;
@@ -1913,8 +1939,9 @@ static s_result move_non_job(const char *folder, batch_item *it, const message *
         arch_at sdst = {0};
         live_path(folder, &ssrc, it->id, present.items[i]);
         arch_at_of(&sdst, folder, it->month, it->id, present.items[i]);
-        if (has_target_seen && same(present.items[i], target_seen.data)
-            && (ssrc.failed || !archive_preserve_seen_time(folder, it->id, ssrc.data))) {
+        if (ssrc.failed || !archive_preserve_seen_event(folder, it->id, present.items[i], ssrc.data)
+            || (has_target_seen && same(present.items[i], target_seen.data)
+                && !archive_preserve_seen_time(folder, it->id, ssrc.data))) {
             text_free(&ssrc), arch_at_free(&sdst), text_free(&target_seen);
             list_free(&present);
             add_report(report, it->id, "the feed history cannot be written");
@@ -2329,6 +2356,14 @@ static s_result copy_and_unlink_post(const char *folder, batch_item *it, uint64_
         arch_at sdst = {0};
         live_path(folder, &ssrc, it->id, it->seen.items[i]);
         arch_at_of(&sdst, folder, it->month, it->id, it->seen.items[i]);
+        if (ssrc.failed || !archive_preserve_seen_event(folder, it->id, it->seen.items[i], ssrc.data)) {
+            text_free(&ssrc), arch_at_free(&sdst);
+            message_free(&m);
+            text_free(&post_p);
+            add_report(report, it->id, "the feed history cannot be written");
+            set_fail_kind(kind_out, ARCHIVE_FAIL_WRITE);
+            return S_DAMAGED;
+        }
         if (pause) pause(pause_user, "before-copy-seen");
         bool oom_s = ssrc.failed || sdst.name.failed;
         s_result sr = oom_s ? (why = "out of memory", set_fail_kind(kind_out, ARCHIVE_FAIL_OOM), S_DAMAGED)
@@ -4073,8 +4108,9 @@ s_result archive_each_step(store *s, const message *m,
     return S_OK;
 }
 
-s_result archive_write_seen(store *s, const char *id, const char *seen_event, bool *created_out) {
+s_result archive_write_seen(store *s, const char *id, const char *seen_event, bool *created_out, uint64_t *mtime_out) {
     if (created_out) *created_out = false;
+    if (mtime_out) *mtime_out = 0;
     char month[8];
     if (!valid_id(id) || !archive_month(id, month)) {
         s->why = "that is not a message id";
@@ -4091,6 +4127,13 @@ s_result archive_write_seen(store *s, const char *id, const char *seen_event, bo
     p_result r = at.name.failed || unique.failed ? P_FAILED : arch_write(&at, ARCHIVE_SEEN, len(ARCHIVE_SEEN), false, unique.data, "before-arch-seen");
     text_free(&unique);
     if (r == P_OK) {
+        if (mtime_out) {
+            text ap = {0};
+            add(&ap, s->folder), add(&ap, "/archive/"), add(&ap, month), add(&ap, "/"), add(&ap, at.name.data ? at.name.data : "");
+            uint64_t mt = 0;
+            if (!ap.failed && p_file_mtime(ap.data, &mt) == P_OK) *mtime_out = mt;
+            text_free(&ap);
+        }
         arch_at_free(&at);
         if (created_out) *created_out = true;
         return S_OK;
@@ -4099,9 +4142,16 @@ s_result archive_write_seen(store *s, const char *id, const char *seen_event, bo
         char *data = NULL;
         size_t length = 0;
         p_result rr = arch_read(&at, MOST_FILE, &data, &length);
-        arch_at_free(&at);
         bool ok = rr == P_OK && length == len(ARCHIVE_SEEN) && same(data, ARCHIVE_SEEN);
         p_free(data);
+        if (ok && mtime_out) {
+            text ap = {0};
+            add(&ap, s->folder), add(&ap, "/archive/"), add(&ap, month), add(&ap, "/"), add(&ap, at.name.data ? at.name.data : "");
+            uint64_t mt = 0;
+            if (!ap.failed && p_file_mtime(ap.data, &mt) == P_OK) *mtime_out = mt;
+            text_free(&ap);
+        }
+        arch_at_free(&at);
         if (ok) return S_OK;
         s->why = "a seen mark is damaged";
         return S_DAMAGED;

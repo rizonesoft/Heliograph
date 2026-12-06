@@ -15,7 +15,7 @@ s_result archive_read_message(store *s, const char *id, message *out);
 s_result archive_read_job(store *s, const message *m, job *out);
 
 /* Persists a seen mark directly to archive/<YYYY-MM>/<id>.<seen_event>. If created_out is non-NULL, sets it true only when newly created. */
-s_result archive_write_seen(store *s, const char *id, const char *seen_event, bool *created_out);
+s_result archive_write_seen(store *s, const char *id, const char *seen_event, bool *created_out, uint64_t *mtime_out);
 
 /* Whether archive/<YYYY-MM>/<id>.<seen_event> is there: S_OK with *seen_out set, S_DAMAGED when the mark is not valid. */
 s_result archive_was_seen(store *s, const char *id, const char *seen_event, bool *seen_out);
