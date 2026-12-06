@@ -59,23 +59,28 @@ void *p_alloc(size_t bytes) {
 }
 void p_free(void *memory) { free(memory); }
 
-static p_result all(int file, size_t most, char **data, size_t *length) {
+static p_result all_ex(int file, size_t most, bool head_only, char **data, size_t *length) {
     char *buffer = malloc(most + 2);
     size_t have = 0;
     if (!buffer) { oom_seen = true; return P_FAILED; }
     for (;;) {
-        ssize_t got = read(file, buffer + have, most + 1 - have);
+        size_t want = head_only ? (most - have) : (most + 1 - have);
+        if (head_only && want == 0) break;
+        ssize_t got = read(file, buffer + have, want);
         if (got < 0 && errno == EINTR) continue;
-        if (got < 0 || (have += (size_t)got) > most) {
+        if (got < 0 || (!head_only && (have += (size_t)got) > most)) {
             free(buffer);
             return got < 0 ? P_FAILED : P_TOO_LARGE;
         }
+        if (head_only) have += (size_t)got;
         if (!got) break;
     }
     buffer[have] = 0;
     *data = buffer, *length = have;
     return P_OK;
 }
+
+static p_result all(int file, size_t most, char **data, size_t *length) { return all_ex(file, most, false, data, length); }
 
 static bool passing_linux(int attempt, int err) {
     if (attempt >= 8 || (err != EACCES && err != EBUSY && err != EPERM && err != ESTALE && err != EIO)) return false;
@@ -87,11 +92,14 @@ static bool passing_linux(int attempt, int err) {
 #ifdef HELIO_TEST_HOOKS
 size_t plat_read_calls = 0;
 const char *plat_read_log_path = NULL;
-static void log_read_name(const char *path) {
+static void log_read_name(const char *path, size_t bytes) {
     plat_read_calls++;
     if (!plat_read_log_path) return;
     int fd = open(plat_read_log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
     if (fd >= 0) {
+        char nb[32];
+        int nl = snprintf(nb, sizeof nb, "%zu\t", bytes);
+        if (nl > 0) { ssize_t w0 = write(fd, nb, (size_t)nl); (void)w0; }
         size_t n = strlen(path);
         ssize_t w1 = write(fd, path, n);
         ssize_t w2 = write(fd, "\n", 1);
@@ -101,27 +109,34 @@ static void log_read_name(const char *path) {
 }
 #endif
 
-static p_result read_at(int dir, const char *path, size_t most, char **data, size_t *length) {
-#ifdef HELIO_TEST_HOOKS
-    log_read_name(path);
-#endif
+static p_result read_at_ex(int dir, const char *path, size_t most, bool head_only, char **data, size_t *length) {
     struct stat info;
     for (int attempt = 0;; attempt++) {
         int file = openat(dir, path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK); /* never a pipe, a link or a device */
         if (file < 0) {
             if (passing_linux(attempt, errno)) continue;
+#ifdef HELIO_TEST_HOOKS
+            log_read_name(path, 0);
+#endif
             return why();
         }
-        p_result result = fstat(file, &info) || !S_ISREG(info.st_mode) ? P_FAILED : all(file, most, data, length);
+        p_result result = fstat(file, &info) || !S_ISREG(info.st_mode) ? P_FAILED : all_ex(file, most, head_only, data, length);
         int err = errno;
         close(file);
         if (result == P_FAILED && passing_linux(attempt, err)) continue;
         if (result == P_FAILED && err == ENOMEM) oom_seen = true;
+#ifdef HELIO_TEST_HOOKS
+        log_read_name(path, result == P_OK ? *length : 0);
+#endif
         return result;
     }
 }
 
-p_result p_read(const char *path, size_t most, char **data, size_t *length) { return read_at(AT_FDCWD, path, most, data, length); }
+static p_result read_at(int dir, const char *path, size_t most, char **data, size_t *length) { return read_at_ex(dir, path, most, false, data, length); }
+
+p_result p_read(const char *path, size_t most, char **data, size_t *length) { return read_at_ex(AT_FDCWD, path, most, false, data, length); }
+
+p_result p_read_head(const char *path, size_t most, char **data, size_t *length) { return read_at_ex(AT_FDCWD, path, most, true, data, length); }
 
 p_result p_input(size_t most, char **data, size_t *length) { return all(0, most, data, length); }
 

@@ -15731,6 +15731,211 @@ class Feed(Base):
         self.assertIn(f"working:os/a:{t_w1}:{h_first}", w7_ids)
         self.assertIn(f"working:os/a:{t_w2}:{h_second}", w7_ids)
 
+    def test_chain3_plan_regressions(self):
+        t0 = 1_803_000_000_000_000
+
+        # 1. Chain 3 Plan #1: step and landed rows keep one durable event timestamp across archive move (even with subsecond cursor).
+        s1 = self.neutral / "store_c3_p1"
+        s1.mkdir()
+        self.assertEqual(run_at(s1, t0, "init").returncode, 0)
+        r_j1 = run_at(s1, t0 + 1_000_000, "ask", "os/dev", "DurableTime", me="os/lead", body=b"b")
+        self.assertEqual(r_j1.returncode, 0, (r_j1.stdout, r_j1.stderr))
+        j1 = r_j1.stdout.decode().strip()
+        self.assertEqual(run_at(s1, t0 + 10_500_000, "take", j1, me="os/dev").returncode, 0)
+        self.assertEqual(run_at(s1, t0 + 11_500_000, "landed", j1, "deadbeef", me="os/dev").returncode, 0)
+        self.assertEqual(run_at(s1, t0 + 12_500_000, "done", j1, me="os/dev", body=b"ok").returncode, 0)
+        for cur in (t0 + 9_000_000, t0 + 10_250_000, t0 + 11_250_000):
+            r_live = run_at(s1, t0 + 20_000_000, "feed", "--since", str(cur), "--json")
+            self.assertEqual(r_live.returncode, 0, (r_live.stdout, r_live.stderr))
+            live_rows = [c for c in json.loads(r_live.stdout)["changes"] if c["kind"] in ("step", "landed")]
+            if cur == t0 + 9_000_000:
+                live_all = live_rows
+            elif cur == t0 + 10_250_000:
+                live_mid_take = live_rows
+            else:
+                live_mid_land = live_rows
+        self.assertEqual(run_at(s1, t0 + 40 * 86_400_000_000, "archive").returncode, 0)
+        self.assertFalse((s1 / "messages" / f"{j1}.post").exists())
+        for cur, expected in ((t0 + 9_000_000, live_all), (t0 + 10_250_000, live_mid_take), (t0 + 11_250_000, live_mid_land)):
+            r_arch = run_at(s1, t0 + 40 * 86_400_000_000 + 1_000_000, "feed", "--since", str(cur), "--json")
+            self.assertEqual(r_arch.returncode, 0, (r_arch.stdout, r_arch.stderr))
+            arch_rows = [c for c in json.loads(r_arch.stdout)["changes"] if c["kind"] in ("step", "landed")]
+            self.assertEqual(arch_rows, expected, f"cursor={cur}: live={expected} arch={arch_rows}")
+
+        # 2. Chain 3 Plan #2: working killed at after-working-file before record_feed_working still survives when a second working runs.
+        s2 = self.neutral / "store_c3_p2"
+        s2.mkdir()
+        repo2 = self.neutral / "repo_c3_p2"
+        repo2.mkdir()
+        put(repo2 / "helio.conf", "project: os\nlane: a\n")
+        self.assertEqual(run_at(s2, t0, "init").returncode, 0)
+        t_w1 = t0 + 5_000_000
+        t_w2 = t0 + 10_000_000
+        p_w1 = subprocess.Popen(
+            [str(RACER), "--now", str(t_w1), "--pause-cli", "after-working-file", str(s2), "working", "src/first.c", "--as", "os/a", "--store", str(s2)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=str(repo2),
+        )
+        try:
+            deadline = time.monotonic() + 30
+            while not (s2 / "paused.after-working-file").exists():
+                self.assertIsNone(p_w1.poll())
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+        finally:
+            p_w1.kill()
+            p_w1.communicate(timeout=10)
+            (s2 / "paused.after-working-file").unlink(missing_ok=True)
+        self.assertEqual(run_at(s2, t_w2, "working", "src/second.c", me="os/a", cwd=repo2).returncode, 0)
+        r_f2 = run_at(s2, t_w2 + 1_000_000, "feed", "--since", str(t0), "--json")
+        self.assertEqual(r_f2.returncode, 0, (r_f2.stdout, r_f2.stderr))
+        w2_by_id = {c["identity"]: c["payload"]["paths"] for c in json.loads(r_f2.stdout)["changes"] if c["kind"] == "working"}
+        h1 = hashlib.sha256(b"src/first.c").hexdigest()[:8]
+        h2 = hashlib.sha256(b"src/second.c").hexdigest()[:8]
+        self.assertEqual(w2_by_id.get(f"working:os/a:{t_w1}:{h1}"), "src/first.c", w2_by_id)
+        self.assertEqual(w2_by_id.get(f"working:os/a:{t_w2}:{h2}"), "src/second.c", w2_by_id)
+
+        # 3. Chain 3 Plan #3: two-host mixed-writer upgrade (.seeded2 present throughout; older writer creates .post without .target/.nt).
+        s3 = self.neutral / "store_c3_p3"
+        s3.mkdir()
+        self.assertEqual(run_at(s3, t0, "init").returncode, 0)
+        self.assertTrue((s3 / "feed" / ".seeded2").exists())
+        self.assertEqual(run_at(s3, t0, "hello", "claude", "--session", "s_mix", me="os/dev").returncode, 0)
+        r_m3 = run_at(s3, t0 + 1_000_000, "tell", "os/dev", "--for-session", "s_mix", "MixedWriter", me="os/lead", body=b"old-writer")
+        self.assertEqual(r_m3.returncode, 0, (r_m3.stdout, r_m3.stderr))
+        m3_id = r_m3.stdout.decode().strip()
+        # Simulate older Windows writer: remove .target while keeping .seeded2 intact throughout.
+        (s3 / "feed" / f"{m3_id}.target").unlink()
+        self.assertTrue((s3 / "feed" / ".seeded2").exists())
+        r_f3 = run_at(s3, t0 + 7_500_000_000, "feed", "--since", str(t0 + 600_000_000), "--json")
+        self.assertEqual(r_f3.returncode, 0, (r_f3.stdout, r_f3.stderr))
+        self.assertIn(f"silent:{m3_id}:{t0 + 7_201_000_000}", [c["identity"] for c in json.loads(r_f3.stdout)["changes"]])
+
+        # 4. Chain 3 Plan #4: late posts at exact next cursor and next - 1 are excluded by --since next and recovered by --since 0.
+        s4 = self.neutral / "store_c3_p4"
+        s4.mkdir()
+        self.assertEqual(run_at(s4, t0, "init").returncode, 0)
+        r_p4 = run_at(s4, t0 + 200_000_000, "tell", "os/dev", "LeadPost", me="os/lead", body=b"lead")
+        self.assertEqual(r_p4.returncode, 0, (r_p4.stdout, r_p4.stderr))
+        r_cur4 = run_at(s4, t0 + 201_000_000, "feed", "--since", "0", "--json")
+        self.assertEqual(r_cur4.returncode, 0, (r_cur4.stdout, r_cur4.stderr))
+        next4 = json.loads(r_cur4.stdout)["next"]
+        self.assertEqual(next4, t0 + 80_000_000)
+        r_at = run_at(s4, next4, "tell", "os/dev", "LateAtCursor", me="os/lead", body=b"at")
+        r_before = run_at(s4, next4 - 1, "tell", "os/dev", "LateBeforeCursor", me="os/lead", body=b"before")
+        id_at = r_at.stdout.decode().strip()
+        id_before = r_before.stdout.decode().strip()
+        os.utime(s4 / "messages" / f"{id_at}.post", (next4 / 1_000_000, next4 / 1_000_000))
+        os.utime(s4 / "messages" / f"{id_before}.post", ((next4 - 1) / 1_000_000, (next4 - 1) / 1_000_000))
+        r_inc = run_at(s4, t0 + 205_000_000, "feed", "--since", str(next4), "--json")
+        self.assertEqual(r_inc.returncode, 0, (r_inc.stdout, r_inc.stderr))
+        inc_ids = [c["identity"] for c in json.loads(r_inc.stdout)["changes"]]
+        self.assertNotIn(f"post:{id_at}", inc_ids)
+        self.assertNotIn(f"post:{id_before}", inc_ids)
+        r_full = run_at(s4, t0 + 205_000_000, "feed", "--since", "0", "--json")
+        self.assertEqual(r_full.returncode, 0, (r_full.stdout, r_full.stderr))
+        full_ids = [c["identity"] for c in json.loads(r_full.stdout)["changes"]]
+        self.assertIn(f"post:{id_at}", full_ids)
+        self.assertIn(f"post:{id_before}", full_ids)
+
+        # 5. Chain 3 Plan #5 (Windows): held messages/ preserves independently readable archive/ post and feed/ working declaration, then recovers live post after release.
+        if ON_WINDOWS:
+            s5 = self.neutral / "store_c3_p5"
+            s5.mkdir()
+            repo5 = self.neutral / "repo_c3_p5"
+            repo5.mkdir()
+            put(repo5 / "helio.conf", "project: os\nlane: a\n")
+            self.assertEqual(run_at(s5, t0, "init").returncode, 0)
+            t_old5 = t0 - 35 * 86_400_000_000
+            r_ap5 = run_at(s5, t_old5, "tell", "os/dev", "ArchReadable", me="os/lead", body=b"arch")
+            self.assertEqual(r_ap5.returncode, 0, (r_ap5.stdout, r_ap5.stderr))
+            ap5_id = r_ap5.stdout.decode().strip()
+            self.assertEqual(run_at(s5, t_old5 + 1_000_000, "show", ap5_id, me="os/dev").returncode, 0)
+            self.assertEqual(run_at(s5, t0 + 1_000_000, "archive").returncode, 0)
+            self.assertFalse((s5 / "messages" / f"{ap5_id}.post").exists())
+            t_w5 = t0 + 5_000_000
+            self.assertEqual(run_at(s5, t_w5, "working", "src/held.c", me="os/a", cwd=repo5).returncode, 0)
+            r_lp5 = run_at(s5, t0 + 10_000_000, "tell", "os/dev", "LiveHeld", me="os/lead", body=b"live")
+            lp5_id = r_lp5.stdout.decode().strip()
+            marker5 = self.neutral / "held-messages"
+            holder5 = subprocess.Popen(
+                [str(RACER), "--hold", str(s5 / "messages"), "60000", str(marker5)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            try:
+                deadline = time.monotonic() + 30
+                while not marker5.exists():
+                    self.assertIsNone(holder5.poll())
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.01)
+                r_h5 = run_at(s5, t0 + 15_000_000, "feed", "--since", str(t_old5 - 1_000_000), "--json")
+                self.assertEqual(r_h5.returncode, 3, (r_h5.stdout, r_h5.stderr))
+                vh5 = json.loads(r_h5.stdout)
+                self.assertIs(vh5.get("held"), True)
+                self.assertEqual(vh5["next"], t_old5 - 1_000_000)
+                h5_ids = [c["identity"] for c in vh5["changes"]]
+                h_held = hashlib.sha256(b"src/held.c").hexdigest()[:8]
+                self.assertIn(f"post:{ap5_id}", h5_ids)
+                self.assertIn(f"working:os/a:{t_w5}:{h_held}", h5_ids)
+                self.assertNotIn(f"post:{lp5_id}", h5_ids)
+            finally:
+                holder5.kill()
+                holder5.communicate(timeout=10)
+            r_rec5 = run_at(s5, t0 + 16_000_000, "feed", "--since", str(vh5["next"]), "--json")
+            self.assertEqual(r_rec5.returncode, 0, (r_rec5.stdout, r_rec5.stderr))
+            self.assertIn(f"post:{lp5_id}", [c["identity"] for c in json.loads(r_rec5.stdout)["changes"]])
+
+        # 6. Chain 3 Plan #6: frozen pre-upgrade header scan reads at most 4096 bytes per unindexed .post even on 20 KB bodies, while preserving targeted silence.
+        s6 = self.neutral / "store_c3_p6"
+        s6.mkdir()
+        self.assertEqual(run_at(s6, t0, "init").returncode, 0)
+        big_body = b"x" * 16_000
+        for idx in range(5):
+            r_b = run_at(s6, t0 + (idx + 1) * 1_000_000, "tell", "os/all", f"BigBcast{idx}", me="os/lead", body=big_body)
+            self.assertEqual(r_b.returncode, 0, (r_b.stdout, r_b.stderr))
+        r_t6 = run_at(s6, t0 + 6_000_000, "tell", "os/dev", "--for-session", "s_hdr", "BigTarget", me="os/lead", body=big_body)
+        self.assertEqual(r_t6.returncode, 0, (r_t6.stdout, r_t6.stderr))
+        t6_id = r_t6.stdout.decode().strip()
+        self.assertEqual(run_at(s6, t0 + 7_000_000_000, "hello", "claude", "--session", "s_hdr", me="os/dev").returncode, 0)
+        shutil.rmtree(s6 / "feed", ignore_errors=True)
+        for mf in (s6 / "messages").iterdir():
+            os.utime(mf, ((t0 + 6_000_000) / 1_000_000, (t0 + 6_000_000) / 1_000_000))
+        for sf in (s6 / "sessions").iterdir():
+            os.utime(sf, ((t0 + 7_000_000_000) / 1_000_000, (t0 + 7_000_000_000) / 1_000_000))
+        rlog6 = self.neutral / "reads_c3_p6.log"
+        r_f6 = run_at(s6, t0 + 14_250_000_000, "feed", "--since", str(t0 + 14_000_000_000), "--json", racer=("--log-reads", str(rlog6)))
+        self.assertEqual(r_f6.returncode, 0, (r_f6.stdout, r_f6.stderr))
+        self.assertIn(f"silent:{t6_id}:{t0 + 14_200_000_000}", [c["identity"] for c in json.loads(r_f6.stdout)["changes"]])
+        self.assertTrue(rlog6.exists())
+        post_lines6 = [ln for ln in rlog6.read_text().splitlines() if ln.endswith(".post")]
+        self.assertGreaterEqual(len(post_lines6), 1, post_lines6)
+        for ln in post_lines6:
+            nbytes = int(ln.split("\t", 1)[0])
+            self.assertLessEqual(nbytes, 4096, f"header-only scan read {nbytes} bytes: {ln}")
+
+        # 7. Chain 3 Plan #7: seeded store with 15 old unread .target markers opens 0 .target files when no session is in its silence window.
+        s7 = self.neutral / "store_c3_p7"
+        s7.mkdir()
+        self.assertEqual(run_at(s7, t0, "init").returncode, 0)
+        for idx in range(15):
+            r_t7 = run_at(s7, t0 + (idx + 1) * 1_000_000, "tell", "os/dev", "--for-session", f"s_old_{idx}", f"OldTarg{idx}", me="os/lead", body=b"t")
+            self.assertEqual(r_t7.returncode, 0, (r_t7.stdout, r_t7.stderr))
+        t_cur7 = t0 + 14_000_000_000  # > t0 + 120m
+        r_new7 = run_at(s7, t_cur7 + 10_000_000, "tell", "os/all", "FreshControl", me="os/other", body=b"fresh")
+        new7_id = r_new7.stdout.decode().strip()
+        for mf in (s7 / "messages").iterdir():
+            if not mf.name.startswith(new7_id):
+                os.utime(mf, ((t0 + 15_000_000) / 1_000_000, (t0 + 15_000_000) / 1_000_000))
+        for sf in (s7 / "sessions").iterdir():
+            os.utime(sf, ((t0 + 15_000_000) / 1_000_000, (t0 + 15_000_000) / 1_000_000))
+        rlog7 = self.neutral / "reads_c3_p7.log"
+        r_f7 = run_at(s7, t_cur7 + 20_000_000, "feed", "--since", str(t_cur7), "--json", racer=("--log-reads", str(rlog7)))
+        self.assertEqual(r_f7.returncode, 0, (r_f7.stdout, r_f7.stderr))
+        self.assertTrue(rlog7.exists())
+        reads7 = rlog7.read_text().splitlines()
+        self.assertTrue(any(ln.endswith(f"{new7_id}.post") for ln in reads7), reads7)
+        target_reads7 = [ln for ln in reads7 if ln.endswith(".target")]
+        self.assertEqual(target_reads7, [], target_reads7)
+
 
 if __name__ == "__main__":
     unittest.main()

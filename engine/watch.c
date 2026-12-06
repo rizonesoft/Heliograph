@@ -290,17 +290,45 @@ static bool overlap(const char *a, const char *b, text *which) {
 typedef struct { store *s; const char *project, *me, *paths; uint64_t now; text *said; s_result result; working_out *out; } look;
 
 static p_result record_feed_working(const char *store_folder, const char *lane, uint64_t when, const char *paths) {
-    text dir = {0}, p = {0}, body = {0}, uniq = {0};
+    text dir = {0}, p = {0}, body = {0}, uniq = {0}, ph = {0};
     add(&dir, store_folder), add(&dir, "/feed");
     if (dir.failed || p_folder(dir.data) != P_OK) { text_free(&dir); return P_FAILED; }
-    uint64_t tk = p_tick();
-    add(&p, dir.data), add(&p, "/"), add_number(&p, when, 0), add(&p, "-"), add_number(&p, tk, 0), add(&p, ".working");
+    const char *ps = paths ? paths : "";
+    add_sha256_hex(&ph, ps, len(ps));
+    add(&p, dir.data), add(&p, "/"), add_number(&p, when, 0), add(&p, "-");
+    for (const char *c = lane; *c; c++) add_bytes(&p, *c == '/' ? "+" : c, 1);
+    add(&p, "-");
+    if (!ph.failed && ph.length >= 8) add_bytes(&p, ph.data, 8);
+    else p.failed = true;
+    add(&p, ".working");
     add(&body, "lane: "), add(&body, lane), add(&body, "\ntime: "), add_number(&body, when, 0);
-    add(&body, "\npaths: "), add(&body, paths ? paths : ""), add(&body, "\nend: yes\n");
-    add_number(&uniq, tk, 0);
+    add(&body, "\npaths: "), add(&body, ps), add(&body, "\nend: yes\n");
+    add_number(&uniq, p_tick(), 0);
     p_result r = (!p.failed && !body.failed && !uniq.failed) ? p_write(p.data, body.data, body.length, false, uniq.data) : P_FAILED;
-    text_free(&dir), text_free(&p), text_free(&body), text_free(&uniq);
+    text_free(&dir), text_free(&p), text_free(&body), text_free(&uniq), text_free(&ph);
     return r == P_EXISTS ? P_OK : r;
+}
+
+/* Before overwriting working/<lane>, flush any prior declaration into its deterministic feed/<when>-<lane>-<hash8>.working
+   file so a writer interrupted between p_write(working/<lane>) and record_feed_working never loses its history. */
+static void preserve_prior_working(const char *store_folder, const char *work_path, const char *lane) {
+    char *old = NULL;
+    size_t old_len = 0;
+    if (p_read(work_path, MOST_PATHS + 64, &old, &old_len) != P_OK) return;
+    if (len(old) == old_len) {
+        uint64_t old_when = 0;
+        const char *at = old;
+        while (*at >= '0' && *at <= '9') old_when = old_when * 10 + (uint64_t)(*at++ - '0');
+        if (at > old && *at == '\n') {
+            const char *ps = at + 1, *end = ps;
+            while (*end && *end != '\n') end++;
+            text prev = {0};
+            add_bytes(&prev, ps, (size_t)(end - ps));
+            if (!prev.failed) (void)record_feed_working(store_folder, lane, old_when, prev.data ? prev.data : "");
+            text_free(&prev);
+        }
+    }
+    p_free(old);
 }
 
 static p_result record_feed_overlap(const char *store_folder, const char *a, const char *b, uint64_t when, const char *paths) {
@@ -376,7 +404,9 @@ s_result watch_working(store *s, const place *p, const char *me, const char *pat
         uint64_t work_now = p_now();
         add_number(&data, work_now, 0), add(&data, "\n"), add(&data, line.data ? line.data : ""), add(&data, "\n"), add_number(&unique, p_tick(), 0);
         bool full = unspelled.failed || line.failed || folder.failed || path.failed || data.failed || unique.failed;
+        if (!full) preserve_prior_working(s->folder, path.data, me);
         p_result wrote = full || p_folder(folder.data) != P_OK ? P_FAILED : p_write(path.data, data.data, data.length, true, unique.data);
+        if (wrote == P_OK && s->pause) s->pause(s->pause_user, "after-working-file"); /* test pause: interrupted before feed history */
         p_result feed_r = P_OK;
         if (wrote == P_OK || wrote == P_UNFLUSHED) {
             feed_r = record_feed_working(s->folder, me, work_now, line.data ? line.data : "");

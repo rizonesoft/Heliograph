@@ -120,14 +120,19 @@ static bool passing_win(p_wait *wait, DWORD error) {
     return ms_now() - wait->first < HOLD_BUDGET_MS; /* a budget that ran out while asleep gets no further try */
 }
 
-static p_result read_handle(HANDLE h, p_wait *wait, size_t most, char **data, size_t *length) {
+static p_result read_handle_ex(HANDLE h, p_wait *wait, size_t most, bool head_only, char **data, size_t *length) {
     char *buf = NULL;
     size_t used = 0, cap = 0;
     char part[4096];
     DWORD got = 0;
     p_result r = P_OK;
     for (;;) {
-        if (!ReadFile(h, part, sizeof part, &got, NULL)) {
+        DWORD ask = sizeof part;
+        if (head_only) {
+            if (used >= most) break;
+            if (most - used < ask) ask = (DWORD)(most - used);
+        }
+        if (!ReadFile(h, part, ask, &got, NULL)) {
             DWORD error = GetLastError();
             if (error == ERROR_BROKEN_PIPE) break;
             if (error == ERROR_LOCK_VIOLATION && passing_win(wait, error)) continue;
@@ -135,7 +140,7 @@ static p_result read_handle(HANDLE h, p_wait *wait, size_t most, char **data, si
             break;
         }
         if (!got) break;
-        if (got > most - used) {
+        if (!head_only && got > most - used) {
             r = P_TOO_LARGE;
             break;
         }
@@ -167,10 +172,12 @@ static p_result read_handle(HANDLE h, p_wait *wait, size_t most, char **data, si
     return P_OK;
 }
 
+static p_result read_handle(HANDLE h, p_wait *wait, size_t most, char **data, size_t *length) { return read_handle_ex(h, wait, most, false, data, length); }
+
 #ifdef HELIO_TEST_HOOKS
 size_t plat_read_calls = 0;
 const char *plat_read_log_path = NULL;
-static void log_read_name_win(const char *path) {
+static void log_read_name_win(const char *path, size_t bytes) {
     plat_read_calls++;
     if (!plat_read_log_path) return;
     wchar_t *wlog = im_wide(plat_read_log_path);
@@ -178,7 +185,19 @@ static void log_read_name_win(const char *path) {
     HANDLE h = CreateFileW(wlog, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     im_free(wlog);
     if (h != INVALID_HANDLE_VALUE) {
+        char nb[32];
+        size_t pos = 0;
+        if (bytes == 0) nb[pos++] = '0';
+        else {
+            char rev[32];
+            size_t rl = 0;
+            size_t v = bytes;
+            while (v) { rev[rl++] = (char)('0' + (v % 10)); v /= 10; }
+            while (rl) nb[pos++] = rev[--rl];
+        }
+        nb[pos++] = '\t';
         DWORD wrote = 0;
+        WriteFile(h, nb, (DWORD)pos, &wrote, NULL);
         WriteFile(h, path, (DWORD)im_length(path), &wrote, NULL);
         WriteFile(h, "\n", 1, &wrote, NULL);
         CloseHandle(h);
@@ -186,10 +205,7 @@ static void log_read_name_win(const char *path) {
 }
 #endif
 
-p_result p_read(const char *path, size_t most, char **data, size_t *length) {
-#ifdef HELIO_TEST_HOOKS
-    log_read_name_win(path);
-#endif
+static p_result read_path_win(const char *path, size_t most, bool head_only, char **data, size_t *length) {
     wchar_t *wide = wide_alloc(path);
     if (!wide) return P_FAILED;
     HANDLE file;
@@ -202,12 +218,23 @@ p_result p_read(const char *path, size_t most, char **data, size_t *length) {
         if (!passing_win(&wait, error)) break;
     }
     im_free(wide);
-    if (file == INVALID_HANDLE_VALUE)
+    if (file == INVALID_HANDLE_VALUE) {
+#ifdef HELIO_TEST_HOOKS
+        log_read_name_win(path, 0);
+#endif
         return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? P_MISSING : P_FAILED;
-    p_result r = read_handle(file, &wait, most, data, length);
+    }
+    p_result r = read_handle_ex(file, &wait, most, head_only, data, length);
     CloseHandle(file);
+#ifdef HELIO_TEST_HOOKS
+    log_read_name_win(path, r == P_OK ? *length : 0);
+#endif
     return r;
 }
+
+p_result p_read(const char *path, size_t most, char **data, size_t *length) { return read_path_win(path, most, false, data, length); }
+
+p_result p_read_head(const char *path, size_t most, char **data, size_t *length) { return read_path_win(path, most, true, data, length); }
 
 /* A refusal that means another program holds the name (not a permission, which refuses as access denied too). */
 static bool held_refusal(DWORD error) { return error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION; }
@@ -933,16 +960,22 @@ static p_result open_inside(const char *path, DWORD access, HANDLE *out, p_wait 
 p_result p_dir_read(p_dir *dir, const char *name, size_t most, char **data, size_t *length) {
     char *path = inside(dir, name);
     if (!path) return P_FAILED;
-#ifdef HELIO_TEST_HOOKS
-    log_read_name_win(path);
-#endif
     HANDLE h;
     p_wait wait = {0}; /* one wait from the open to the end of the read, as the SDK's im_read */
     p_result r = open_inside(path, GENERIC_READ, &h, &wait);
-    im_free(path);
-    if (r != P_OK) return r;
+    if (r != P_OK) {
+#ifdef HELIO_TEST_HOOKS
+        log_read_name_win(path, 0);
+#endif
+        im_free(path);
+        return r;
+    }
     r = read_handle(h, &wait, most, data, length);
     CloseHandle(h);
+#ifdef HELIO_TEST_HOOKS
+    log_read_name_win(path, r == P_OK ? *length : 0);
+#endif
+    im_free(path);
     return r;
 }
 

@@ -14,6 +14,8 @@ void p_free(void *memory);
 void p_clear_oom(void);
 bool p_oom(void);
 p_result p_read(const char *path, size_t most, char **data, size_t *length);
+/* Reads at most `most` leading bytes of a regular file without failing with P_TOO_LARGE on larger files. */
+p_result p_read_head(const char *path, size_t most, char **data, size_t *length);
 /* Complete or not at all. Without replace the second writer gets P_EXISTS. */
 p_result p_write(const char *path, const char *data, size_t length, bool replace, const char *unique);
 /* Atomic exclusive create (O_CREAT|O_EXCL / CREATE_NEW); returns P_EXISTS if path already exists. */

@@ -894,6 +894,12 @@ s_result store_ensure_feed_seeded(store *s) {
                         if (fnm.failed || fbody.failed) res = say(s, S_DAMAGED, "out of memory");
                         else res = write_feed_imm(s, fnm.data, fbody.data, fbody.length);
                         text_free(&fnm), text_free(&fbody);
+                    } else {
+                        text fnm = {0};
+                        add(&fnm, id), add(&fnm, ".nt");
+                        if (fnm.failed) res = say(s, S_DAMAGED, "out of memory");
+                        else res = write_feed_imm(s, fnm.data, "n\n", 2);
+                        text_free(&fnm);
                     }
                     message_free(&m);
                 }
@@ -962,6 +968,17 @@ static s_result write_target_marker(store *s, const char *id, const message *m, 
     if (fnm.failed || fbody.failed) res = say(s, S_DAMAGED, "out of memory");
     else res = write_feed_imm(s, fnm.data, fbody.data, fbody.length);
     text_free(&fnm), text_free(&fbody);
+    return res;
+}
+
+static s_result write_nontarget_marker(store *s, const char *id) {
+    s_result res = store_ensure_feed_seeded(s);
+    if (res != S_OK) return res;
+    text fnm = {0};
+    add(&fnm, id), add(&fnm, ".nt");
+    if (fnm.failed) res = say(s, S_DAMAGED, "out of memory");
+    else res = write_feed_imm(s, fnm.data, "n\n", 2);
+    text_free(&fnm);
     return res;
 }
 
@@ -1086,6 +1103,8 @@ s_result store_post(store *s, const message *m, const char *key, text *id) {
             } else {
                 if (*for_s && !*key) {
                     result = write_target_marker(s, id->data, m, stamp);
+                } else if (!*for_s && !*key) {
+                    result = write_nontarget_marker(s, id->data);
                 } else if (*for_s && *key) {
                     s_result lp = live_post(s, id->data);
                     if (lp == S_REFUSED) {
@@ -1123,7 +1142,10 @@ s_result store_post(store *s, const message *m, const char *key, text *id) {
                     message_free(&arch);
                     if (ar == S_DAMAGED) result = S_DAMAGED;
                     else if (ar == S_NOTHING) {
-                        if (result == S_OK && *for_s) result = write_target_marker(s, id->data, m, stamp);
+                        if (result == S_OK) {
+                            if (*for_s) result = write_target_marker(s, id->data, m, stamp);
+                            else result = write_nontarget_marker(s, id->data);
+                        }
                         if (result == S_OK) remove_pending_target(s, id->data);
                         else s->why = write_why;
                     } else if (result != S_OK) s->why = write_why;
