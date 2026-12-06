@@ -14073,14 +14073,24 @@ class OperatorLog(Base):
 
         expected_done_steps = [
             {"n": 0, "what": "sent", "lane": "os/lead", "session": "", "time": iso(t0), "commit": ""},
-            {"n": 1, "what": "taken", "lane": "os/dev", "session": "s1", "time": iso(t_same), "commit": ""},
-            {"n": 2, "what": "landed", "lane": "os/dev", "session": "s2", "time": iso(t_back), "commit": "bbbb222"},
+            {"n": 1, "what": "landed", "lane": "os/dev", "session": "s2", "time": iso(t_back), "commit": "bbbb222"},
+            {"n": 2, "what": "taken", "lane": "os/dev", "session": "s1", "time": iso(t_same), "commit": ""},
             {"n": 3, "what": "released", "lane": "os/owner", "session": "s-own", "time": iso(t_same), "commit": ""},
             {"n": 4, "what": "taken", "lane": "os/dev", "session": "s2", "time": iso(t_same), "commit": ""},
             {"n": 5, "what": "landed", "lane": "os/dev", "session": "s2", "time": iso(t_done), "commit": "aaaa111"},
             {"n": 6, "what": "done", "lane": "os/dev", "session": "s2", "time": iso(t_done), "commit": ""},
         ]
         self.assertEqual(by_id[jid]["steps"], expected_done_steps)
+
+        # Backwards-clock done (done time earlier than landed time): landed must still stay BEFORE done!
+        r_bd = run_at(self.store, t0 + 60_000_000, "ask", "os/dev", "Backwards done", me="os/lead", body=b"bd")
+        self.assertEqual(r_bd.returncode, 0, r_bd.stderr)
+        bd_id = r_bd.stdout.decode().strip()
+        self.assertEqual(run_at(self.store, t0 + 61_000_000, "take", bd_id, "--session", "s4", me="os/dev").returncode, 0)
+        self.assertEqual(run_at(self.store, t0 + 65_000_000, "landed", bd_id, "cccc333", "--session", "s4", me="os/dev").returncode, 0)
+        self.assertEqual(run_at(self.store, t0 + 64_000_000, "done", bd_id, "early clock", "--session", "s4", me="os/dev").returncode, 0)
+        by_id_bd = {m["id"]: m for m in self.op_log(t0 + 66_000_000)["messages"]}
+        self.assertEqual([s["what"] for s in by_id_bd[bd_id]["steps"]], ["sent", "taken", "landed", "done"])
         self.assertEqual(by_id[ref_id]["steps"], [
             {"n": 0, "what": "sent", "lane": "os/lead", "session": "", "time": iso(t0 + 30_000_000), "commit": ""},
             {"n": 1, "what": "refused", "lane": "os/dev", "session": "s3", "time": iso(t0 + 40_000_000), "commit": ""},
@@ -14234,8 +14244,33 @@ class OperatorLog(Base):
         self.assertEqual(by_id_after[rid]["unread_targets"], [])
         self.assertEqual(by_id_after[rid]["seen_by"], [{"lane": "os/dev", "session": ""}])
 
+        # 5. Overdue job discovers previously unseen <project>/owner matching helio lanes, so broadcast unread_targets includes it.
+        r_ov = run_at(self.store, t0 + 18_000_000, "ask", "ov/dev", "Overdue work", "--due", "1", me="ov/lead", body=b"late")
+        self.assertEqual(r_ov.returncode, 0, r_ov.stderr)
+        r_ov_b = run_at(self.store, t0 + 19_000_000, "tell", "ov/all", "Broadcast for ov", me="ov/lead", body=b"all")
+        self.assertEqual(r_ov_b.returncode, 0, r_ov_b.stderr)
+        ov_bid = r_ov_b.stdout.decode().strip()
+        t_over = t0 + 18_000_000 + 120 * 1_000_000
+        by_id_ov = {m["id"]: m for m in self.op_log(t_over)["messages"]}
+        self.assertEqual(by_id_ov[ov_bid]["unread_targets"], [
+            {"lane": "ov/dev", "session": ""},
+            {"lane": "ov/owner", "session": ""},
+        ])
+
     def test_operator_log_writes_nothing(self):
         t0 = 1_800_300_000_000_000
+        # 0. Freshly initialized store (no sessions/ directory yet) -> healthy exit 1 with {"messages":[]}, not damaged!
+        fresh = Path(tempfile.mkdtemp(prefix="helio-fresh-"))
+        self.addCleanup(shutil.rmtree, fresh, True)
+        self.assertEqual(run_at(fresh, t0, "init", me=None, cwd=self.neutral).returncode, 0)
+        self.assertFalse((fresh / "sessions").exists())
+        shutil.rmtree(fresh / "summary", ignore_errors=True)
+        r_fresh = run_at(fresh, t0 + 1_000_000, "log", "--all", "--json", me=None, cwd=self.neutral)
+        self.assertEqual(r_fresh.returncode, 1, (r_fresh.returncode, r_fresh.stdout, r_fresh.stderr))
+        vf = json.loads(r_fresh.stdout)
+        self.assertEqual(vf, {"messages": []})
+        self.assertFalse((fresh / "summary").exists())
+
         self.assertEqual(run_at(self.store, t0, "ask", "os/dev", "Work", me="os/lead", body=b"body").returncode, 0)
         self.assertEqual(run_at(self.store, t0 + 1_000_000, "tell", "other/x", "Foreign", me="other/y", body=b"foreign").returncode, 0)
 
@@ -14247,6 +14282,11 @@ class OperatorLog(Base):
         self.assertEqual(before, after)
         self.assertFalse((self.store / "summary").exists())
         self.assertEqual(len(v["messages"]), 2)
+
+        # Plain-text `helio log --all` (without --json) still writes the first-call daily snapshot!
+        r_txt = run_at(self.store, t0 + 2_500_000, "log", "--all", me=None, cwd=self.neutral)
+        self.assertEqual(r_txt.returncode, 0, r_txt.stderr)
+        self.assertTrue((self.store / "summary").exists())
 
         # All four scoped forms must omit steps, seen_by, and unread_targets.
         def assert_no_op_fields(rows):
@@ -14357,6 +14397,40 @@ class OperatorLog(Base):
         self.assertIsNone(by_id_a[good_id]["unread_targets"])
         self.assertEqual(by_id_a[race_id]["unread_targets"], [])
         bad_sess.unlink()
+
+
+        # 5. Concurrent take during operator log (paused at landed-array): row state, steps, and unread_targets stay mutually consistent.
+        take_store = Path(tempfile.mkdtemp(prefix="helio-take-race-"))
+        self.addCleanup(shutil.rmtree, take_store, True)
+        self.assertEqual(run_at(take_store, t_arch + 5_000_000, "init", me=None, cwd=self.neutral).returncode, 0)
+        r_open = run_at(take_store, t_arch + 6_000_000, "ask", "os/dev", "Concurrent take", me="os/lead", body=b"take-race")
+        self.assertEqual(r_open.returncode, 0, r_open.stderr)
+        open_id = r_open.stdout.decode().strip()
+        p2 = subprocess.Popen(
+            [str(RACER), "--now", str(t_arch + 7_000_000), "--pause-cli", "landed-array", str(take_store),
+             "log", "--all", "--json", "--store", str(take_store)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.neutral, env=env,
+        )
+        try:
+            deadline = time.monotonic() + 30
+            while not (take_store / "paused.landed-array").exists():
+                self.assertIsNone(p2.poll(), f"racer exited early: {p2.returncode}")
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+            self.assertEqual(run_at(take_store, t_arch + 7_000_000, "take", open_id, "--session", "s-race", me="os/dev").returncode, 0)
+            put(take_store / "resume.landed-array", "go")
+            out2, err2 = p2.communicate(timeout=30)
+            self.assertEqual((p2.returncode, err2), (0, b""), (out2, err2))
+            open_row = [m for m in json.loads(out2)["messages"] if m["id"] == open_id][0]
+            self.assertEqual(open_row["state"], "open")
+            self.assertEqual([s["what"] for s in open_row["steps"]], ["sent"])
+            self.assertEqual(open_row["unread_targets"], [{"lane": "os/dev", "session": ""}])
+        finally:
+            if p2.poll() is None:
+                p2.kill()
+                p2.communicate(timeout=10)
+            for fn in ("paused.landed-array", "resume.landed-array"):
+                (take_store / fn).unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

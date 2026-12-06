@@ -3910,6 +3910,28 @@ s_result archive_read_job(store *s, const message *m, job *out) {
     return archive_read_job_ex(s, m, NULL, out);
 }
 
+static const dir_snap *active_every_snap;
+static const char *active_every_folder;
+static char active_every_month[8];
+
+static bool snap_matches(const char *folder, const char *month) {
+    return active_every_snap && active_every_folder && same(active_every_folder, folder) && same(active_every_month, month);
+}
+
+static void snap_scan_prefix(const dir_snap *snap, const char *prefix, bool (*each)(void *user, const char *name), void *user) {
+    size_t lo = 0, hi = snap->count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (compare(snap->buf + snap->offs[mid], prefix) < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    for (size_t i = lo; i < snap->count; i++) {
+        const char *name = snap->buf + snap->offs[i];
+        if (!starts(name, prefix)) break;
+        if (!each(user, name)) break;
+    }
+}
+
 s_result archive_each_step(store *s, const message *m,
                            bool (*each)(void *user, const char *what, const char *lane, const char *session, const char *time_iso),
                            void *user) {
@@ -3934,7 +3956,16 @@ s_result archive_each_step(store *s, const message *m,
         text_free(&ev), arch_at_free(&at);
         if (r == P_MISSING) {
             arch_gap_ctx g = {.id = m->id, .id_len = len(m->id), .min_link = cur.links, .has_higher = false};
-            p_result lr = arch_list(s->folder, month, scan_arch_gap, &g, NULL);
+            p_result lr = P_OK;
+            if (snap_matches(s->folder, month)) {
+                text lpfx = {0};
+                add(&lpfx, m->id), add(&lpfx, ".link.");
+                if (lpfx.failed) lr = P_FAILED;
+                else snap_scan_prefix(active_every_snap, lpfx.data, scan_arch_gap, &g);
+                text_free(&lpfx);
+            } else {
+                lr = arch_list(s->folder, month, scan_arch_gap, &g, NULL);
+            }
             if (lr != P_OK) {
                 s->why = lr == P_HELD ? FOLDER_HELD : "the archive cannot be read";
                 return S_DAMAGED;
@@ -4136,11 +4167,14 @@ s_result archive_each_seen_mark(const char *folder, const char *id,
         return S_DAMAGED;
     }
     arch_all_seen_ctx a = {.pfx = pfx.data, .bare = bare.data, .id_n = len(id)};
-    p_result lr = arch_list(folder, month, collect_arch_all_seen, &a, NULL);
+    p_result lr = P_OK;
+    if (snap_matches(folder, month)) snap_scan_prefix(active_every_snap, bare.data, collect_arch_all_seen, &a);
+    else lr = arch_list(folder, month, collect_arch_all_seen, &a, NULL);
     text_free(&pfx), text_free(&bare);
-    if (lr != P_OK || a.marks.failed || a.bad) {
+    bool oom = a.marks.failed;
+    if (lr != P_OK || oom || a.bad) {
         list_free(&a.marks);
-        if (why) *why = a.marks.failed ? "out of memory" : a.bad ? "a seen mark is damaged" : lr == P_HELD ? FOLDER_HELD : "the archive folder cannot be read";
+        if (why) *why = oom ? "out of memory" : a.bad ? "a seen mark is damaged" : lr == P_HELD ? FOLDER_HELD : "the archive folder cannot be read";
         return S_DAMAGED;
     }
     sort_list(&a.marks);
@@ -4499,15 +4533,18 @@ s_result archive_each_landed_info(const char *folder, const char *id,
         return S_DAMAGED;
     }
     arch_landed_ctx ctx = {.prefix = prefix.data, .prefix_len = prefix.length, .bare = bare.data};
-    p_result lr = arch_list(folder, month, gather_arch_landed, &ctx, NULL);
+    p_result lr = P_OK;
+    if (snap_matches(folder, month)) snap_scan_prefix(active_every_snap, bare.data, gather_arch_landed, &ctx);
+    else lr = arch_list(folder, month, gather_arch_landed, &ctx, NULL);
     text_free(&prefix), text_free(&bare);
     if (lr == P_MISSING) {
         list_free(&ctx.events);
         return S_OK;
     }
-    if (lr != P_OK || ctx.events.failed || ctx.bad) {
+    bool oom = ctx.events.failed;
+    if (lr != P_OK || oom || ctx.bad) {
         list_free(&ctx.events);
-        if (why) *why = ctx.bad ? "a landed mark is damaged" : lr == P_HELD ? FOLDER_HELD : "the archive month cannot be read";
+        if (why) *why = oom ? "out of memory" : ctx.bad ? "a landed mark is damaged" : lr == P_HELD ? FOLDER_HELD : "the archive month cannot be read";
         return S_DAMAGED;
     }
     sort_list(&ctx.events);
@@ -4573,10 +4610,16 @@ size_t archive_every(store *s, char *const *emitted, size_t emitted_count,
         p_result lr = arch_list(s->folder, month, gather_arch_snap, &msnap, NULL);
         if (lr != P_OK || msnap.failed) {
             damaged++;
-            dir_snap_free(&msnap);
+            active_every_snap = NULL;
+        active_every_folder = NULL;
+        active_every_month[0] = 0;
+        dir_snap_free(&msnap);
             continue;
         }
         dir_snap_sort(&msnap);
+        active_every_snap = &msnap;
+        active_every_folder = s->folder;
+        memcpy(active_every_month, month, 8);
         size_t cursor = 0;
         bool keep_going = true;
         while (keep_going && cursor < msnap.count) {
@@ -4632,6 +4675,9 @@ size_t archive_every(store *s, char *const *emitted, size_t emitted_count,
             }
             free_batch_events(&be);
         }
+        active_every_snap = NULL;
+        active_every_folder = NULL;
+        active_every_month[0] = 0;
         dir_snap_free(&msnap);
     }
     p_free(sorted_emitted);

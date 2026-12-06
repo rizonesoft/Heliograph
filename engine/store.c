@@ -1549,8 +1549,11 @@ s_result store_job_steps(store *s, const message *m, const job *now, text *out, 
     if (read_arch) {
         res = archive_each_step(s, m, collect_arch_step_cb, &chain);
     } else {
+        /* Replay only the exact links already validated in now (when provided), so steps never
+           describes a newer revision than state/taker/unread_targets on the same row. */
+        unsigned max_links = now ? now->links : MOST_LINKS;
         job cur = {.state = OPEN};
-        for (; cur.links < MOST_LINKS; cur.links++) {
+        for (; cur.links < max_links; cur.links++) {
             text name = {0};
             link_name(&name, cur.links);
             char *data = NULL;
@@ -1559,6 +1562,7 @@ s_result store_job_steps(store *s, const message *m, const job *now, text *out, 
             if (r == S_NOTHING) {
                 s_result live = live_post(s, m->id);
                 if (live != S_OK) { res = live; break; }
+                if (now) { res = say(s, S_DAMAGED, "a step of this job is missing"); break; }
                 if (gap(s, m->id, cur.links)) { res = say(s, S_DAMAGED, "a step of this job is missing"); break; }
                 break;
             }
@@ -1628,29 +1632,20 @@ s_result store_job_steps(store *s, const message *m, const job *now, text *out, 
     sort_landed_steps(&landed);
     /* Determine insertion slot (0..chain.count) for each landed mark:
        slot k means "after chain[k-1] and before chain[k]" (slot 0 = right after sent).
-       Chain link order 0..chain.count-1 is never reordered. */
+       Chain link order 0..chain.count-1 is never reordered, and landed marks never move past
+       terminal (done/refused) links even under backwards clocks. */
     size_t *slots = landed.count ? p_alloc(landed.count * sizeof *slots) : NULL;
     if (landed.count && !slots) {
         step_vec_free(&chain), step_vec_free(&landed);
         return say(s, S_DAMAGED, "out of memory");
     }
-    size_t first_taken = chain.count;
-    for (size_t i = 0; i < chain.count; i++) {
-        if (same(chain.items[i].what, "taken")) { first_taken = i; break; }
-    }
     for (size_t li = 0; li < landed.count; li++) {
         uint64_t lt = landed.items[li].time_us;
         size_t pos = 0;
-        bool matched = false;
         for (size_t ci = 0; ci < chain.count; ci++) {
             bool term = same(chain.items[ci].what, "done") || same(chain.items[ci].what, "refused");
-            if (!term) {
-                if (chain.items[ci].time_us <= lt) pos = ci + 1, matched = true;
-            } else {
-                if (chain.items[ci].time_us < lt) pos = ci + 1, matched = true;
-            }
+            if (!term && chain.items[ci].time_us <= lt) pos = ci + 1;
         }
-        if (!matched && first_taken < chain.count) pos = first_taken + 1;
         slots[li] = pos;
     }
     json_list arr = json_array(out);

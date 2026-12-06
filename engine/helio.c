@@ -623,9 +623,22 @@ static bool op_audience_session_cb(void *user, const session_info *info) {
     return true;
 }
 
-static void op_audience_load(store *s, op_audience *a) {
+static bool op_audience_add_owner(op_audience *a, const char *addr) {
+    if (!addr || !*addr) return true;
+    const char *sl = addr;
+    while (*sl && *sl != '/') sl++;
+    if (!*sl || (size_t)(sl - addr) >= 36) return true;
+    char owner[72];
+    size_t n = (size_t)(sl - addr);
+    memcpy(owner, addr, n);
+    memcpy(owner + n, "/owner", 7);
+    return op_audience_add_lane(a, owner);
+}
+
+static void op_audience_load(store *s, op_audience *a, const place *here, uint64_t clock_now, session_cache *sc) {
     a->loaded = true;
-    if (place_each_session(s, op_audience_session_cb, a) != P_OK) {
+    p_result sr = place_each_session(s, op_audience_session_cb, a);
+    if (sr != P_OK && sr != P_MISSING) {
         a->damaged = true;
         if (p_oom()) a->oom = true;
     }
@@ -649,6 +662,7 @@ static void op_audience_load(store *s, op_audience *a) {
         }
         op_audience_add_lane(a, m.from);
         op_audience_add_lane(a, m.to);
+        bool targeted = m.for_session && *m.for_session;
         if (is_job(&m) && !a->oom) {
             job now = {0};
             s_result jr = store_job(s, &m, &now);
@@ -656,8 +670,39 @@ static void op_audience_load(store *s, op_audience *a) {
                 if (*now.by) op_audience_add_lane(a, now.by);
                 if (*now.taker) op_audience_add_lane(a, now.taker);
                 if (*now.closer) op_audience_add_lane(a, now.closer);
+                bool overdue = false, silent = false;
+                if (watch_classify_job(s, here, &m, &now, clock_now, sc, &overdue, &silent)) {
+                    if (overdue || silent) {
+                        op_audience_add_owner(a, m.from);
+                        op_audience_add_owner(a, m.to);
+                    }
+                } else {
+                    a->damaged = true;
+                    if (p_oom()) a->oom = true;
+                }
+                if (targeted && now.state == OPEN) {
+                    bool sess_silent = false;
+                    uint64_t since = now.links > 0 ? now.when : message_time(&m);
+                    if (watch_classify_session_silent(s, here, &m, since, clock_now, sc, &sess_silent)) {
+                        if (sess_silent) op_audience_add_owner(a, m.to);
+                    } else {
+                        a->damaged = true;
+                        if (p_oom()) a->oom = true;
+                    }
+                }
             } else if (jr != S_REFUSED && (p_oom() || same(s->why, "out of memory"))) {
                 a->oom = true, a->damaged = true;
+            }
+        } else if (targeted && !a->oom) {
+            bool target_seen = false;
+            if (store_message_seen(s, &m, (actor){.lane = m.to, .session = m.for_session}, &target_seen) == S_OK && !target_seen) {
+                bool sess_silent = false;
+                if (watch_classify_session_silent(s, here, &m, message_time(&m), clock_now, sc, &sess_silent)) {
+                    if (sess_silent) op_audience_add_owner(a, m.to);
+                } else {
+                    a->damaged = true;
+                    if (p_oom()) a->oom = true;
+                }
             }
         }
         message_free(&m);
@@ -1537,7 +1582,7 @@ static int whole_log(store *s, actor reader, const place *here, bool all) {
     listing l = {.me = {.lane = scope_lane ? scope_lane : "", .session = ""}, .here = here, .clock_now = p_now(), .all = all,
                  .scoped = scope_lane != NULL, .operator_json = reply.on && all && scope_lane == NULL, .json = reply.on, .reader = reader};
     if (l.operator_json) {
-        op_audience_load(s, &l.audience);
+        op_audience_load(s, &l.audience, l.here, l.clock_now, &l.sessions);
         if (l.audience.damaged) l.damaged = true;
         if (l.audience.oom) l.write_err = true;
     }
@@ -2824,8 +2869,8 @@ static int run(options *o, void (*pause)(void *user, const char *stage), void *p
         fail("the project's silent threshold could not be saved", 0);
     /* The first call of the UTC day writes the day's snapshot, whatever the command, before its own change and before it
        announces itself (a returning taker's own sign of life must not erase its silence from the report).
-       The operator form of log --all (no lane, no helio.conf) is read-only and skips the snapshot. */
-    bool operator_log = which == 1 && o->all && !*o->me && !o->here.found;
+       The JSON operator form of log --all (no lane, no helio.conf) is read-only and skips the snapshot. */
+    bool operator_log = reply.on && which == 1 && o->all && !*o->me && !o->here.found;
     bool summary_err = operator_log ? false : first_call_snapshot(&s, &o->here, which == 0 || which == 8);
     bool announce_first = which == 0 || which == 1, announced = false;
     if (announce_first && address_ok(o->me, false)) announce_best_effort(&s, o, "");
