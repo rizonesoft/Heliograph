@@ -12912,7 +12912,7 @@ class DocsMatchProgram(Base):
         if word == "version":  # it takes no option, so it runs without the --store every other call is given
             return subprocess.run([str(PROGRAM), *tokens], capture_output=True, timeout=60, cwd=self.store)
         extra = ["--session", "s1"] if word in ("hello", "landed") else []
-        me = None if word in ("summary", "init", "help") or "--kind" in tokens else "os/apps"
+        me = None if word in ("summary", "lanes", "init", "help") or "--kind" in tokens else "os/apps"
         if "--as" in tokens:
             me = None
         return self.helio(*tokens, *extra, me=me, body="a body")
@@ -13499,6 +13499,412 @@ exec {shlex.quote(str(PROGRAM))} "$@"
         for text in (self.readme(), self.design()):
             self.assertNotIn("\u2014", text)
             self.assertNotIn("\u2013", text)
+
+
+class Lanes(Base):
+    """D01 T02 §4: helio lanes reports every lane with its sessions and reader-rule counts."""
+
+    def lanes_at(self, now_us, *extra, cwd=None, env=None):
+        clean = {k: v for k, v in os.environ.items() if k not in ("HELIO_AS", "HELIO_STORE", "HELIO_SESSION", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID")}
+        if env:
+            clean.update(env)
+        cmd = [str(RACER), "--now", str(now_us), "lanes", "--store", str(self.store), *extra]
+        return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, cwd=cwd or self.store, env=clean, timeout=60)
+
+    def lanes_json(self, now_us):
+        r = self.lanes_at(now_us, "--json")
+        self.assertEqual((r.returncode, r.stderr), (0, b""), (r.stdout, r.stderr))
+        data = json.loads(r.stdout)
+        return {row["lane"]: row for row in data["lanes"]}, data
+
+    def store_tree(self):
+        return {
+            str(f.relative_to(self.store)): hashlib.sha256(f.read_bytes()).hexdigest()
+            for f in sorted(self.store.rglob("*"))
+            if f.is_file()
+        }
+
+    def test_operator_refusal_empty_and_read_only(self):
+        t0 = 1_760_000_000_000_000
+        for sf in (self.store / "summary").glob("*.md"):
+            sf.unlink()
+        before = self.store_tree()
+        self.assertFalse((self.store / "summary").exists() and any((self.store / "summary").iterdir()))
+
+        # Empty store returns exit 1 (text empty, JSON {"lanes": []}) and writes nothing.
+        r_empty_txt = self.lanes_at(t0)
+        self.assertEqual((r_empty_txt.returncode, r_empty_txt.stdout, r_empty_txt.stderr), (1, b"", b""))
+        r_empty_js = self.lanes_at(t0, "--json")
+        self.assertEqual((r_empty_js.returncode, json.loads(r_empty_js.stdout), r_empty_js.stderr), (1, {"lanes": []}, b""))
+        self.assertEqual(self.store_tree(), before)
+
+        # All three lane identity sources are refused with exit 2 and exact text + JSON error.
+        expected_err = "lanes is the operator's command: it takes no lane"
+        repo = self.store / "configured-repo"
+        repo.mkdir()
+        put(repo / "helio.conf", "project: os\nlane: main\n")
+        before_repo = self.store_tree()
+
+        cases = [
+            ("flag", ("--as", "os/main"), self.store, None),
+            ("env", (), self.store, {"HELIO_AS": "os/main"}),
+            ("conf", (), repo, None),
+        ]
+        for label, args, cwd, env in cases:
+            with self.subTest(source=label):
+                rt = self.lanes_at(t0, *args, cwd=cwd, env=env)
+                self.assertEqual(rt.returncode, 2)
+                self.assertEqual(rt.stdout, b"")
+                self.assertEqual(rt.stderr.decode(), f"helio: {expected_err}\n")
+                rj = self.lanes_at(t0, *args, "--json", cwd=cwd, env=env)
+                self.assertEqual(rj.returncode, 2)
+                self.assertEqual(rj.stderr, b"")
+                self.assertEqual(json.loads(rj.stdout), {"error": expected_err, "code": 2})
+                self.assertEqual(self.store_tree(), before_repo)
+
+        # Seed one message and remove any snapshot; neutral lanes call must write nothing (no snapshot/session/silent).
+        r_send = run_at(self.store, t0, "tell", "os/apps", "hi", me="os/main", body=b"body")
+        self.assertEqual(r_send.returncode, 0, r_send.stderr)
+        for sf in (self.store / "summary").glob("*.md"):
+            sf.unlink()
+        before_seeded = self.store_tree()
+        r_ok = self.lanes_at(t0 + 1000, "--json")
+        self.assertEqual((r_ok.returncode, r_ok.stderr), (0, b""))
+        self.assertEqual([row["lane"] for row in json.loads(r_ok.stdout)["lanes"]], ["os/apps", "os/main"])
+        self.assertEqual(self.store_tree(), before_seeded)
+
+    def test_counts_follow_reader_rules(self):
+        t0 = 1_760_000_000_000_000
+        min_us = 60_000_000
+        # 1. Posting order: os/all NOW broadcast BEFORE os/late ever appears.
+        r = run_at(self.store, t0, "tell", "os/all", "early-broadcast", "--now", me="os/main", body=b"b1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        bcast_id = r.stdout.decode().strip()
+
+        # 2. os/late first appears later as a direct recipient (no session record at all).
+        r = run_at(self.store, t0 + 10, "tell", "os/late", "direct-for-late", me="os/main", body=b"b2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        direct_late_id = r.stdout.decode().strip()
+
+        # 3. Direct NOW message to os/apps; named session s9 reads it -> clears os/apps unread+now.
+        r = run_at(self.store, t0 + 20, "tell", "os/apps", "now-for-apps", "--now", me="os/main", body=b"b3")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        now_apps_id = r.stdout.decode().strip()
+
+        by_lane, raw = self.lanes_json(t0 + 30)
+        self.assertEqual([row["lane"] for row in raw["lanes"]], ["os/apps", "os/late", "os/main"])
+        self.assertNotIn("os/all", by_lane)
+        self.assertEqual(by_lane["os/late"]["sessions"], [])
+        self.assertEqual((by_lane["os/late"]["unread"], by_lane["os/late"]["now"]), (2, 1))
+        self.assertEqual((by_lane["os/apps"]["unread"], by_lane["os/apps"]["now"]), (2, 2))
+        self.assertEqual((by_lane["os/main"]["unread"], by_lane["os/main"]["now"]), (0, 0))
+
+        # Named session s9 shows both the direct NOW message and the os/all broadcast.
+        self.assertEqual(run_at(self.store, t0 + 40, "show", now_apps_id, "--session", "s9", me="os/apps").returncode, 0)
+        self.assertEqual(run_at(self.store, t0 + 45, "show", bcast_id, "--session", "s9", me="os/apps").returncode, 0)
+        by_lane, _ = self.lanes_json(t0 + 50)
+        self.assertEqual((by_lane["os/apps"]["unread"], by_lane["os/apps"]["now"]), (0, 0))
+        # os/late's broadcast badge remains untouched.
+        self.assertEqual((by_lane["os/late"]["unread"], by_lane["os/late"]["now"]), (2, 1))
+
+        # 4. One-session (--for-session) message: counted for os/apps only while target session has not seen it.
+        r = run_at(self.store, t0 + 60, "tell", "os/apps", "only-target", "--for-session", "target-s", me="os/main", body=b"b4")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        targ_id = r.stdout.decode().strip()
+        by_lane, _ = self.lanes_json(t0 + 65)
+        self.assertEqual(by_lane["os/apps"]["unread"], 1)
+        # Another session showing it does NOT clear it.
+        self.assertEqual(run_at(self.store, t0 + 70, "show", targ_id, "--session", "other-s", me="os/apps").returncode, 0)
+        by_lane, _ = self.lanes_json(t0 + 75)
+        self.assertEqual(by_lane["os/apps"]["unread"], 1)
+        # Target session showing it DOES clear it.
+        self.assertEqual(run_at(self.store, t0 + 80, "show", targ_id, "--session", "target-s", me="os/apps").returncode, 0)
+        by_lane, _ = self.lanes_json(t0 + 85)
+        self.assertEqual(by_lane["os/apps"]["unread"], 0)
+
+        # 5. Path-routed and repository-scoped broadcast membership:
+        #    os/multi has session m1 in repo-a then repo-b (repo-b latest);
+        #    os/b-only has session b1 only in repo-b;
+        #    os/two-a has two sessions (t1, t2) in repo-a.
+        repo_a = self.store / "repo-a"
+        repo_b = self.store / "repo-b"
+        repo_a.mkdir()
+        repo_b.mkdir()
+        put(repo_a / "helio.conf", "project: os\nlane: main\nrepository: repo-a\npath: ui/ ui\n")
+        put(repo_b / "helio.conf", "project: os\nlane: main\nrepository: repo-b\n")
+        self.assertEqual(run_at(self.store, t0 + 100, "hello", "claude", "--session", "m1", me="os/multi", cwd=repo_a).returncode, 0)
+        self.assertEqual(run_at(self.store, t0 + 110, "hello", "claude", "--session", "m1", me="os/multi", cwd=repo_b).returncode, 0)
+        self.assertEqual(run_at(self.store, t0 + 120, "hello", "codex", "--session", "b1", me="os/b-only", cwd=repo_b).returncode, 0)
+        self.assertEqual(run_at(self.store, t0 + 130, "hello", "claude", "--session", "t1", me="os/two-a", cwd=repo_a).returncode, 0)
+        self.assertEqual(run_at(self.store, t0 + 140, "hello", "codex", "--session", "t2", me="os/two-a", cwd=repo_a).returncode, 0)
+
+        # Owned path routes to os/ui.
+        r = run_at(self.store, t0 + 150, "tell", "path:ui/panel.c", "ui-note", me="os/main", cwd=repo_a, body=b"b5")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # Unowned path in busy repo-a routes to os/all with repository: repo-a.
+        r = run_at(self.store, t0 + 160, "tell", "path:misc/a.c", "repo-a-bcast", me="os/main", cwd=repo_a, body=b"b6")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+        # Mark the earlier unscoped bcast_id seen for os/multi, os/b-only, os/two-a, os/ui so only repo-a-bcast/ui-note remain.
+        for ln in ("os/multi", "os/b-only", "os/two-a", "os/ui"):
+            self.assertEqual(run_at(self.store, t0 + 165, "show", bcast_id, me=ln).returncode, 0)
+        by_lane, _ = self.lanes_json(t0 + 170)
+        self.assertEqual(by_lane["os/ui"]["unread"], 1)
+        self.assertEqual(by_lane["os/multi"]["unread"], 1)   # in repo-a even though repo-b is latest
+        self.assertEqual(by_lane["os/b-only"]["unread"], 0)  # repo-b only -> excluded
+        self.assertEqual(by_lane["os/two-a"]["unread"], 1)   # two sessions in repo-a -> counted once
+
+        # 6. Cross-project overdue job where neither project owner has announced;
+        #    plus sender == owner job counted once.
+        r = run_at(self.store, t0 + 200, "ask", "beta/dev", "cross-overdue", "--due", "1", me="alpha/lead", body=b"j1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = run_at(self.store, t0 + 205, "ask", "beta/dev", "owner-sent-overdue", "--due", "1", me="alpha/owner", body=b"j2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        by_lane, _ = self.lanes_json(t0 + 205 + 2 * min_us)
+        self.assertEqual(by_lane["alpha/owner"]["overdue"], 2)  # 1 from j1 (as owner) + 1 from j2 (counted once as sender+owner)
+        self.assertEqual(by_lane["alpha/lead"]["overdue"], 1)
+        self.assertEqual(by_lane["beta/owner"]["overdue"], 2)
+        self.assertEqual((by_lane["beta/dev"]["open"], by_lane["beta/dev"]["overdue"]), (2, 2))
+
+        # 7. Silent taken job -> silent for sender and owner.
+        r = run_at(self.store, t0 + 300, "ask", "gamma/worker", "silent-job", me="gamma/lead", body=b"j3")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        silent_job = r.stdout.decode().strip()
+        self.assertEqual(run_at(self.store, t0 + 310, "take", silent_job, "--session", "w1", me="gamma/worker").returncode, 0)
+        t_silent = t0 + 310 + 125 * min_us
+        by_lane, _ = self.lanes_json(t_silent)
+        self.assertEqual(by_lane["gamma/lead"]["silent"], 1)
+        self.assertEqual(by_lane["gamma/owner"]["silent"], 1)
+        self.assertEqual(by_lane["gamma/worker"]["silent"], 0)
+
+        # 8. Targeted-session silent owner alert lifecycle (non-job and OPEN job).
+        r = run_at(self.store, t_silent + 10, "tell", "delta/dev", "targ-note", "--for-session", "ds1", me="delta/lead", body=b"n1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        targ_note = r.stdout.decode().strip()
+        r = run_at(self.store, t_silent + 20, "ask", "delta/dev", "targ-job", "--for-session", "ds2", me="delta/lead", body=b"j4")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        targ_job = r.stdout.decode().strip()
+
+        t_alert1 = t_silent + 20 + 125 * min_us
+        by_lane, _ = self.lanes_json(t_alert1)
+        self.assertEqual(by_lane["delta/owner"]["silent"], 2)
+        self.assertEqual(by_lane["delta/dev"]["unread"], 2)
+        # Target show on non-job clears both unread and owner alert.
+        self.assertEqual(run_at(self.store, t_alert1 + 10, "show", targ_note, "--session", "ds1", me="delta/dev").returncode, 0)
+        by_lane, _ = self.lanes_json(t_alert1 + 20)
+        self.assertEqual(by_lane["delta/owner"]["silent"], 1)
+        self.assertEqual(by_lane["delta/dev"]["unread"], 1)
+        # Target show on OPEN job clears unread, NOT owner alert (once ds2 goes silent again, job is still OPEN).
+        self.assertEqual(run_at(self.store, t_alert1 + 30, "show", targ_job, "--session", "ds2", me="delta/dev").returncode, 0)
+        t_alert2 = t_alert1 + 30 + 125 * min_us
+        by_lane, _ = self.lanes_json(t_alert2)
+        self.assertEqual(by_lane["delta/dev"]["unread"], 0)
+        self.assertEqual(by_lane["delta/owner"]["silent"], 1)
+        # Owner show acknowledges the links=0 alert -> silent clears.
+        self.assertEqual(run_at(self.store, t_alert2 + 10, "show", targ_job, me="delta/owner").returncode, 0)
+        by_lane, _ = self.lanes_json(t_alert2 + 20)
+        self.assertEqual(by_lane["delta/owner"]["silent"], 0)
+        # Take and release bumps links and resets silence deadline -> alerts again after 120m.
+        self.assertEqual(run_at(self.store, t_alert2 + 30, "take", targ_job, "--session", "ds2", me="delta/dev").returncode, 0)
+        self.assertEqual(run_at(self.store, t_alert2 + 40, "release", targ_job, "--session", "ds2", me="delta/dev").returncode, 0)
+        by_lane, _ = self.lanes_json(t_alert2 + 50)
+        self.assertEqual(by_lane["delta/owner"]["silent"], 0)
+        by_lane, _ = self.lanes_json(t_alert2 + 40 + 125 * min_us)
+        self.assertEqual(by_lane["delta/owner"]["silent"], 1)
+        # Keep direct_late_id referenced cleanly.
+        self.assertTrue(direct_late_id)
+
+    def test_liveness_from_newest_sign_of_life(self):
+        t0 = 1_760_000_000_000_000  # 2025-10-09T08:53:20Z
+        min_us = 60_000_000
+        expected_host = "windows" if ON_WINDOWS else "linux"
+
+        # Custom silent: 30 minutes for project os.
+        repo_a = self.store / "repo-a"
+        repo_b = self.store / "repo-b"
+        repo_a.mkdir()
+        repo_b.mkdir()
+        put(repo_a / "helio.conf", "project: os\nlane: apps\nrepository: repo-a\nsilent: 30\n")
+        put(repo_b / "helio.conf", "project: os\nlane: apps\nrepository: repo-b\nsilent: 30\n")
+
+        # Explicit agent via real writer (writes end: yes, which must NOT mark session dead).
+        self.assertEqual(run_at(self.store, t0, "hello", "claude", "--session", "s-fresh", me="os/apps", cwd=repo_a).returncode, 0)
+        # Fresh before 30m.
+        by_lane, _ = self.lanes_json(t0 + 29 * min_us)
+        self.assertEqual(by_lane["os/apps"]["sessions"][0]["live"], True)
+        # Exact boundary at 30m -> expired (live: False).
+        by_lane, _ = self.lanes_json(t0 + 30 * min_us)
+        self.assertEqual(by_lane["os/apps"]["sessions"][0]["live"], False)
+        # Future clock (clock_now < last) -> live: True.
+        by_lane, _ = self.lanes_json(t0 - 10 * min_us)
+        self.assertEqual(by_lane["os/apps"]["sessions"][0]["live"], True)
+        # Refreshed -> live: True again.
+        self.assertEqual(run_at(self.store, t0 + 35 * min_us, "hello", "claude", "--session", "s-fresh", me="os/apps", cwd=repo_a).returncode, 0)
+        by_lane, _ = self.lanes_json(t0 + 50 * min_us)
+        self.assertEqual(by_lane["os/apps"]["sessions"][0]["live"], True)
+
+        # Multi-key session where repo-a has newer timestamp (t0 + 40m) and repo-b has higher order (order 2, t0 + 36m).
+        digest = hashlib.sha256(b"s-multi").hexdigest()[:32]
+        t_newest = t0 + 40 * min_us
+        t_older = t0 + 36 * min_us
+        put(
+            self.store / f"sessions/os+multi+r{digest}+repo-a",
+            f"time: {t_newest}\norder: 1\nagent: codex\nagent-order: 1\nagent-time: {t_newest}\nrepository: repo-a\nsession: s-multi\nhost: linux\nend: yes\n",
+        )
+        put(
+            self.store / f"sessions/os+multi+r{digest}+repo-b",
+            f"time: {t_older}\norder: 2\nagent: codex\nagent-order: 1\nagent-time: {t_newest}\nrepository: repo-b\nsession: s-multi\nhost: windows\nend: yes\n",
+        )
+        # Inferred found_agent via CODEX_THREAD_ID.
+        clean = {k: v for k, v in os.environ.items() if k not in ("HELIO_AS", "HELIO_STORE", "HELIO_SESSION", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID")}
+        clean["CODEX_THREAD_ID"] = "s-inferred"
+        r_inf = subprocess.run(
+            [str(RACER), "--now", str(t0 + 41 * min_us), "inbox", "--store", str(self.store), "--as", "os/inferred"],
+            stdin=subprocess.DEVNULL, capture_output=True, cwd=self.store, env=clean, timeout=60,
+        )
+        self.assertIn(r_inf.returncode, (0, 1), r_inf.stderr)
+        # Unknown/empty agent and hostless legacy session.
+        put(self.store / "sessions/os+legacy", f"{t0 + 42 * min_us}\n")
+
+        by_lane, _ = self.lanes_json(t0 + 50 * min_us)
+        expected_last_multi = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t_newest // 1_000_000))
+        self.assertEqual(
+            by_lane["os/multi"]["sessions"],
+            [{
+                "session": "s-multi",
+                "agent": "codex",
+                "hosts": ["linux", "windows"],
+                "repository": "repo-b",
+                "live": True,
+                "last": expected_last_multi,
+            }],
+        )
+        expected_last_inf = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime((t0 + 41 * min_us) // 1_000_000))
+        self.assertEqual(
+            by_lane["os/inferred"]["sessions"],
+            [{
+                "session": "s-inferred",
+                "agent": "codex",
+                "hosts": [expected_host],
+                "repository": "",
+                "live": True,
+                "last": expected_last_inf,
+            }],
+        )
+        expected_last_leg = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime((t0 + 42 * min_us) // 1_000_000))
+        self.assertEqual(
+            by_lane["os/legacy"]["sessions"],
+            [{
+                "session": "",
+                "agent": "",
+                "hosts": [],
+                "repository": "",
+                "live": True,
+                "last": expected_last_leg,
+            }],
+        )
+
+    def test_lanes_text_form(self):
+        t0 = 1_760_000_000_000_000
+        min_us = 60_000_000
+        # Seed two lanes with distinct nonzero unread, open, silent counts:
+        # os/alpha: 1 unread, 1 open, 2 silent (sent 2 jobs that went silent + received 1 open job).
+        # os/beta:  3 unread, 2 open, 0 silent (received 2 open jobs + 1 note; took alpha's 2 jobs and went silent).
+        for idx in range(2):
+            r = run_at(self.store, t0 + idx * 10, "ask", "os/beta", f"sjob-{idx}", me="os/alpha", body=b"j")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            jid = r.stdout.decode().strip()
+            self.assertEqual(run_at(self.store, t0 + idx * 10 + 5, "take", jid, "--session", "bs", me="os/beta").returncode, 0)
+        self.assertEqual(run_at(self.store, t0 + 100, "ask", "os/alpha", "open-for-alpha", me="os/beta", body=b"j").returncode, 0)
+        self.assertEqual(run_at(self.store, t0 + 110, "ask", "os/beta", "open-for-beta-1", me="os/alpha", body=b"j").returncode, 0)
+        self.assertEqual(run_at(self.store, t0 + 120, "ask", "os/beta", "open-for-beta-2", me="os/alpha", body=b"j").returncode, 0)
+        self.assertEqual(run_at(self.store, t0 + 130, "tell", "os/beta", "note-for-beta", me="os/alpha", body=b"n").returncode, 0)
+
+        r = self.lanes_at(t0 + 125 * min_us)
+        self.assertEqual((r.returncode, r.stderr), (0, b""))
+        expected = (
+            "os/alpha  1 unread  1 open  2 silent\n"
+            "os/beta  3 unread  2 open  0 silent\n"
+            "os/owner  0 unread  0 open  2 silent\n"
+        )
+        self.assertEqual(r.stdout.decode(), expected)
+
+    def test_damage_hold_and_archive_race(self):
+        t0 = 1_760_000_000_000_000
+        day_us = 86_400_000_000
+        # 1. Healthy lane + damaged post -> exit 3, damaged=True, healthy lane still reported.
+        r = run_at(self.store, t0, "tell", "os/healthy", "ok", me="os/main", body=b"ok")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        put(self.store / "messages/bad.post", "not a valid post\n")
+        rj = self.lanes_at(t0 + 100, "--json")
+        self.assertEqual(rj.returncode, 3)
+        data = json.loads(rj.stdout)
+        self.assertTrue(data.get("damaged"))
+        self.assertTrue(data.get("error"))
+        self.assertEqual(data.get("code"), 3)
+        self.assertIn("os/healthy", {row["lane"] for row in data["lanes"]})
+        (self.store / "messages/bad.post").unlink()
+
+        # 2. Truncated silent/<project> threshold -> exit 3 with damaged=True in both text and JSON.
+        (self.store / "silent").mkdir(exist_ok=True)
+        put(self.store / "silent/os", "not-a-number\n")
+        rj_s = self.lanes_at(t0 + 200, "--json")
+        self.assertEqual(rj_s.returncode, 3)
+        self.assertTrue(json.loads(rj_s.stdout).get("damaged"))
+        rt_s = self.lanes_at(t0 + 200)
+        self.assertEqual(rt_s.returncode, 3)
+        self.assertTrue(rt_s.stderr)
+        (self.store / "silent/os").unlink()
+
+        # 3. Concurrently archived post during lanes-read -> skipped cleanly with no phantom lane or count.
+        r_old = run_at(self.store, t0, "tell", "os/ghost", "will-archive", me="os/main", body=b"old")
+        self.assertEqual(r_old.returncode, 0, r_old.stderr)
+        old_id = r_old.stdout.decode().strip()
+        self.assertEqual(run_at(self.store, t0 + 10, "show", old_id, me="os/ghost").returncode, 0)
+        for sp in (self.store / "sessions").glob("os+ghost*"):
+            sp.unlink()
+        t_arch = t0 + 35 * day_us
+        clean = {k: v for k, v in os.environ.items() if k not in ("HELIO_AS", "HELIO_STORE", "HELIO_SESSION", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID")}
+        p = subprocess.Popen(
+            [str(RACER), "--now", str(t_arch), "--pause-cli", "lanes-read", str(self.store), "lanes", "--json", "--store", str(self.store)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.store, env=clean,
+        )
+        try:
+            deadline = time.monotonic() + 15
+            while not (self.store / "paused.lanes-read").exists():
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+            r_ar = run_at(self.store, t_arch, "archive", me=None)
+            self.assertEqual(r_ar.returncode, 0, r_ar.stderr)
+            put(self.store / "resume.lanes-read", "go")
+            out, err = p.communicate(timeout=30)
+            self.assertEqual((p.returncode, err), (0, b""), (out, err))
+            names = [row["lane"] for row in json.loads(out)["lanes"]]
+            self.assertNotIn("os/ghost", names)
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.communicate(timeout=10)
+            for fn in ("paused.lanes-read", "resume.lanes-read"):
+                (self.store / fn).unlink(missing_ok=True)
+
+        # 4. Held folder on Windows -> exit 3 with held reason and no false damaged flag.
+        if ON_WINDOWS:
+            holder = subprocess.Popen(
+                [str(RACER), "--hold", str(self.store / "messages"), "10000"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            try:
+                self.assertEqual(holder.stdout.readline().strip(), b"held")
+                r_held = self.lanes_at(t0 + 300, "--json")
+                self.assertEqual(r_held.returncode, 3)
+                vh = json.loads(r_held.stdout)
+                self.assertEqual(vh.get("error"), "a store folder is held by another program; try again")
+                self.assertIn(vh.get("damaged"), (None, False))
+            finally:
+                if holder.poll() is None:
+                    holder.kill()
+                holder.communicate(timeout=10)
 
 
 if __name__ == "__main__":

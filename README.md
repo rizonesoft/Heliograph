@@ -142,6 +142,7 @@ helio: it is already taken
 | `helio archive` | Moves what has expired to its month |
 | `helio init` | Makes the store |
 | `helio summary` | The operator's command (no lane): the day's saved snapshot, every project |
+| `helio lanes` | The operator's command (no lane): every lane with its sessions and counts |
 | `helio version` | The program's version and the wiring version it writes (`--json`: `version`, `wiring`) |
 | `helio help` | Lists the commands |
 
@@ -171,6 +172,8 @@ An inbox row is marked `stale` in text and `hook claude` (`"stale":true` in `--j
 A closed job (done or refused) is archived 30 days after it closed. A heads-up, finding or answer is archived 30 days after it was sent, once everyone it is for has seen it; one nobody has seen stays. A message moves to `archive/<YYYY-MM>`, the month of its own id. `helio archive` moves what is due, and the first inbox of the UTC day moves at most 200 messages. An archived message still opens with `helio show <id>`.
 
 `helio summary` is the operator's: it runs with no `--as`, no `HELIO_AS` and no lane from a `helio.conf`, because the snapshot holds every project, and any lane is refused with exit 2. The first call of the UTC day saves `summary/<day>.md` before its own change, and `summary` reads that file, never a recount. `--json` gives `{"day", "at", "format", "overdue", "silent", "open", "taken", "done", "refused", "held_unseen", "overlaps", "damaged"}`; `overlaps` is the number of pairs of lanes of one project sharing a path at that moment, and `null` for a file of the earlier writer. Exit 1 with `{"day", "deferred": true}` means a read the snapshot needs failed and no file was kept, so a later call of the day writes it.
+
+`helio lanes` is also the operator's (no `--as`, no `HELIO_AS`, no lane from `helio.conf`, read-only): it lists every lane with a session or live message in sorted order. Text mode prints `<lane>  <unread> unread  <open> open  <silent> silent` per line; `--json` gives `{"lanes": [{"lane", "sessions": [{"session", "agent", "hosts", "repository", "live", "last"}], "unread", "now", "open", "silent", "overdue"}]}` (exit 1 with `{"lanes": []}` when empty).
 
 Exit codes: 0 done, 1 nothing, 2 refused, 3 something failed or is damaged. On Windows a store folder another program holds for more than 2 s is reported as `a store folder is held by another program; try again`, with exit 3, never as damage; the hook says `Heliograph: a store folder is held by another program.` and gives `held` in its JSON, and a `summary` deferred by a hold gives the reason in `warnings`.
 

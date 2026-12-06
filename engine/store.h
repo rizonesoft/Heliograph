@@ -73,6 +73,8 @@ s_result store_landed_array(store *s, const message *m, const job *now, text *ou
 s_result store_seen(store *s, const char *id, actor me);
 /* Whether me's own seen mark is there: live, and for an archived message the archive too. */
 s_result store_message_seen(store *s, const message *m, actor me, bool *seen_out);
+/* Whether lane has seen m via either its lane-level mark or any session-level mark of that lane. */
+s_result store_lane_any_seen(store *s, const message *m, const char *lane, bool *seen_out);
 s_result store_seen_archived(store *s, const char *id, actor me);
 s_result store_seen_alert(store *s, const char *id, const char *owner_lane, unsigned alert_links);
 bool owns(const char *lane, const message *m);      /* the owner of a project on either side */
@@ -83,6 +85,7 @@ s_result store_check(store *s, text *report);       /* S_DAMAGED when anything i
 bool is_job(const message *m);
 uint64_t message_time(const message *m); /* when it was sent: the id's microseconds, else its time line */
 bool store_seen_event_name(text *out, actor me); /* the seen mark me writes, "seen.<proj>+<lane>[+<32-hex>]" */
+bool lane_is_for(const message *m, const char *lane);
 bool is_for(const message *m, actor me);
 bool may_see(const message *m, const char *lane); /* same project on either side, or addressed to lane */
 s_result store_was_seen(store *s, const char *id, actor me, bool alert, unsigned alert_links, bool *seen_out);

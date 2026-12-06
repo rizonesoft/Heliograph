@@ -243,7 +243,7 @@ uint64_t message_time(const message *m) {
     return us;
 }
 
-static bool lane_is_for(const message *m, const char *lane) {
+bool lane_is_for(const message *m, const char *lane) {
     size_t n = len(m->to);
     if (same(m->to, lane)) return true;
     if (n <= 4 || !same(m->to + n - 4, "/all") || same(m->from, lane)) return false;
@@ -1498,6 +1498,51 @@ s_result store_message_seen(store *s, const message *m, actor me, bool *seen_out
     r = archive_was_seen(s, m->id, event.data, seen_out);
     text_free(&event);
     return r;
+}
+
+static int store_str_cmp(const char *a, const char *b) {
+    while (*a && *a == *b) a++, b++;
+    return (unsigned char)*a - (unsigned char)*b;
+}
+
+s_result store_lane_any_seen(store *s, const message *m, const char *lane, bool *seen_out) {
+    if (seen_out) *seen_out = false;
+    if (!address_ok(nz(lane), false)) return say(s, S_DAMAGED, "invalid seen actor");
+    bool seen = false;
+    s_result r = store_message_seen(s, m, (actor){.lane = lane, .session = ""}, &seen);
+    if (r != S_OK || seen) {
+        if (seen_out) *seen_out = seen;
+        return r;
+    }
+    text pfx = {0};
+    add(&pfx, m->id), add(&pfx, ".seen.");
+    for (const char *p = lane; *p; p++) add_bytes(&pfx, *p == '/' ? "+" : p, 1);
+    add(&pfx, "+");
+    if (pfx.failed) return text_free(&pfx), say(s, S_DAMAGED, "out of memory");
+    size_t lo = 0, hi = s->count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (store_str_cmp(s->names[mid], pfx.data) < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    size_t id_len = len(m->id);
+    for (size_t i = lo; i < s->count && starts(s->names[i], pfx.data); i++) {
+        const char *ev = s->names[i] + id_len + 1;
+        if (!store_valid_seen_event(ev)) continue;
+        char *data = NULL;
+        size_t length = 0;
+        s_result er = event_of_len(s, m->id, ev, &data, &length);
+        if (er == S_NOTHING) { p_free(data); continue; }
+        if (er != S_OK) { p_free(data); text_free(&pfx); return er; }
+        bool ok = valid_seen_payload(data, length);
+        p_free(data);
+        if (!ok) { text_free(&pfx); return say(s, S_DAMAGED, "a seen mark is damaged"); }
+        text_free(&pfx);
+        if (seen_out) *seen_out = true;
+        return S_OK;
+    }
+    text_free(&pfx);
+    return S_OK;
 }
 
 s_result store_seen_archived(store *s, const char *id, actor me) {
