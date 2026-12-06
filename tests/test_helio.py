@@ -15656,6 +15656,32 @@ class Feed(Base):
         gap_reads = [ln for ln in (rlog5.read_text().splitlines() if rlog5.exists() else []) if ln.endswith(".gap")]
         self.assertEqual(gap_reads, [], gap_reads)
 
+        # 6. Completion Gaps 1 & 4: unseeded store with old broadcasts and one session in its silence window opens 0 old .post bodies.
+        s6 = self.neutral / "store_comp_unseeded"
+        s6.mkdir()
+        self.assertEqual(run_at(s6, t0, "init").returncode, 0)
+        r_b1 = run_at(s6, t0 + 1_000_000, "tell", "os/all", "OldBroadcastUnread", me="os/lead", body=b"old1")
+        self.assertEqual(r_b1.returncode, 0, (r_b1.stdout, r_b1.stderr))
+        b_old1 = r_b1.stdout.decode().strip()
+        r_b2 = run_at(s6, t0 + 2_000_000, "tell", "os/all", "OldBroadcastRead", me="os/lead", body=b"old2")
+        self.assertEqual(r_b2.returncode, 0, (r_b2.stdout, r_b2.stderr))
+        b_old2 = r_b2.stdout.decode().strip()
+        self.assertEqual(run_at(s6, t0 + 3_000_000, "show", b_old2, me="os/dev").returncode, 0)
+        # Session heartbeats at t0 + 7000s, entering its 120m silence window at t0 + 14200s (after cursor t0 + 14000s).
+        self.assertEqual(run_at(s6, t0 + 7_000_000_000, "hello", "claude", "--session", "s6", me="os/dev").returncode, 0)
+        shutil.rmtree(s6 / "feed", ignore_errors=True)
+        for mf in (s6 / "messages").iterdir():
+            os.utime(mf, ((t0 + 3_000_000) / 1_000_000, (t0 + 3_000_000) / 1_000_000))
+        t_cur6 = t0 + 14_000_000_000
+        t_now6 = t0 + 14_250_000_000  # inside [7000s + 7200s = 14200s, 14200s + 120s]
+        rlog6 = self.neutral / "reads_comp6.log"
+        r_f6 = run_at(s6, t_now6, "feed", "--since", str(t_cur6), "--json", racer=("--log-reads", str(rlog6)))
+        self.assertEqual(r_f6.returncode, 1, (r_f6.stdout, r_f6.stderr))
+        post_reads6 = [ln for ln in (rlog6.read_text().splitlines() if rlog6.exists() else []) if ln.endswith(".post")]
+        self.assertEqual(post_reads6, [], post_reads6)
+        self.assertNotIn(f"{b_old1}.post", "\n".join(post_reads6))
+        self.assertNotIn(f"{b_old2}.post", "\n".join(post_reads6))
+
 
 if __name__ == "__main__":
     unittest.main()

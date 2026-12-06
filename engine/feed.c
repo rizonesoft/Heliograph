@@ -1650,7 +1650,7 @@ static void scan_preupgrade_targets(feed_ctx *c) {
     if (!c->feed_unseeded) return;
     uint64_t min_sil = 0, max_sil = 0;
     bool bounds_ok = scan_preupgrade_sil_bounds(c, &min_sil, &max_sil);
-    bool any_sess = bounds_ok ? any_session_in_silence_window(c, min_sil, max_sil) : true;
+    (void)min_sil;
     for (size_t i = 0; i < c->msg_count && !c->oom; i++) {
         const char *nm = c->msgs[i].name;
         size_t n = len(nm);
@@ -1664,7 +1664,7 @@ static void scan_preupgrade_targets(feed_ctx *c) {
             text_free(&tnm);
             if (already) { p_free(id); continue; }
         }
-        if (bounds_ok && c->cursor > 0 && c->msgs[i].mtime_us <= c->cursor && !any_sess) {
+        if (bounds_ok && c->cursor > 0 && c->msgs[i].mtime_us <= c->cursor) {
             uint64_t id_us = 0;
             if (parse_id_us(id, &id_us) && max_sil <= UINT64_MAX - id_us && id_us + max_sil <= c->cursor) {
                 bool link_active = false;
