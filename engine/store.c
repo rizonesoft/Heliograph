@@ -1,6 +1,5 @@
 #include "archive.h"
 #include "json.h"
-#include "place.h"
 #include "store.h"
 #include "unicode_word.h"
 
@@ -757,6 +756,190 @@ static s_result find_reserved(store *s, const message *m, const char *key, text 
     return result;
 }
 
+typedef struct {
+    char **items;
+    size_t count, cap;
+    bool failed;
+} seed_vec;
+
+static void seed_vec_free(seed_vec *v) {
+    for (size_t i = 0; i < v->count; i++) p_free(v->items[i]);
+    p_free(v->items);
+    *v = (seed_vec){0};
+}
+
+static bool seed_collect_cb(void *user, const char *name) {
+    seed_vec *v = user;
+    if (v->count == v->cap) {
+        size_t next = v->cap ? v->cap * 2 : 16;
+        char **grown = p_alloc(next * sizeof *grown);
+        if (!grown) return v->failed = true, false;
+        if (v->count) memcpy(grown, v->items, v->count * sizeof *grown);
+        p_free(v->items);
+        v->items = grown, v->cap = next;
+    }
+    char *dup = copy(name, len(name));
+    if (!dup) return v->failed = true, false;
+    v->items[v->count++] = dup;
+    return true;
+}
+
+static bool store_kv_field(const char *data, const char *key, char *out, size_t room) {
+    size_t kn = len(key);
+    const char *p = data;
+    while (*p) {
+        const char *nl = p;
+        while (*nl && *nl != '\n') nl++;
+        size_t ln = (size_t)(nl - p);
+        if (ln >= kn + 2) {
+            bool match = true;
+            for (size_t i = 0; i < kn; i++)
+                if (p[i] != key[i]) { match = false; break; }
+            if (match && p[kn] == ':' && p[kn + 1] == ' ') {
+                size_t vn = ln - (kn + 2);
+                if (vn >= room) return false;
+                memcpy(out, p + kn + 2, vn);
+                out[vn] = 0;
+                return true;
+            }
+        }
+        p = *nl ? nl + 1 : nl;
+    }
+    return false;
+}
+
+static s_result write_feed_imm(store *s, const char *name, const char *body, size_t body_len) {
+    text fdir = {0}, fp = {0}, fu = {0};
+    add(&fdir, s->folder), add(&fdir, "/feed");
+    add(&fp, fdir.data ? fdir.data : ""), add(&fp, "/"), add(&fp, name);
+    add_number(&fu, p_tick(), 0);
+    p_result r = (fdir.failed || fp.failed || fu.failed || p_folder(fdir.data) != P_OK)
+                     ? P_FAILED
+                     : p_write(fp.data, body, body_len, false, fu.data);
+    text_free(&fdir), text_free(&fp), text_free(&fu);
+    if (r == P_OK || r == P_EXISTS) return S_OK;
+    if (r == P_UNFLUSHED) return say(s, S_DAMAGED, "the store cannot be flushed");
+    return say(s, S_DAMAGED, "the feed history cannot be written");
+}
+
+/* Seeds feed/ from existing live messages/ links and targeted posts the first time feed/ is created,
+   so a pre-upgrade store that receives its first new write never loses existing silence spans. */
+static s_result ensure_feed_seeded(store *s) {
+    text fdir = {0}, sp = {0}, mdir = {0};
+    add(&fdir, s->folder), add(&fdir, "/feed");
+    add(&sp, fdir.data ? fdir.data : ""), add(&sp, "/.seeded");
+    add(&mdir, s->folder), add(&mdir, "/messages");
+    if (fdir.failed || sp.failed || mdir.failed) {
+        text_free(&fdir), text_free(&sp), text_free(&mdir);
+        return say(s, S_DAMAGED, "out of memory");
+    }
+    if (p_folder(fdir.data) != P_OK) {
+        text_free(&fdir), text_free(&sp), text_free(&mdir);
+        return say(s, S_DAMAGED, "the feed history cannot be written");
+    }
+    char *sdata = NULL;
+    size_t slen = 0;
+    p_result sr = p_read(sp.data, 64, &sdata, &slen);
+    p_free(sdata);
+    if (sr == P_OK) {
+        text_free(&fdir), text_free(&sp), text_free(&mdir);
+        return S_OK;
+    }
+    if (sr != P_MISSING) {
+        text_free(&fdir), text_free(&sp), text_free(&mdir);
+        return say(s, S_DAMAGED, "the feed history cannot be read");
+    }
+
+    seed_vec names = {0};
+    p_result lr = p_list(mdir.data, seed_collect_cb, &names);
+    if (lr != P_OK && lr != P_MISSING) {
+        seed_vec_free(&names);
+        text_free(&fdir), text_free(&sp), text_free(&mdir);
+        return say(s, S_DAMAGED, "the store cannot be read");
+    }
+    if (names.failed) {
+        seed_vec_free(&names);
+        text_free(&fdir), text_free(&sp), text_free(&mdir);
+        return say(s, S_DAMAGED, "out of memory");
+    }
+    s_result res = S_OK;
+    for (size_t i = 0; i < names.count && res == S_OK; i++) {
+        const char *nm = names.items[i];
+        size_t n = len(nm);
+        if (n > 5 && same(nm + n - 5, ".post")) {
+            char *id = copy(nm, n - 5);
+            if (!id) { res = say(s, S_DAMAGED, "out of memory"); break; }
+            text p = {0};
+            add(&p, mdir.data), add(&p, "/"), add(&p, nm);
+            char *data = NULL;
+            size_t length = 0;
+            p_result rr = p.failed ? P_FAILED : p_read(p.data, MOST_FILE, &data, &length);
+            text_free(&p);
+            if (rr == P_OK) {
+                message m = {0};
+                const char *why = NULL;
+                if (store_parse_post(data, length, id, &m, &why) == S_OK) {
+                    if (*nz(m.for_session)) {
+                        text fnm = {0}, fbody = {0};
+                        add(&fnm, id), add(&fnm, ".target");
+                        add(&fbody, "to: "), add(&fbody, nz(m.to)), add(&fbody, "\nfor: "), add(&fbody, m.for_session);
+                        if (*nz(m.repository)) add(&fbody, "\nrepository: "), add(&fbody, m.repository);
+                        add(&fbody, "\nkind: "), add(&fbody, nz(m.kind)), add(&fbody, "\ntime: "), add_number(&fbody, message_time(&m), 0);
+                        add(&fbody, "\nend: yes\n");
+                        if (fnm.failed || fbody.failed) res = say(s, S_DAMAGED, "out of memory");
+                        else res = write_feed_imm(s, fnm.data, fbody.data, fbody.length);
+                        text_free(&fnm), text_free(&fbody);
+                    }
+                    message_free(&m);
+                }
+            }
+            p_free(id);
+        } else {
+            const char *dot = nm;
+            while (*dot && *dot != '.') dot++;
+            if (*dot == '.' && starts(dot + 1, "link.") && len(dot + 6) == 4) {
+                char *id = copy(nm, (size_t)(dot - nm));
+                const char *kkkk = dot + 6;
+                text p = {0};
+                add(&p, mdir.data), add(&p, "/"), add(&p, nm);
+                char *data = NULL;
+                size_t length = 0;
+                p_result rr = (!id || p.failed) ? P_FAILED : p_read(p.data, MOST_FILE, &data, &length);
+                text_free(&p);
+                if (rr == P_OK) {
+                    char st[16], by[72], sess[72], when[24], end[8];
+                    uint64_t step_us = 0;
+                    if (len(data) == length && store_kv_field(data, "state", st, sizeof st)
+                        && store_kv_field(data, "by", by, sizeof by)
+                        && store_kv_field(data, "session", sess, sizeof sess)
+                        && store_kv_field(data, "time", when, sizeof when) && read_time(when, &step_us)
+                        && store_kv_field(data, "end", end, sizeof end) && same(end, "yes")) {
+                        text fnm = {0}, fbody = {0};
+                        if (same(st, "taken")) {
+                            add(&fnm, id), add(&fnm, ".take."), add(&fnm, kkkk);
+                            add(&fbody, "by: "), add(&fbody, by), add(&fbody, "\nsession: "), add(&fbody, sess);
+                            add(&fbody, "\nwhen: "), add_number(&fbody, step_us, 0), add(&fbody, "\nend: yes\n");
+                        } else {
+                            add(&fnm, id), add(&fnm, ".end."), add(&fnm, kkkk);
+                            add(&fbody, "state: "), add(&fbody, st), add(&fbody, "\nwhen: "), add_number(&fbody, step_us, 0);
+                            add(&fbody, "\nend: yes\n");
+                        }
+                        if (fnm.failed || fbody.failed) res = say(s, S_DAMAGED, "out of memory");
+                        else res = write_feed_imm(s, fnm.data, fbody.data, fbody.length);
+                        text_free(&fnm), text_free(&fbody);
+                    }
+                    p_free(data);
+                }
+                p_free(id);
+            }
+        }
+    }
+    seed_vec_free(&names);
+    if (res == S_OK) res = write_feed_imm(s, ".seeded", "seeded\n", 7);
+    text_free(&fdir), text_free(&sp), text_free(&mdir);
+    return res;
+}
+
 s_result store_post(store *s, const message *m, const char *key, text *id) {
     const char *for_s = nz(m->for_session);
     const char *repo = nz(m->repository);
@@ -856,20 +1039,18 @@ s_result store_post(store *s, const message *m, const char *key, text *id) {
             if (*key && s->pause) s->pause(s->pause_user, "post-write");
             bool published = false;
             result = out.failed ? say(s, S_DAMAGED, "out of memory") : make_ex(s, id->data, "post", out.data, &published);
-            if (published && *for_s) {
-                text fdir = {0}, fp = {0}, fbody = {0}, funiq = {0};
-                add(&fdir, s->folder), add(&fdir, "/feed");
-                add(&fp, fdir.data ? fdir.data : ""), add(&fp, "/"), add(&fp, id->data), add(&fp, ".target");
-                add(&fbody, "to: "), add(&fbody, m->to), add(&fbody, "\nfor: "), add(&fbody, for_s);
-                if (*nz(m->repository)) add(&fbody, "\nrepository: "), add(&fbody, m->repository);
-                add(&fbody, "\nkind: "), add(&fbody, m->kind), add(&fbody, "\ntime: "), add_number(&fbody, stamp, 0), add(&fbody, "\nend: yes\n");
-                add_number(&funiq, p_tick(), 0);
-                p_result fr = (fdir.failed || fp.failed || fbody.failed || funiq.failed || p_folder(fdir.data) != P_OK)
-                                  ? P_FAILED
-                                  : p_write(fp.data, fbody.data, fbody.length, false, funiq.data);
-                text_free(&fdir), text_free(&fp), text_free(&fbody), text_free(&funiq);
-                if (fr != P_OK && fr != P_EXISTS && result == S_OK)
-                    result = say(s, S_DAMAGED, "the feed history cannot be written");
+            if (published && *for_s && result == S_OK) {
+                result = ensure_feed_seeded(s);
+                if (result == S_OK) {
+                    text fnm = {0}, fbody = {0};
+                    add(&fnm, id->data), add(&fnm, ".target");
+                    add(&fbody, "to: "), add(&fbody, m->to), add(&fbody, "\nfor: "), add(&fbody, for_s);
+                    if (*nz(m->repository)) add(&fbody, "\nrepository: "), add(&fbody, m->repository);
+                    add(&fbody, "\nkind: "), add(&fbody, m->kind), add(&fbody, "\ntime: "), add_number(&fbody, stamp, 0), add(&fbody, "\nend: yes\n");
+                    if (fnm.failed || fbody.failed) result = say(s, S_DAMAGED, "out of memory");
+                    else result = write_feed_imm(s, fnm.data, fbody.data, fbody.length);
+                    text_free(&fnm), text_free(&fbody);
+                }
             }
             if (published && *key) {
                 if (s->pause) s->pause(s->pause_user, "after-post-write");
@@ -902,20 +1083,18 @@ s_result store_post(store *s, const message *m, const char *key, text *id) {
                 if (result == S_OK && !same_post_content(&there, m, about.data, subject.data, body.data))
                     result = say(s, S_REFUSED, "that key stands for another message");
                 if (result == S_OK && *for_s && !there.archived) {
-                    uint64_t ts = message_time(&there);
-                    text fdir = {0}, fp = {0}, fbody = {0}, funiq = {0};
-                    add(&fdir, s->folder), add(&fdir, "/feed");
-                    add(&fp, fdir.data ? fdir.data : ""), add(&fp, "/"), add(&fp, id->data), add(&fp, ".target");
-                    add(&fbody, "to: "), add(&fbody, there.to), add(&fbody, "\nfor: "), add(&fbody, for_s);
-                    if (*nz(there.repository)) add(&fbody, "\nrepository: "), add(&fbody, there.repository);
-                    add(&fbody, "\nkind: "), add(&fbody, there.kind), add(&fbody, "\ntime: "), add_number(&fbody, ts ? ts : stamp, 0), add(&fbody, "\nend: yes\n");
-                    add_number(&funiq, p_tick(), 0);
-                    p_result fr = (fdir.failed || fp.failed || fbody.failed || funiq.failed || p_folder(fdir.data) != P_OK)
-                                      ? P_FAILED
-                                      : p_write(fp.data, fbody.data, fbody.length, false, funiq.data);
-                    text_free(&fdir), text_free(&fp), text_free(&fbody), text_free(&funiq);
-                    if (fr != P_OK && fr != P_EXISTS)
-                        result = say(s, S_DAMAGED, "the feed history cannot be written");
+                    result = ensure_feed_seeded(s);
+                    if (result == S_OK) {
+                        uint64_t ts = message_time(&there);
+                        text fnm = {0}, fbody = {0};
+                        add(&fnm, id->data), add(&fnm, ".target");
+                        add(&fbody, "to: "), add(&fbody, there.to), add(&fbody, "\nfor: "), add(&fbody, for_s);
+                        if (*nz(there.repository)) add(&fbody, "\nrepository: "), add(&fbody, there.repository);
+                        add(&fbody, "\nkind: "), add(&fbody, there.kind), add(&fbody, "\ntime: "), add_number(&fbody, ts ? ts : stamp, 0), add(&fbody, "\nend: yes\n");
+                        if (fnm.failed || fbody.failed) result = say(s, S_DAMAGED, "out of memory");
+                        else result = write_feed_imm(s, fnm.data, fbody.data, fbody.length);
+                        text_free(&fnm), text_free(&fbody);
+                    }
                 }
                 message_free(&there);
             } else if (result == S_NOTHING) {
@@ -1098,83 +1277,23 @@ static s_result change_job(store *s, const char *id, actor me, change what, cons
             }
             if (result == S_OK && jc) result = read_back_step(s, &m, &now, jc);
             if (result == S_OK && published) {
-                text fdir = {0}, fp = {0}, cp = {0}, tp = {0};
-                add(&fdir, s->folder), add(&fdir, "/feed");
-                add(&fp, fdir.data ? fdir.data : ""), add(&fp, "/"), add(&fp, id), add(&fp, ".taken");
-                add(&cp, fdir.data ? fdir.data : ""), add(&cp, "/"), add(&cp, id), add(&cp, ".closed");
-                add(&tp, fdir.data ? fdir.data : ""), add(&tp, "/"), add(&tp, id), add(&tp, ".target");
-                if (fdir.failed || fp.failed || cp.failed || tp.failed) {
-                    result = say(s, S_DAMAGED, "out of memory");
-                } else if (what == TAKE) {
-                    text next_ev = {0};
-                    link_name(&next_ev, now.links + 1);
-                    char *next_data = NULL;
-                    s_result nr = next_ev.failed ? say(s, S_DAMAGED, "out of memory") : event_of(s, id, next_ev.data, &next_data);
-                    p_free(next_data);
-                    text_free(&next_ev);
-                    if (nr == S_DAMAGED) result = S_DAMAGED;
-                    else if (nr == S_NOTHING) {
-                        text fb = {0}, fu = {0};
-                        add(&fb, "by: "), add(&fb, me.lane), add(&fb, "\nsession: "), add(&fb, nz(me.session));
-                        if (*nz(m.repository)) add(&fb, "\nrepository: "), add(&fb, m.repository);
-                        add(&fb, "\nwhen: "), add_number(&fb, p_now(), 0);
-                        add(&fb, "\nlink: "), add_number(&fb, now.links, 0), add(&fb, "\nend: yes\n");
-                        add_number(&fu, p_tick(), 0);
-                        p_result fr = (fb.failed || fu.failed || p_folder(fdir.data) != P_OK)
-                                          ? P_FAILED
-                                          : p_write(fp.data, fb.data, fb.length, true, fu.data);
-                        text_free(&fb), text_free(&fu);
-                        if (fr != P_OK) result = say(s, S_DAMAGED, "the feed history cannot be written");
+                result = ensure_feed_seeded(s);
+                if (result == S_OK) {
+                    uint64_t step_us = (jc && jc->has_job) ? jc->now.when : p_now();
+                    text fnm = {0}, fbody = {0};
+                    if (what == TAKE) {
+                        add(&fnm, id), add(&fnm, ".take."), add_number(&fnm, now.links, 4);
+                        add(&fbody, "by: "), add(&fbody, me.lane), add(&fbody, "\nsession: "), add(&fbody, nz(me.session));
+                        if (*nz(m.repository)) add(&fbody, "\nrepository: "), add(&fbody, m.repository);
+                        add(&fbody, "\nwhen: "), add_number(&fbody, step_us, 0), add(&fbody, "\nend: yes\n");
+                    } else {
+                        add(&fnm, id), add(&fnm, ".end."), add_number(&fnm, now.links, 4);
+                        add(&fbody, "state: "), add(&fbody, states[what]), add(&fbody, "\nwhen: "), add_number(&fbody, step_us, 0), add(&fbody, "\nend: yes\n");
                     }
-                } else {
-                    uint64_t end_us = p_now();
-                    if (now.state == TAKEN && address_ok(now.taker, false)) {
-                        char proj[36] = {0};
-                        size_t pn = 0;
-                        while (now.taker[pn] && now.taker[pn] != '/' && pn + 1 < sizeof proj) proj[pn] = now.taker[pn], pn++;
-                        uint64_t silent_us = (uint64_t)PLACE_SILENT_DEFAULT * 60000000ull;
-                        if (place_silent_us(s, NULL, proj, &silent_us) == P_OK) {
-                            uint64_t last = now.when;
-                            if (*now.taker_session) {
-                                session_info si = {0};
-                                if (place_session(s, now.taker, now.taker_session, &si) == S_OK) {
-                                    uint64_t sw = place_session_repo_when(&si, m.repository);
-                                    if (sw > last && sw <= end_us) last = sw;
-                                }
-                            }
-                            if (silent_us <= UINT64_MAX - last && last + silent_us <= end_us) {
-                                text sp = {0}, sb = {0}, su = {0};
-                                uint64_t cross = last + silent_us, tk = p_tick();
-                                add(&sp, fdir.data), add(&sp, "/"), add_number(&sp, cross, 0), add(&sp, "-"), add_number(&sp, tk, 0), add(&sp, ".silent");
-                                add(&sb, "id: "), add(&sb, id), add(&sb, "\nlane: "), add(&sb, now.taker);
-                                add(&sb, "\nsession: "), add(&sb, now.taker_session);
-                                add(&sb, "\ntime: "), add_number(&sb, cross, 0), add(&sb, "\ntarget: 0\nend: yes\n");
-                                add_number(&su, tk, 0);
-                                p_result sr = (sp.failed || sb.failed || su.failed || p_folder(fdir.data) != P_OK)
-                                                  ? P_FAILED
-                                                  : p_write(sp.data, sb.data, sb.length, false, su.data);
-                                text_free(&sp), text_free(&sb), text_free(&su);
-                                if (sr != P_OK && sr != P_EXISTS)
-                                    result = say(s, S_DAMAGED, "the feed history cannot be written");
-                            }
-                        }
-                    }
-                    if (result == S_OK) {
-                        text fb = {0}, fu = {0};
-                        add(&fb, "state: "), add(&fb, states[what]), add(&fb, "\nwhen: "), add_number(&fb, end_us, 0);
-                        add(&fb, "\nlinks: "), add_number(&fb, now.links + 1, 0), add(&fb, "\nend: yes\n");
-                        add_number(&fu, p_tick(), 0);
-                        p_result cr = (fb.failed || fu.failed || p_folder(fdir.data) != P_OK)
-                                          ? P_FAILED
-                                          : p_write(cp.data, fb.data, fb.length, true, fu.data);
-                        text_free(&fb), text_free(&fu);
-                        p_result rmr = p_remove(fp.data);
-                        p_result rmt = (what == FINISH || what == REFUSE) ? p_remove(tp.data) : P_OK;
-                        if (cr != P_OK || (rmr != P_OK && rmr != P_MISSING) || (rmt != P_OK && rmt != P_MISSING))
-                            result = say(s, S_DAMAGED, "the feed history cannot be written");
-                    }
+                    if (fnm.failed || fbody.failed) result = say(s, S_DAMAGED, "out of memory");
+                    else result = write_feed_imm(s, fnm.data, fbody.data, fbody.length);
+                    text_free(&fnm), text_free(&fbody);
                 }
-                text_free(&fdir), text_free(&fp), text_free(&cp), text_free(&tp);
             }
         }
         if (result != S_NOTHING) break;
@@ -1816,43 +1935,6 @@ s_result store_job_steps(store *s, const message *m, const job *now, text *out, 
     return S_OK;
 }
 
-static bool store_kv_field(const char *data, const char *key, char *out, size_t room) {
-    size_t kn = len(key);
-    const char *p = data;
-    while (*p) {
-        const char *nl = p;
-        while (*nl && *nl != '\n') nl++;
-        size_t ln = (size_t)(nl - p);
-        if (ln >= kn + 2) {
-            bool match = true;
-            for (size_t i = 0; i < kn; i++)
-                if (p[i] != key[i]) { match = false; break; }
-            if (match && p[kn] == ':' && p[kn + 1] == ' ') {
-                size_t vn = ln - (kn + 2);
-                if (vn >= room) return false;
-                memcpy(out, p + kn + 2, vn);
-                out[vn] = 0;
-                return true;
-            }
-        }
-        p = *nl ? nl + 1 : nl;
-    }
-    return false;
-}
-
-static bool store_u64(const char *s, uint64_t *out) {
-    if (!s || *s < '0' || *s > '9') return false;
-    uint64_t v = 0;
-    for (const char *p = s; *p; p++) {
-        if (*p < '0' || *p > '9') return false;
-        uint64_t d = (uint64_t)(*p - '0');
-        if (v > (UINT64_MAX - d) / 10ull) return false;
-        v = v * 10ull + d;
-    }
-    *out = v;
-    return true;
-}
-
 static s_result write_seen_ex(store *s, const char *id, actor me, bool alert, unsigned alert_links) {
     if (!address_ok(nz(me.lane), false)) return say(s, S_REFUSED, "say who you are: --as project/lane");
     if (alert) {
@@ -1879,63 +1961,6 @@ static s_result write_seen_ex(store *s, const char *id, actor me, bool alert, un
             result = live;
         } else if (result != S_OK) {
             s->why = write_why;
-        }
-        if (result == S_OK && !alert && *nz(me.session)) {
-            text tp = {0}, fdir = {0};
-            add(&fdir, s->folder), add(&fdir, "/feed");
-            add(&tp, fdir.data ? fdir.data : ""), add(&tp, "/"), add(&tp, id), add(&tp, ".target");
-            char *tdata = NULL;
-            size_t tlen = 0;
-            p_result tr = (fdir.failed || tp.failed) ? P_FAILED : p_read(tp.data, MOST_FILE, &tdata, &tlen);
-            if (tr == P_OK) {
-                char to[72], for_s[72], repo[40] = {0}, kind[16], time_s[32];
-                uint64_t sent_us = 0;
-                if (len(tdata) == tlen && store_kv_field(tdata, "to", to, sizeof to)
-                    && store_kv_field(tdata, "for", for_s, sizeof for_s)
-                    && store_kv_field(tdata, "kind", kind, sizeof kind)
-                    && store_kv_field(tdata, "time", time_s, sizeof time_s) && store_u64(time_s, &sent_us)) {
-                    (void)store_kv_field(tdata, "repository", repo, sizeof repo);
-                    if (!same(kind, "request") && !same(kind, "handoff") && same(to, me.lane) && same(for_s, me.session)) {
-                        uint64_t seen_us = p_now();
-                        char proj[36] = {0};
-                        size_t pn = 0;
-                        while (to[pn] && to[pn] != '/' && pn + 1 < sizeof proj) proj[pn] = to[pn], pn++;
-                        uint64_t silent_us = (uint64_t)PLACE_SILENT_DEFAULT * 60000000ull;
-                        if (place_silent_us(s, NULL, proj, &silent_us) == P_OK) {
-                            uint64_t last = sent_us;
-                            session_info si = {0};
-                            if (place_session(s, to, for_s, &si) == S_OK) {
-                                uint64_t sw = place_session_repo_when(&si, repo);
-                                if (sw > last && sw <= seen_us) last = sw;
-                            }
-                            if (silent_us <= UINT64_MAX - last && last + silent_us <= seen_us) {
-                                text sp = {0}, sb = {0}, su = {0};
-                                uint64_t cross = last + silent_us, tk = p_tick();
-                                add(&sp, fdir.data), add(&sp, "/"), add_number(&sp, cross, 0), add(&sp, "-"), add_number(&sp, tk, 0), add(&sp, ".silent");
-                                add(&sb, "id: "), add(&sb, id), add(&sb, "\nlane: "), add(&sb, to);
-                                add(&sb, "\nsession: "), add(&sb, for_s);
-                                add(&sb, "\ntime: "), add_number(&sb, cross, 0), add(&sb, "\ntarget: 1\nend: yes\n");
-                                add_number(&su, tk, 0);
-                                p_result sr = (sp.failed || sb.failed || su.failed || p_folder(fdir.data) != P_OK)
-                                                  ? P_FAILED
-                                                  : p_write(sp.data, sb.data, sb.length, false, su.data);
-                                text_free(&sp), text_free(&sb), text_free(&su);
-                                if (sr != P_OK && sr != P_EXISTS)
-                                    result = say(s, S_DAMAGED, "the feed history cannot be written");
-                            }
-                        }
-                        if (result == S_OK) {
-                            p_result rmt = p_remove(tp.data);
-                            if (rmt != P_OK && rmt != P_MISSING)
-                                result = say(s, S_DAMAGED, "the feed history cannot be written");
-                        }
-                    }
-                }
-                p_free(tdata);
-            } else if (tr != P_MISSING) {
-                result = say(s, S_DAMAGED, "the feed history cannot be read");
-            }
-            text_free(&tp), text_free(&fdir);
         }
     } else if (result == S_NOTHING) {
         char *existing = NULL;

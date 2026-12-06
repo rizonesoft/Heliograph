@@ -106,7 +106,7 @@ Sections: 4 | Checklist items: 18
 
 ### Phase 6: Console foundation
 
-Sections: 14 | Checklist items: 77
+Sections: 14 | Checklist items: 78
 
 | Status | Reference   | Deliverable                                   | Needs          | Items |
 | ------ | ----------- | --------------------------------------------- | -------------- | ----- |
@@ -119,7 +119,7 @@ Sections: 14 | Checklist items: 77
 | [ ]    | D02 T01 §7  | Helio runner with limits and exit mapping     | dotnet-windows | 7     |
 | [ ]    | D02 T01 §8  | Readers of real helio JSON                    | dotnet-windows | 5     |
 | [ ]    | D02 T01 §9  | Fixture data source with a fixed clock        | dotnet-windows | 4     |
-| [ ]    | D02 T01 §10 | Store refresh loop and freshness              | dotnet-windows | 5     |
+| [ ]    | D02 T01 §10 | Store refresh loop and freshness              | dotnet-windows | 6     |
 | [ ]    | D02 T01 §11 | Window shell and navigation frame             | dotnet-windows | 7     |
 | [ ]    | D02 T01 §12 | Theme switch in the title strip               | dotnet-windows | 4     |
 | [ ]    | D02 T01 §13 | Off-screen parity harness                     | dotnet-windows | 9     |
@@ -173,4 +173,4 @@ Sections: 1 | Checklist items: 3
 
 Progress: 47/102 verified sections, 4 ready to run now.
 
-Checklist: 307/552 items completed (includes Commit items).
+Checklist: 307/553 items completed (includes Commit items).

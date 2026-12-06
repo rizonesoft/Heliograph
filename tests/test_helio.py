@@ -14623,6 +14623,8 @@ class Feed(Base):
         r_w = self.feed_at(t2 + 4_000_000, "--since", str(t2), "--json")
         self.assertEqual(r_w.returncode, 0, (r_w.stdout, r_w.stderr))
         w_changes = json.loads(r_w.stdout)["changes"]
+        w_kinds = [c["kind"] for c in w_changes]
+        self.assertEqual((len(w_changes), w_kinds.count("working"), w_kinds.count("overlap"), w_kinds.count("post")), (5, 3, 1, 1), w_changes)
         w_by_id = {c["identity"]: c for c in w_changes}
         w1_t, w2_t, w3_t = t2 + 1_000_000, t2 + 2_000_000, t2 + 3_000_000
         w1_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(w1_t // 1_000_000))
@@ -14643,11 +14645,14 @@ class Feed(Base):
         self.assertEqual(r_ev.returncode, 0, (r_ev.stdout, r_ev.stderr))
         ev_by_id = {c["identity"]: c for c in json.loads(r_ev.stdout)["changes"]}
         self.assertEqual(ev_by_id[f"step:{sj_id}:0"]["kind"], "step")
+        self.assertEqual(ev_by_id[f"step:{sj_id}:0"]["time"], t2 + 6_000_000)
         self.assertEqual(ev_by_id[f"step:{sj_id}:0"]["payload"], {"id": sj_id, "link": 0, "what": "taken", "lane": "os/dev", "session": "s-sil", "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime((t2 + 6_000_000) // 1_000_000))})
         self.assertEqual(ev_by_id[f"landed:{sj_id}:fedcba9"]["kind"], "landed")
+        self.assertEqual(ev_by_id[f"landed:{sj_id}:fedcba9"]["time"], t2 + 7_000_000)
         self.assertEqual(ev_by_id[f"landed:{sj_id}:fedcba9"]["payload"], {"id": sj_id, "what": "landed", "lane": "os/dev", "session": "s-sil", "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime((t2 + 7_000_000) // 1_000_000)), "commit": "fedcba9"})
         h_sil = hashlib.sha256(b"s-sil").hexdigest()[:32]
         self.assertEqual(ev_by_id[f"seen:{sj_id}:os/dev:{h_sil}"]["kind"], "seen")
+        self.assertEqual(ev_by_id[f"seen:{sj_id}:os/dev:{h_sil}"]["time"], t2 + 8_000_000)
         self.assertEqual(ev_by_id[f"seen:{sj_id}:os/dev:{h_sil}"]["payload"], {"id": sj_id, "lane": "os/dev", "session": "s-sil", "session_key": h_sil})
 
         # Clock-only taken-job silence crossing -> heartbeat -> second silence crossing -> release still retains completed episode!
@@ -14678,11 +14683,13 @@ class Feed(Base):
         self.assertEqual(len(sil2), 1)
         self.assertEqual(sil2[0]["identity"], f"silent:{sj_id}:{t_cross2}")
         self.assertNotEqual(sil1[0]["identity"], sil2[0]["identity"])
-        # Release the silent job BEFORE polling -> completed silence episode at t_cross2 is STILL retained!
+        # Release the silent job BEFORE polling -> BOTH completed silence episodes (t_cross1 and t_cross2) are STILL retained!
         self.assertEqual(run_at(self.store, t_cross2 + 15_000_000, "release", sj_id, "--session", "s-sil", me="os/dev").returncode, 0)
-        r_rel_sil = self.feed_at(t_cross2 + 20_000_000, "--since", str(t_cross2 - 1_000_000), "--json")
+        r_rel_sil = self.feed_at(t_cross2 + 20_000_000, "--since", str(t_cross1 - 1_000_000), "--json")
         self.assertEqual(r_rel_sil.returncode, 0, (r_rel_sil.stdout, r_rel_sil.stderr))
-        self.assertIn(f"silent:{sj_id}:{t_cross2}", [c["identity"] for c in json.loads(r_rel_sil.stdout)["changes"]])
+        rel_ids = [c["identity"] for c in json.loads(r_rel_sil.stdout)["changes"]]
+        self.assertIn(f"silent:{sj_id}:{t_cross1}", rel_ids)
+        self.assertIn(f"silent:{sj_id}:{t_cross2}", rel_ids)
 
         # Targeted-message clock-only silence crossing (target=True) + retained after recipient show.
         t4 = t_cross2 + 60_000_000
@@ -14700,20 +14707,24 @@ class Feed(Base):
         self.assertEqual(r_tseen_sil.returncode, 0, (r_tseen_sil.stdout, r_tseen_sil.stderr))
         self.assertIn(f"silent:{tm_id}:{t_tcross}", [c["identity"] for c in json.loads(r_tseen_sil.stdout)["changes"]])
 
-        # Pre-upgrade targeted message (store without feed/ directory) still emits its first clock-only crossing!
+        # Pre-upgrade targeted message (store without feed/ directory, AND mixed store where another job is taken before threshold):
         pre_store = Path(tempfile.mkdtemp(prefix="helio-feed-pre-"))
         self.addCleanup(shutil.rmtree, pre_store, True)
         self.assertEqual(run_at(pre_store, t4, "init", me=None, cwd=self.neutral).returncode, 0)
         r_pre = run_at(pre_store, t4 + 1_000_000, "tell", "os/dev", "Pre-upgrade targ", "--for-session", "s-pre", me="os/lead", body=b"pre")
         pre_id = r_pre.stdout.decode().strip()
+        r_prej = run_at(pre_store, t4 + 2_000_000, "ask", "os/dev", "Pre-upgrade job", me="os/lead", body=b"prej")
+        pre_jid = r_prej.stdout.decode().strip()
         shutil.rmtree(pre_store / "feed", ignore_errors=True)
+        # Taking another job creates feed/ and must seed pre_id's .target so its crossing is not lost!
+        self.assertEqual(run_at(pre_store, t4 + 3_000_000, "take", pre_jid, "--session", "s-prej", me="os/dev").returncode, 0)
         t_pcross = t4 + 1_000_000 + 120 * 60 * 1_000_000
         r_pf = run_at(pre_store, t_pcross + 10_000_000, "feed", "--since", str(t_pcross - 1_000_000), "--json", me=None, cwd=self.neutral)
         self.assertEqual(r_pf.returncode, 0, (r_pf.stdout, r_pf.stderr))
         self.assertIn(f"silent:{pre_id}:{t_pcross}", [c["identity"] for c in json.loads(r_pf.stdout)["changes"]])
 
-        # Real delayed keyed retry: writer pauses before post-write, cursor advances past t5, paused writer is killed,
-        # real retry at t_pub5 publishes the original id -> feed discovers it via mtime > cursor!
+        # Real delayed keyed retry: writer pauses before post-write, capture reserved id from key file,
+        # advance cursor past t5, kill paused writer, real retry at t_pub5 publishes the SAME reserved id -> feed discovers it!
         t5 = t_tcross + 60_000_000
         clean_env = {k: v for k, v in os.environ.items() if k not in ("HELIO_AS", "HELIO_STORE", "HELIO_SESSION", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID")}
         p_delay = subprocess.Popen(
@@ -14723,14 +14734,30 @@ class Feed(Base):
         )
         p_delay.stdin.write(b"dk")
         p_delay.stdin.close()
+        key_hash = hashlib.sha256(b"os/lead\0k-delay").hexdigest()
+        reserved_id = None
         try:
             deadline = time.monotonic() + 30
             while not (self.store / "paused.post-write").exists():
                 self.assertIsNone(p_delay.poll(), f"racer exited early: {p_delay.returncode}")
                 self.assertLess(time.monotonic(), deadline)
                 time.sleep(0.01)
+            key_files = list((self.store / "messages").glob("key.*"))
+            self.assertTrue(key_files)
+            for kf in key_files:
+                for line in kf.read_text(encoding="utf-8").splitlines():
+                    if line.startswith(f"{t5}-"):
+                        reserved_id = line
+                        break
+                if reserved_id:
+                    break
+            self.assertIsNotNone(reserved_id, f"reserved id for {t5} not found in {[kf.read_text() for kf in key_files]}")
             t_cur5 = t5 + 300_000_000
             self.assertEqual(run_at(self.store, t_cur5, "tell", "os/dev", "Cursor adv", me="os/lead", body=b"ca").returncode, 0)
+            r_adv = self.feed_at(t_cur5 + 1_000_000, "--since", str(t5 - 1_000_000), "--json")
+            self.assertEqual(r_adv.returncode, 0, (r_adv.stdout, r_adv.stderr))
+            cur5 = json.loads(r_adv.stdout)["next"]
+            self.assertGreater(cur5, t5)
         finally:
             if p_delay.poll() is None:
                 p_delay.kill()
@@ -14741,9 +14768,10 @@ class Feed(Base):
         r_k = run_at(self.store, t_pub5, "tell", "os/dev", "Delayed key", "--key", "k-delay", me="os/lead", body=b"dk")
         self.assertEqual(r_k.returncode, 0, r_k.stderr)
         dk_id = r_k.stdout.decode().strip()
-        r_dk = self.feed_at(t_pub5 + 1_000_000, "--since", str(t_cur5), "--json")
+        self.assertEqual(dk_id, reserved_id)
+        r_dk = self.feed_at(t_pub5 + 1_000_000, "--since", str(cur5), "--json")
         self.assertEqual(r_dk.returncode, 0, (r_dk.stdout, r_dk.stderr))
-        self.assertIn(f"post:{dk_id}", [c["identity"] for c in json.loads(r_dk.stdout)["changes"]])
+        self.assertIn(f"post:{reserved_id}", [c["identity"] for c in json.loads(r_dk.stdout)["changes"]])
 
         # Ordinary archive move of old_jid (31 days later) produces NO fake events; fresh show on archived old_jid DOES emit seen,
         # repeated show does NOT emit a second seen event, and feed --since 0 includes genuine archived seen marks (old_ids[0]).

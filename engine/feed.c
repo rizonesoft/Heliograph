@@ -152,13 +152,13 @@ typedef struct {
     uint64_t clock_now;
     const dir_entry *msgs;
     size_t msg_count;
+    const dir_entry *feeds;
+    size_t feed_count;
     bool feed_dir_missing;
     feed_change *items;
     size_t count, cap;
     feed_gap *gaps;
     size_t gap_count, gap_cap;
-    feed_job_marker *job_markers;
-    size_t job_marker_count, job_marker_cap;
     char **loaded_lanes;
     size_t loaded_lane_count, loaded_lane_cap;
     feed_named_key *loaded_named;
@@ -184,8 +184,6 @@ static void feed_ctx_free(feed_ctx *c) {
         p_free(c->items[i].kind);
         p_free(c->items[i].payload_json);
     }
-    for (size_t i = 0; i < c->job_marker_count; i++) p_free(c->job_markers[i].id);
-    p_free(c->job_markers);
     for (size_t i = 0; i < c->loaded_lane_count; i++) p_free(c->loaded_lanes[i]);
     p_free(c->loaded_lanes);
     p_free(c->loaded_named);
@@ -233,38 +231,31 @@ static void feed_add_gap(feed_ctx *c, const feed_gap *g) {
     c->gaps[c->gap_count++] = *g;
 }
 
-static void feed_add_job_marker(feed_ctx *c, const char *id, bool is_taken, const char *state, uint64_t when_us, unsigned links) {
-    if (c->job_marker_count == c->job_marker_cap) {
-        size_t next = c->job_marker_cap ? c->job_marker_cap * 2 : 16;
-        feed_job_marker *grown = p_alloc(next * sizeof *grown);
-        if (!grown) { c->oom = true, c->damaged = true; return; }
-        if (c->job_marker_count) memcpy(grown, c->job_markers, c->job_marker_count * sizeof *grown);
-        p_free(c->job_markers);
-        c->job_markers = grown, c->job_marker_cap = next;
-    }
-    char *dup = copy(id, len(id));
-    if (!dup) { c->oom = true, c->damaged = true; return; }
-    feed_job_marker *m = &c->job_markers[c->job_marker_count++];
-    *m = (feed_job_marker){.id = dup, .is_taken = is_taken, .when_us = when_us, .links = links};
-    if (state) memcpy(m->state, state, len(state) < sizeof m->state ? len(state) : sizeof m->state - 1);
-}
-
-static const feed_job_marker *feed_find_job_marker(const feed_ctx *c, const char *id) {
-    for (size_t i = 0; i < c->job_marker_count; i++)
-        if (same(c->job_markers[i].id, id)) return &c->job_markers[i];
-    return NULL;
-}
-
-static bool has_msg_name(const feed_ctx *c, const char *name) {
-    size_t lo = 0, hi = c->msg_count;
+static bool find_entry(const dir_entry *arr, size_t count, const char *name, uint64_t *mtime_out) {
+    size_t lo = 0, hi = count;
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
-        int cmp = compare(c->msgs[mid].name, name);
-        if (cmp == 0) return true;
+        int cmp = compare(arr[mid].name, name);
+        if (cmp == 0) {
+            if (mtime_out) *mtime_out = arr[mid].mtime_us;
+            return true;
+        }
         if (cmp < 0) lo = mid + 1;
         else hi = mid;
     }
     return false;
+}
+
+static bool has_msg_name(const feed_ctx *c, const char *name) {
+    return find_entry(c->msgs, c->msg_count, name, NULL);
+}
+
+static bool find_msg_entry(const feed_ctx *c, const char *name, uint64_t *mtime_out) {
+    return find_entry(c->msgs, c->msg_count, name, mtime_out);
+}
+
+static bool find_feed_entry(const feed_ctx *c, const char *name, uint64_t *mtime_out) {
+    return find_entry(c->feeds, c->feed_count, name, mtime_out);
 }
 
 static void sort_dir_entries(dir_entry *items, size_t count) {
@@ -631,11 +622,13 @@ static void ensure_named_session(feed_ctx *c, const char *lane, const char *sess
     else if (sr == S_DAMAGED) feed_note_damage(c, s.why ? s.why : "the sessions cannot be read");
 }
 
-static void emit_silence_episodes(feed_ctx *c, const char *id, const char *lane, const char *session, const char *repo, uint64_t start_us, uint64_t silent_us, bool target) {
-    if (silent_us > UINT64_MAX - start_us || start_us + silent_us > c->clock_now) return;
+static void emit_silence_episodes(feed_ctx *c, const char *id, const char *lane, const char *session, const char *repo, uint64_t start_us, uint64_t end_us, uint64_t silent_us, bool target) {
+    if (end_us <= c->cursor) return;
+    if (silent_us > UINT64_MAX - start_us || start_us + silent_us > end_us) return;
     if (session && *session) ensure_named_session(c, lane, session);
     else ensure_lane_sessions(c, lane);
-    /* 1. Historical episodes closed by a later heartbeat (.gap records). */
+    /* 1. Historical episodes closed by a later heartbeat (.gap records) within [start_us, end_us]. */
+    uint64_t last = start_us;
     for (size_t i = 0; i < c->gap_count; i++) {
         const feed_gap *g = &c->gaps[i];
         if (!same(g->lane, lane)) continue;
@@ -643,54 +636,72 @@ static void emit_silence_episodes(feed_ctx *c, const char *id, const char *lane,
         if (*repo && *g->repository && !same(g->repository, repo)) continue;
         if (g->resumed_us <= start_us) continue;
         uint64_t base = g->prev_us > start_us ? g->prev_us : start_us;
-        if (silent_us <= UINT64_MAX - base) {
-            uint64_t cross = base + silent_us;
-            if (cross <= g->resumed_us) emit_one_silent(c, id, lane, session, cross, target);
-        }
+        uint64_t limit = g->resumed_us < end_us ? g->resumed_us : end_us;
+        if (silent_us <= UINT64_MAX - base && base + silent_us <= limit)
+            emit_one_silent(c, id, lane, session, base + silent_us, target);
+        if (g->resumed_us <= end_us && g->resumed_us > last) last = g->resumed_us;
     }
-    /* 2. Ongoing silence against current session state. */
-    uint64_t last = start_us;
+    /* 2. Final sub-span up to end_us against session heartbeats <= end_us. */
     for (size_t i = 0; i < c->session_count; i++) {
         const session_info *si = &c->sessions[i];
         if (!same(si->lane, lane)) continue;
         if (*session && !same(si->session, session)) continue;
         uint64_t sw = place_session_repo_when(si, repo);
-        if (sw > last) last = sw;
+        if (sw > last && sw <= end_us) last = sw;
     }
-    if (silent_us <= UINT64_MAX - last)
+    if (silent_us <= UINT64_MAX - last && last + silent_us <= end_us)
         emit_one_silent(c, id, lane, session, last + silent_us, target);
 }
 
-static void check_taken_silence(feed_ctx *c, const char *id, char *data, size_t length) {
+static bool read_feed_rel(feed_ctx *c, const char *name, char **data_out, size_t *len_out) {
+    text p = {0};
+    add(&p, c->folder), add(&p, "/feed/"), add(&p, name);
+    p_result rr = p.failed ? P_FAILED : p_read(p.data, MOST_FILE, data_out, len_out);
+    text_free(&p);
+    if (rr == P_OK) return true;
+    if (rr != P_MISSING) feed_note_damage(c, rr == P_HELD ? FOLDER_HELD : "a feed record cannot be read");
+    return false;
+}
+
+static void check_take_span(feed_ctx *c, const char *id, const char *kkkk, char *data, size_t length) {
     if (len(data) != length) { p_free(data); feed_note_damage(c, "a feed record is damaged"); return; }
-    char by[72], sess[72], repo[40] = {0}, when_s[32], link_s[16] = {0}, end[8];
-    uint64_t when_us = 0, link_n = 0;
-    bool ok = kv_field(data, "by", by, sizeof by) && address_ok(by, false)
+    char by[72], sess[72], repo[40] = {0}, when_s[32], end[8];
+    uint64_t when_us = 0, k_num = 0;
+    bool ok = parse_u64_prefix(kkkk, &k_num, NULL)
+              && kv_field(data, "by", by, sizeof by) && address_ok(by, false)
               && kv_field(data, "session", sess, sizeof sess) && session_ok(sess)
               && kv_field(data, "when", when_s, sizeof when_s) && parse_u64_prefix(when_s, &when_us, NULL)
               && kv_field(data, "end", end, sizeof end) && same(end, "yes");
-    bool has_link = kv_field(data, "link", link_s, sizeof link_s) && parse_u64_prefix(link_s, &link_n, NULL);
     (void)kv_field(data, "repository", repo, sizeof repo);
     p_free(data);
     if (!ok) { feed_note_damage(c, "a feed record is damaged"); return; }
-    text post_nm = {0};
-    add(&post_nm, id), add(&post_nm, ".post");
-    bool live_post = !post_nm.failed && has_msg_name(c, post_nm.data);
-    text_free(&post_nm);
-    if (!live_post) return;
-    if (has_link) {
-        text next_lk = {0};
-        add(&next_lk, id), add(&next_lk, ".link."), add_number(&next_lk, link_n + 1, 4);
-        bool superseded = !next_lk.failed && has_msg_name(c, next_lk.data);
-        text_free(&next_lk);
-        if (superseded) return;
+
+    text end_nm = {0};
+    add(&end_nm, id), add(&end_nm, ".end."), add_number(&end_nm, k_num + 1, 4);
+    uint64_t end_mt = 0;
+    bool has_end = !end_nm.failed && find_feed_entry(c, end_nm.data, &end_mt);
+    uint64_t end_us = c->clock_now;
+    if (has_end) {
+        if (end_mt <= c->cursor) { text_free(&end_nm); return; }
+        char *edata = NULL;
+        size_t elen = 0;
+        if (!read_feed_rel(c, end_nm.data, &edata, &elen)) { text_free(&end_nm); return; }
+        char ewhen_s[32], eend[8];
+        bool eok = len(edata) == elen && kv_field(edata, "when", ewhen_s, sizeof ewhen_s)
+                   && parse_u64_prefix(ewhen_s, &end_us, NULL)
+                   && kv_field(edata, "end", eend, sizeof eend) && same(eend, "yes");
+        p_free(edata);
+        if (!eok) { text_free(&end_nm); feed_note_damage(c, "a feed record is damaged"); return; }
     }
+    text_free(&end_nm);
+    if (end_us <= c->cursor) return;
+
     char proj[36] = {0};
     size_t pn = 0;
     while (by[pn] && by[pn] != '/' && pn + 1 < sizeof proj) proj[pn] = by[pn], pn++;
     uint64_t silent_us = 0;
     if (!feed_silent_us(c, proj, &silent_us)) return;
-    emit_silence_episodes(c, id, by, sess, repo, when_us, silent_us, false);
+    emit_silence_episodes(c, id, by, sess, repo, when_us, end_us, silent_us, false);
 }
 
 static bool validate_live_seen_name(feed_ctx *c, const char *name, bool *found_out) {
@@ -711,6 +722,41 @@ static bool validate_live_seen_name(feed_ctx *c, const char *name, bool *found_o
     return true;
 }
 
+static bool read_feed_when(feed_ctx *c, const char *name, uint64_t *when_out, char *state_out, size_t state_room) {
+    char *data = NULL;
+    size_t length = 0;
+    if (!read_feed_rel(c, name, &data, &length)) return false;
+    char when_s[32], end[8];
+    bool ok = len(data) == length && kv_field(data, "when", when_s, sizeof when_s)
+              && parse_u64_prefix(when_s, when_out, NULL)
+              && kv_field(data, "end", end, sizeof end) && same(end, "yes");
+    if (ok && state_out && state_room) ok = kv_field(data, "state", state_out, state_room);
+    p_free(data);
+    if (!ok) { feed_note_damage(c, "a feed record is damaged"); return false; }
+    return true;
+}
+
+static bool cap_target_alert_end(feed_ctx *c, const char *id, const char *proj, unsigned links, uint64_t *end_us, bool *skip_out) {
+    *skip_out = false;
+    if (!*proj) return true;
+    text anm = {0};
+    add(&anm, id), add(&anm, ".seen."), add(&anm, proj), add(&anm, "+owner~"), add_number(&anm, links, 0);
+    if (anm.failed) { text_free(&anm); c->oom = true, c->damaged = true; return false; }
+    uint64_t alert_mt = 0;
+    bool has = find_msg_entry(c, anm.data, &alert_mt);
+    if (has) {
+        if (alert_mt <= c->cursor) { text_free(&anm); *skip_out = true; return true; }
+        bool acked = false;
+        bool ok = validate_live_seen_name(c, anm.data, &acked);
+        text_free(&anm);
+        if (!ok) return false;
+        if (acked && alert_mt < *end_us) *end_us = alert_mt;
+        return true;
+    }
+    text_free(&anm);
+    return true;
+}
+
 static void check_target_silence(feed_ctx *c, const char *id, char *data, size_t length) {
     if (len(data) != length) { p_free(data); feed_note_damage(c, "a feed record is damaged"); return; }
     char to[72], for_s[72], repo[40] = {0}, kind[16], time_s[32], end[8];
@@ -724,61 +770,49 @@ static void check_target_silence(feed_ctx *c, const char *id, char *data, size_t
     p_free(data);
     if (!ok) { feed_note_damage(c, "a feed record is damaged"); return; }
 
-    text post_nm = {0};
-    add(&post_nm, id), add(&post_nm, ".post");
-    bool live_post = !post_nm.failed && has_msg_name(c, post_nm.data);
-    text_free(&post_nm);
-    if (!live_post) return; /* archived or removed */
+    char proj[36] = {0};
+    size_t pn = 0;
+    while (to[pn] && to[pn] != '/' && pn + 1 < sizeof proj) proj[pn] = to[pn], pn++;
+    uint64_t silent_us = 0;
+    if (!feed_silent_us(c, proj, &silent_us)) return;
 
-    uint64_t since = sent_us;
-    unsigned links = 0;
     bool job_msg = same(kind, "request") || same(kind, "handoff");
     if (job_msg) {
-        const feed_job_marker *jm = feed_find_job_marker(c, id);
-        if (jm) {
-            if (jm->is_taken) return; /* currently taken: handled by .taken, 0 link reads */
-            if (same(jm->state, "done") || same(jm->state, "refused")) return; /* closed: 0 link reads */
-            if (same(jm->state, "released")) {
-                since = jm->when_us;
-                links = jm->links;
-            }
-        } else {
-            text lk0 = {0};
-            add(&lk0, id), add(&lk0, ".link.0000");
-            bool any_link = !lk0.failed && has_msg_name(c, lk0.data);
-            text_free(&lk0);
-            if (any_link) {
-                unsigned max_k = 0;
-                while (max_k + 1 < MOST_LINKS) {
-                    text nxt = {0};
-                    add(&nxt, id), add(&nxt, ".link."), add_number(&nxt, max_k + 1, 4);
-                    bool has = !nxt.failed && has_msg_name(c, nxt.data);
-                    text_free(&nxt);
-                    if (!has) break;
-                    max_k++;
+        /* Span 0: [sent_us, take.0000.when or clock_now] */
+        uint64_t tk0_mt = 0, span0_end = c->clock_now;
+        text tk0_nm = {0};
+        add(&tk0_nm, id), add(&tk0_nm, ".take.0000");
+        bool has_tk0 = !tk0_nm.failed && find_feed_entry(c, tk0_nm.data, &tk0_mt);
+        if (!has_tk0 || tk0_mt > c->cursor) {
+            bool span_ok = !has_tk0 || read_feed_when(c, tk0_nm.data, &span0_end, NULL, 0);
+            bool skip = false;
+            if (span_ok && cap_target_alert_end(c, id, proj, 0, &span0_end, &skip) && !skip)
+                emit_silence_episodes(c, id, to, for_s, repo, sent_us, span0_end, silent_us, true);
+        }
+        text_free(&tk0_nm);
+        /* Subsequent open spans: each end.<k> with state == released up to take.<k+1> or clock_now. */
+        for (unsigned k = 1; k < MOST_LINKS && !c->oom; k += 2) {
+            text enm = {0}, tnm = {0};
+            add(&enm, id), add(&enm, ".end."), add_number(&enm, k, 4);
+            add(&tnm, id), add(&tnm, ".take."), add_number(&tnm, k + 1, 4);
+            uint64_t end_mt = 0, ntk_mt = 0;
+            bool has_e = !enm.failed && find_feed_entry(c, enm.data, &end_mt);
+            if (!has_e) { text_free(&enm), text_free(&tnm); break; }
+            bool has_nt = !tnm.failed && find_feed_entry(c, tnm.data, &ntk_mt);
+            if (!has_nt || ntk_mt > c->cursor) {
+                char st[16] = {0};
+                uint64_t rel_us = 0, sp_end = c->clock_now;
+                if (read_feed_when(c, enm.data, &rel_us, st, sizeof st) && same(st, "released")) {
+                    bool sp_ok = !has_nt || read_feed_when(c, tnm.data, &sp_end, NULL, 0);
+                    bool skip = false;
+                    if (sp_ok && cap_target_alert_end(c, id, proj, k + 1, &sp_end, &skip) && !skip)
+                        emit_silence_episodes(c, id, to, for_s, repo, rel_us, sp_end, silent_us, true);
                 }
-                text lp = {0};
-                add(&lp, c->folder), add(&lp, "/messages/"), add(&lp, id), add(&lp, ".link."), add_number(&lp, max_k, 4);
-                char *ldata = NULL;
-                size_t llen = 0;
-                p_result lr = lp.failed ? P_FAILED : p_read(lp.data, MOST_FILE, &ldata, &llen);
-                text_free(&lp);
-                if (lr == P_MISSING) return;
-                if (lr != P_OK) { feed_note_damage(c, lr == P_HELD ? FOLDER_HELD : "a step of this job cannot be read"); return; }
-                char what[16], by[72], sess[72], when[24], lend[8];
-                uint64_t step_us = 0;
-                bool lok = len(ldata) == llen && kv_field(ldata, "state", what, sizeof what) && kv_field(ldata, "by", by, sizeof by) && address_ok(by, false)
-                           && kv_field(ldata, "session", sess, sizeof sess) && session_ok(sess)
-                           && kv_field(ldata, "time", when, sizeof when) && read_time(when, &step_us)
-                           && kv_field(ldata, "end", lend, sizeof lend) && same(lend, "yes");
-                p_free(ldata);
-                if (!lok) { feed_note_damage(c, "a step of this job is damaged"); return; }
-                if (!same(what, "released")) return;
-                since = step_us;
-                links = max_k + 1;
             }
+            text_free(&enm), text_free(&tnm);
         }
     } else {
+        uint64_t end_us = c->clock_now;
         text h = {0}, snm = {0};
         add_sha256_hex(&h, for_s, len(for_s));
         add(&snm, id), add(&snm, ".seen.");
@@ -788,34 +822,21 @@ static void check_target_silence(feed_ctx *c, const char *id, char *data, size_t
         else snm.failed = true;
         text_free(&h);
         if (snm.failed) { text_free(&snm); c->oom = true, c->damaged = true; return; }
-        bool seen = false;
-        bool ok_seen = validate_live_seen_name(c, snm.data, &seen);
-        text_free(&snm);
-        if (!ok_seen || seen) return;
-    }
-
-    char proj[36] = {0};
-    size_t pn = 0;
-    while (to[pn] && to[pn] != '/' && pn + 1 < sizeof proj) proj[pn] = to[pn], pn++;
-    /* Check owner alert mark in msg_names (~links). */
-    if (*proj) {
-        text anm = {0};
-        add(&anm, id), add(&anm, ".seen."), add(&anm, proj), add(&anm, "+owner~"), add_number(&anm, links, 0);
-        if (!anm.failed) {
-            bool acked = false;
-            bool ok_ack = validate_live_seen_name(c, anm.data, &acked);
-            text_free(&anm);
-            if (!ok_ack || acked) return;
+        uint64_t seen_mt = 0;
+        if (find_msg_entry(c, snm.data, &seen_mt)) {
+            if (seen_mt <= c->cursor) { text_free(&snm); return; }
+            bool seen = false;
+            bool ok_seen = validate_live_seen_name(c, snm.data, &seen);
+            text_free(&snm);
+            if (!ok_seen) return;
+            if (seen && seen_mt < end_us) end_us = seen_mt;
         } else {
-            text_free(&anm);
-            c->oom = true, c->damaged = true;
-            return;
+            text_free(&snm);
         }
+        bool skip = false;
+        if (!cap_target_alert_end(c, id, proj, 0, &end_us, &skip) || skip) return;
+        emit_silence_episodes(c, id, to, for_s, repo, sent_us, end_us, silent_us, true);
     }
-
-    uint64_t silent_us = 0;
-    if (!feed_silent_us(c, proj, &silent_us)) return;
-    emit_silence_episodes(c, id, to, for_s, repo, since, silent_us, true);
 }
 
 static void scan_feed_dir(feed_ctx *c) {
@@ -830,10 +851,13 @@ static void scan_feed_dir(feed_ctx *c) {
         text_free(&dir); dir_entries_free(&de);
         return;
     }
-    /* Pass 1: .working, .overlap, .aseen, .gap, .closed (so gaps and job markers are loaded first). */
+    sort_dir_entries(de.items, de.count);
+    c->feeds = de.items;
+    c->feed_count = de.count;
+    /* Pass 1: .working, .overlap, .aseen, .silent, and .gap records. */
     for (size_t i = 0; i < de.count && !c->oom; i++) {
         const char *nm = de.items[i].name;
-        if (ends_with(nm, ".part")) continue;
+        if (ends_with(nm, ".part") || same(nm, ".seeded")) continue;
         uint64_t mt = de.items[i].mtime_us;
         size_t n = len(nm);
         bool is_work = n > 8 && same(nm + n - 8, ".working");
@@ -841,17 +865,8 @@ static void scan_feed_dir(feed_ctx *c) {
         bool is_aseen = n > 6 && same(nm + n - 6, ".aseen");
         bool is_gap = n > 4 && same(nm + n - 4, ".gap");
         bool is_silent = n > 7 && same(nm + n - 7, ".silent");
-        bool is_closed = n > 7 && same(nm + n - 7, ".closed");
-        bool is_taken = n > 6 && same(nm + n - 6, ".taken");
-        if (is_taken) {
-            char *id = copy(nm, n - 6);
-            if (!id) { c->oom = true, c->damaged = true; break; }
-            feed_add_job_marker(c, id, true, "taken", 0, 0);
-            p_free(id);
-            continue;
-        }
-        if (!is_work && !is_ov && !is_aseen && !is_gap && !is_silent && !is_closed) continue;
-        if (is_work || is_ov || is_aseen || is_gap || is_silent) {
+        if (!is_work && !is_ov && !is_aseen && !is_gap && !is_silent) continue;
+        if (!is_gap) {
             uint64_t when = 0;
             bool have_w = parse_u64_prefix(nm, &when, NULL);
             if (mt <= c->cursor && (!have_w || when <= c->cursor)) continue;
@@ -953,56 +968,60 @@ static void scan_feed_dir(feed_ctx *c) {
             p_free(data);
             if (!ok) { feed_note_damage(c, "a feed record is damaged"); continue; }
             emit_one_silent(c, sid, lane, sess, when, same(targ_s, "1"));
-        } else if (is_closed) {
-            char st[16] = {0}, when_s[32] = {0}, links_s[16] = {0}, end[8] = {0};
-            uint64_t when_us = 0, links_u = 0;
-            bool ok = len(data) == length && kv_field(data, "state", st, sizeof st)
-                      && kv_field(data, "when", when_s, sizeof when_s) && parse_u64_prefix(when_s, &when_us, NULL)
-                      && kv_field(data, "links", links_s, sizeof links_s) && parse_u64_prefix(links_s, &links_u, NULL)
-                      && kv_field(data, "end", end, sizeof end) && same(end, "yes");
-            p_free(data);
-            if (!ok) { feed_note_damage(c, "a feed record is damaged"); continue; }
-            char *id = copy(nm, n - 7);
-            if (!id) { c->oom = true, c->damaged = true; break; }
-            feed_add_job_marker(c, id, false, st, when_us, (unsigned)links_u);
-            p_free(id);
         }
     }
-    /* Pass 2: .taken and .target silence evaluation (now that .gap records are loaded). */
+    /* Pass 2: .take.<kkkk> and .target silence evaluation (now that .gap records and feed_entries are loaded). */
     for (size_t i = 0; i < de.count && !c->oom; i++) {
         const char *nm = de.items[i].name;
-        if (ends_with(nm, ".part")) continue;
+        if (ends_with(nm, ".part") || same(nm, ".seeded")) continue;
         size_t n = len(nm);
-        bool is_taken = n > 6 && same(nm + n - 6, ".taken");
         bool is_target = n > 7 && same(nm + n - 7, ".target");
-        if (!is_taken && !is_target) continue;
-        text p = {0};
-        add(&p, dir.data), add(&p, "/"), add(&p, nm);
-        char *data = NULL;
-        size_t length = 0;
-        p_result rr = p.failed ? P_FAILED : p_read(p.data, MOST_FILE, &data, &length);
-        text_free(&p);
-        if (rr == P_MISSING) continue;
-        if (rr != P_OK) { feed_note_damage(c, rr == P_HELD ? FOLDER_HELD : "a feed record cannot be read"); continue; }
-        if (is_taken) {
-            char *id = copy(nm, n - 6);
-            if (!id) { p_free(data); c->oom = true, c->damaged = true; break; }
-            check_taken_silence(c, id, data, length);
+        const char *dot = nm;
+        while (*dot && *dot != '.') dot++;
+        bool is_take = *dot == '.' && starts(dot + 1, "take.") && len(dot + 6) == 4;
+        if (!is_take && !is_target) continue;
+        if (is_take) {
+            char *id = copy(nm, (size_t)(dot - nm));
+            const char *kkkk = dot + 6;
+            uint64_t k_num = 0;
+            if (!id) { c->oom = true, c->damaged = true; break; }
+            if (parse_u64_prefix(kkkk, &k_num, NULL)) {
+                text end_nm = {0};
+                add(&end_nm, id), add(&end_nm, ".end."), add_number(&end_nm, k_num + 1, 4);
+                uint64_t end_mt = 0;
+                bool skip_early = !end_nm.failed && find_feed_entry(c, end_nm.data, &end_mt) && end_mt <= c->cursor;
+                text_free(&end_nm);
+                if (skip_early) { p_free(id); continue; }
+            }
+            char *data = NULL;
+            size_t length = 0;
+            if (read_feed_rel(c, nm, &data, &length))
+                check_take_span(c, id, kkkk, data, length);
             p_free(id);
         } else {
             char *id = copy(nm, n - 7);
-            if (!id) { p_free(data); c->oom = true, c->damaged = true; break; }
-            check_target_silence(c, id, data, length);
+            if (!id) { c->oom = true, c->damaged = true; break; }
+            text post_nm = {0};
+            add(&post_nm, id), add(&post_nm, ".post");
+            bool live_post = !post_nm.failed && has_msg_name(c, post_nm.data);
+            text_free(&post_nm);
+            if (!live_post) { p_free(id); continue; }
+            char *data = NULL;
+            size_t length = 0;
+            if (read_feed_rel(c, nm, &data, &length))
+                check_target_silence(c, id, data, length);
             p_free(id);
         }
     }
+    c->feeds = NULL;
+    c->feed_count = 0;
     text_free(&dir);
     dir_entries_free(&de);
 }
 
-/* Pre-upgrade compatibility: jobs that already have <id>.link.0000 but no feed/<id>.taken or feed/<id>.closed
-   marker in feed/ are checked from their highest link without opening .post bodies. */
+/* Pre-upgrade compatibility: only when feed/ does not exist yet on disk, check taken jobs and targeted posts. */
 static void scan_preupgrade_taken(feed_ctx *c) {
+    if (!c->feed_dir_missing) return;
     for (size_t i = 0; i < c->msg_count && !c->oom; i++) {
         const char *nm = c->msgs[i].name;
         const char *dot = nm;
@@ -1011,7 +1030,6 @@ static void scan_preupgrade_taken(feed_ctx *c) {
         size_t id_n = (size_t)(dot - nm);
         char *id = copy(nm, id_n);
         if (!id) { c->oom = true, c->damaged = true; break; }
-        if (feed_find_job_marker(c, id)) { p_free(id); continue; }
         text post_nm = {0};
         add(&post_nm, id), add(&post_nm, ".post");
         bool live = !post_nm.failed && has_msg_name(c, post_nm.data);
@@ -1048,7 +1066,7 @@ static void scan_preupgrade_taken(feed_ctx *c) {
                 while (by[pn] && by[pn] != '/' && pn + 1 < sizeof proj) proj[pn] = by[pn], pn++;
                 uint64_t silent_us = 0;
                 if (feed_silent_us(c, proj, &silent_us))
-                    emit_silence_episodes(c, id, by, sess, "", step_us, silent_us, false);
+                    emit_silence_episodes(c, id, by, sess, "", step_us, c->clock_now, silent_us, false);
             }
         } else if (rr != P_MISSING) {
             feed_note_damage(c, rr == P_HELD ? FOLDER_HELD : "a step of this job cannot be read");
@@ -1058,15 +1076,23 @@ static void scan_preupgrade_taken(feed_ctx *c) {
 }
 
 /* Pre-upgrade compatibility: only when feed/ does not exist yet on disk, scan live .post files for
-   targeted messages (for_session) so pre-upgrade targeted posts still emit their silence crossings. */
+   targeted messages (for_session), skipping old posts when cursor > 0 and outside the threshold window. */
 static void scan_preupgrade_targets(feed_ctx *c) {
     if (!c->feed_dir_missing) return;
+    uint64_t def_sil = (uint64_t)PLACE_SILENT_DEFAULT * 60000000ull;
     for (size_t i = 0; i < c->msg_count && !c->oom; i++) {
         const char *nm = c->msgs[i].name;
         size_t n = len(nm);
         if (n <= 5 || !same(nm + n - 5, ".post")) continue;
         char *id = copy(nm, n - 5);
         if (!id) { c->oom = true, c->damaged = true; break; }
+        if (c->cursor > 0 && c->msgs[i].mtime_us <= c->cursor) {
+            uint64_t id_us = 0;
+            if (parse_id_us(id, &id_us) && def_sil <= UINT64_MAX - id_us && id_us + def_sil <= c->cursor) {
+                /* Only skip if no newer session could have pushed its silence crossing past cursor. */
+                if (c->clock_now > c->cursor + def_sil) { p_free(id); continue; }
+            }
+        }
         text p = {0};
         add(&p, c->folder), add(&p, "/messages/"), add(&p, nm);
         char *data = NULL;
