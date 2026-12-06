@@ -1,0 +1,89 @@
+{
+  "ref": "D01 T02 \u00a74",
+  "title": "Lanes with sessions and counts",
+  "implementation_sha": "22234cdbefcfb4f6125b6f9e91554c8070fdef75",
+  "date": "2026-12-06",
+  "reviews": [
+    {
+      "round": 1,
+      "report": "docs/reviews/01-heliograph/D01-T02-s4.md",
+      "verdict": "fixed"
+    }
+  ],
+  "checks": [
+    "python3 ../SDK/tools/app_build.py . -> Ran 375 tests in 696.704s, OK (skipped=43)",
+    "Windows native Lanes -> Ran 5 tests in 7.748s, OK",
+    "CI build.yml at 22234cdbefcf -> green https://github.com/rizonesoft/Heliograph/actions/runs/47609170303"
+  ],
+  "completion": {
+    "report": "docs/reviews/01-heliograph/D01-T02-s4.md",
+    "verdict": "reconciled",
+    "candidate": "22234cdbefcfb4f6125b6f9e91554c8070fdef75",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "filed": []
+  },
+  "rounds_spent": 1,
+  "round_cap": 33,
+  "plan": {
+    "report": "docs/reviews/01-heliograph/D01-T02-s4.md",
+    "candidate": "a299612d866302af61fbe861ce4969143d3b4d3f",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "effort": "medium",
+    "lenses": [
+      "plan"
+    ]
+  },
+  "schedule_sha": "a299612d866302af61fbe861ce4969143d3b4d3f",
+  "schedule": {
+    "policy": "three-pass",
+    "pass_cap": 33,
+    "blocking": [
+      "P1",
+      "P2"
+    ],
+    "plan": {
+      "effort": "medium",
+      "lenses": [
+        "plan"
+      ]
+    },
+    "rounds": [
+      {
+        "effort": "medium",
+        "lenses": [
+          "adversarial",
+          "integration",
+          "source-defect",
+          "consistency",
+          "quality",
+          "optimization",
+          "design"
+        ]
+      }
+    ],
+    "completion": {
+      "effort": "low",
+      "lenses": [
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "reconciliation": {
+      "effort": "low",
+      "lenses": [
+        "adversarial",
+        "integration",
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "lenses": {
+      "thread-safety": "Which state is reached from two threads (UI, worker, callback, timer) without one lock or atomic owning it, and which lock order, wait, cancellation or teardown can deadlock or run after its owner is gone?",
+      "memory-safety": "Which pointer, reference, view, handle or iterator can outlive what it refers to, and which size, index or cast is trusted unchecked?"
+    }
+  },
+  "passes_spent": 4,
+  "pass_cap": 33
+}
