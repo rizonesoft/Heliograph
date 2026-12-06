@@ -14493,13 +14493,20 @@ class Feed(Base):
         clean_env = {k: v for k, v in os.environ.items() if k not in ("HELIO_AS", "HELIO_STORE", "HELIO_SESSION", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID")}
         rm = subprocess.run([str(PROGRAM), "--store", str(self.store), "feed", "--since"], stdin=subprocess.DEVNULL, capture_output=True, timeout=30, cwd=self.neutral, env=clean_env)
         self.assertEqual(rm.returncode, 2)
-        self.assertIn("an option has no value", rm.stderr.decode())
+        self.assertIn("--since must be a time in microseconds", rm.stderr.decode())
 
-        # --since on non-feed command -> exit 2.
-        for other in ("log", "inbox"):
-            ro = run_at(self.store, t0, other, "--since", "0", me="os/a", cwd=self.neutral)
-            self.assertEqual(ro.returncode, 2, (other, ro.stderr))
+        # --since on non-feed command (including help, init, archive, log, inbox) -> exit 2 without mutating store.
+        snap_before = self.store_snapshot()
+        for cmd_args in (("help", "--since", "0"), ("archive", "--since", "0"), ("log", "--since", "0"), ("inbox", "--since", "0")):
+            ro = run_at(self.store, t0, *cmd_args, me="os/a", cwd=self.neutral)
+            self.assertEqual(ro.returncode, 2, (cmd_args, ro.stderr))
             self.assertIn("--since is only for feed", ro.stderr.decode())
+        init_dir = self.neutral / "uninit-since-store"
+        r_init = run_at(init_dir, t0, "init", "--since", "0", me=None, cwd=self.neutral)
+        self.assertEqual(r_init.returncode, 2, (r_init.stdout, r_init.stderr))
+        self.assertIn("--since is only for feed", r_init.stderr.decode())
+        self.assertFalse(init_dir.exists())
+        self.assertEqual(snap_before, self.store_snapshot())
 
         # Max valid uint64 -> exit 1 empty envelope with next == max uint64.
         max_u64 = "18446744073709551615"
@@ -14561,7 +14568,10 @@ class Feed(Base):
         self.assertEqual(run_at(self.store, t0 + 70_000, "landed", old_jid, "abcdef1", "--session", "s1", me="os/dev").returncode, 0)
         self.assertEqual(run_at(self.store, t0 + 80_000, "done", old_jid, "ok", "--session", "s1", me="os/dev").returncode, 0)
         self.assertEqual(run_at(self.store, t0 + 90_000, "show", old_ids[0], me="os/dev").returncode, 0)
+        self.assertEqual(run_at(self.store, t0 + 95_000, "tell", "os/dev", "Old targeted", "--for-session", "s-old-targ", me="os/lead", body=b"old-t").returncode, 0)
         self.assertEqual(run_at(self.store, t0 + 100_000, "working", "engine/old.c", me="os/dev", cwd=repo).returncode, 0)
+        # Leftover .part temp file in messages/ must be ignored, not treated as damage.
+        put(self.store / "messages" / f"{old_ids[0]}.seen.os+dev.1234.part", "seen\n")
 
         # Align file mtimes to t0 on Windows too (on Linux --now already sets futimens).
         t0_sec = t0 / 1_000_000
@@ -14583,9 +14593,11 @@ class Feed(Base):
         vf = json.loads(rf.stdout)
         self.assertEqual([c["identity"] for c in vf["changes"]], [f"post:{new_id}"])
         opened = [line.strip() for line in read_log.read_text(encoding="utf-8").splitlines() if line.strip()]
-        store_reads = [p for p in opened if os.path.basename(p) != "helio.conf"]
-        self.assertEqual(len(store_reads), 1, opened)
-        self.assertTrue(store_reads[0].endswith(f"{new_id}.post"), store_reads)
+        msg_reads = [p for p in opened if "/messages/" in p]
+        work_reads = [p for p in opened if "/working/" in p]
+        self.assertEqual(len(msg_reads), 1, opened)
+        self.assertTrue(msg_reads[0].endswith(f"{new_id}.post"), msg_reads)
+        self.assertEqual(work_reads, [], opened)
 
         # 3. Verify all 7 change kinds: two rapid working declarations + ended overlap, clock-only silence crossing + heartbeat + second crossing,
         #    targeted silence crossing, delayed keyed retry, archived-only seen mark, interrupted move dedup, ordinary archive move (no fake event).
@@ -14615,9 +14627,13 @@ class Feed(Base):
         self.assertEqual(len(sil1), 1)
         self.assertEqual(sil1[0]["identity"], f"silent:{sj_id}:{t_cross1}")
         self.assertIs(sil1[0]["payload"]["target"], False)
-        # Heartbeat ends silence; second crossing after another 120m produces a distinct identity!
+        # Heartbeat ends silence; polling from BEFORE t_cross1 STILL reconstructs t_cross1, and second crossing after another 120m produces a distinct identity!
         t_hb = t_cross1 + 20_000_000
         self.assertEqual(run_at(self.store, t_hb, "hello", "claude", "--session", "s-sil", me="os/dev").returncode, 0)
+        r_hist = self.feed_at(t_hb + 1_000_000, "--since", str(t_cross1 - 1_000_000), "--json")
+        self.assertEqual(r_hist.returncode, 0, (r_hist.stdout, r_hist.stderr))
+        sil_hist = [c for c in json.loads(r_hist.stdout)["changes"] if c["kind"] == "silent" and c["payload"]["id"] == sj_id]
+        self.assertEqual([s["identity"] for s in sil_hist], [f"silent:{sj_id}:{t_cross1}"])
         t_cross2 = t_hb + 120 * 60 * 1_000_000
         r_s2 = self.feed_at(t_cross2 + 10_000_000, "--since", str(t_cross2 - 1_000_000), "--json")
         self.assertEqual(r_s2.returncode, 0, (r_s2.stdout, r_s2.stderr))
@@ -14649,7 +14665,8 @@ class Feed(Base):
         self.assertEqual(r_dk.returncode, 0, (r_dk.stdout, r_dk.stderr))
         self.assertIn(f"post:{dk_id}", [c["identity"] for c in json.loads(r_dk.stdout)["changes"]])
 
-        # Ordinary archive move of old_jid (31 days later) produces NO fake events; fresh show on archived old_jid DOES emit seen!
+        # Ordinary archive move of old_jid (31 days later) produces NO fake events; fresh show on archived old_jid DOES emit seen,
+        # repeated show does NOT emit a second seen event, and feed --since 0 includes genuine archived seen marks (old_ids[0]).
         t_arch = t_pub5 + 31 * 86400 * 1_000_000
         self.assertEqual(run_at(self.store, t_arch, "archive", me=None).returncode, 0)
         r_after_arch = self.feed_at(t_arch + 1_000_000, "--since", str(t_arch - 1_000_000), "--json")
@@ -14658,6 +14675,34 @@ class Feed(Base):
         r_aseen = self.feed_at(t_arch + 3_000_000, "--since", str(t_arch + 1_000_000), "--json")
         self.assertEqual(r_aseen.returncode, 0, (r_aseen.stdout, r_aseen.stderr))
         self.assertIn(f"seen:{old_jid}:os/dev", [c["identity"] for c in json.loads(r_aseen.stdout)["changes"]])
+        self.assertEqual(run_at(self.store, t_arch + 4_000_000, "show", old_jid, me="os/dev").returncode, 0)
+        r_aseen2 = self.feed_at(t_arch + 5_000_000, "--since", str(t_arch + 3_500_000), "--json")
+        self.assertEqual(r_aseen2.returncode, 1, (r_aseen2.stdout, r_aseen2.stderr))
+        r_since0 = self.feed_at(t_arch + 5_000_000, "--since", "0", "--json")
+        self.assertEqual(r_since0.returncode, 0, (r_since0.stdout, r_since0.stderr))
+        self.assertIn(f"seen:{old_ids[0]}:os/dev", [c["identity"] for c in json.loads(r_since0.stdout)["changes"]])
+
+        # Huge silent threshold (307445734561 minutes) must not overflow uint64 into immediate silence,
+        # and a damaged working/<lane> record must surface exit 3 with damaged=True.
+        (self.store / "silent").mkdir(exist_ok=True)
+        put(self.store / "silent" / "os", "307445734561\n")
+        try:
+            r_huge = run_at(self.store, t_arch + 6_000_000, "tell", "os/dev", "Huge silent", "--for-session", "s-huge", me="os/lead", body=b"h")
+            huge_id = r_huge.stdout.decode().strip()
+            r_hfeed = self.feed_at(t_arch + 7_000_000, "--since", str(t_arch + 5_000_000), "--json")
+            self.assertEqual(r_hfeed.returncode, 0, (r_hfeed.stdout, r_hfeed.stderr))
+            self.assertEqual([c for c in json.loads(r_hfeed.stdout)["changes"] if c["kind"] == "silent" and c["payload"]["id"] == huge_id], [])
+        finally:
+            (self.store / "silent" / "os").unlink(missing_ok=True)
+        bad_work = self.store / "working" / "os+badwork"
+        put(bad_work, "not-a-timestamp\nbad\n")
+        os.utime(bad_work, ((t_arch + 8_000_000) / 1_000_000, (t_arch + 8_000_000) / 1_000_000))
+        try:
+            r_bw = self.feed_at(t_arch + 9_000_000, "--since", str(t_arch + 7_000_000), "--json")
+            self.assertEqual(r_bw.returncode, 3, (r_bw.stdout, r_bw.stderr))
+            self.assertIs(json.loads(r_bw.stdout).get("damaged"), True)
+        finally:
+            bad_work.unlink(missing_ok=True)
 
         # Interrupted-move dedup: a post present in both messages/ and archive/<YYYY-MM>/ yields 1 row, not 2.
         mon_dir = self.store / "archive" / time.strftime("%Y-%m", time.gmtime(t1 // 1_000_000))
@@ -14731,6 +14776,18 @@ class Feed(Base):
         self.assertEqual([c["identity"] for c in v2["changes"]], [f"post:{id2}", f"post:{id1}"])
         self.assertEqual(v2["next"], t1_us - 120_000_000)
 
+        # Equal-timestamp tie-break: two posts at the exact same microsecond sort lexicographically by identity.
+        r3a = run_at(self.store, t1_us + 5_000_000, "tell", "os/dev", "Tie A", me="os/lead", body=b"a")
+        r3b = run_at(self.store, t1_us + 5_000_000, "tell", "os/dev", "Tie B", me="os/lead", body=b"b")
+        id3a = r3a.stdout.decode().strip()
+        id3b = r3b.stdout.decode().strip()
+        for pid in (id3a, id3b):
+            os.utime(self.store / "messages" / f"{pid}.post", ((t1_us + 5_000_000) / 1_000_000, (t1_us + 5_000_000) / 1_000_000))
+        r_tie = self.feed_at(t1_us + 6_000_000, "--since", str(t1_us + 1_000_000), "--json")
+        self.assertEqual(r_tie.returncode, 0)
+        tie_ids = [c["identity"] for c in json.loads(r_tie.stdout)["changes"] if c["identity"] in (f"post:{id3a}", f"post:{id3b}")]
+        self.assertEqual(tie_ids, sorted([f"post:{id3a}", f"post:{id3b}"]))
+
     def test_identities_are_stable(self):
         t0 = 1_800_800_000_000_000
         rj = run_at(self.store, t0, "ask", "os/dev", "Stable job", me="os/lead", body=b"j")
@@ -14779,13 +14836,16 @@ class Feed(Base):
         self.assertEqual(vb["next"], t0)  # retry-safe: did NOT advance past unreadable event!
         self.assertIn(f"post:{gid}", [c["identity"] for c in vb["changes"]])
 
-        # After repair, retrying with vb["next"] succeeds and advances next!
-        bad_post.unlink()
+        # After repair (replace bad_post with a valid post body instead of deleting it), retrying with vb["next"] returns the repaired event and advances next!
+        repaired_id = f"{t0 + 1_000_000}-bad001"
+        repaired_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime((t0 + 1_000_000) // 1_000_000))
+        put(bad_post, f"id: {repaired_id}\ntime: {repaired_iso}\nfrom: os/lead\nto: os/dev\nfor_session: \nrepository: \nkind: headsup\nabout: \nurgency: next\nre: \ndue: \nlength: 2\nsubject: Repaired\n\nok")
+        os.utime(bad_post, ((t0 + 1_000_000) / 1_000_000, (t0 + 1_000_000) / 1_000_000))
         r_rec = self.feed_at(t0 + 4_000_000, "--since", str(vb["next"]), "--json")
         self.assertEqual(r_rec.returncode, 0, (r_rec.stdout, r_rec.stderr))
         vr = json.loads(r_rec.stdout)
-        self.assertEqual([c["identity"] for c in vr["changes"]], [f"post:{gid}"])
-        self.assertGreater(vr["next"], 0)
+        self.assertEqual([c["identity"] for c in vr["changes"]], [f"post:{repaired_id}", f"post:{gid}"])
+        self.assertEqual(vr["next"], (t0 + 2_000_000) - 120_000_000)
 
         # 3. Windows held archive folder -> exit 3, held=True, retry-safe next == cursor, recovery after release.
         if ON_WINDOWS:

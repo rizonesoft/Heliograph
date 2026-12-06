@@ -255,7 +255,7 @@ static bool parse(options *o, int count, char **args) {
                                : NULL;
             if (value) {
                 o->optioned = true;
-                if (++i == count) return o->why = "an option has no value", false;
+                if (++i == count) return o->why = (value == &o->since_word) ? "--since must be a time in microseconds" : "an option has no value", false;
                 *value = args[i];
                 if (value == &o->folder) o->from_default = false;
                 if (value == &o->me) o->me_flag = true;
@@ -2737,7 +2737,7 @@ static int feed_command(options *o) {
         json_list *f = fields();
         json_key(f, "changes"), add(f->out, "["), add(f->out, fr.changes_json.data ? fr.changes_json.data : ""), add(f->out, "]");
         json_put_number(f, "next", fr.next);
-        if (f->out->failed) {
+        if (f->out->failed || fr.changes_json.failed) {
             text_free(&reply.fields);
             reply.members = (json_list){0};
             code = fail("out of memory", 3);
@@ -2771,6 +2771,7 @@ static const char *daily_archive_reason(archive_fail_kind kind) {
 static int run(options *o, void (*pause)(void *user, const char *stage), void *pause_user) {
     archive_pauses(pause, pause_user);
     const char *command = o->count ? o->words[0] : "inbox";
+    if (o->since_flag && !same(command, "feed")) return fail("--since is only for feed", 2);
     if (same(command, "version")) { /* first: a version reads no folder and no store, and announces nothing */
         if (o->count != command_named("version")->least) return fail("version takes no words", 2);
         if (o->optioned) return fail("version takes no option but --json", 2);

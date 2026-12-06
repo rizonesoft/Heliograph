@@ -4004,7 +4004,8 @@ s_result archive_each_step(store *s, const message *m,
     return S_OK;
 }
 
-s_result archive_write_seen(store *s, const char *id, const char *seen_event) {
+s_result archive_write_seen(store *s, const char *id, const char *seen_event, bool *created_out) {
+    if (created_out) *created_out = false;
     char month[8];
     if (!valid_id(id) || !archive_month(id, month)) {
         s->why = "that is not a message id";
@@ -4022,6 +4023,7 @@ s_result archive_write_seen(store *s, const char *id, const char *seen_event) {
     text_free(&unique);
     if (r == P_OK) {
         arch_at_free(&at);
+        if (created_out) *created_out = true;
         return S_OK;
     }
     if (r == P_EXISTS) {
