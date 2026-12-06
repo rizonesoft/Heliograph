@@ -15289,6 +15289,86 @@ class Feed(Base):
         self.assertEqual(r_13b.returncode, 0, (r_13b.stdout, r_13b.stderr))
         self.assertIn(f"silent:{kt_id}:{t0 + 7_210_000_000}", [c["identity"] for c in json.loads(r_13b.stdout)["changes"]])
 
+    def test_reconciliation_7_regressions(self):
+        t0 = 1_801_000_000_000_000
+        # 1. Gap 9: unmigrated (.seeded) store after session-targeted job was released, retaken, completed, and archived.
+        s_g9 = self.neutral / "store_gap9_archived_retake"
+        s_g9.mkdir()
+        self.assertEqual(run_at(s_g9, t0, "init").returncode, 0)
+        self.assertEqual(run_at(s_g9, t0, "hello", "claude", "--session", "s1", me="os/dev").returncode, 0)
+        r_j9 = run_at(s_g9, t0 + 1_000_000, "ask", "os/dev", "--for-session", "s1", "ArchRetake", me="os/lead", body=b"b")
+        self.assertEqual(r_j9.returncode, 0, (r_j9.stdout, r_j9.stderr))
+        j9 = r_j9.stdout.decode().strip()
+        self.assertEqual(run_at(s_g9, t0 + 2_000_000, "take", j9, "--session", "s1", me="os/dev").returncode, 0)
+        self.assertEqual(run_at(s_g9, t0 + 3_000_000, "release", j9, "--session", "s1", me="os/dev", body=b"need help").returncode, 0)
+        self.assertEqual(run_at(s_g9, t0 + 4_000_000, "take", j9, "--session", "s1", me="os/dev").returncode, 0)
+        self.assertEqual(run_at(s_g9, t0 + 5_000_000, "done", j9, "--session", "s1", me="os/dev").returncode, 0)
+        self.assertEqual(run_at(s_g9, t0 + 35 * 86_400_000_000, "archive").returncode, 0)
+        put(s_g9 / "feed" / ".seeded", "seeded\n")
+        (s_g9 / "feed" / ".seeded2").unlink(missing_ok=True)
+        r_g9 = run_at(s_g9, t0 + 35 * 86_400_000_000 + 1_000_000, "feed", "--since", str(t0 + 4_000_000), "--json")
+        self.assertIn(r_g9.returncode, (0, 1), (r_g9.stdout, r_g9.stderr))
+        self.assertEqual([c for c in json.loads(r_g9.stdout)["changes"] if c["kind"] == "silent"], [])
+
+        # 2. Gap 27: two-writer keyed race with same (from, to, key) and different --for-session (or untargeted winner).
+        s_g27 = self.neutral / "store_gap27"
+        s_g27.mkdir()
+        self.assertEqual(run_at(s_g27, t0, "init").returncode, 0)
+        self.assertEqual(run_at(s_g27, t0, "hello", "claude", "--session", "sA", me="os/dev").returncode, 0)
+        self.assertEqual(run_at(s_g27, t0, "hello", "claude", "--session", "sB", me="os/dev").returncode, 0)
+        r_pre1 = run_at(s_g27, t0 + 10_000_000, "tell", "os/dev", "--key", "k-race-1", "--for-session", "sA", "SubjA", me="os/lead", body=b"A")
+        self.assertEqual(r_pre1.returncode, 0, (r_pre1.stdout, r_pre1.stderr))
+        race_id1 = r_pre1.stdout.decode().strip()
+        (s_g27 / "messages" / f"{race_id1}.post").unlink()
+        self.assertIn("for: sA\n", (s_g27 / "feed" / f"{race_id1}.target").read_text())
+
+        r_win1 = run_at(s_g27, t0 + 10_000_000, "tell", "os/dev", "--key", "k-race-1", "--for-session", "sB", "SubjB", me="os/lead", body=b"B")
+        self.assertEqual(r_win1.returncode, 0, (r_win1.stdout, r_win1.stderr))
+        self.assertEqual(r_win1.stdout.decode().strip(), race_id1)
+        self.assertIn("for: sB\n", (s_g27 / "feed" / f"{race_id1}.target").read_text())
+        r_lose1 = run_at(s_g27, t0 + 10_000_000, "tell", "os/dev", "--key", "k-race-1", "--for-session", "sA", "SubjA", me="os/lead", body=b"A")
+        self.assertNotEqual(r_lose1.returncode, 0)
+        self.assertIn("for: sB\n", (s_g27 / "feed" / f"{race_id1}.target").read_text())
+        r_f27 = run_at(s_g27, t0 + 7_212_000_000, "feed", "--since", str(t0 + 10_000_000), "--json")
+        self.assertEqual(r_f27.returncode, 0, (r_f27.stdout, r_f27.stderr))
+        sil27 = [c for c in json.loads(r_f27.stdout)["changes"] if c["kind"] == "silent"]
+        self.assertEqual([c["payload"]["session"] for c in sil27], ["sB"])
+
+        r_pre2 = run_at(s_g27, t0 + 10_000_000, "tell", "os/dev", "--key", "k-race-2", "--for-session", "sA", "SubjA2", me="os/lead", body=b"A2")
+        self.assertEqual(r_pre2.returncode, 0, (r_pre2.stdout, r_pre2.stderr))
+        race_id2 = r_pre2.stdout.decode().strip()
+        (s_g27 / "messages" / f"{race_id2}.post").unlink()
+        self.assertTrue((s_g27 / "feed" / f"{race_id2}.target").exists())
+        r_win2 = run_at(s_g27, t0 + 10_000_000, "tell", "os/dev", "--key", "k-race-2", "SubjB2", me="os/lead", body=b"B2")
+        self.assertEqual(r_win2.returncode, 0, (r_win2.stdout, r_win2.stderr))
+        self.assertFalse((s_g27 / "feed" / f"{race_id2}.target").exists())
+
+        # 3. Gap 33: archived repository-scoped job taken by an actor with NO repository configured, with legacy repo-less take marker.
+        cfg_a = self.neutral / "cfg_g33_a"
+        cfg_b = self.neutral / "cfg_g33_b"
+        cfg_none = self.neutral / "cfg_g33_none"
+        for d, nm in ((cfg_a, "repo-a"), (cfg_b, "repo-b")):
+            d.mkdir()
+            (d / ".git").mkdir()
+            put(d / ".git" / "HEAD", "ref: refs/heads/main\n")
+            put(d / ".git" / "config", f'[remote "origin"]\n\turl = https://example.com/org/{nm}.git\n')
+        cfg_none.mkdir()
+        s_g33 = self.neutral / "store_gap33"
+        s_g33.mkdir()
+        self.assertEqual(run_at(s_g33, t0, "init").returncode, 0)
+        self.assertEqual(run_at(s_g33, t0, "hello", "claude", "--session", "s33", me="os/dev", cwd=cfg_a).returncode, 0)
+        r_j33 = run_at(s_g33, t0 + 1_000_000, "ask", "os/all", "ArchInheritedRepo", me="os/lead", body=b"b", cwd=cfg_a)
+        self.assertEqual(r_j33.returncode, 0, (r_j33.stdout, r_j33.stderr))
+        j33 = r_j33.stdout.decode().strip()
+        self.assertEqual(run_at(s_g33, t0 + 2_000_000, "take", j33, "--session", "s33", me="os/dev", cwd=cfg_none).returncode, 0)
+        self.assertEqual(run_at(s_g33, t0 + 7_205_000_000, "done", j33, "--session", "s33", me="os/dev", cwd=cfg_none).returncode, 0)
+        self.assertEqual(run_at(s_g33, t0 + 35 * 86_400_000_000, "archive").returncode, 0)
+        put(s_g33 / "feed" / f"{j33}.take.0000", f"by: os/dev\nsession: s33\nwhen: {t0 + 2_000_000}\nend: yes\n")
+        self.assertEqual(run_at(s_g33, t0 + 6_000_000_000, "hello", "claude", "--session", "s33", me="os/dev", cwd=cfg_b).returncode, 0)
+        r_g33 = run_at(s_g33, t0 + 35 * 86_400_000_000 + 1_000_000, "feed", "--since", str(t0 + 2_000_000), "--json")
+        self.assertEqual(r_g33.returncode, 0, (r_g33.stdout, r_g33.stderr))
+        self.assertEqual([c["identity"] for c in json.loads(r_g33.stdout)["changes"] if c["kind"] == "silent"], [f"silent:{j33}:{t0 + 7_202_000_000}"])
+
 
 if __name__ == "__main__":
     unittest.main()

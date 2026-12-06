@@ -668,7 +668,14 @@ static bool read_feed_rel(feed_ctx *c, const char *name, char **data_out, size_t
 
 static bool find_job_step_mt(feed_ctx *c, const char *id, unsigned k, bool *from_feed_out, uint64_t *mt_out) {
     if (from_feed_out) *from_feed_out = false;
-    if (!c->feed_unseeded || k % 2 != 0) {
+    if (c->feed_unseeded && k % 2 == 0) {
+        text lnm = {0};
+        add(&lnm, id), add(&lnm, ".link."), add_number(&lnm, k, 4);
+        bool ok_m = !lnm.failed && find_msg_entry(c, lnm.data, mt_out);
+        text_free(&lnm);
+        if (ok_m) return true;
+    }
+    {
         const char *tag = (k % 2 == 0) ? ".take." : ".end.";
         text fnm = {0};
         add(&fnm, id), add(&fnm, tag), add_number(&fnm, k, 4);
@@ -689,11 +696,14 @@ static bool find_job_step_mt(feed_ctx *c, const char *id, unsigned k, bool *from
             return true;
         }
     }
-    text lnm = {0};
-    add(&lnm, id), add(&lnm, ".link."), add_number(&lnm, k, 4);
-    bool ok_m = !lnm.failed && find_msg_entry(c, lnm.data, mt_out);
-    text_free(&lnm);
-    return ok_m;
+    if (!(c->feed_unseeded && k % 2 == 0)) {
+        text lnm = {0};
+        add(&lnm, id), add(&lnm, ".link."), add_number(&lnm, k, 4);
+        bool ok_m = !lnm.failed && find_msg_entry(c, lnm.data, mt_out);
+        text_free(&lnm);
+        return ok_m;
+    }
+    return false;
 }
 
 static bool read_msg_link_step(feed_ctx *c, const char *id, unsigned k, uint64_t *when_out, char *state_out, size_t state_room,
@@ -702,7 +712,12 @@ static bool read_feed_when(feed_ctx *c, const char *name, uint64_t *when_out, ch
 
 static bool resolve_job_step_when(feed_ctx *c, const char *id, unsigned k, uint64_t *when_out, char *state_out, size_t state_room, bool *found_out) {
     *found_out = false;
-    if (!c->feed_unseeded || k % 2 != 0) {
+    if (c->feed_unseeded && k % 2 == 0) {
+        if (!read_msg_link_step(c, id, k, when_out, state_out, state_room, NULL, 0, NULL, 0, NULL, 0, found_out))
+            return false;
+        if (*found_out) return true;
+    }
+    {
         const char *tag = (k % 2 == 0) ? ".take." : ".end.";
         text fnm = {0};
         add(&fnm, id), add(&fnm, tag), add_number(&fnm, k, 4);
@@ -729,7 +744,9 @@ static bool resolve_job_step_when(feed_ctx *c, const char *id, unsigned k, uint6
         }
         text_free(&e0);
     }
-    return read_msg_link_step(c, id, k, when_out, state_out, state_room, NULL, 0, NULL, 0, NULL, 0, found_out);
+    if (!(c->feed_unseeded && k % 2 == 0))
+        return read_msg_link_step(c, id, k, when_out, state_out, state_room, NULL, 0, NULL, 0, NULL, 0, found_out);
+    return true;
 }
 
 static bool archive_month_from_id(const char *id, char mon_out[8]);
@@ -748,12 +765,32 @@ static bool read_archived_link_repo(feed_ctx *c, const char *id, const char *kkk
     char *ldata = NULL;
     size_t llen = 0;
     p_result rr = p_dir_read(mdir, lnm.data, MOST_FILE, &ldata, &llen);
-    p_dir_close(mdir);
     text_free(&lnm);
-    if (rr == P_MISSING) return true;
-    if (rr != P_OK) { feed_note_damage(c, rr == P_HELD ? FOLDER_HELD : "a step of this job cannot be read"); return false; }
-    if (len(ldata) == llen) (void)kv_field(ldata, "repository", repo_out, repo_room);
-    p_free(ldata);
+    if (rr == P_OK) {
+        if (len(ldata) == llen) (void)kv_field(ldata, "repository", repo_out, repo_room);
+        p_free(ldata);
+    } else if (rr != P_MISSING) {
+        p_dir_close(mdir);
+        feed_note_damage(c, rr == P_HELD ? FOLDER_HELD : "a step of this job cannot be read");
+        return false;
+    }
+    if (!*repo_out) {
+        text pnm = {0};
+        add(&pnm, id), add(&pnm, ".post");
+        char *pdata = NULL;
+        size_t plen = 0;
+        p_result pr = pnm.failed ? P_FAILED : p_dir_read(mdir, pnm.data, MOST_FILE, &pdata, &plen);
+        text_free(&pnm);
+        if (pr == P_OK) {
+            if (len(pdata) == plen) (void)kv_field(pdata, "repository", repo_out, repo_room);
+            p_free(pdata);
+        } else if (pr != P_MISSING) {
+            p_dir_close(mdir);
+            feed_note_damage(c, pr == P_HELD ? FOLDER_HELD : "a message cannot be read");
+            return false;
+        }
+    }
+    p_dir_close(mdir);
     return true;
 }
 
@@ -782,11 +819,31 @@ static void check_take_span(feed_ctx *c, const char *id, const char *kkkk, char 
         text pnm = {0};
         add(&pnm, id), add(&pnm, ".post");
         bool is_live = !pnm.failed && has_msg_name(c, pnm.data);
-        text_free(&pnm);
         if (is_live) {
             bool found_l = false;
-            if (!read_msg_link_step(c, id, (unsigned)k_num, NULL, NULL, 0, NULL, 0, NULL, 0, repo, sizeof repo, &found_l)) return;
+            if (!read_msg_link_step(c, id, (unsigned)k_num, NULL, NULL, 0, NULL, 0, NULL, 0, repo, sizeof repo, &found_l)) {
+                text_free(&pnm);
+                return;
+            }
+            if (!*repo) {
+                text mp = {0};
+                add(&mp, c->folder), add(&mp, "/messages/"), add(&mp, pnm.data);
+                char *pdata = NULL;
+                size_t plen = 0;
+                p_result pr = mp.failed ? P_FAILED : p_read(mp.data, MOST_FILE, &pdata, &plen);
+                text_free(&mp);
+                if (pr == P_OK) {
+                    if (len(pdata) == plen) (void)kv_field(pdata, "repository", repo, sizeof repo);
+                    p_free(pdata);
+                } else if (pr != P_MISSING) {
+                    text_free(&pnm);
+                    feed_note_damage(c, pr == P_HELD ? FOLDER_HELD : "a message cannot be read");
+                    return;
+                }
+            }
+            text_free(&pnm);
         } else {
+            text_free(&pnm);
             if (!read_archived_link_repo(c, id, kkkk, repo, sizeof repo)) return;
         }
     }

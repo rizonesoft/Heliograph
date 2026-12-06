@@ -951,7 +951,7 @@ static s_result ensure_feed_seeded(store *s) {
     return res;
 }
 
-static s_result write_target_marker(store *s, const char *id, const message *m, uint64_t stamp) {
+static s_result write_target_marker(store *s, const char *id, const message *m, uint64_t stamp, bool replace) {
     s_result res = ensure_feed_seeded(s);
     if (res != S_OK) return res;
     text fnm = {0}, fbody = {0};
@@ -960,9 +960,29 @@ static s_result write_target_marker(store *s, const char *id, const message *m, 
     if (*nz(m->repository)) add(&fbody, "\nrepository: "), add(&fbody, m->repository);
     add(&fbody, "\nkind: "), add(&fbody, m->kind), add(&fbody, "\ntime: "), add_number(&fbody, stamp, 0), add(&fbody, "\nend: yes\n");
     if (fnm.failed || fbody.failed) res = say(s, S_DAMAGED, "out of memory");
-    else res = write_feed_imm(s, fnm.data, fbody.data, fbody.length);
+    else res = write_feed_file(s, fnm.data, fbody.data, fbody.length, replace);
     text_free(&fnm), text_free(&fbody);
     return res;
+}
+
+static s_result remove_target_marker(store *s, const char *id) {
+    text tfp = {0};
+    add(&tfp, s->folder), add(&tfp, "/feed/"), add(&tfp, id), add(&tfp, ".target");
+    if (tfp.failed) { text_free(&tfp); return say(s, S_DAMAGED, "out of memory"); }
+    p_result pr = p_remove(tfp.data);
+    text_free(&tfp);
+    if (pr == P_OK || pr == P_MISSING) return S_OK;
+    if (pr == P_UNFLUSHED) return say(s, S_DAMAGED, "the store cannot be flushed");
+    return say(s, S_DAMAGED, "the feed history cannot be written");
+}
+
+static void sync_target_marker(store *s, const char *id, const message *winner, uint64_t stamp) {
+    if (*nz(winner->for_session)) {
+        uint64_t ts = message_time(winner);
+        (void)write_target_marker(s, id, winner, ts ? ts : stamp, true);
+    } else {
+        (void)remove_target_marker(s, id);
+    }
 }
 
 s_result store_post(store *s, const message *m, const char *key, text *id) {
@@ -1067,7 +1087,7 @@ s_result store_post(store *s, const message *m, const char *key, text *id) {
                 result = say(s, S_DAMAGED, "out of memory");
             } else {
                 if (*for_s && !*key) {
-                    result = write_target_marker(s, id->data, m, stamp);
+                    result = write_target_marker(s, id->data, m, stamp, false);
                 } else if (*for_s && *key) {
                     s_result lp = live_post(s, id->data);
                     if (lp == S_REFUSED) {
@@ -1075,7 +1095,7 @@ s_result store_post(store *s, const message *m, const char *key, text *id) {
                         s_result par = archive_read_message(s, id->data, &pre_arch);
                         message_free(&pre_arch);
                         if (par == S_NOTHING) {
-                            result = write_target_marker(s, id->data, m, stamp);
+                            result = write_target_marker(s, id->data, m, stamp, false);
                             if (result == S_OK) pre_wrote_target = true;
                         } else if (par == S_DAMAGED) {
                             result = S_DAMAGED;
@@ -1087,6 +1107,8 @@ s_result store_post(store *s, const message *m, const char *key, text *id) {
                 if (result == S_OK) result = make_ex(s, id->data, "post", out.data, &published);
             }
             if (published && *key) {
+                if (*for_s) result = write_target_marker(s, id->data, m, stamp, true);
+                else result = remove_target_marker(s, id->data);
                 if (s->pause) s->pause(s->pause_user, "after-post-write");
                 /* Second look after publication: if the keyed message was archived while we raced, remove our
                    late live post so the closed job can never reopen as open. */
@@ -1096,10 +1118,14 @@ s_result store_post(store *s, const message *m, const char *key, text *id) {
                 if (ar == S_OK) {
                     s_result rm = remove_event(s, id->data, "post");
                     bool match = same_post_content(&arch, m, about.data, subject.data, body.data);
-                    message_free(&arch);
                     if (rm != S_OK) result = rm;
-                    else if (!match) result = say(s, S_REFUSED, "that key stands for another message");
-                    else if (result != S_OK) s->why = write_why;
+                    else if (!match) {
+                        if (pre_wrote_target) sync_target_marker(s, id->data, &arch, stamp);
+                        result = say(s, S_REFUSED, "that key stands for another message");
+                    } else if (result != S_OK) {
+                        s->why = write_why;
+                    }
+                    message_free(&arch);
                 } else {
                     message_free(&arch);
                     if (ar == S_DAMAGED) result = S_DAMAGED;
@@ -1115,12 +1141,7 @@ s_result store_post(store *s, const message *m, const char *key, text *id) {
                     result = ar == S_OK ? S_OK : ar == S_NOTHING ? say(s, S_REFUSED, "there is no such message") : S_DAMAGED;
                 }
                 if (result == S_OK && !same_post_content(&there, m, about.data, subject.data, body.data)) {
-                    if (pre_wrote_target && !*nz(there.for_session)) {
-                        text tfp = {0};
-                        add(&tfp, s->folder), add(&tfp, "/feed/"), add(&tfp, id->data), add(&tfp, ".target");
-                        if (!tfp.failed) (void)p_remove(tfp.data);
-                        text_free(&tfp);
-                    }
+                    if (pre_wrote_target) sync_target_marker(s, id->data, &there, stamp);
                     result = say(s, S_REFUSED, "that key stands for another message");
                 }
                 if (result == S_OK && *for_s && !there.archived) {
