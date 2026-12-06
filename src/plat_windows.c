@@ -172,8 +172,6 @@ static p_result read_handle_ex(HANDLE h, p_wait *wait, size_t most, bool head_on
     return P_OK;
 }
 
-static p_result read_handle(HANDLE h, p_wait *wait, size_t most, char **data, size_t *length) { return read_handle_ex(h, wait, most, false, data, length); }
-
 #ifdef HELIO_TEST_HOOKS
 size_t plat_read_calls = 0;
 const char *plat_read_log_path = NULL;
@@ -957,7 +955,7 @@ static p_result open_inside(const char *path, DWORD access, HANDLE *out, p_wait 
     return P_OK;
 }
 
-p_result p_dir_read(p_dir *dir, const char *name, size_t most, char **data, size_t *length) {
+static p_result dir_read_win(p_dir *dir, const char *name, size_t most, bool head_only, char **data, size_t *length) {
     char *path = inside(dir, name);
     if (!path) return P_FAILED;
     HANDLE h;
@@ -970,7 +968,7 @@ p_result p_dir_read(p_dir *dir, const char *name, size_t most, char **data, size
         im_free(path);
         return r;
     }
-    r = read_handle(h, &wait, most, data, length);
+    r = read_handle_ex(h, &wait, most, head_only, data, length);
     CloseHandle(h);
 #ifdef HELIO_TEST_HOOKS
     log_read_name_win(path, r == P_OK ? *length : 0);
@@ -978,6 +976,10 @@ p_result p_dir_read(p_dir *dir, const char *name, size_t most, char **data, size
     im_free(path);
     return r;
 }
+
+p_result p_dir_read(p_dir *dir, const char *name, size_t most, char **data, size_t *length) { return dir_read_win(dir, name, most, false, data, length); }
+
+p_result p_dir_read_head(p_dir *dir, const char *name, size_t most, char **data, size_t *length) { return dir_read_win(dir, name, most, true, data, length); }
 
 p_result p_dir_write(p_dir *dir, const char *name, const char *data, size_t length, bool replace, const char *unique) {
     char *path = inside(dir, name);

@@ -310,11 +310,15 @@ static p_result record_feed_working(const char *store_folder, const char *lane, 
 }
 
 /* Before overwriting working/<lane>, flush any prior declaration into its deterministic feed/<when>-<lane>-<hash8>.working
-   file so a writer interrupted between p_write(working/<lane>) and record_feed_working never loses its history. */
-static void preserve_prior_working(const char *store_folder, const char *work_path, const char *lane) {
+   file so a writer interrupted between p_write(working/<lane>) and record_feed_working never loses its history.
+   Returns P_OK when there is no prior file or it was preserved; non-OK aborts the overwrite so the prior declaration stays intact. */
+static p_result preserve_prior_working(const char *store_folder, const char *work_path, const char *lane) {
     char *old = NULL;
     size_t old_len = 0;
-    if (p_read(work_path, MOST_PATHS + 64, &old, &old_len) != P_OK) return;
+    p_result rr = p_read(work_path, MOST_PATHS + 64, &old, &old_len);
+    if (rr == P_MISSING) return P_OK;
+    if (rr != P_OK) return rr;
+    p_result fr = P_OK;
     if (len(old) == old_len) {
         uint64_t old_when = 0;
         const char *at = old;
@@ -324,11 +328,13 @@ static void preserve_prior_working(const char *store_folder, const char *work_pa
             while (*end && *end != '\n') end++;
             text prev = {0};
             add_bytes(&prev, ps, (size_t)(end - ps));
-            if (!prev.failed) (void)record_feed_working(store_folder, lane, old_when, prev.data ? prev.data : "");
+            if (prev.failed) fr = P_FAILED;
+            else fr = record_feed_working(store_folder, lane, old_when, prev.data ? prev.data : "");
             text_free(&prev);
         }
     }
     p_free(old);
+    return fr;
 }
 
 static p_result record_feed_overlap(const char *store_folder, const char *a, const char *b, uint64_t when, const char *paths) {
@@ -404,7 +410,12 @@ s_result watch_working(store *s, const place *p, const char *me, const char *pat
         uint64_t work_now = p_now();
         add_number(&data, work_now, 0), add(&data, "\n"), add(&data, line.data ? line.data : ""), add(&data, "\n"), add_number(&unique, p_tick(), 0);
         bool full = unspelled.failed || line.failed || folder.failed || path.failed || data.failed || unique.failed;
-        if (!full) preserve_prior_working(s->folder, path.data, me);
+        p_result pres = full ? P_FAILED : preserve_prior_working(s->folder, path.data, me);
+        if (pres != P_OK && pres != P_UNFLUSHED) {
+            s->why = "the feed history cannot be written", result = S_DAMAGED;
+            text_free(&line), text_free(&folder), text_free(&path), text_free(&data), text_free(&unique), text_free(&unspelled);
+            return result;
+        }
         p_result wrote = full || p_folder(folder.data) != P_OK ? P_FAILED : p_write(path.data, data.data, data.length, true, unique.data);
         if (wrote == P_OK && s->pause) s->pause(s->pause_user, "after-working-file"); /* test pause: interrupted before feed history */
         p_result feed_r = P_OK;

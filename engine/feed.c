@@ -34,25 +34,6 @@ static bool parse_id_us(const char *id, uint64_t *out) {
     return parse_u64_prefix(id, out, &end) && end && *end == '-';
 }
 
-static bool kv_field(const char *data, const char *key, char *out, size_t room) {
-    size_t kn = len(key);
-    const char *p = data;
-    while (*p) {
-        const char *nl = p;
-        while (*nl && *nl != '\n') nl++;
-        size_t ln = (size_t)(nl - p);
-        if (ln >= kn + 2 && bytes_eq(p, key, kn) && p[kn] == ':' && p[kn + 1] == ' ') {
-            size_t vn = ln - (kn + 2);
-            if (vn >= room) return false;
-            memcpy(out, p + kn + 2, vn);
-            out[vn] = 0;
-            return true;
-        }
-        p = *nl ? nl + 1 : nl;
-    }
-    return false;
-}
-
 static bool kv_field_text(const char *data, const char *key, text *out) {
     size_t kn = len(key);
     const char *p = data;
@@ -153,8 +134,10 @@ typedef struct {
     uint64_t clock_now;
     const dir_entry *msgs;
     size_t msg_count;
+    p_dir *msg_d;
     const dir_entry *feeds;
     size_t feed_count;
+    p_dir *feed_d;
     dir_entries feed_de;
     bool feed_unseeded;
     feed_change *items;
@@ -195,6 +178,8 @@ static void feed_ctx_free(feed_ctx *c) {
     p_free(c->sessions);
     dir_entries_free(&c->feed_de);
     c->feeds = NULL, c->feed_count = 0;
+    if (c->msg_d) p_dir_close(c->msg_d), c->msg_d = NULL;
+    if (c->feed_d) p_dir_close(c->feed_d), c->feed_d = NULL;
 }
 
 static bool ends_with(const char *s, const char *suf) {
@@ -342,6 +327,8 @@ static void resolve_session_hash(feed_ctx *c, const char *lane, const char *h32,
     memcpy(out, h32, 33);
 }
 
+static bool read_feed_when(feed_ctx *c, const char *name, uint64_t *when_out, char *state_out, size_t state_room);
+
 static void handle_post(feed_ctx *c, const char *id, char *data, size_t length, uint64_t mtime_us, bool from_live) {
     message m = {0};
     const char *why = NULL;
@@ -352,6 +339,15 @@ static void handle_post(feed_ctx *c, const char *id, char *data, size_t length, 
     }
     uint64_t id_us = message_time(&m);
     uint64_t event_us = from_live ? (mtime_us > id_us ? mtime_us : id_us) : id_us;
+    if (c->feed_count > 0) {
+        text pnm = {0};
+        add(&pnm, id), add(&pnm, ".pub_at");
+        if (!pnm.failed && find_feed_entry(c, pnm.data, NULL)) {
+            uint64_t pub_us = 0;
+            if (read_feed_when(c, pnm.data, &pub_us, NULL, 0) && pub_us > id_us) event_us = pub_us;
+        }
+        text_free(&pnm);
+    }
     if (event_us > c->cursor) {
         text ident = {0}, pay = {0};
         add(&ident, "post:"), add(&ident, id);
@@ -394,10 +390,10 @@ static void handle_link(feed_ctx *c, const char *id, unsigned link_n, char *data
     if (len(data) != length) { p_free(data); feed_note_damage(c, "a step of this job is damaged"); return; }
     char what[16], by[72], session[72], when[24], end[8];
     uint64_t step_us = 0;
-    bool ok = kv_field(data, "state", what, sizeof what) && kv_field(data, "by", by, sizeof by) && address_ok(by, false)
-              && kv_field(data, "session", session, sizeof session) && session_ok(session)
-              && kv_field(data, "time", when, sizeof when) && read_time(when, &step_us)
-              && kv_field(data, "end", end, sizeof end) && same(end, "yes")
+    bool ok = store_kv_field(data, "state", what, sizeof what) && store_kv_field(data, "by", by, sizeof by) && address_ok(by, false)
+              && store_kv_field(data, "session", session, sizeof session) && session_ok(session)
+              && store_kv_field(data, "time", when, sizeof when) && read_time(when, &step_us)
+              && store_kv_field(data, "end", end, sizeof end) && same(end, "yes")
               && (same(what, "taken") || same(what, "released") || same(what, "done") || same(what, "refused"));
     p_free(data);
     if (!ok) { feed_note_damage(c, "a step of this job is damaged"); return; }
@@ -520,7 +516,15 @@ static void scan_message_entry(feed_ctx *c, const char *name, uint64_t mtime_us,
             return;
         }
     } else {
-        if (mtime_us <= c->cursor) { p_free(id); return; }
+        bool pub_after = false;
+        if (is_post && c->feed_count > 0) {
+            text pnm = {0};
+            add(&pnm, id), add(&pnm, ".pub_at");
+            uint64_t pmt = 0;
+            if (!pnm.failed && find_feed_entry(c, pnm.data, &pmt)) pub_after = (pmt > c->cursor || c->cursor == 0);
+            text_free(&pnm);
+        }
+        if (mtime_us <= c->cursor && !pub_after) { p_free(id); return; }
         if (is_seen && c->cursor > 0) {
             /* Archive moves preserve live seen marks as feed/<id>.aseen.<hash16> with their original timestamp.
                If that .aseen marker exists, skip the archive copy (avoiding fake T_archive events); if absent,
@@ -541,10 +545,7 @@ static void scan_message_entry(feed_ctx *c, const char *name, uint64_t mtime_us,
     size_t length = 0;
     p_result rr;
     if (from_live) {
-        text p = {0};
-        add(&p, c->folder), add(&p, "/messages/"), add(&p, name);
-        rr = p.failed ? P_FAILED : p_read(p.data, MOST_FILE, &data, &length);
-        text_free(&p);
+        rr = c->msg_d ? p_dir_read(c->msg_d, name, MOST_FILE, &data, &length) : P_FAILED;
     } else {
         rr = p_dir_read(arch_dir, name, MOST_FILE, &data, &length);
     }
@@ -655,14 +656,20 @@ static void emit_silence_episodes(feed_ctx *c, const char *id, const char *lane,
             emit_one_silent(c, id, lane, session, base + g_sil, target);
         if (g->resumed_us <= end_us && g->resumed_us > last) last = g->resumed_us;
     }
-    /* 2. Final sub-span up to end_us against session heartbeats <= end_us. */
+    /* 2. Final sub-span up to end_us against session heartbeats <= end_us.
+       If a matching session heartbeated AFTER end_us on a seeded store, every silence episode
+       before that heartbeat is already recorded as a .gap in Step 1, so do not emit a false
+       open-tail episode from an earlier start_us. */
+    bool has_later_hb = false;
     for (size_t i = 0; i < c->session_count; i++) {
         const session_info *si = &c->sessions[i];
         if (!same(si->lane, lane)) continue;
         if (*session && !same(si->session, session)) continue;
         uint64_t sw = place_session_repo_when(si, repo);
-        if (sw > last && sw <= end_us) last = sw;
+        if (sw > end_us) has_later_hb = true;
+        else if (sw > last) last = sw;
     }
+    if (has_later_hb && !c->feed_unseeded) return;
     if (silent_us <= UINT64_MAX - last && last + silent_us <= end_us)
         emit_one_silent(c, id, lane, session, last + silent_us, target);
 }
@@ -690,10 +697,7 @@ static bool target_span_can_cross(feed_ctx *c, const char *lane, const char *ses
 }
 
 static bool read_feed_rel(feed_ctx *c, const char *name, char **data_out, size_t *len_out) {
-    text p = {0};
-    add(&p, c->folder), add(&p, "/feed/"), add(&p, name);
-    p_result rr = p.failed ? P_FAILED : p_read(p.data, MOST_FILE, data_out, len_out);
-    text_free(&p);
+    p_result rr = c->feed_d ? p_dir_read(c->feed_d, name, MOST_FILE, data_out, len_out) : P_MISSING;
     if (rr == P_OK) return true;
     if (rr != P_MISSING) feed_note_damage(c, rr == P_HELD ? FOLDER_HELD : "a feed record cannot be read");
     return false;
@@ -811,7 +815,7 @@ static bool read_archived_link_repo(feed_ctx *c, const char *id, const char *kkk
     p_result rr = p_dir_read(mdir, lnm.data, MOST_FILE, &ldata, &llen);
     text_free(&lnm);
     if (rr == P_OK) {
-        if (len(ldata) == llen) (void)kv_field(ldata, "repository", repo_out, repo_room);
+        if (len(ldata) == llen) (void)store_kv_field(ldata, "repository", repo_out, repo_room);
         p_free(ldata);
     } else if (rr != P_MISSING) {
         p_dir_close(mdir);
@@ -826,7 +830,7 @@ static bool read_archived_link_repo(feed_ctx *c, const char *id, const char *kkk
         p_result pr = pnm.failed ? P_FAILED : p_dir_read(mdir, pnm.data, MOST_FILE, &pdata, &plen);
         text_free(&pnm);
         if (pr == P_OK) {
-            if (truncate_post_headers(pdata, plen)) (void)kv_field(pdata, "repository", repo_out, repo_room);
+            if (truncate_post_headers(pdata, plen)) (void)store_kv_field(pdata, "repository", repo_out, repo_room);
             p_free(pdata);
         } else if (pr != P_MISSING) {
             p_dir_close(mdir);
@@ -843,11 +847,11 @@ static void check_take_span(feed_ctx *c, const char *id, const char *kkkk, char 
     char by[72], sess[72], repo[40] = {0}, when_s[32], end[8];
     uint64_t when_us = 0, k_num = 0;
     bool ok = parse_u64_prefix(kkkk, &k_num, NULL)
-              && kv_field(data, "by", by, sizeof by) && address_ok(by, false)
-              && kv_field(data, "session", sess, sizeof sess) && session_ok(sess)
-              && kv_field(data, "when", when_s, sizeof when_s) && parse_u64_prefix(when_s, &when_us, NULL)
-              && kv_field(data, "end", end, sizeof end) && same(end, "yes");
-    bool has_repo_key = kv_field(data, "repository", repo, sizeof repo);
+              && store_kv_field(data, "by", by, sizeof by) && address_ok(by, false)
+              && store_kv_field(data, "session", sess, sizeof sess) && session_ok(sess)
+              && store_kv_field(data, "when", when_s, sizeof when_s) && parse_u64_prefix(when_s, &when_us, NULL)
+              && store_kv_field(data, "end", end, sizeof end) && same(end, "yes");
+    bool has_repo_key = store_kv_field(data, "repository", repo, sizeof repo);
     p_free(data);
     if (!ok) { feed_note_damage(c, "a feed record is damaged"); return; }
 
@@ -870,14 +874,11 @@ static void check_take_span(feed_ctx *c, const char *id, const char *kkkk, char 
                 return;
             }
             if (!*repo) {
-                text mp = {0};
-                add(&mp, c->folder), add(&mp, "/messages/"), add(&mp, pnm.data);
                 char *pdata = NULL;
                 size_t plen = 0;
-                p_result pr = mp.failed ? P_FAILED : p_read(mp.data, MOST_FILE, &pdata, &plen);
-                text_free(&mp);
+                p_result pr = c->msg_d ? p_dir_read(c->msg_d, pnm.data, MOST_FILE, &pdata, &plen) : P_MISSING;
                 if (pr == P_OK) {
-                    if (truncate_post_headers(pdata, plen)) (void)kv_field(pdata, "repository", repo, sizeof repo);
+                    if (truncate_post_headers(pdata, plen)) (void)store_kv_field(pdata, "repository", repo, sizeof repo);
                     p_free(pdata);
                 } else if (pr != P_MISSING) {
                     text_free(&pnm);
@@ -903,12 +904,9 @@ static void check_take_span(feed_ctx *c, const char *id, const char *kkkk, char 
 static bool validate_live_seen_name(feed_ctx *c, const char *name, bool *found_out) {
     *found_out = false;
     if (!has_msg_name(c, name)) return true;
-    text p = {0};
-    add(&p, c->folder), add(&p, "/messages/"), add(&p, name);
     char *data = NULL;
     size_t length = 0;
-    p_result rr = p.failed ? P_FAILED : p_read(p.data, MOST_FILE, &data, &length);
-    text_free(&p);
+    p_result rr = c->msg_d ? p_dir_read(c->msg_d, name, MOST_FILE, &data, &length) : P_MISSING;
     if (rr == P_MISSING) return true;
     if (rr != P_OK) { feed_note_damage(c, rr == P_HELD ? FOLDER_HELD : "a seen mark cannot be read"); return false; }
     bool ok = data && length == 5 && same(data, "seen\n");
@@ -923,10 +921,10 @@ static bool read_feed_when(feed_ctx *c, const char *name, uint64_t *when_out, ch
     size_t length = 0;
     if (!read_feed_rel(c, name, &data, &length)) return false;
     char when_s[32], end[8];
-    bool ok = len(data) == length && kv_field(data, "when", when_s, sizeof when_s)
+    bool ok = len(data) == length && store_kv_field(data, "when", when_s, sizeof when_s)
               && parse_u64_prefix(when_s, when_out, NULL)
-              && kv_field(data, "end", end, sizeof end) && same(end, "yes");
-    if (ok && state_out && state_room) ok = kv_field(data, "state", state_out, state_room);
+              && store_kv_field(data, "end", end, sizeof end) && same(end, "yes");
+    if (ok && state_out && state_room) ok = store_kv_field(data, "state", state_out, state_room);
     p_free(data);
     if (!ok) { feed_note_damage(c, "a feed record is damaged"); return false; }
     return true;
@@ -960,23 +958,20 @@ static bool read_msg_link_step(feed_ctx *c, const char *id, unsigned k, uint64_t
     add(&lp, id), add(&lp, ".link."), add_number(&lp, k, 4);
     if (lp.failed) { text_free(&lp); c->oom = true, c->damaged = true; return false; }
     if (!has_msg_name(c, lp.data)) { text_free(&lp); return true; }
-    text fp = {0};
-    add(&fp, c->folder), add(&fp, "/messages/"), add(&fp, lp.data);
-    text_free(&lp);
     char *ldata = NULL;
     size_t llen = 0;
-    p_result rr = fp.failed ? P_FAILED : p_read(fp.data, MOST_FILE, &ldata, &llen);
-    text_free(&fp);
+    p_result rr = c->msg_d ? p_dir_read(c->msg_d, lp.data, MOST_FILE, &ldata, &llen) : P_MISSING;
+    text_free(&lp);
     if (rr == P_MISSING) return true;
     if (rr != P_OK) { feed_note_damage(c, rr == P_HELD ? FOLDER_HELD : "a step of this job cannot be read"); return false; }
     char what[16], by[72], sess[72], when[24], lend[8], repo[40] = {0};
     uint64_t step_us = 0;
-    bool ok = len(ldata) == llen && kv_field(ldata, "state", what, sizeof what)
-              && kv_field(ldata, "by", by, sizeof by) && address_ok(by, false)
-              && kv_field(ldata, "session", sess, sizeof sess) && session_ok(sess)
-              && kv_field(ldata, "time", when, sizeof when) && read_time(when, &step_us)
-              && kv_field(ldata, "end", lend, sizeof lend) && same(lend, "yes");
-    (void)kv_field(ldata, "repository", repo, sizeof repo);
+    bool ok = len(ldata) == llen && store_kv_field(ldata, "state", what, sizeof what)
+              && store_kv_field(ldata, "by", by, sizeof by) && address_ok(by, false)
+              && store_kv_field(ldata, "session", sess, sizeof sess) && session_ok(sess)
+              && store_kv_field(ldata, "time", when, sizeof when) && read_time(when, &step_us)
+              && store_kv_field(ldata, "end", lend, sizeof lend) && same(lend, "yes");
+    (void)store_kv_field(ldata, "repository", repo, sizeof repo);
     p_free(ldata);
     if (!ok) { feed_note_damage(c, "a step of this job is damaged"); return false; }
     if (when_out) *when_out = step_us;
@@ -1161,12 +1156,12 @@ static void check_target_silence(feed_ctx *c, const char *id, char *data, size_t
     if (len(data) != length) { p_free(data); feed_note_damage(c, "a feed record is damaged"); return; }
     char to[72], for_s[72], repo[40] = {0}, kind[16], time_s[32], end[8];
     uint64_t sent_us = 0;
-    bool ok = kv_field(data, "to", to, sizeof to) && address_ok(to, false)
-              && kv_field(data, "for", for_s, sizeof for_s) && *for_s && session_ok(for_s)
-              && kv_field(data, "kind", kind, sizeof kind)
-              && kv_field(data, "time", time_s, sizeof time_s) && parse_u64_prefix(time_s, &sent_us, NULL)
-              && kv_field(data, "end", end, sizeof end) && same(end, "yes");
-    (void)kv_field(data, "repository", repo, sizeof repo);
+    bool ok = store_kv_field(data, "to", to, sizeof to) && address_ok(to, false)
+              && store_kv_field(data, "for", for_s, sizeof for_s) && *for_s && session_ok(for_s)
+              && store_kv_field(data, "kind", kind, sizeof kind)
+              && store_kv_field(data, "time", time_s, sizeof time_s) && parse_u64_prefix(time_s, &sent_us, NULL)
+              && store_kv_field(data, "end", end, sizeof end) && same(end, "yes");
+    (void)store_kv_field(data, "repository", repo, sizeof repo);
     p_free(data);
     if (!ok) { feed_note_damage(c, "a feed record is damaged"); return; }
     check_target_silence_fields(c, id, to, for_s, repo, kind, sent_us);
@@ -1179,11 +1174,8 @@ static void check_pending_target(feed_ctx *c, const char *id) {
     char *data = NULL;
     size_t length = 0;
     p_result rr = P_MISSING;
-    if (has_msg_name(c, pnm.data)) {
-        text mp = {0};
-        add(&mp, c->folder), add(&mp, "/messages/"), add(&mp, pnm.data);
-        rr = mp.failed ? P_FAILED : p_read(mp.data, MOST_FILE, &data, &length);
-        text_free(&mp);
+    if (has_msg_name(c, pnm.data) && c->msg_d) {
+        rr = p_dir_read(c->msg_d, pnm.data, MOST_FILE, &data, &length);
     }
     if (rr == P_MISSING) {
         char mon[8];
@@ -1212,11 +1204,11 @@ static void check_pending_target(feed_ctx *c, const char *id) {
     char to[72] = {0}, for_s[72] = {0}, repo[40] = {0}, kind[16] = {0}, time_s[32] = {0};
     uint64_t sent_us = 0;
     bool hdr_ok = truncate_post_headers(data, length);
-    bool has_for = hdr_ok && kv_field(data, "for", for_s, sizeof for_s);
-    bool has_to = hdr_ok && kv_field(data, "to", to, sizeof to);
-    bool has_kind = hdr_ok && kv_field(data, "kind", kind, sizeof kind);
-    bool has_time = hdr_ok && kv_field(data, "time", time_s, sizeof time_s);
-    if (hdr_ok) (void)kv_field(data, "repository", repo, sizeof repo);
+    bool has_for = hdr_ok && store_kv_field(data, "for", for_s, sizeof for_s);
+    bool has_to = hdr_ok && store_kv_field(data, "to", to, sizeof to);
+    bool has_kind = hdr_ok && store_kv_field(data, "kind", kind, sizeof kind);
+    bool has_time = hdr_ok && store_kv_field(data, "time", time_s, sizeof time_s);
+    if (hdr_ok) (void)store_kv_field(data, "repository", repo, sizeof repo);
     p_free(data);
     if (!hdr_ok) { feed_note_damage(c, "a message is damaged"); return; }
     if (!has_for || !*for_s) return;
@@ -1251,23 +1243,33 @@ static bool has_active_job_link(feed_ctx *c, const char *id, uint64_t max_sil) {
     return false;
 }
 
-static void scan_feed_dir(feed_ctx *c) {
-    text dir = {0};
-    add(&dir, c->folder), add(&dir, "/feed");
-    if (dir.failed) { c->oom = true, c->damaged = true; text_free(&dir); return; }
-    dir_entries de = {0};
-    p_result lr = p_list_times(dir.data, dir_entries_cb, &de);
-    if (lr == P_MISSING) { c->feed_unseeded = true; text_free(&dir); dir_entries_free(&de); return; }
-    if (lr != P_OK || de.failed) {
+static void open_feed_dir(feed_ctx *c) {
+    p_dir *fd = NULL;
+    p_result lr = p_dir_open(c->folder, "feed", &fd);
+    if (lr == P_MISSING) { c->feed_unseeded = true; return; }
+    if (lr != P_OK) {
         feed_note_damage(c, lr == P_HELD ? FOLDER_HELD : "the feed folder cannot be read");
-        text_free(&dir); dir_entries_free(&de);
+        return;
+    }
+    dir_entries de = {0};
+    lr = p_dir_list_times(fd, dir_entries_cb, &de);
+    if (lr != P_OK || de.failed) {
+        p_dir_close(fd);
+        dir_entries_free(&de);
+        feed_note_damage(c, lr == P_HELD ? FOLDER_HELD : "the feed folder cannot be read");
         return;
     }
     sort_dir_entries(de.items, de.count);
+    c->feed_d = fd;
     c->feed_de = de;
     c->feeds = c->feed_de.items;
     c->feed_count = c->feed_de.count;
     if (!find_feed_entry(c, ".seeded2", NULL)) c->feed_unseeded = true;
+}
+
+static void scan_feed_dir(feed_ctx *c) {
+    if (!c->feed_d) return;
+    dir_entries de = c->feed_de;
     /* Pass 1: .working, .overlap, .aseen, .silent, and .gap records. */
     for (size_t i = 0; i < de.count && !c->oom; i++) {
         const char *nm = de.items[i].name;
@@ -1289,21 +1291,18 @@ static void scan_feed_dir(feed_ctx *c) {
             bool have_w = parse_u64_prefix(nm, &when, NULL);
             if (mt <= c->cursor && (!have_w || when <= c->cursor)) continue;
         }
-        text p = {0};
-        add(&p, dir.data), add(&p, "/"), add(&p, nm);
         char *data = NULL;
         size_t length = 0;
-        p_result rr = p.failed ? P_FAILED : p_read(p.data, MOST_FILE, &data, &length);
-        text_free(&p);
+        p_result rr = p_dir_read(c->feed_d, nm, MOST_FILE, &data, &length);
         if (rr == P_MISSING) continue;
         if (rr != P_OK) { feed_note_damage(c, rr == P_HELD ? FOLDER_HELD : "a feed record cannot be read"); continue; }
         if (is_work) {
             char lane[72], when_s[32], end[8];
             text paths = {0};
             uint64_t when = 0;
-            bool ok = len(data) == length && kv_field(data, "lane", lane, sizeof lane) && address_ok(lane, false)
-                      && kv_field(data, "time", when_s, sizeof when_s) && parse_u64_prefix(when_s, &when, NULL)
-                      && kv_field_text(data, "paths", &paths) && kv_field(data, "end", end, sizeof end) && same(end, "yes");
+            bool ok = len(data) == length && store_kv_field(data, "lane", lane, sizeof lane) && address_ok(lane, false)
+                      && store_kv_field(data, "time", when_s, sizeof when_s) && parse_u64_prefix(when_s, &when, NULL)
+                      && kv_field_text(data, "paths", &paths) && store_kv_field(data, "end", end, sizeof end) && same(end, "yes");
             p_free(data);
             if (!ok) { text_free(&paths); feed_note_damage(c, "a feed record is damaged"); continue; }
             if (when > c->cursor) {
@@ -1328,10 +1327,10 @@ static void scan_feed_dir(feed_ctx *c) {
             char la[72], lb[72], when_s[32], end[8];
             text paths = {0};
             uint64_t when = 0;
-            bool ok = len(data) == length && kv_field(data, "lane_a", la, sizeof la) && address_ok(la, false)
-                      && kv_field(data, "lane_b", lb, sizeof lb) && address_ok(lb, false)
-                      && kv_field(data, "time", when_s, sizeof when_s) && parse_u64_prefix(when_s, &when, NULL)
-                      && kv_field_text(data, "paths", &paths) && kv_field(data, "end", end, sizeof end) && same(end, "yes");
+            bool ok = len(data) == length && store_kv_field(data, "lane_a", la, sizeof la) && address_ok(la, false)
+                      && store_kv_field(data, "lane_b", lb, sizeof lb) && address_ok(lb, false)
+                      && store_kv_field(data, "time", when_s, sizeof when_s) && parse_u64_prefix(when_s, &when, NULL)
+                      && kv_field_text(data, "paths", &paths) && store_kv_field(data, "end", end, sizeof end) && same(end, "yes");
             p_free(data);
             if (!ok) { text_free(&paths); feed_note_damage(c, "a feed record is damaged"); continue; }
             if (when > c->cursor) {
@@ -1359,10 +1358,10 @@ static void scan_feed_dir(feed_ctx *c) {
         } else if (is_aseen) {
             char aid[64], ev[160], when_s[32], end[8];
             uint64_t when = 0;
-            bool ok = len(data) == length && kv_field(data, "id", aid, sizeof aid)
-                      && kv_field(data, "event", ev, sizeof ev) && store_valid_seen_event(ev)
-                      && kv_field(data, "time", when_s, sizeof when_s) && parse_u64_prefix(when_s, &when, NULL)
-                      && kv_field(data, "end", end, sizeof end) && same(end, "yes");
+            bool ok = len(data) == length && store_kv_field(data, "id", aid, sizeof aid)
+                      && store_kv_field(data, "event", ev, sizeof ev) && store_valid_seen_event(ev)
+                      && store_kv_field(data, "time", when_s, sizeof when_s) && parse_u64_prefix(when_s, &when, NULL)
+                      && store_kv_field(data, "end", end, sizeof end) && same(end, "yes");
             p_free(data);
             if (!ok) { feed_note_damage(c, "a feed record is damaged"); continue; }
             bool is_alert = false;
@@ -1375,25 +1374,25 @@ static void scan_feed_dir(feed_ctx *c) {
         } else if (is_gap) {
             feed_gap g = {0};
             char prev_s[32], res_s[32], sil_s[32] = {0}, end[8];
-            bool ok = len(data) == length && kv_field(data, "lane", g.lane, sizeof g.lane) && address_ok(g.lane, false)
-                      && kv_field(data, "session", g.session, sizeof g.session) && session_ok(g.session)
-                      && kv_field(data, "prev", prev_s, sizeof prev_s) && parse_u64_prefix(prev_s, &g.prev_us, NULL)
-                      && kv_field(data, "resumed", res_s, sizeof res_s) && parse_u64_prefix(res_s, &g.resumed_us, NULL)
-                      && kv_field(data, "end", end, sizeof end) && same(end, "yes");
-            (void)kv_field(data, "repository", g.repository, sizeof g.repository);
-            if (kv_field(data, "silent_us", sil_s, sizeof sil_s)) (void)parse_u64_prefix(sil_s, &g.silent_us, NULL);
+            bool ok = len(data) == length && store_kv_field(data, "lane", g.lane, sizeof g.lane) && address_ok(g.lane, false)
+                      && store_kv_field(data, "session", g.session, sizeof g.session) && session_ok(g.session)
+                      && store_kv_field(data, "prev", prev_s, sizeof prev_s) && parse_u64_prefix(prev_s, &g.prev_us, NULL)
+                      && store_kv_field(data, "resumed", res_s, sizeof res_s) && parse_u64_prefix(res_s, &g.resumed_us, NULL)
+                      && store_kv_field(data, "end", end, sizeof end) && same(end, "yes");
+            (void)store_kv_field(data, "repository", g.repository, sizeof g.repository);
+            if (store_kv_field(data, "silent_us", sil_s, sizeof sil_s)) (void)parse_u64_prefix(sil_s, &g.silent_us, NULL);
             p_free(data);
             if (!ok) { feed_note_damage(c, "a feed record is damaged"); continue; }
             feed_add_gap(c, &g);
         } else if (is_silent) {
             char sid[64], lane[72], sess[72], time_s[32], targ_s[4], end[8];
             uint64_t when = 0;
-            bool ok = len(data) == length && kv_field(data, "id", sid, sizeof sid)
-                      && kv_field(data, "lane", lane, sizeof lane) && address_ok(lane, false)
-                      && kv_field(data, "session", sess, sizeof sess) && session_ok(sess)
-                      && kv_field(data, "time", time_s, sizeof time_s) && parse_u64_prefix(time_s, &when, NULL)
-                      && kv_field(data, "target", targ_s, sizeof targ_s) && (same(targ_s, "0") || same(targ_s, "1"))
-                      && kv_field(data, "end", end, sizeof end) && same(end, "yes");
+            bool ok = len(data) == length && store_kv_field(data, "id", sid, sizeof sid)
+                      && store_kv_field(data, "lane", lane, sizeof lane) && address_ok(lane, false)
+                      && store_kv_field(data, "session", sess, sizeof sess) && session_ok(sess)
+                      && store_kv_field(data, "time", time_s, sizeof time_s) && parse_u64_prefix(time_s, &when, NULL)
+                      && store_kv_field(data, "target", targ_s, sizeof targ_s) && (same(targ_s, "0") || same(targ_s, "1"))
+                      && store_kv_field(data, "end", end, sizeof end) && same(end, "yes");
             p_free(data);
             if (!ok) { feed_note_damage(c, "a feed record is damaged"); continue; }
             emit_one_silent(c, sid, lane, sess, when, same(targ_s, "1"));
@@ -1455,8 +1454,10 @@ static void scan_feed_dir(feed_ctx *c) {
                         pend_bounds_ok = scan_preupgrade_sil_bounds(c, &pend_min_sil, &pend_max_sil);
                         pend_any_sess = !pend_bounds_ok || any_session_in_silence_window(c, pend_min_sil, pend_max_sil);
                     }
-                    if (pend_bounds_ok && !pend_any_sess && !any_gap_can_cross(c, pend_max_sil) && pend_max_sil <= UINT64_MAX - id_us
-                        && id_us + pend_max_sil <= c->cursor && !has_active_job_link(c, id, pend_max_sil))
+                    bool past_cur = (pend_max_sil <= UINT64_MAX - id_us && id_us + pend_max_sil <= c->cursor);
+                    bool before_sil = (pend_min_sil > UINT64_MAX - id_us || id_us + pend_min_sil > c->clock_now);
+                    if (pend_bounds_ok && !pend_any_sess && !any_gap_can_cross(c, pend_max_sil)
+                        && (past_cur || before_sil) && !has_active_job_link(c, id, pend_max_sil))
                         skip_old = true;
                 }
                 if (!skip_old) check_pending_target(c, id);
@@ -1483,8 +1484,10 @@ static void scan_feed_dir(feed_ctx *c) {
                         pend_bounds_ok = scan_preupgrade_sil_bounds(c, &pend_min_sil, &pend_max_sil);
                         pend_any_sess = !pend_bounds_ok || any_session_in_silence_window(c, pend_min_sil, pend_max_sil);
                     }
-                    if (pend_bounds_ok && !pend_any_sess && !any_gap_can_cross(c, pend_max_sil) && pend_max_sil <= UINT64_MAX - id_us
-                        && id_us + pend_max_sil <= c->cursor && !has_active_job_link(c, id, pend_max_sil))
+                    bool past_cur = (pend_max_sil <= UINT64_MAX - id_us && id_us + pend_max_sil <= c->cursor);
+                    bool before_sil = (pend_min_sil > UINT64_MAX - id_us || id_us + pend_min_sil > c->clock_now);
+                    if (pend_bounds_ok && !pend_any_sess && !any_gap_can_cross(c, pend_max_sil)
+                        && (past_cur || before_sil) && !has_active_job_link(c, id, pend_max_sil))
                         skip_early = true;
                 }
             }
@@ -1496,7 +1499,6 @@ static void scan_feed_dir(feed_ctx *c) {
             p_free(id);
         }
     }
-    text_free(&dir);
 }
 
 /* Gap 9: recover taken-job links in a seeded store if change_job was interrupted at after-write
@@ -1692,7 +1694,7 @@ static void scan_preupgrade_targets(feed_ctx *c) {
             bounds_ok = scan_preupgrade_sil_bounds(c, &min_sil, &max_sil);
             any_sess = bounds_ok ? any_session_in_silence_window(c, min_sil, max_sil) : true;
         }
-        if (bounds_ok && c->cursor > 0 && c->msgs[i].mtime_us <= c->cursor && !any_sess) {
+        if (bounds_ok && c->cursor > 0 && c->msgs[i].mtime_us <= c->cursor && !any_sess && !any_gap_can_cross(c, max_sil)) {
             uint64_t id_us = 0;
             if (parse_id_us(id, &id_us) && max_sil <= UINT64_MAX - id_us && id_us + max_sil <= c->cursor) {
                 bool link_active = false;
@@ -1708,22 +1710,19 @@ static void scan_preupgrade_targets(feed_ctx *c) {
                 if (!link_active) { p_free(id); continue; }
             }
         }
-        text p = {0};
-        add(&p, c->folder), add(&p, "/messages/"), add(&p, nm);
         char *data = NULL;
         size_t length = 0;
-        p_result rr = p.failed ? P_FAILED : p_read_head(p.data, FEED_HEADER_BYTES, &data, &length);
-        text_free(&p);
+        p_result rr = c->msg_d ? p_dir_read_head(c->msg_d, nm, FEED_HEADER_BYTES, &data, &length) : P_MISSING;
         if (rr == P_MISSING) { p_free(id); continue; }
         if (rr != P_OK) { p_free(id); feed_note_damage(c, rr == P_HELD ? FOLDER_HELD : "a message cannot be read"); continue; }
         char to[72] = {0}, for_s[72] = {0}, repo[40] = {0}, kind[16] = {0}, time_s[32] = {0};
         uint64_t sent_us = 0;
         bool hdr_ok = truncate_post_headers(data, length);
-        bool has_for = hdr_ok && kv_field(data, "for", for_s, sizeof for_s);
-        bool has_to = hdr_ok && kv_field(data, "to", to, sizeof to);
-        bool has_kind = hdr_ok && kv_field(data, "kind", kind, sizeof kind);
-        bool has_time = hdr_ok && kv_field(data, "time", time_s, sizeof time_s);
-        if (hdr_ok) (void)kv_field(data, "repository", repo, sizeof repo);
+        bool has_for = hdr_ok && store_kv_field(data, "for", for_s, sizeof for_s);
+        bool has_to = hdr_ok && store_kv_field(data, "to", to, sizeof to);
+        bool has_kind = hdr_ok && store_kv_field(data, "kind", kind, sizeof kind);
+        bool has_time = hdr_ok && store_kv_field(data, "time", time_s, sizeof time_s);
+        if (hdr_ok) (void)store_kv_field(data, "repository", repo, sizeof repo);
         p_free(data);
         if (!hdr_ok) { p_free(id); feed_note_damage(c, "a message is damaged"); continue; }
         if (has_for && *for_s && has_to && address_ok(to, false) && session_ok(for_s) && has_kind && *kind) {
@@ -1935,15 +1934,19 @@ s_result feed_collect(const char *store_folder, const place *here, uint64_t curs
     dir_entries msgs = {0};
     if (mlr == P_OK) {
         mlr = p_dir_list_times(msg_d, dir_entries_cb, &msgs);
-        p_dir_close(msg_d);
     }
     if (mlr != P_OK || msgs.failed) {
+        if (msg_d) p_dir_close(msg_d), msg_d = NULL;
         dir_entries_free(&msgs);
         feed_note_damage(&c, mlr == P_HELD ? FOLDER_HELD : "the store cannot be read");
     } else {
+        c.msg_d = msg_d;
         sort_dir_entries(msgs.items, msgs.count);
         c.msgs = msgs.items;
         c.msg_count = msgs.count;
+    }
+    open_feed_dir(&c);
+    if (c.msg_d) {
 #ifdef HELIO_TEST_HOOKS
         if (feed_pause_fn) feed_pause_fn(feed_pause_user, "after-feed-list");
 #endif

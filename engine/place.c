@@ -789,6 +789,7 @@ static s_result publish_session_key(store *s, const char *lane, const char *base
                                       : p_write(fp.data, fb.data, fb.length, false, fu.data);
                     text_free(&fdir), text_free(&fp), text_free(&fb), text_free(&fu);
                     if (fr != P_OK && fr != P_EXISTS) {
+                        p_remove(next_path.data);
                         text_free(&next_path);
                         return s->why = "the feed history cannot be written", S_DAMAGED;
                     }

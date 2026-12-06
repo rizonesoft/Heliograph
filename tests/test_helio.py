@@ -14634,9 +14634,10 @@ class Feed(Base):
             },
         })
         opened = [line.strip() for line in read_log.read_text(encoding="utf-8").splitlines() if line.strip()]
-        msg_reads = [p for p in opened if "/messages/" in p]
-        work_reads = [p for p in opened if "/working/" in p]
-        feed_reads = [p for p in opened if "/feed/" in p and p.endswith((".gap", ".working", ".overlap", ".aseen"))]
+        paths = [line.split("\t", 1)[-1] for line in opened]
+        msg_reads = [p for p in paths if p.endswith(".post") or ".link." in p or ".landed." in p or ".seen." in p]
+        work_reads = [p for p in paths if "/working/" in p or "\\working\\" in p]
+        feed_reads = [p for p in paths if p.endswith((".gap", ".working", ".overlap", ".aseen")) or ".aseen." in p]
         self.assertEqual(len(msg_reads), 1, opened)
         self.assertTrue(msg_reads[0].endswith(f"{new_id}.post"), msg_reads)
         self.assertEqual(work_reads, [], opened)
@@ -15744,23 +15745,26 @@ class Feed(Base):
         self.assertEqual(run_at(s1, t0 + 10_500_000, "take", j1, me="os/dev").returncode, 0)
         self.assertEqual(run_at(s1, t0 + 11_500_000, "landed", j1, "deadbeef", me="os/dev").returncode, 0)
         self.assertEqual(run_at(s1, t0 + 12_500_000, "done", j1, me="os/dev", body=b"ok").returncode, 0)
-        for cur in (t0 + 9_000_000, t0 + 10_250_000, t0 + 11_250_000):
+        expected_ids = {
+            t0 + 9_000_000: [f"step:{j1}:0", f"landed:{j1}:deadbeef", f"step:{j1}:1"],
+            t0 + 10_250_000: [f"landed:{j1}:deadbeef", f"step:{j1}:1"],
+            t0 + 11_250_000: [f"step:{j1}:1"],
+        }
+        live_by_cur = {}
+        for cur, want_ids in expected_ids.items():
             r_live = run_at(s1, t0 + 20_000_000, "feed", "--since", str(cur), "--json")
             self.assertEqual(r_live.returncode, 0, (r_live.stdout, r_live.stderr))
             live_rows = [c for c in json.loads(r_live.stdout)["changes"] if c["kind"] in ("step", "landed")]
-            if cur == t0 + 9_000_000:
-                live_all = live_rows
-            elif cur == t0 + 10_250_000:
-                live_mid_take = live_rows
-            else:
-                live_mid_land = live_rows
+            self.assertEqual([c["identity"] for c in live_rows], want_ids, f"live cursor={cur}: {live_rows}")
+            live_by_cur[cur] = live_rows
         self.assertEqual(run_at(s1, t0 + 40 * 86_400_000_000, "archive").returncode, 0)
         self.assertFalse((s1 / "messages" / f"{j1}.post").exists())
-        for cur, expected in ((t0 + 9_000_000, live_all), (t0 + 10_250_000, live_mid_take), (t0 + 11_250_000, live_mid_land)):
+        for cur, want_ids in expected_ids.items():
             r_arch = run_at(s1, t0 + 40 * 86_400_000_000 + 1_000_000, "feed", "--since", str(cur), "--json")
             self.assertEqual(r_arch.returncode, 0, (r_arch.stdout, r_arch.stderr))
             arch_rows = [c for c in json.loads(r_arch.stdout)["changes"] if c["kind"] in ("step", "landed")]
-            self.assertEqual(arch_rows, expected, f"cursor={cur}: live={expected} arch={arch_rows}")
+            self.assertEqual([c["identity"] for c in arch_rows], want_ids, f"arch cursor={cur}: {arch_rows}")
+            self.assertEqual(arch_rows, live_by_cur[cur], f"cursor={cur}: live={live_by_cur[cur]} arch={arch_rows}")
 
         # 2. Chain 3 Plan #2: working killed at after-working-file before record_feed_working still survives when a second working runs.
         s2 = self.neutral / "store_c3_p2"
@@ -15912,7 +15916,7 @@ class Feed(Base):
             nbytes = int(ln.split("\t", 1)[0])
             self.assertLessEqual(nbytes, 4096, f"header-only scan read {nbytes} bytes: {ln}")
 
-        # 7. Chain 3 Plan #7: seeded store with 15 old unread .target markers opens 0 .target files when no session is in its silence window.
+        # 7. Chain 3 Plan #7 & R1 #10: seeded store with 15 old unread .target markers (>120m old) AND 5 recent unread .target markers (10m before cursor, polled 2m after cursor) opens 0 .target files.
         s7 = self.neutral / "store_c3_p7"
         s7.mkdir()
         self.assertEqual(run_at(s7, t0, "init").returncode, 0)
@@ -15920,21 +15924,172 @@ class Feed(Base):
             r_t7 = run_at(s7, t0 + (idx + 1) * 1_000_000, "tell", "os/dev", "--for-session", f"s_old_{idx}", f"OldTarg{idx}", me="os/lead", body=b"t")
             self.assertEqual(r_t7.returncode, 0, (r_t7.stdout, r_t7.stderr))
         t_cur7 = t0 + 14_000_000_000  # > t0 + 120m
+        for idx in range(5):
+            r_rt7 = run_at(s7, t_cur7 - 600_000_000 + idx * 1_000_000, "tell", "os/dev", "--for-session", f"s_rec_{idx}", f"RecTarg{idx}", me="os/lead", body=b"r")
+            self.assertEqual(r_rt7.returncode, 0, (r_rt7.stdout, r_rt7.stderr))
         r_new7 = run_at(s7, t_cur7 + 10_000_000, "tell", "os/all", "FreshControl", me="os/other", body=b"fresh")
         new7_id = r_new7.stdout.decode().strip()
         for mf in (s7 / "messages").iterdir():
             if not mf.name.startswith(new7_id):
-                os.utime(mf, ((t0 + 15_000_000) / 1_000_000, (t0 + 15_000_000) / 1_000_000))
+                os.utime(mf, ((t_cur7 - 600_000_000) / 1_000_000, (t_cur7 - 600_000_000) / 1_000_000))
         for sf in (s7 / "sessions").iterdir():
             os.utime(sf, ((t0 + 15_000_000) / 1_000_000, (t0 + 15_000_000) / 1_000_000))
         rlog7 = self.neutral / "reads_c3_p7.log"
-        r_f7 = run_at(s7, t_cur7 + 20_000_000, "feed", "--since", str(t_cur7), "--json", racer=("--log-reads", str(rlog7)))
+        r_f7 = run_at(s7, t_cur7 + 120_000_000, "feed", "--since", str(t_cur7), "--json", racer=("--log-reads", str(rlog7)))
         self.assertEqual(r_f7.returncode, 0, (r_f7.stdout, r_f7.stderr))
         self.assertTrue(rlog7.exists())
         reads7 = rlog7.read_text().splitlines()
         self.assertTrue(any(ln.endswith(f"{new7_id}.post") for ln in reads7), reads7)
         target_reads7 = [ln for ln in reads7 if ln.endswith(".target")]
         self.assertEqual(target_reads7, [], target_reads7)
+
+        # 8. Chain 3 R1 #1: feed/ symlink (Linux) or junction (Windows) to another valid store is refused (exit 3, no cross-store leak).
+        s8_other = self.neutral / "store_c3_r1_other"
+        s8_other.mkdir()
+        repo8 = self.neutral / "repo_c3_r1_other"
+        repo8.mkdir()
+        put(repo8 / "helio.conf", "project: os\nlane: a\n")
+        self.assertEqual(run_at(s8_other, t0, "init").returncode, 0)
+        self.assertEqual(run_at(s8_other, t0 + 5_000_000, "working", "secret/other.c", me="os/a", cwd=repo8).returncode, 0)
+        s8 = self.neutral / "store_c3_r1_link"
+        s8.mkdir()
+        self.assertEqual(run_at(s8, t0, "init").returncode, 0)
+        shutil.rmtree(s8 / "feed")
+        if ON_WINDOWS:
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(s8 / "feed"), str(s8_other / "feed")], check=True, capture_output=True)
+        else:
+            os.symlink(s8_other / "feed", s8 / "feed")
+        r_f8 = run_at(s8, t0 + 10_000_000, "feed", "--since", "0", "--json")
+        self.assertEqual(r_f8.returncode, 3, (r_f8.stdout, r_f8.stderr))
+        self.assertNotIn("secret/other.c", r_f8.stdout.decode())
+
+        # 9. Chain 3 R1 #2: failed .gap write rolls back the new session generation so a retry after restoring feed/ still records the silence episode.
+        s9 = self.neutral / "store_c3_r1_gap"
+        s9.mkdir()
+        self.assertEqual(run_at(s9, t0, "init").returncode, 0)
+        self.assertEqual(run_at(s9, t0, "hello", "claude", "--session", "s9", me="os/dev").returncode, 0)
+        r_t9 = run_at(s9, t0 + 1_000_000, "tell", "os/dev", "--for-session", "s9", "GapRetry", me="os/lead", body=b"g")
+        t9_id = r_t9.stdout.decode().strip()
+        # Replace feed/ with a regular file so p_folder(feed) fails during hello at +130m.
+        shutil.rmtree(s9 / "feed")
+        put(s9 / "feed", "not-a-dir\n")
+        t_res9 = t0 + 7_800_000_000
+        self.assertEqual(run_at(s9, t_res9, "hello", "claude", "--session", "s9", me="os/dev").returncode, 3)
+        # Restore feed/ and retry hello immediately: must succeed and record the .gap!
+        (s9 / "feed").unlink()
+        self.assertEqual(run_at(s9, t_res9 + 1_000_000, "hello", "claude", "--session", "s9", me="os/dev").returncode, 0)
+        r_f9 = run_at(s9, t_res9 + 2_000_000, "feed", "--since", "0", "--json")
+        self.assertEqual(r_f9.returncode, 0, (r_f9.stdout, r_f9.stderr))
+        self.assertIn(f"silent:{t9_id}:{t0 + 7_201_000_000}", [c["identity"] for c in json.loads(r_f9.stdout)["changes"]])
+
+        # 10. Chain 3 R1 #3: after-working-file interruption + unwritable feed/ on second working preserves first declaration intact.
+        s10 = self.neutral / "store_c3_r1_wfail"
+        s10.mkdir()
+        repo10 = self.neutral / "repo_c3_r1_wfail"
+        repo10.mkdir()
+        put(repo10 / "helio.conf", "project: os\nlane: a\n")
+        self.assertEqual(run_at(s10, t0, "init").returncode, 0)
+        t_w10_1 = t0 + 5_000_000
+        t_w10_2 = t0 + 10_000_000
+        p_w10 = subprocess.Popen(
+            [str(RACER), "--now", str(t_w10_1), "--pause-cli", "after-working-file", str(s10), "working", "src/keep1.c", "--as", "os/a", "--store", str(s10)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=str(repo10),
+        )
+        try:
+            deadline = time.monotonic() + 30
+            while not (s10 / "paused.after-working-file").exists():
+                self.assertIsNone(p_w10.poll())
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+        finally:
+            p_w10.kill()
+            p_w10.communicate(timeout=10)
+            (s10 / "paused.after-working-file").unlink(missing_ok=True)
+        # Make feed/ a file so the second working cannot preserve declaration 1 -> must fail and leave working/<lane> intact!
+        shutil.rmtree(s10 / "feed")
+        put(s10 / "feed", "blocked\n")
+        self.assertEqual(run_at(s10, t_w10_2, "working", "src/second2.c", me="os/a", cwd=repo10).returncode, 3)
+        (s10 / "feed").unlink()
+        (s10 / "feed").mkdir()
+        self.assertEqual(run_at(s10, t_w10_2 + 1_000_000, "working", "src/second2.c", me="os/a", cwd=repo10).returncode, 0)
+        r_f10 = run_at(s10, t_w10_2 + 2_000_000, "feed", "--since", str(t0), "--json")
+        self.assertEqual(r_f10.returncode, 0, (r_f10.stdout, r_f10.stderr))
+        w10_by_id = {c["identity"]: c["payload"]["paths"] for c in json.loads(r_f10.stdout)["changes"] if c["kind"] == "working"}
+        self.assertEqual(w10_by_id.get(f"working:os/a:{t_w10_1}:{hashlib.sha256(b'src/keep1.c').hexdigest()[:8]}"), "src/keep1.c", w10_by_id)
+        self.assertEqual(w10_by_id.get(f"working:os/a:{t_w10_2 + 1_000_000}:{hashlib.sha256(b'src/second2.c').hexdigest()[:8]}"), "src/second2.c", w10_by_id)
+
+        # 11. Chain 3 R1 #4: active session heartbeating every 30m, reading message at 125m, heartbeating at 130m emits ZERO false silence on full replay (--since 0).
+        s11 = self.neutral / "store_c3_r1_active"
+        s11.mkdir()
+        self.assertEqual(run_at(s11, t0, "init").returncode, 0)
+        self.assertEqual(run_at(s11, t0, "hello", "claude", "--session", "s11", me="os/dev").returncode, 0)
+        r_t11 = run_at(s11, t0 + 1_000_000, "tell", "os/dev", "--for-session", "s11", "ActiveNoSilence", me="os/lead", body=b"a")
+        t11_id = r_t11.stdout.decode().strip()
+        for mins in (30, 60, 90, 120):
+            self.assertEqual(run_at(s11, t0 + mins * 60_000_000, "hello", "claude", "--session", "s11", me="os/dev").returncode, 0)
+        self.assertEqual(run_at(s11, t0 + 125 * 60_000_000, "show", t11_id, "--session", "s11", me="os/dev").returncode, 0)
+        self.assertEqual(run_at(s11, t0 + 130 * 60_000_000, "hello", "claude", "--session", "s11", me="os/dev").returncode, 0)
+        r_f11 = run_at(s11, t0 + 131 * 60_000_000, "feed", "--since", "0", "--json")
+        self.assertEqual(r_f11.returncode, 0, (r_f11.stdout, r_f11.stderr))
+        sil11 = [c for c in json.loads(r_f11.stdout)["changes"] if c["kind"] == "silent"]
+        self.assertEqual(sil11, [], sil11)
+
+        # 12. Chain 3 R1 #5: delayed keyed post keeps durable .pub_at timestamp across archive move.
+        s12 = self.neutral / "store_c3_r1_keyed_arch"
+        s12.mkdir()
+        self.assertEqual(run_at(s12, t0, "init").returncode, 0)
+        p_k12 = subprocess.Popen(
+            [str(RACER), "--now", str(t0 + 10_000_000), "--pause-cli", "post-write", str(s12), "tell", "os/dev", "--key", "k-delayed-arch", "DelayedKeyed", "--as", "os/lead", "--store", str(s12)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=str(s12),
+        )
+        try:
+            p_k12.stdin.write(b"delayed body")
+            p_k12.stdin.close()
+            deadline = time.monotonic() + 30
+            while not (s12 / "paused.post-write").exists():
+                self.assertIsNone(p_k12.poll())
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+        finally:
+            p_k12.kill()
+            p_k12.communicate(timeout=10)
+            (s12 / "paused.post-write").unlink(missing_ok=True)
+        # Retry publishes at t0 + 500s (after cursor t0 + 200s).
+        t_pub12 = t0 + 500_000_000
+        r_k12 = run_at(s12, t_pub12, "tell", "os/dev", "--key", "k-delayed-arch", "DelayedKeyed", me="os/lead", body=b"delayed body")
+        self.assertEqual(r_k12.returncode, 0, (r_k12.stdout, r_k12.stderr))
+        k12_id = r_k12.stdout.decode().strip()
+        self.assertEqual(run_at(s12, t_pub12 + 1_000_000, "show", k12_id, me="os/dev").returncode, 0)
+        cur12 = t0 + 200_000_000
+        r_live12 = run_at(s12, t_pub12 + 2_000_000, "feed", "--since", str(cur12), "--json")
+        self.assertEqual(r_live12.returncode, 0, (r_live12.stdout, r_live12.stderr))
+        live_p12 = [c for c in json.loads(r_live12.stdout)["changes"] if c["identity"] == f"post:{k12_id}"]
+        self.assertEqual(len(live_p12), 1, live_p12)
+        self.assertEqual(live_p12[0]["time"], t_pub12)
+        self.assertEqual(run_at(s12, t_pub12 + 40 * 86_400_000_000, "archive").returncode, 0)
+        self.assertFalse((s12 / "messages" / f"{k12_id}.post").exists())
+        r_arch12 = run_at(s12, t_pub12 + 40 * 86_400_000_000 + 1_000_000, "feed", "--since", str(cur12), "--json")
+        self.assertEqual(r_arch12.returncode, 0, (r_arch12.stdout, r_arch12.stderr))
+        arch_p12 = [c for c in json.loads(r_arch12.stdout)["changes"] if c["identity"] == f"post:{k12_id}"]
+        self.assertEqual(arch_p12, live_p12, f"live={live_p12} arch={arch_p12}")
+
+        # 13. Chain 3 R1 #6: mixed-writer unindexed target (no .target/.nt, .seeded2 present) with recorded .gap after recipient resumes still emits silence.
+        s13 = self.neutral / "store_c3_r1_mixgap"
+        s13.mkdir()
+        self.assertEqual(run_at(s13, t0, "init").returncode, 0)
+        self.assertEqual(run_at(s13, t0, "hello", "claude", "--session", "s13m", me="os/dev").returncode, 0)
+        r_t13 = run_at(s13, t0 + 1_000_000, "tell", "os/dev", "--for-session", "s13m", "MixedGap", me="os/lead", body=b"mg")
+        t13_id = r_t13.stdout.decode().strip()
+        (s13 / "feed" / f"{t13_id}.target").unlink()
+        # Session heartbeats at +7000s (so next crossing is at +14200s > cursor +14000s), then resumes at +14300s (writing .gap).
+        self.assertEqual(run_at(s13, t0 + 7_000_000_000, "hello", "claude", "--session", "s13m", me="os/dev").returncode, 0)
+        self.assertEqual(run_at(s13, t0 + 14_300_000_000, "hello", "claude", "--session", "s13m", me="os/dev").returncode, 0)
+        os.utime(s13 / "messages" / f"{t13_id}.post", ((t0 + 1_000_000) / 1_000_000, (t0 + 1_000_000) / 1_000_000))
+        for sf in (s13 / "sessions").iterdir():
+            os.utime(sf, ((t0 + 14_300_000_000) / 1_000_000, (t0 + 14_300_000_000) / 1_000_000))
+        r_f13 = run_at(s13, t0 + 14_310_000_000, "feed", "--since", str(t0 + 14_000_000_000), "--json")
+        self.assertEqual(r_f13.returncode, 0, (r_f13.stdout, r_f13.stderr))
+        self.assertIn(f"silent:{t13_id}:{t0 + 14_200_000_000}", [c["identity"] for c in json.loads(r_f13.stdout)["changes"]])
 
 
 if __name__ == "__main__":

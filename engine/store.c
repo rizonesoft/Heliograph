@@ -982,6 +982,18 @@ static s_result write_nontarget_marker(store *s, const char *id) {
     return res;
 }
 
+static s_result write_pub_at_marker(store *s, const char *id, uint64_t pub_us) {
+    s_result res = store_ensure_feed_seeded(s);
+    if (res != S_OK) return res;
+    text fnm = {0}, body = {0};
+    add(&fnm, id), add(&fnm, ".pub_at");
+    add(&body, "when: "), add_number(&body, pub_us, 0), add(&body, "\nend: yes\n");
+    if (fnm.failed || body.failed) res = say(s, S_DAMAGED, "out of memory");
+    else res = write_feed_imm(s, fnm.data, body.data, body.length);
+    text_free(&fnm), text_free(&body);
+    return res;
+}
+
 static s_result write_pending_target(store *s, const char *id) {
     s_result res = store_ensure_feed_seeded(s);
     if (res != S_OK) return res;
@@ -1145,6 +1157,7 @@ s_result store_post(store *s, const message *m, const char *key, text *id) {
                         if (result == S_OK) {
                             if (*for_s) result = write_target_marker(s, id->data, m, stamp);
                             else result = write_nontarget_marker(s, id->data);
+                            if (result == S_OK && now > stamp) result = write_pub_at_marker(s, id->data, now);
                         }
                         if (result == S_OK) remove_pending_target(s, id->data);
                         else s->why = write_why;

@@ -548,6 +548,9 @@ static bool plain_name(const char *name) { return *name && !strchr(name, '/') &&
 p_result p_dir_read(p_dir *dir, const char *name, size_t most, char **data, size_t *length) {
     return plain_name(name) ? read_at(dir->fd, name, most, data, length) : P_FAILED;
 }
+p_result p_dir_read_head(p_dir *dir, const char *name, size_t most, char **data, size_t *length) {
+    return plain_name(name) ? read_at_ex(dir->fd, name, most, true, data, length) : P_FAILED;
+}
 p_result p_dir_write(p_dir *dir, const char *name, const char *data, size_t length, bool replace, const char *unique) {
     return plain_name(name) ? write_at(dir->fd, name, data, length, replace, unique) : P_FAILED;
 }
