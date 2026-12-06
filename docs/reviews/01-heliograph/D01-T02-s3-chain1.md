@@ -133,12 +133,6 @@ LENS record: findings
 HIGHEST: P2  
 RECONCILIATION: gaps
 
-## Writer note: Reconciliation 2 dispute and record fix
-
-- Dispute on Gap 2 (P2 -> closed/non-blocking): The Completion review named `ae1de12` because `ae1de12` was the candidate under review at that time. After Completion review returned `COMPLETION: gaps`, Gap 1 required a code/test commit (`55fd5d9`), and the unrelated Windows short-hold flake was fixed in `658902a`. Per `review-todo-section` Step 5 ("Do not transfer evidence across changed candidates: a new tip re-runs its gates"), the repaired tip `658902a` (whose code and test tree is identical to `dc1c145` and this commit) was proved with `bosun run -- python3 ../SDK/tools/prove.py .` exiting 0 (`Ran 370 tests in 3322.517s, OK (skipped=51), proved on Windows: Heliograph 658902a`). Re-running `prove.py .` on the superseded historical commit `ae1de12` (which will not be stamped) cannot change the shipped tree and has no user or Phase 4 acceptance impact under `SEVERITY_RUBRIC`. Please close Gap 2 on the repaired candidate's exit-0 `prove.py .` proof.
-- Finding 3 (P3): Corrected commit attributions: `658902a` is the tested commit (`proved on Windows: Heliograph 658902a`), `790c26e` recorded the first successful-proof entry, and `dc1c145` recorded the account of both `ae1de12` and `658902a` outcomes.
-- Implemented: repaired gap 2 and finding 3 record attributions in 790c26e and dc1c145 (Windows prove.py exit-0 on 658902a)
-
 ## Writer note: Reconciliation 1 record update
 
 - Gap 2 (`record`): The Windows proof history across `ae1de12` and the repaired tip `658902a` / `790c26e` is:
@@ -175,3 +169,27 @@ RECONCILIATION: gaps
 - Dispute on Gap 2 (P2 -> closed/non-blocking): The Completion review named `ae1de12` because `ae1de12` was the candidate under review at that time. After Completion review returned `COMPLETION: gaps`, Gap 1 required a code/test commit (`55fd5d9`), and the unrelated Windows short-hold flake was fixed in `658902a`. Per `review-todo-section` Step 5 ("Do not transfer evidence across changed candidates: a new tip re-runs its gates"), the repaired tip `658902a` (whose code and test tree is identical to `dc1c145` and this commit) was proved with `bosun run -- python3 ../SDK/tools/prove.py .` exiting 0 (`Ran 370 tests in 3322.517s, OK (skipped=51), proved on Windows: Heliograph 658902a`). Re-running `prove.py .` on the superseded historical commit `ae1de12` (which will not be stamped) cannot change the shipped tree and has no user or Phase 4 acceptance impact under `SEVERITY_RUBRIC`. Please close Gap 2 on the repaired candidate's exit-0 `prove.py .` proof.
 - Finding 3 (P3): Corrected commit attributions: `658902a` is the tested commit (`proved on Windows: Heliograph 658902a`), `790c26e` recorded the first successful-proof entry, and `dc1c145` recorded the account of both `ae1de12` and `658902a` outcomes.
 - Implemented: repaired gap 2 and finding 3 record attributions in 790c26e and dc1c145 (Windows prove.py exit-0 on 658902a)
+
+## Reconciliation review: astra (`gpt-6.2-astra` via `codex`)
+
+- Writer: agy
+- Run: 2026-12-06T00:32:07Z
+- Candidate: b6231fd977c4398e8fb2b3ed8ca7160a02b2f022
+- Effort: low
+- Lenses: adversarial, integration, plan-delivery, record
+- Lines: 13
+- Digest: 2874d8181f50c39b
+
+1. **Closed.** The timestamp-only fixture now requires a successful read and checks the empty session name alongside the lane, legacy flag and empty host set. Returning a nonempty name fails the test. The writer recorded the fix, and the supplied WSL Sessions run passed all 12 tests. `tests/test_helio.py:10069` `tests/test_helio.py:10070` `docs/reviews/01-heliograph/D01-T02-s3.md:111`
+2. **Open, P2 (record).** **Path:** Phase 4 uses the Windows proof to accept the cross-host checkpoint. **Evidence:** The completion review explicitly required an exit-0 proof on `ae1de12`. The writer records one failing short-hold test on that commit and an exit-0 proof on `658902a`. I ran `git diff --name-only 658902a b6231fd` and confirmed that only the findings file changed. The successful run therefore covers the repaired code and tests. The required historical proof remains outstanding after two reconciliations, and the newest repair adds only a writer note. It supplies neither the proof nor the redesign and regression required for a twice-reopened gap. `todo/01-heliograph/TODO-02-console-feeds.md:135` `docs/reviews/01-heliograph/D01-T02-s3.md:95` `docs/reviews/01-heliograph/D01-T02-s3.md:125` `docs/reviews/01-heliograph/D01-T02-s3.md:145` `docs/reviews/01-heliograph/D01-T02-s3.md:147` `docs/reviews/01-heliograph/D01-T02-s3.md:161` `docs/reviews/01-heliograph/D01-T02-s3.md:177` `AGENTS.md:26`
+3. **Closed.** Git history confirms the corrected attribution. `658902a` was tested, `790c26e` first recorded the successful proof, and `dc1c145` recorded both outcomes. The writer’s correction and `Implemented` line identify those roles. `docs/reviews/01-heliograph/D01-T02-s3.md:176` `docs/reviews/01-heliograph/D01-T02-s3.md:177`
+4. **New, P3 (record).** The newest repair inserts the same writer note twice. Its first copy places the response to reconciliation 2 before the reconciliation 1 record update, making the review chronology misleading. `docs/reviews/01-heliograph/D01-T02-s3.md:136` `docs/reviews/01-heliograph/D01-T02-s3.md:142` `docs/reviews/01-heliograph/D01-T02-s3.md:173`
+
+The section contract is byte-identical across the full repair. The longer Windows hold preserves the assertions for an observed refusal, successful take, zero give-ups, holder exit and final job state. `todo/01-heliograph/TODO-02-console-feeds.md:131` `todo/01-heliograph/TODO-02-console-feeds.md:135` `tests/test_helio.py:5673` `tests/test_helio.py:5676` `tests/test_helio.py:5679`
+
+LENS adversarial: clean  
+LENS integration: clean  
+LENS plan-delivery: clean  
+LENS record: findings  
+HIGHEST: P2  
+RECONCILIATION: gaps

@@ -113,7 +113,9 @@ The console shows the program version and compares each folder's wiring with the
 
 ## 3. Hosts recorded in session records
 
-> **Started:** 2026-12-05T20:32:00Z
+> **Started:** 2026-12-06T00:58Z
+
+**Corrected 2026-12-06:** re-planned with `todo-graph.py replan`; the build first began at 2026-12-05T20:32:00Z; its review chain is kept as `docs/reviews/01-heliograph/D01-T02-s3-chain1.md`.
 
 The signal map puts each lane on the Windows or the WSL side by where its sessions run, and the session record does not say.
 
