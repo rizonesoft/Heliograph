@@ -313,7 +313,7 @@ Mark seen runs `helio show` as each lane the message is unread for in the view; 
 
 **Build order:**
 
-1. Mark. Done when: `SeenCommand` runs `helio show <id> --json --as <lane>` (with `--session <session>` for a session target) once for each of the message's `unread_targets` in the current view, and reports `Marked seen for <lanes>.`
+1. Mark. Done when: `SeenCommand` runs `helio show <id> --json --as <lane>` (with `--session <session>` for a session target) from its neutral working folder once for each of the message's `unread_targets` in the current view (relying on D01 T02 §5's neutral-folder `show` verifying repository membership from store sessions for repository-scoped messages), and reports `Marked seen for <lanes>.`
 2. Read back. Done when: the dot and badge change only after the refresh loop's next read shows the lane in `seen_by`.
 
 - [ ] Write `SeenCommand` with its targets from `unread_targets` (those of the selected lane, or all of them for All lanes). Done when: `SeenTests.Targets_follow_view` passes, including a one-session message marked with `--session`. Cheaper substitute: a lane-only `show`, which can succeed without writing the session's mark.
