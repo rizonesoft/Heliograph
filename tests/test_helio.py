@@ -15048,7 +15048,7 @@ class Feed(Base):
         self.assertEqual(r_arch.returncode, 0, (r_arch.stdout, r_arch.stderr))
         self.assertIn(f"silent:{arch_tid}:{t0 + 7_201_000_000}", [c["identity"] for c in json.loads(r_arch.stdout)["changes"]])
 
-        # 2. Gap 2: unseeded store where working creates feed/ before seeding -> pre-upgrade target still emits silence.
+        # 2. Gap 2: working on an unseeded store now seeds feed/.seeded2 + .target; and if .seeded2 is absent, pre-upgrade scan still emits silence.
         s2 = self.neutral / "store_gap2"
         s2.mkdir()
         self.assertEqual(run_at(s2, t0, "init").returncode, 0)
@@ -15056,13 +15056,16 @@ class Feed(Base):
         r_pre = run_at(s2, t0 + 1_000_000, "tell", "os/dev", "--for-session", "s2", "UnseededTarget", me="os/lead", body=b"b")
         pre_id = r_pre.stdout.decode().strip()
         shutil.rmtree(s2 / "feed", ignore_errors=True)
-        # working creates feed/ without .seeded.
+        # working seeds feed/.seeded2 and indexes pre-upgrade targets.
         p2 = self.neutral / "proj_gap2"
         p2.mkdir()
         put(p2 / "helio.conf", "project: os\n")
         self.assertEqual(run_at(s2, t0 + 2_000_000, "working", "src/a.c", me="os/dev", cwd=p2).returncode, 0)
-        self.assertTrue((s2 / "feed").is_dir())
-        self.assertFalse((s2 / "feed" / ".seeded2").exists())
+        self.assertTrue((s2 / "feed" / ".seeded2").exists())
+        self.assertTrue((s2 / "feed" / f"{pre_id}.target").exists())
+        # Even if .seeded2 and .target are absent on a genuinely unseeded pre-upgrade store, feed still emits silence.
+        (s2 / "feed" / ".seeded2").unlink()
+        (s2 / "feed" / f"{pre_id}.target").unlink()
         r_u = run_at(s2, t0 + 7_202_000_000, "feed", "--since", str(t0 + 2_000_000), "--json")
         self.assertEqual(r_u.returncode, 0, (r_u.stdout, r_u.stderr))
         self.assertIn(f"silent:{pre_id}:{t0 + 7_201_000_000}", [c["identity"] for c in json.loads(r_u.stdout)["changes"]])
@@ -15656,31 +15659,55 @@ class Feed(Base):
         gap_reads = [ln for ln in (rlog5.read_text().splitlines() if rlog5.exists() else []) if ln.endswith(".gap")]
         self.assertEqual(gap_reads, [], gap_reads)
 
-        # 6. Completion Gaps 1 & 4: unseeded store with old broadcasts and one session in its silence window opens 0 old .post bodies.
-        s6 = self.neutral / "store_comp_unseeded"
+        # 6a. Completion Gaps 1 & 4 + Rec1 #6: upgraded store with old broadcasts (both >1 threshold old AND <1 threshold before cursor)
+        # + session heartbeat via hello (which seeds feed/.seeded2) + one new post (proving --log-reads observed real reads) opens 0 old .post bodies.
+        s6 = self.neutral / "store_comp_seeded_by_hello"
         s6.mkdir()
         self.assertEqual(run_at(s6, t0, "init").returncode, 0)
         r_b1 = run_at(s6, t0 + 1_000_000, "tell", "os/all", "OldBroadcastUnread", me="os/lead", body=b"old1")
         self.assertEqual(r_b1.returncode, 0, (r_b1.stdout, r_b1.stderr))
         b_old1 = r_b1.stdout.decode().strip()
-        r_b2 = run_at(s6, t0 + 2_000_000, "tell", "os/all", "OldBroadcastRead", me="os/lead", body=b"old2")
+        r_b2 = run_at(s6, t0 + 13_000_000_000, "tell", "os/all", "RecentBroadcastBeforeCursor", me="os/lead", body=b"old2")
         self.assertEqual(r_b2.returncode, 0, (r_b2.stdout, r_b2.stderr))
-        b_old2 = r_b2.stdout.decode().strip()
-        self.assertEqual(run_at(s6, t0 + 3_000_000, "show", b_old2, me="os/dev").returncode, 0)
-        # Session heartbeats at t0 + 7000s, entering its 120m silence window at t0 + 14200s (after cursor t0 + 14000s).
-        self.assertEqual(run_at(s6, t0 + 7_000_000_000, "hello", "claude", "--session", "s6", me="os/dev").returncode, 0)
+        b_recent = r_b2.stdout.decode().strip()
+        # Simulate pre-upgrade store (feed/ absent), then session heartbeats under the upgraded binary -> seeds feed/.seeded2 automatically.
         shutil.rmtree(s6 / "feed", ignore_errors=True)
-        for mf in (s6 / "messages").iterdir():
-            os.utime(mf, ((t0 + 3_000_000) / 1_000_000, (t0 + 3_000_000) / 1_000_000))
+        self.assertEqual(run_at(s6, t0 + 7_000_000_000, "hello", "claude", "--session", "s6", me="os/dev").returncode, 0)
+        self.assertTrue((s6 / "feed" / ".seeded2").exists())
+        # Add one fresh post after cursor so --log-reads is proven active and non-empty.
+        r_new6 = run_at(s6, t0 + 14_100_000_000, "tell", "os/all", "FreshAfterCursor", me="os/lead", body=b"fresh")
+        self.assertEqual(r_new6.returncode, 0, (r_new6.stdout, r_new6.stderr))
+        b_fresh = r_new6.stdout.decode().strip()
+        os.utime(s6 / "messages" / f"{b_old1}.post", ((t0 + 1_000_000) / 1_000_000, (t0 + 1_000_000) / 1_000_000))
+        os.utime(s6 / "messages" / f"{b_recent}.post", ((t0 + 13_000_000_000) / 1_000_000, (t0 + 13_000_000_000) / 1_000_000))
+        for sf in (s6 / "sessions").iterdir():
+            os.utime(sf, ((t0 + 7_000_000_000) / 1_000_000, (t0 + 7_000_000_000) / 1_000_000))
         t_cur6 = t0 + 14_000_000_000
-        t_now6 = t0 + 14_250_000_000  # inside [7000s + 7200s = 14200s, 14200s + 120s]
+        t_now6 = t0 + 14_250_000_000  # session s6 at 7000s + 7200s = 14200s is inside its silence window
         rlog6 = self.neutral / "reads_comp6.log"
         r_f6 = run_at(s6, t_now6, "feed", "--since", str(t_cur6), "--json", racer=("--log-reads", str(rlog6)))
-        self.assertEqual(r_f6.returncode, 1, (r_f6.stdout, r_f6.stderr))
-        post_reads6 = [ln for ln in (rlog6.read_text().splitlines() if rlog6.exists() else []) if ln.endswith(".post")]
-        self.assertEqual(post_reads6, [], post_reads6)
-        self.assertNotIn(f"{b_old1}.post", "\n".join(post_reads6))
-        self.assertNotIn(f"{b_old2}.post", "\n".join(post_reads6))
+        self.assertEqual(r_f6.returncode, 0, (r_f6.stdout, r_f6.stderr))
+        self.assertTrue(rlog6.exists(), "read logger must produce a log file")
+        all_reads6 = rlog6.read_text().splitlines()
+        self.assertTrue(any(ln.endswith(f"{b_fresh}.post") for ln in all_reads6), f"logger did not record fresh post read: {all_reads6}")
+        self.assertFalse(any(ln.endswith(f"{b_old1}.post") for ln in all_reads6), all_reads6)
+        self.assertFalse(any(ln.endswith(f"{b_recent}.post") for ln in all_reads6), all_reads6)
+
+        # 6b. Rec1 #5: frozen pre-upgrade unseeded store (no feed/) with targeted post at t0+1s and session heartbeat at t0+7000s still emits silence at t0+14200s.
+        s6b = self.neutral / "store_comp_unseeded_target"
+        s6b.mkdir()
+        self.assertEqual(run_at(s6b, t0, "init").returncode, 0)
+        r_t6b = run_at(s6b, t0 + 1_000_000, "tell", "os/dev", "--for-session", "s6b", "PreUpgradeTarget", me="os/lead", body=b"targ")
+        self.assertEqual(r_t6b.returncode, 0, (r_t6b.stdout, r_t6b.stderr))
+        t6b_id = r_t6b.stdout.decode().strip()
+        self.assertEqual(run_at(s6b, t0 + 7_000_000_000, "hello", "claude", "--session", "s6b", me="os/dev").returncode, 0)
+        shutil.rmtree(s6b / "feed", ignore_errors=True)
+        os.utime(s6b / "messages" / f"{t6b_id}.post", ((t0 + 1_000_000) / 1_000_000, (t0 + 1_000_000) / 1_000_000))
+        for sf in (s6b / "sessions").iterdir():
+            os.utime(sf, ((t0 + 7_000_000_000) / 1_000_000, (t0 + 7_000_000_000) / 1_000_000))
+        r_f6b = run_at(s6b, t_now6, "feed", "--since", str(t_cur6), "--json")
+        self.assertEqual(r_f6b.returncode, 0, (r_f6b.stdout, r_f6b.stderr))
+        self.assertIn(f"silent:{t6b_id}:{t0 + 14_200_000_000}", [c["identity"] for c in json.loads(r_f6b.stdout)["changes"]])
 
 
 if __name__ == "__main__":

@@ -1984,6 +1984,7 @@ static s_result announce_session(store *s, const options *o, const char *agent) 
 
 static void announce_best_effort(store *s, const options *o, const char *agent) {
     if (announce_session(s, o, agent) != S_OK) fail(s->why, 0);
+    else (void)store_ensure_feed_seeded(s);
 }
 
 /* Lets a session's start or prompt show what waits for it. It is quiet when
@@ -2825,6 +2826,10 @@ static int run(options *o, void (*pause)(void *user, const char *stage), void *p
         if (o->for_session_flag) return fail("--for-session is only for sending a message", 2);
         if (o->count != command_named("init")->least) return fail("init takes no words", 2);
         int rc = init(o->folder, o->from_default);
+        if (rc == 0) {
+            store si = {.folder = o->folder, .pause = pause, .pause_user = pause_user};
+            (void)store_ensure_feed_seeded(&si);
+        }
         if (rc == 0) first_call_if_store(o, false, pause, pause_user); /* a new store holds nothing to classify */
         if (rc == 0 && address_ok(o->me, false)) {
             store s = {.folder = o->folder, .pause = pause, .pause_user = pause_user};
@@ -3022,6 +3027,7 @@ static int run(options *o, void (*pause)(void *user, const char *stage), void *p
         /* With --json the reply is the record this call wrote, as the write verified it, never a concurrent writer's. */
         session_info record = {0};
         result = place_hello(&s, o->me, o->words[1], "", o->here.found ? o->here.repository : "", o->session, reply.on ? &record : NULL);
+        if (result == S_OK) (void)store_ensure_feed_seeded(&s);
         if (s.pause) s.pause(s.pause_user, "after-hello"); /* test pause: a peer may announce now; the reply must stay this call's */
         if (result == S_OK && reply.on) {
             json_list *f = fields();

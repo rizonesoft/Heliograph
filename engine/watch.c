@@ -378,8 +378,10 @@ s_result watch_working(store *s, const place *p, const char *me, const char *pat
         bool full = unspelled.failed || line.failed || folder.failed || path.failed || data.failed || unique.failed;
         p_result wrote = full || p_folder(folder.data) != P_OK ? P_FAILED : p_write(path.data, data.data, data.length, true, unique.data);
         p_result feed_r = P_OK;
-        if (wrote == P_OK || wrote == P_UNFLUSHED)
-            feed_r = record_feed_working(s->folder, me, work_now, line.data ? line.data : "");
+        if (wrote == P_OK || wrote == P_UNFLUSHED) {
+            if (store_ensure_feed_seeded(s) != S_OK) feed_r = P_FAILED;
+            else feed_r = record_feed_working(s->folder, me, work_now, line.data ? line.data : "");
+        }
         text stored = {0};
         const char *declared = line.data ? line.data : "";
         if (wrote == P_OK && s->pause) s->pause(s->pause_user, "working-written"); /* test pause: the file may change now */

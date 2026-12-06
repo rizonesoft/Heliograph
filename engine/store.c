@@ -828,7 +828,7 @@ static s_result write_feed_imm(store *s, const char *name, const char *body, siz
 
 /* Seeds feed/ from existing live messages/ links and targeted posts the first time feed/ is created
    (or when upgrading from .seeded to .seeded2), so a store never loses existing silence spans or repo tags. */
-static s_result ensure_feed_seeded(store *s) {
+s_result store_ensure_feed_seeded(store *s) {
     text fdir = {0}, sp = {0}, mdir = {0};
     add(&fdir, s->folder), add(&fdir, "/feed");
     add(&sp, fdir.data ? fdir.data : ""), add(&sp, "/.seeded2");
@@ -952,7 +952,7 @@ static s_result ensure_feed_seeded(store *s) {
 }
 
 static s_result write_target_marker(store *s, const char *id, const message *m, uint64_t stamp) {
-    s_result res = ensure_feed_seeded(s);
+    s_result res = store_ensure_feed_seeded(s);
     if (res != S_OK) return res;
     text fnm = {0}, fbody = {0};
     add(&fnm, id), add(&fnm, ".target");
@@ -966,7 +966,7 @@ static s_result write_target_marker(store *s, const char *id, const message *m, 
 }
 
 static s_result write_pending_target(store *s, const char *id) {
-    s_result res = ensure_feed_seeded(s);
+    s_result res = store_ensure_feed_seeded(s);
     if (res != S_OK) return res;
     text fnm = {0};
     add(&fnm, id), add(&fnm, ".pending");
@@ -1142,7 +1142,7 @@ s_result store_post(store *s, const message *m, const char *key, text *id) {
                     result = say(s, S_REFUSED, "that key stands for another message");
                 }
                 if (result == S_OK && *for_s && !there.archived) {
-                    result = ensure_feed_seeded(s);
+                    result = store_ensure_feed_seeded(s);
                     if (result == S_OK) {
                         uint64_t ts = message_time(&there);
                         text fnm = {0}, fbody = {0};
@@ -1337,7 +1337,7 @@ static s_result change_job(store *s, const char *id, actor me, change what, cons
             }
             if (result == S_OK && jc) result = read_back_step(s, &m, &now, jc);
             if (result == S_OK && published) {
-                result = ensure_feed_seeded(s);
+                result = store_ensure_feed_seeded(s);
                 if (result == S_OK) {
                     uint64_t step_us = (jc && jc->has_job) ? jc->now.when : p_now();
                     text fnm = {0}, fbody = {0};
