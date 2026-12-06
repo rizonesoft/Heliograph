@@ -863,6 +863,7 @@ static s_result ensure_feed_seeded(store *s) {
         return say(s, S_DAMAGED, "out of memory");
     }
     s_result res = S_OK;
+    bool complete = true;
     for (size_t i = 0; i < names.count && res == S_OK; i++) {
         const char *nm = names.items[i];
         size_t n = len(nm);
@@ -892,6 +893,8 @@ static s_result ensure_feed_seeded(store *s) {
                     }
                     message_free(&m);
                 }
+            } else if (rr != P_MISSING) {
+                complete = false;
             }
             p_free(id);
         } else {
@@ -907,17 +910,19 @@ static s_result ensure_feed_seeded(store *s) {
                 p_result rr = (!id || p.failed) ? P_FAILED : p_read(p.data, MOST_FILE, &data, &length);
                 text_free(&p);
                 if (rr == P_OK) {
-                    char st[16], by[72], sess[72], when[24], end[8];
+                    char st[16], by[72], sess[72], repo[40] = {0}, when[24], end[8];
                     uint64_t step_us = 0;
                     if (len(data) == length && store_kv_field(data, "state", st, sizeof st)
                         && store_kv_field(data, "by", by, sizeof by)
                         && store_kv_field(data, "session", sess, sizeof sess)
                         && store_kv_field(data, "time", when, sizeof when) && read_time(when, &step_us)
                         && store_kv_field(data, "end", end, sizeof end) && same(end, "yes")) {
+                        (void)store_kv_field(data, "repository", repo, sizeof repo);
                         text fnm = {0}, fbody = {0};
                         if (same(st, "taken")) {
                             add(&fnm, id), add(&fnm, ".take."), add(&fnm, kkkk);
                             add(&fbody, "by: "), add(&fbody, by), add(&fbody, "\nsession: "), add(&fbody, sess);
+                            if (*repo) add(&fbody, "\nrepository: "), add(&fbody, repo);
                             add(&fbody, "\nwhen: "), add_number(&fbody, step_us, 0), add(&fbody, "\nend: yes\n");
                         } else {
                             add(&fnm, id), add(&fnm, ".end."), add(&fnm, kkkk);
@@ -929,13 +934,15 @@ static s_result ensure_feed_seeded(store *s) {
                         text_free(&fnm), text_free(&fbody);
                     }
                     p_free(data);
+                } else if (rr != P_MISSING) {
+                    complete = false;
                 }
                 p_free(id);
             }
         }
     }
     seed_vec_free(&names);
-    if (res == S_OK) res = write_feed_imm(s, ".seeded", "seeded\n", 7);
+    if (res == S_OK && complete) res = write_feed_imm(s, ".seeded", "seeded\n", 7);
     text_free(&fdir), text_free(&sp), text_free(&mdir);
     return res;
 }
@@ -1282,9 +1289,10 @@ static s_result change_job(store *s, const char *id, actor me, change what, cons
                     uint64_t step_us = (jc && jc->has_job) ? jc->now.when : p_now();
                     text fnm = {0}, fbody = {0};
                     if (what == TAKE) {
+                        const char *trepo = *nz(me.repository) ? me.repository : nz(m.repository);
                         add(&fnm, id), add(&fnm, ".take."), add_number(&fnm, now.links, 4);
                         add(&fbody, "by: "), add(&fbody, me.lane), add(&fbody, "\nsession: "), add(&fbody, nz(me.session));
-                        if (*nz(m.repository)) add(&fbody, "\nrepository: "), add(&fbody, m.repository);
+                        if (*trepo) add(&fbody, "\nrepository: "), add(&fbody, trepo);
                         add(&fbody, "\nwhen: "), add_number(&fbody, step_us, 0), add(&fbody, "\nend: yes\n");
                     } else {
                         add(&fnm, id), add(&fnm, ".end."), add_number(&fnm, now.links, 4);
@@ -1935,6 +1943,16 @@ s_result store_job_steps(store *s, const message *m, const job *now, text *out, 
     return S_OK;
 }
 
+static s_result write_target_seen_marker(store *s, const char *id) {
+    text fnm = {0}, fbody = {0};
+    add(&fnm, id), add(&fnm, ".tseen");
+    add(&fbody, "when: "), add_number(&fbody, p_now(), 0), add(&fbody, "\nend: yes\n");
+    s_result r = (fnm.failed || fbody.failed) ? say(s, S_DAMAGED, "out of memory")
+                                              : write_feed_imm(s, fnm.data, fbody.data, fbody.length);
+    text_free(&fnm), text_free(&fbody);
+    return r;
+}
+
 static s_result write_seen_ex(store *s, const char *id, actor me, bool alert, unsigned alert_links) {
     if (!address_ok(nz(me.lane), false)) return say(s, S_REFUSED, "say who you are: --as project/lane");
     if (alert) {
@@ -1978,6 +1996,8 @@ static s_result write_seen_ex(store *s, const char *id, actor me, bool alert, un
             result = er;
         }
     }
+    if (result == S_OK && !alert && *nz(me.session))
+        result = write_target_seen_marker(s, id);
     text_free(&event);
     return result;
 }
@@ -2117,6 +2137,8 @@ s_result store_seen_archived(store *s, const char *id, actor me) {
         if (fr != P_OK && fr != P_EXISTS)
             result = say(s, S_DAMAGED, "the feed history cannot be written");
     }
+    if (result == S_OK && *nz(me.session))
+        result = write_target_seen_marker(s, id);
     text_free(&event);
     return result;
 }

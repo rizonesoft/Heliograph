@@ -14987,6 +14987,139 @@ class Feed(Base):
             self.assertEqual(r_after.returncode, 0, (r_after.stdout, r_after.stderr))
             self.assertIn(f"post:{gid}", [c["identity"] for c in json.loads(r_after.stdout)["changes"]])
 
+    def test_reconciliation_2_silence_and_seeding_regressions(self):
+        # 1. Gap 1: targeted non-job message crosses silence (120m default), is read, then archived -> completed silence retained.
+        t0 = 1_700_000_000_000_000
+        self.assertEqual(run_at(self.store, t0, "hello", "claude", "--session", "s-arch", me="os/dev").returncode, 0)
+        rt = run_at(self.store, t0 + 1_000_000, "tell", "os/dev", "--for-session", "s-arch", "ArchTarget", me="os/lead", body=b"body")
+        self.assertEqual(rt.returncode, 0, rt.stderr)
+        arch_tid = rt.stdout.decode().strip()
+        t_seen = t0 + 7_202_000_000  # > 120m silence
+        self.assertEqual(run_at(self.store, t_seen, "show", arch_tid, "--session", "s-arch", me="os/dev").returncode, 0)
+        # Archive it after 35 days.
+        self.assertEqual(run_at(self.store, t_seen + 35 * 86_400_000_000, "archive").returncode, 0)
+        self.assertFalse((self.store / "messages" / f"{arch_tid}.post").exists())
+        r_arch = self.feed_at(t_seen + 35 * 86_400_000_000 + 1_000_000, "--since", str(t0 + 1_000_000), "--json")
+        self.assertEqual(r_arch.returncode, 0, (r_arch.stdout, r_arch.stderr))
+        self.assertIn(f"silent:{arch_tid}:{t0 + 7_201_000_000}", [c["identity"] for c in json.loads(r_arch.stdout)["changes"]])
+
+        # 2. Gap 2: unseeded store where working creates feed/ before seeding -> pre-upgrade target still emits silence.
+        s2 = self.neutral / "store_gap2"
+        s2.mkdir()
+        self.assertEqual(run_at(s2, t0, "init").returncode, 0)
+        self.assertEqual(run_at(s2, t0, "hello", "claude", "--session", "s2", me="os/dev").returncode, 0)
+        r_pre = run_at(s2, t0 + 1_000_000, "tell", "os/dev", "--for-session", "s2", "UnseededTarget", me="os/lead", body=b"b")
+        pre_id = r_pre.stdout.decode().strip()
+        shutil.rmtree(s2 / "feed", ignore_errors=True)
+        # working creates feed/ without .seeded.
+        p2 = self.neutral / "proj_gap2"
+        p2.mkdir()
+        put(p2 / "helio.conf", "project: os\n")
+        self.assertEqual(run_at(s2, t0 + 2_000_000, "working", "src/a.c", me="os/dev", cwd=p2).returncode, 0)
+        self.assertTrue((s2 / "feed").is_dir())
+        self.assertFalse((s2 / "feed" / ".seeded").exists())
+        r_u = run_at(s2, t0 + 7_202_000_000, "feed", "--since", str(t0 + 2_000_000), "--json")
+        self.assertEqual(r_u.returncode, 0, (r_u.stdout, r_u.stderr))
+        self.assertIn(f"silent:{pre_id}:{t0 + 7_201_000_000}", [c["identity"] for c in json.loads(r_u.stdout)["changes"]])
+
+        # 3. Gaps 3 & 13: unchanged poll on unseeded store opens 0 old .post and 0 .link. files even when clock_now <= cursor + def_sil.
+        s3 = self.neutral / "store_gap3_13"
+        s3.mkdir()
+        self.assertEqual(run_at(s3, t0, "init").returncode, 0)
+        self.assertEqual(run_at(s3, t0, "hello", "claude", "--session", "s3", me="os/dev").returncode, 0)
+        r_j3 = run_at(s3, t0 + 1_000_000, "ask", "os/dev", "OldReleased", me="os/lead", body=b"b")
+        j3 = r_j3.stdout.decode().strip()
+        self.assertEqual(run_at(s3, t0 + 2_000_000, "take", j3, "--session", "s3", me="os/dev").returncode, 0)
+        self.assertEqual(run_at(s3, t0 + 3_000_000, "release", j3, "--session", "s3", me="os/dev", body=b"done for now").returncode, 0)
+        shutil.rmtree(s3 / "feed", ignore_errors=True)
+        for mf in (s3 / "messages").iterdir():
+            os.utime(mf, ((t0 + 3_000_000) / 1_000_000, (t0 + 3_000_000) / 1_000_000))
+        rlog = self.neutral / "reads_unseeded.txt"
+        t_cur = t0 + 7_500_000_000  # > t0 + 120m
+        r_3 = run_at(s3, t_cur + 10_000_000, "feed", "--since", str(t_cur), "--json", racer=("--log-reads", str(rlog)))
+        self.assertEqual(r_3.returncode, 1, (r_3.stdout, r_3.stderr))
+        reads3 = rlog.read_text() if rlog.exists() else ""
+        self.assertNotIn(f"{j3}.post", reads3)
+        self.assertNotIn(f"{j3}.link.", reads3)
+
+        # 4. Gap 9: take killed at after-write in a seeded store -> feed still emits silence from unindexed link.0000.
+        s4 = self.neutral / "store_gap9"
+        s4.mkdir()
+        self.assertEqual(run_at(s4, t0, "init").returncode, 0)
+        self.assertEqual(run_at(s4, t0, "hello", "claude", "--session", "s4", me="os/dev").returncode, 0)
+        r_j4 = run_at(s4, t0 + 1_000_000, "ask", "os/dev", "--for-session", "s4", "AfterWriteJob", me="os/lead", body=b"b")
+        j4 = r_j4.stdout.decode().strip()
+        self.assertTrue((s4 / "feed" / ".seeded").exists())
+        p_aw = subprocess.Popen(
+            [str(RACER), "--now", str(t0 + 2_000_000), "--pause-cli", "after-write", str(s4), "take", j4, "--session", "s4", "--as", "os/dev", "--store", str(s4)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=str(s4),
+        )
+        try:
+            deadline = time.monotonic() + 30
+            while not (s4 / "paused.after-write").exists():
+                self.assertIsNone(p_aw.poll())
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+        finally:
+            p_aw.kill()
+            p_aw.communicate(timeout=10)
+        self.assertTrue((s4 / "messages" / f"{j4}.link.0000").exists())
+        self.assertFalse((s4 / "feed" / f"{j4}.take.0000").exists())
+        r_4 = run_at(s4, t0 + 7_203_000_000, "feed", "--since", str(t0 + 2_000_000), "--json")
+        self.assertEqual(r_4.returncode, 0, (r_4.stdout, r_4.stderr))
+        self.assertIn(f"silent:{j4}:{t0 + 7_202_000_000}", [c["identity"] for c in json.loads(r_4.stdout)["changes"]])
+
+        # 5. Gap 17: direct refusal of open session-targeted job writes end.0000 -> no false silence after refusal.
+        s5 = self.neutral / "store_gap17"
+        s5.mkdir()
+        self.assertEqual(run_at(s5, t0, "init").returncode, 0)
+        self.assertEqual(run_at(s5, t0, "hello", "claude", "--session", "s5", me="os/dev").returncode, 0)
+        r_j5 = run_at(s5, t0 + 1_000_000, "ask", "os/dev", "--for-session", "s5", "RefusedTarget", me="os/lead", body=b"b")
+        j5 = r_j5.stdout.decode().strip()
+        self.assertEqual(run_at(s5, t0 + 5_000_000, "refuse", j5, "--session", "s5", me="os/dev", body=b"cannot do").returncode, 0)
+        self.assertTrue((s5 / "feed" / f"{j5}.end.0000").exists())
+        r_5 = run_at(s5, t0 + 7_500_000_000, "feed", "--since", str(t0 + 5_000_000), "--json")
+        self.assertEqual(r_5.returncode, 1, (r_5.stdout, r_5.stderr))
+
+        # 6. Gap 19: seeded repository-scoped take preserves repository so heartbeats in another repo do not suppress silence.
+        s6 = self.neutral / "store_gap19"
+        s6.mkdir()
+        cfg_a = self.neutral / "cfg_repo_a"
+        cfg_b = self.neutral / "cfg_repo_b"
+        cfg_a.mkdir()
+        cfg_b.mkdir()
+        put(cfg_a / "helio.conf", "project: os\nrepository: repo-a\n")
+        put(cfg_b / "helio.conf", "project: os\nrepository: repo-b\n")
+        self.assertEqual(run_at(s6, t0, "init").returncode, 0)
+        self.assertEqual(run_at(s6, t0, "hello", "claude", "--session", "s6", me="os/dev", cwd=cfg_a).returncode, 0)
+        r_j6 = run_at(s6, t0 + 1_000_000, "ask", "os/all", "RepoScoped", me="os/lead", body=b"b", cwd=cfg_a)
+        j6 = r_j6.stdout.decode().strip()
+        self.assertEqual(run_at(s6, t0 + 2_000_000, "take", j6, "--session", "s6", me="os/dev", cwd=cfg_a).returncode, 0)
+        shutil.rmtree(s6 / "feed", ignore_errors=True)
+        # Seed via an unrelated post.
+        self.assertEqual(run_at(s6, t0 + 3_000_000, "tell", "os/dev", "SeedTrigger", me="os/lead", body=b"b").returncode, 0)
+        # Heartbeat from repo-b at +100m should NOT suppress silence for repo-a!
+        self.assertEqual(run_at(s6, t0 + 6_000_000_000, "hello", "claude", "--session", "s6", me="os/dev", cwd=cfg_b).returncode, 0)
+        r_6 = run_at(s6, t0 + 7_203_000_000, "feed", "--since", str(t0 + 3_000_000), "--json")
+        self.assertEqual(r_6.returncode, 0, (r_6.stdout, r_6.stderr))
+        self.assertIn(f"silent:{j6}:{t0 + 7_202_000_000}", [c["identity"] for c in json.loads(r_6.stdout)["changes"]])
+
+        # 7. Gap 20: unseeded store with project silence threshold > default (180m) emits crossing when cursor is between +120m and +180m.
+        s7 = self.neutral / "store_gap20"
+        s7.mkdir()
+        cfg7 = self.neutral / "cfg_gap20"
+        cfg7.mkdir()
+        put(cfg7 / "helio.conf", "project: os\nsilent: 180\n")
+        self.assertEqual(run_at(s7, t0, "init").returncode, 0)
+        self.assertEqual(run_at(s7, t0, "hello", "claude", "--session", "s7", me="os/dev", cwd=cfg7).returncode, 0)
+        r_t7 = run_at(s7, t0 + 1_000_000, "tell", "os/dev", "--for-session", "s7", "LongThresh", me="os/lead", body=b"b")
+        t7 = r_t7.stdout.decode().strip()
+        shutil.rmtree(s7 / "feed", ignore_errors=True)
+        cur7 = t0 + 8_000_000_000  # > +120m, < +180m
+        r_7 = run_at(s7, t0 + 11_000_000_000, "feed", "--since", str(cur7), "--json")
+        self.assertEqual(r_7.returncode, 0, (r_7.stdout, r_7.stderr))
+        self.assertIn(f"silent:{t7}:{t0 + 10_801_000_000}", [c["identity"] for c in json.loads(r_7.stdout)["changes"]])
+
 
 if __name__ == "__main__":
     unittest.main()
