@@ -20,6 +20,10 @@ s_result archive_write_seen(store *s, const char *id, const char *seen_event);
 /* Whether archive/<YYYY-MM>/<id>.<seen_event> is there: S_OK with *seen_out set, S_DAMAGED when the mark is not valid. */
 s_result archive_was_seen(store *s, const char *id, const char *seen_event, bool *seen_out);
 s_result archive_lane_any_seen(store *s, const char *id, const char *lane, bool *seen_out);
+/* Visits every validated non-alert archived seen mark event name for id in sorted order. */
+s_result archive_each_seen_mark(const char *folder, const char *id, bool (*each)(void *user, const char *event), void *user, const char **why);
+/* Visits every archived link step of a job in exact link order, validating chain continuity and terminal state. */
+s_result archive_each_step(store *s, const message *m, bool (*each)(void *user, const char *what, const char *lane, const char *session, const char *time_iso), void *user);
 
 /* Checks archive/<YYYY-MM>/<id>.landed.<commit>. Returns S_OK (valid), S_NOTHING (missing), or S_DAMAGED. */
 s_result archive_read_landed_one(const char *folder, const char *id, const char *commit);
@@ -29,6 +33,8 @@ s_result archive_promote_landed(const char *folder, const char *id, const char *
 
 /* Visits every validated archived landed commit for id in sorted order. */
 s_result archive_each_landed(const char *folder, const char *id, bool (*each)(void *user, const char *commit), void *user, const char **why);
+/* Visits every validated archived landed mark with its actor, session, time and commit in sorted commit order. */
+s_result archive_each_landed_info(const char *folder, const char *id, bool (*each)(void *user, const char *lane, const char *session, const char *time_iso, const char *commit), void *user, const char **why);
 
 /* Visits archived messages newest month first in bounded batches, skipping IDs already emitted by the live pass.
    Stops early when each returns false. Returns count of damaged months or messages encountered. */

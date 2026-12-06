@@ -13408,6 +13408,16 @@ exec {shlex.quote(str(PROGRAM))} "$@"
                 self.assertIn(f"from 1 to {wiring}", text)
                 self.assertIn("absent stamp means unversioned wiring 1", text)
                 self.assertIn("Both hosts need the `wiring:` reader installed before `helio setup` writes the stamp", text)
+        # Operator log --all --json contract (D01 T02 §5)
+        readme = self.readme()
+        self.assertIn("helio log --all --json", readme)
+        self.assertIn("`seen_by:", readme)
+        self.assertIn("`unread_targets:", readme)
+        self.assertIn("`steps:", readme)
+        self.assertIn("omitted on non-jobs", readme)
+        self.assertIn('`session: ""`', readme)
+        self.assertIn("gives `null` for the affected field and exits 3", readme)
+        self.assertIn("Scoped `helio log`", readme)
 
     def test_only_the_first_inbox_of_the_day_archives_by_itself(self):
         start = 1_800_000_000_000_000
@@ -14005,6 +14015,348 @@ class Lanes(Base):
                     holder.kill()
                 holder.wait(timeout=10)
                 marker.unlink(missing_ok=True)
+
+
+class OperatorLog(Base):
+    """D01 T02 §5: operator helio log --all --json gives steps, seen_by and unread_targets without writing."""
+
+    def setUp(self):
+        super().setUp()
+        self.neutral = Path(tempfile.mkdtemp(prefix="helio-neutral-"))
+        self.addCleanup(shutil.rmtree, self.neutral, True)
+
+    def op_log(self, when_us, expected=0):
+        r = run_at(self.store, when_us, "log", "--all", "--json", me=None, cwd=self.neutral)
+        self.assertEqual(r.returncode, expected, (r.returncode, r.stdout, r.stderr))
+        return json.loads(r.stdout)
+
+    def store_snapshot(self):
+        return {
+            str(p.relative_to(self.store)): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(self.store.rglob("*"))
+            if p.is_file()
+        }
+
+    def test_steps_of_a_done_job(self):
+        t0 = 1_800_000_000_000_000  # 2027-01-15T08:00:00Z
+        iso = lambda us: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(us // 1_000_000))
+
+        # 1. Live job with same-second take -> owner release -> second take, backwards-clock landed (2 commits), and done.
+        r = run_at(self.store, t0, "ask", "os/dev", "Build engine", me="os/lead", body=b"do it")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        jid = r.stdout.decode().strip()
+
+        t_same = t0 + 10_000_000
+        self.assertEqual(run_at(self.store, t_same, "take", jid, "--session", "s1", me="os/dev").returncode, 0)
+        self.assertEqual(run_at(self.store, t_same, "release", jid, "--session", "s-own", me="os/owner").returncode, 0)
+        self.assertEqual(run_at(self.store, t_same, "take", jid, "--session", "s2", me="os/dev").returncode, 0)
+        # Backwards clock landed commits (earlier than t_same) and second landed commit at same second as done.
+        t_back = t0 + 5_000_000
+        t_done = t0 + 20_000_000
+        self.assertEqual(run_at(self.store, t_back, "landed", jid, "bbbb222", "--session", "s2", me="os/dev").returncode, 0)
+        self.assertEqual(run_at(self.store, t_done, "landed", jid, "aaaa111", "--session", "s2", me="os/dev").returncode, 0)
+        self.assertEqual(run_at(self.store, t_done, "done", jid, "shipped", "--session", "s2", me="os/dev").returncode, 0)
+
+        # 2. Refused job.
+        r_ref = run_at(self.store, t0 + 30_000_000, "hand", "os/dev", "Reject me", me="os/lead", body=b"nope")
+        self.assertEqual(r_ref.returncode, 0, r_ref.stderr)
+        ref_id = r_ref.stdout.decode().strip()
+        self.assertEqual(run_at(self.store, t0 + 40_000_000, "refuse", ref_id, "out of scope", "--session", "s3", me="os/dev").returncode, 0)
+
+        # 3. Non-job note (must omit "steps" key completely).
+        r_note = run_at(self.store, t0 + 50_000_000, "tell", "os/dev", "Just a note", me="os/lead", body=b"fyi")
+        self.assertEqual(r_note.returncode, 0, r_note.stderr)
+        note_id = r_note.stdout.decode().strip()
+
+        by_id = {m["id"]: m for m in self.op_log(t0 + 60_000_000)["messages"]}
+        self.assertNotIn("steps", by_id[note_id])
+
+        expected_done_steps = [
+            {"n": 0, "what": "sent", "lane": "os/lead", "session": "", "time": iso(t0), "commit": ""},
+            {"n": 1, "what": "taken", "lane": "os/dev", "session": "s1", "time": iso(t_same), "commit": ""},
+            {"n": 2, "what": "landed", "lane": "os/dev", "session": "s2", "time": iso(t_back), "commit": "bbbb222"},
+            {"n": 3, "what": "released", "lane": "os/owner", "session": "s-own", "time": iso(t_same), "commit": ""},
+            {"n": 4, "what": "taken", "lane": "os/dev", "session": "s2", "time": iso(t_same), "commit": ""},
+            {"n": 5, "what": "landed", "lane": "os/dev", "session": "s2", "time": iso(t_done), "commit": "aaaa111"},
+            {"n": 6, "what": "done", "lane": "os/dev", "session": "s2", "time": iso(t_done), "commit": ""},
+        ]
+        self.assertEqual(by_id[jid]["steps"], expected_done_steps)
+        self.assertEqual(by_id[ref_id]["steps"], [
+            {"n": 0, "what": "sent", "lane": "os/lead", "session": "", "time": iso(t0 + 30_000_000), "commit": ""},
+            {"n": 1, "what": "refused", "lane": "os/dev", "session": "s3", "time": iso(t0 + 40_000_000), "commit": ""},
+        ])
+
+        # 4. Archive both closed jobs (31 days later) and verify archived steps match identically.
+        t_arch = t0 + 31 * 86400 * 1_000_000
+        self.assertEqual(run_at(self.store, t_arch, "archive", me=None).returncode, 0)
+        by_id_arch = {m["id"]: m for m in self.op_log(t_arch + 1_000_000)["messages"]}
+        self.assertTrue(by_id_arch[jid]["archived"])
+        self.assertEqual(by_id_arch[jid]["steps"], expected_done_steps)
+        self.assertEqual(by_id_arch[jid]["unread_targets"], [])
+        self.assertTrue(by_id_arch[ref_id]["archived"])
+        self.assertEqual(by_id_arch[ref_id]["steps"], by_id[ref_id]["steps"])
+
+        # 5. Interrupted-retry recovered state: restore live .post beside archived terminal chain + archived seen mark.
+        month = time.strftime("%Y-%m", time.gmtime(t0 // 1_000_000))
+        arch_dir = self.store / "archive" / month
+        shutil.copy2(arch_dir / f"{jid}.post", self.store / "messages" / f"{jid}.post")
+        put(arch_dir / f"{jid}.seen.os+dev", "seen\n")
+        rec_msgs = self.op_log(t_arch + 2_000_000)["messages"]
+        by_id_rec = {m["id"]: m for m in rec_msgs}
+        self.assertEqual(len([m for m in rec_msgs if m["id"] == jid]), 1)
+        self.assertEqual(by_id_rec[jid]["steps"], expected_done_steps)
+        self.assertEqual(by_id_rec[jid]["seen_by"], [{"lane": "os/dev", "session": ""}])
+        self.assertEqual(by_id_rec[jid]["unread_targets"], [])
+
+    def test_seen_by_lists_each_mark_once(self):
+        t0 = 1_800_100_000_000_000
+        r_bcast = run_at(self.store, t0, "tell", "os/all", "Broadcast", me="os/lead", body=b"hi")
+        self.assertEqual(r_bcast.returncode, 0, r_bcast.stderr)
+        bid = r_bcast.stdout.decode().strip()
+
+        # Healthy unread message starts with empty seen_by list (not None).
+        by_id0 = {m["id"]: m for m in self.op_log(t0 + 1_000_000)["messages"]}
+        self.assertEqual(by_id0[bid]["seen_by"], [])
+
+        # Lane mark + named-session mark (resolved via session announcement from show).
+        self.assertEqual(run_at(self.store, t0 + 2_000_000, "show", bid, me="os/a").returncode, 0)
+        self.assertEqual(run_at(self.store, t0 + 3_000_000, "show", bid, "--session", "s9", me="os/b").returncode, 0)
+
+        # Unannounced-session mark (32-hex hash fallback) + duplicate archived copy of os/a mark.
+        ghost_hash = hashlib.sha256(b"ghost-sess").hexdigest()[:32]
+        put(self.store / "messages" / f"{bid}.seen.os+c+{ghost_hash}", "seen\n")
+        month = time.strftime("%Y-%m", time.gmtime(t0 // 1_000_000))
+        arch_dir = self.store / "archive" / month
+        arch_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(self.store / "messages" / f"{bid}.post", arch_dir / f"{bid}.post")
+        put(arch_dir / f"{bid}.seen.os+a", "seen\n")  # duplicate of live mark
+        put(arch_dir / f"{bid}.seen.os+d", "seen\n")  # archived-only mark beside live post
+
+        # Real seeded owner alert mark (~alert) on a silent targeted message must NOT appear in seen_by.
+        r_targ = run_at(self.store, t0 + 10_000_000, "tell", "os/dev", "For s1", "--for-session", "s1", me="os/lead", body=b"ping")
+        self.assertEqual(r_targ.returncode, 0, r_targ.stderr)
+        tid = r_targ.stdout.decode().strip()
+        # Advance past default 120m silence threshold so os/owner's show writes ~alert.
+        t_silent = t0 + 10_000_000 + 130 * 60 * 1_000_000
+        self.assertEqual(run_at(self.store, t_silent, "show", tid, me="os/owner").returncode, 0)
+        self.assertTrue((self.store / "messages" / f"{tid}.seen.os+owner~alert").exists())
+
+        by_id = {m["id"]: m for m in self.op_log(t_silent + 1_000_000)["messages"]}
+        self.assertEqual(by_id[bid]["seen_by"], [
+            {"lane": "os/a", "session": ""},
+            {"lane": "os/b", "session": "s9"},
+            {"lane": "os/c", "session": ghost_hash},
+            {"lane": "os/d", "session": ""},
+        ])
+        self.assertEqual(by_id[tid]["seen_by"], [])
+
+    def test_unread_targets_follow_reader_rules(self):
+        t0 = 1_800_200_000_000_000
+        # 1. Broadcast posted BEFORE os/late ever appears (proves two-pass discovery).
+        r_bcast = run_at(self.store, t0, "tell", "os/all", "Early broadcast", me="os/lead", body=b"bcast")
+        self.assertEqual(r_bcast.returncode, 0, r_bcast.stderr)
+        bid = r_bcast.stdout.decode().strip()
+
+        # Announce os/a, os/b, and os/late (after broadcast).
+        self.assertEqual(run_at(self.store, t0 + 1_000_000, "hello", "claude", "--session", "sa", me="os/a").returncode, 0)
+        self.assertEqual(run_at(self.store, t0 + 2_000_000, "hello", "claude", "--session", "sb", me="os/b").returncode, 0)
+        r_late = run_at(self.store, t0 + 3_000_000, "tell", "os/late", "Wake up", me="os/lead", body=b"hi")
+        self.assertEqual(r_late.returncode, 0, r_late.stderr)
+
+        # 2. Targeted one-session message.
+        r_targ = run_at(self.store, t0 + 4_000_000, "tell", "os/a", "Only sa", "--for-session", "sa", me="os/lead", body=b"secret")
+        self.assertEqual(r_targ.returncode, 0, r_targ.stderr)
+        tid = r_targ.stdout.decode().strip()
+
+        # 3. Repository-scoped message in repo-a: os/dev works in repo-a then repo-b; os/only-b works in repo-b only.
+        repo_a = Path(tempfile.mkdtemp(prefix="helio-repo-a-"))
+        repo_b = Path(tempfile.mkdtemp(prefix="helio-repo-b-"))
+        self.addCleanup(shutil.rmtree, repo_a, True)
+        self.addCleanup(shutil.rmtree, repo_b, True)
+        put(repo_a / "helio.conf", "project: os\nlane: dev\nrepository: repo-a\n")
+        put(repo_b / "helio.conf", "project: os\nlane: dev\nrepository: repo-b\n")
+        self.assertEqual(run_at(self.store, t0 + 5_000_000, "hello", "claude", "--session", "sd", me="os/dev", cwd=repo_a).returncode, 0)
+        self.assertEqual(run_at(self.store, t0 + 6_000_000, "hello", "claude", "--session", "sd", me="os/dev", cwd=repo_b).returncode, 0)
+        self.assertEqual(run_at(self.store, t0 + 7_000_000, "hello", "claude", "--session", "sb2", me="os/only-b", cwd=repo_b).returncode, 0)
+        r_repo = run_at(self.store, t0 + 8_000_000, "tell", "path:unowned.c", "Repo A note", me="os/lead", cwd=repo_a, body=b"repo-a")
+        self.assertEqual(r_repo.returncode, 0, r_repo.stderr)
+        rid = r_repo.stdout.decode().strip()
+
+        # 4. Taken job (must have unread_targets == []).
+        r_job = run_at(self.store, t0 + 9_000_000, "ask", "os/a", "Open then taken", me="os/lead", body=b"job")
+        self.assertEqual(r_job.returncode, 0, r_job.stderr)
+        jid = r_job.stdout.decode().strip()
+        self.assertEqual(run_at(self.store, t0 + 10_000_000, "take", jid, "--session", "sa", me="os/a").returncode, 0)
+
+        # Before acknowledgements: assert complete unread_targets and seen_by arrays.
+        by_id = {m["id"]: m for m in self.op_log(t0 + 11_000_000)["messages"]}
+        self.assertEqual(by_id[bid]["unread_targets"], [
+            {"lane": "os/a", "session": ""},
+            {"lane": "os/b", "session": ""},
+            {"lane": "os/dev", "session": ""},
+            {"lane": "os/late", "session": ""},
+            {"lane": "os/only-b", "session": ""},
+        ])
+        self.assertEqual(by_id[tid]["unread_targets"], [{"lane": "os/a", "session": "sa"}])
+        self.assertEqual(by_id[rid]["unread_targets"], [{"lane": "os/dev", "session": ""}])
+        self.assertEqual(by_id[jid]["unread_targets"], [])
+
+        # One acknowledgement on broadcast (os/a with named session sa): removes os/a only, keeps os/b, os/dev, os/late, os/only-b!
+        self.assertEqual(run_at(self.store, t0 + 12_000_000, "show", bid, "--session", "sa", me="os/a", cwd=self.neutral).returncode, 0)
+        # Mismatched session on targeted message (os/a with wrong session) must NOT clear tid!
+        self.assertEqual(run_at(self.store, t0 + 13_000_000, "show", tid, "--session", "wrong", me="os/a", cwd=self.neutral).returncode, 0)
+        # Non-member neutral-folder show on repo-scoped message (os/only-b) must NOT mark rid seen!
+        self.assertEqual(run_at(self.store, t0 + 14_000_000, "show", rid, me="os/only-b", cwd=self.neutral).returncode, 0)
+
+        by_id_mid = {m["id"]: m for m in self.op_log(t0 + 15_000_000)["messages"]}
+        self.assertEqual(by_id_mid[bid]["seen_by"], [{"lane": "os/a", "session": "sa"}])
+        self.assertEqual(by_id_mid[bid]["unread_targets"], [
+            {"lane": "os/b", "session": ""},
+            {"lane": "os/dev", "session": ""},
+            {"lane": "os/late", "session": ""},
+            {"lane": "os/only-b", "session": ""},
+        ])
+        self.assertEqual(by_id_mid[tid]["unread_targets"], [{"lane": "os/a", "session": "sa"}])
+        self.assertEqual(by_id_mid[rid]["seen_by"], [])
+        self.assertEqual(by_id_mid[rid]["unread_targets"], [{"lane": "os/dev", "session": ""}])
+
+        # Now mark each remaining target of tid and rid using the console's neutral-folder show invocation.
+        for mid in (tid, rid):
+            for tgt in by_id_mid[mid]["unread_targets"]:
+                args = ["show", mid]
+                if tgt["session"]:
+                    args += ["--session", tgt["session"]]
+                self.assertEqual(run_at(self.store, t0 + 16_000_000, *args, me=tgt["lane"], cwd=self.neutral).returncode, 0)
+
+        by_id_after = {m["id"]: m for m in self.op_log(t0 + 17_000_000)["messages"]}
+        self.assertEqual(by_id_after[tid]["unread_targets"], [])
+        self.assertEqual(by_id_after[tid]["seen_by"], [{"lane": "os/a", "session": "sa"}])
+        self.assertEqual(by_id_after[rid]["unread_targets"], [])
+        self.assertEqual(by_id_after[rid]["seen_by"], [{"lane": "os/dev", "session": ""}])
+
+    def test_operator_log_writes_nothing(self):
+        t0 = 1_800_300_000_000_000
+        self.assertEqual(run_at(self.store, t0, "ask", "os/dev", "Work", me="os/lead", body=b"body").returncode, 0)
+        self.assertEqual(run_at(self.store, t0 + 1_000_000, "tell", "other/x", "Foreign", me="other/y", body=b"foreign").returncode, 0)
+
+        # Remove any summary snapshot so the day's snapshot is absent before operator log --all --json.
+        shutil.rmtree(self.store / "summary", ignore_errors=True)
+        before = self.store_snapshot()
+        v = self.op_log(t0 + 2_000_000)
+        after = self.store_snapshot()
+        self.assertEqual(before, after)
+        self.assertFalse((self.store / "summary").exists())
+        self.assertEqual(len(v["messages"]), 2)
+
+        # All four scoped forms must omit steps, seen_by, and unread_targets.
+        def assert_no_op_fields(rows):
+            self.assertGreater(len(rows), 0)
+            for row in rows:
+                self.assertNotIn("steps", row)
+                self.assertNotIn("seen_by", row)
+                self.assertNotIn("unread_targets", row)
+
+        # (a) explicit --as
+        r_as = run_at(self.store, t0 + 3_000_000, "log", "--all", "--json", me="os/dev", cwd=self.neutral)
+        self.assertEqual(r_as.returncode, 0, r_as.stderr)
+        assert_no_op_fields(json.loads(r_as.stdout)["messages"])
+
+        # (b) inherited HELIO_AS
+        r_env = run_at(self.store, t0 + 4_000_000, "log", "--all", "--json", me=None, cwd=self.neutral, extra_env={"HELIO_AS": "os/dev"})
+        self.assertEqual(r_env.returncode, 0, r_env.stderr)
+        assert_no_op_fields(json.loads(r_env.stdout)["messages"])
+
+        # (c) inferred repository lane (project + lane)
+        repo_lane = Path(tempfile.mkdtemp(prefix="helio-scoped-lane-"))
+        self.addCleanup(shutil.rmtree, repo_lane, True)
+        put(repo_lane / "helio.conf", "project: os\nlane: dev\n")
+        r_lane = run_at(self.store, t0 + 5_000_000, "log", "--all", "--json", me=None, cwd=repo_lane)
+        self.assertEqual(r_lane.returncode, 0, r_lane.stderr)
+        assert_no_op_fields(json.loads(r_lane.stdout)["messages"])
+
+        # (d) project-only helio.conf (project without lane) — also excludes foreign-project row!
+        repo_proj = Path(tempfile.mkdtemp(prefix="helio-scoped-proj-"))
+        self.addCleanup(shutil.rmtree, repo_proj, True)
+        put(repo_proj / "helio.conf", "project: os\n")
+        r_proj = run_at(self.store, t0 + 6_000_000, "log", "--all", "--json", me=None, cwd=repo_proj)
+        self.assertEqual(r_proj.returncode, 0, r_proj.stderr)
+        proj_rows = json.loads(r_proj.stdout)["messages"]
+        assert_no_op_fields(proj_rows)
+        self.assertEqual({m["from"] for m in proj_rows}, {"os/lead"})
+
+    def test_partial_failure_and_archive_race(self):
+        t0 = 1_800_400_000_000_000
+        # 1. Paused log/archive race: archive a closed job while log --all --json pauses at landed-array.
+        r_race = run_at(self.store, t0, "ask", "os/dev", "Race job", me="os/lead", body=b"race")
+        self.assertEqual(r_race.returncode, 0, r_race.stderr)
+        race_id = r_race.stdout.decode().strip()
+        self.assertEqual(run_at(self.store, t0 + 1_000_000, "take", race_id, "--session", "s1", me="os/dev").returncode, 0)
+        self.assertEqual(run_at(self.store, t0 + 2_000_000, "done", race_id, "ok", "--session", "s1", me="os/dev").returncode, 0)
+        self.assertEqual(run_at(self.store, t0 + 3_000_000, "show", race_id, me="os/dev").returncode, 0)
+        t_arch = t0 + 31 * 86400 * 1_000_000
+        env = {k: v for k, v in os.environ.items() if k not in ("HELIO_AS", "HELIO_STORE", "HELIO_SESSION", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID")}
+        p = subprocess.Popen(
+            [str(RACER), "--now", str(t_arch), "--pause-cli", "landed-array", str(self.store),
+             "log", "--all", "--json", "--store", str(self.store)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.neutral, env=env,
+        )
+        try:
+            deadline = time.monotonic() + 30
+            while not (self.store / "paused.landed-array").exists():
+                self.assertIsNone(p.poll(), f"racer exited early: {p.returncode}")
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+            self.assertEqual(run_at(self.store, t_arch, "archive", me=None).returncode, 0)
+            put(self.store / "resume.landed-array", "go")
+            out, err = p.communicate(timeout=30)
+            self.assertEqual((p.returncode, err), (0, b""), (out, err))
+            rows = [m for m in json.loads(out)["messages"] if m["id"] == race_id]
+            self.assertEqual(len(rows), 1)
+            self.assertTrue(rows[0]["archived"])
+            self.assertEqual([s["what"] for s in rows[0]["steps"]], ["sent", "taken", "done"])
+            self.assertEqual(rows[0]["seen_by"], [{"lane": "os/dev", "session": ""}])
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.communicate(timeout=10)
+            for fn in ("paused.landed-array", "resume.landed-array"):
+                (self.store / fn).unlink(missing_ok=True)
+
+        # 2. Truncated link beside a healthy note -> exit 3, damaged=True, broken job has steps=None & unread_targets=None, healthy note preserved.
+        r_good = run_at(self.store, t_arch + 1_000_000, "tell", "os/dev", "Healthy note", me="os/lead", body=b"ok")
+        self.assertEqual(r_good.returncode, 0, r_good.stderr)
+        good_id = r_good.stdout.decode().strip()
+        r_bad = run_at(self.store, t_arch + 2_000_000, "ask", "os/dev", "Broken job", me="os/lead", body=b"bad")
+        self.assertEqual(r_bad.returncode, 0, r_bad.stderr)
+        bad_id = r_bad.stdout.decode().strip()
+        put(self.store / "messages" / f"{bad_id}.link.0000", "by: os/dev\n")  # truncated link
+        v_trunc = self.op_log(t_arch + 3_000_000, expected=3)
+        self.assertIs(v_trunc.get("damaged"), True)
+        by_id = {m["id"]: m for m in v_trunc["messages"]}
+        self.assertIsNone(by_id[bad_id]["steps"])
+        self.assertIsNone(by_id[bad_id]["unread_targets"])
+        self.assertEqual(by_id[good_id]["unread_targets"], [{"lane": "os/dev", "session": ""}])
+        (self.store / "messages" / f"{bad_id}.link.0000").unlink()
+
+        # 3. Unreadable/damaged seen mark -> exit 3, damaged=True, affected row has seen_by=None & unread_targets=None.
+        bad_seen = self.store / "messages" / f"{good_id}.seen.os+dev"
+        put(bad_seen, "corrupt-mark\n")
+        v_seen = self.op_log(t_arch + 4_000_000, expected=3)
+        self.assertIs(v_seen.get("damaged"), True)
+        by_id_s = {m["id"]: m for m in v_seen["messages"]}
+        self.assertIsNone(by_id_s[good_id]["seen_by"])
+        self.assertIsNone(by_id_s[good_id]["unread_targets"])
+        bad_seen.unlink()
+
+        # 4. Damaged session record (failed audience discovery) -> exit 3, live row unread_targets=None (distinct from []), archived row still [].
+        bad_sess = self.store / "sessions" / "os+dev++repo-a"
+        put(bad_sess, "corrupt-session\n")
+        v_aud = self.op_log(t_arch + 5_000_000, expected=3)
+        self.assertIs(v_aud.get("damaged"), True)
+        by_id_a = {m["id"]: m for m in v_aud["messages"]}
+        self.assertIsNone(by_id_a[good_id]["unread_targets"])
+        self.assertEqual(by_id_a[race_id]["unread_targets"], [])
+        bad_sess.unlink()
 
 
 if __name__ == "__main__":

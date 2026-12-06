@@ -1,4 +1,5 @@
 #include "archive.h"
+#include "json.h"
 #include "store.h"
 #include "unicode_word.h"
 
@@ -501,7 +502,7 @@ static bool gap(const store *s, const char *id, unsigned links) {
     return found;
 }
 
-bool store_apply_step(const message *m, job *now, char *data) {
+bool store_apply_step_info(const message *m, job *now, char *data, char what_out[16], char by_out[72], char session_out[72], char when_out[24]) {
     static const char *const states[] = {"taken", "released", "done", "refused"};
     static const job_state after[] = {TAKEN, OPEN, DONE, REFUSED};
     char what[16], by[72], session[72], repo[40] = {0}, end[8], when[24];
@@ -520,7 +521,15 @@ bool store_apply_step(const message *m, job *now, char *data) {
     bool open = now->state == OPEN;
     copy_to(now->by, open ? "" : by), copy_to(now->session, open ? "" : session);
     copy_to(now->repository, open ? "" : nz(m->repository));
+    if (what_out) copy_to(what_out, what);
+    if (by_out) copy_to(by_out, by);
+    if (session_out) copy_to(session_out, session);
+    if (when_out) copy_to(when_out, when);
     return true;
+}
+
+bool store_apply_step(const message *m, job *now, char *data) {
+    return store_apply_step_info(m, now, data, NULL, NULL, NULL, NULL);
 }
 
 /* Replays the chain from the disk, because others write meanwhile. A step counts
@@ -1077,7 +1086,7 @@ bool store_valid_landed_event(const char *ev) {
     return n >= 7;
 }
 
-bool store_valid_landed_payload(const char *data, size_t length, const char *commit) {
+bool store_parse_landed_payload(const char *data, size_t length, const char *commit, char by_out[72], char when_out[24], char session_out[72]) {
     if (!data || !commit || length == 0 || length > MOST_FILE) return false;
     for (size_t i = 0; i < length; i++)
         if (data[i] == 0) return false;
@@ -1099,7 +1108,15 @@ bool store_valid_landed_payload(const char *data, size_t length, const char *com
     bool exact = !expect.failed && expect.length == length;
     for (size_t i = 0; exact && i < length; i++) exact = expect.data[i] == data[i];
     text_free(&expect);
-    return exact;
+    if (!exact) return false;
+    if (by_out) copy_to(by_out, by);
+    if (when_out) copy_to(when_out, when);
+    if (session_out) copy_to(session_out, session);
+    return true;
+}
+
+bool store_valid_landed_payload(const char *data, size_t length, const char *commit) {
+    return store_parse_landed_payload(data, length, commit, NULL, NULL, NULL);
 }
 
 static const char *landed_objection(const message *m, const job *now, actor me) {
@@ -1440,6 +1457,228 @@ s_result store_landed_array(store *s, const message *m, const job *now, text *ou
     return landed_collect(s, m, now, false, true, out);
 }
 
+typedef struct {
+    char what[16];
+    char lane[72];
+    char session[72];
+    char time_iso[24];
+    char commit[65];
+    uint64_t time_us;
+} job_step;
+
+typedef struct {
+    job_step *items;
+    size_t count, cap;
+    bool failed;
+} step_vec;
+
+static void step_vec_free(step_vec *v) {
+    p_free(v->items);
+    *v = (step_vec){0};
+}
+
+static bool step_vec_push(step_vec *v, const char *what, const char *lane, const char *session, const char *time_iso, const char *commit) {
+    if (v->count == v->cap) {
+        size_t next = v->cap ? v->cap * 2 : 8;
+        job_step *grown = p_alloc(next * sizeof *grown);
+        if (!grown) return v->failed = true, false;
+        if (v->count) memcpy(grown, v->items, v->count * sizeof *grown);
+        p_free(v->items);
+        v->items = grown, v->cap = next;
+    }
+    job_step *st = &v->items[v->count++];
+    *st = (job_step){0};
+    copy_to(st->what, nz(what));
+    copy_to(st->lane, nz(lane));
+    copy_to(st->session, nz(session));
+    copy_to(st->time_iso, nz(time_iso));
+    copy_to(st->commit, nz(commit));
+    read_time(st->time_iso, &st->time_us);
+    return true;
+}
+
+static bool collect_arch_step_cb(void *user, const char *what, const char *lane, const char *session, const char *time_iso) {
+    return step_vec_push((step_vec *)user, what, lane, session, time_iso, "");
+}
+
+static bool step_vec_has_commit(const step_vec *v, const char *commit) {
+    for (size_t i = 0; i < v->count; i++)
+        if (same(v->items[i].commit, commit)) return true;
+    return false;
+}
+
+static bool collect_arch_landed_step_cb(void *user, const char *lane, const char *session, const char *time_iso, const char *commit) {
+    step_vec *v = user;
+    if (step_vec_has_commit(v, commit)) return true;
+    return step_vec_push(v, "landed", lane, session, time_iso, commit);
+}
+
+static void sort_landed_steps(step_vec *v) {
+    for (size_t i = 1; i < v->count; i++) {
+        job_step cur = v->items[i];
+        size_t j = i;
+        while (j > 0) {
+            const job_step *prev = &v->items[j - 1];
+            bool after = prev->time_us > cur.time_us || (prev->time_us == cur.time_us && compare(prev->commit, cur.commit) > 0);
+            if (!after) break;
+            v->items[j] = v->items[j - 1];
+            j--;
+        }
+        v->items[j] = cur;
+    }
+}
+
+static void emit_step_json(json_list *arr, size_t n, const char *what, const char *lane, const char *session, const char *time_iso, const char *commit, text *step_actors) {
+    json_key(arr, NULL);
+    json_list o = json_object(arr->out);
+    json_put_number(&o, "n", (uint64_t)n);
+    json_put_text(&o, "what", nz(what));
+    json_put_text(&o, "lane", nz(lane));
+    json_put_text(&o, "session", nz(session));
+    json_put_text(&o, "time", nz(time_iso));
+    json_put_text(&o, "commit", nz(commit));
+    json_object_end(&o);
+    if (step_actors && *nz(session)) add(step_actors, nz(lane)), add(step_actors, "\t"), add(step_actors, session), add(step_actors, "\n");
+}
+
+s_result store_job_steps(store *s, const message *m, const job *now, text *out, text *step_actors) {
+    if (!m || !is_job(m)) return S_OK;
+    step_vec chain = {0}, landed = {0};
+    s_result res = S_OK;
+    bool read_arch = m->archived || (now && now->from_archive);
+    if (read_arch) {
+        res = archive_each_step(s, m, collect_arch_step_cb, &chain);
+    } else {
+        job cur = {.state = OPEN};
+        for (; cur.links < MOST_LINKS; cur.links++) {
+            text name = {0};
+            link_name(&name, cur.links);
+            char *data = NULL;
+            s_result r = name.failed ? say(s, S_DAMAGED, "out of memory") : event_of(s, m->id, name.data, &data);
+            text_free(&name);
+            if (r == S_NOTHING) {
+                s_result live = live_post(s, m->id);
+                if (live != S_OK) { res = live; break; }
+                if (gap(s, m->id, cur.links)) { res = say(s, S_DAMAGED, "a step of this job is missing"); break; }
+                break;
+            }
+            if (r != S_OK) { res = r; break; }
+            char what[16], by[72], session[72], when[24];
+            bool ok = store_apply_step_info(m, &cur, data, what, by, session, when);
+            p_free(data);
+            if (!ok) { res = say(s, S_DAMAGED, "a step of this job is damaged"); break; }
+            if (!step_vec_push(&chain, what, by, session, when, "")) { res = say(s, S_DAMAGED, "out of memory"); break; }
+        }
+        if (res == S_OK && cur.links == MOST_LINKS) res = live_post(s, m->id);
+    }
+    if (res == S_OK && read_arch) {
+        const char *why = NULL;
+        s_result ar = archive_each_landed_info(s->folder, m->id, collect_arch_landed_step_cb, &landed, &why);
+        if (ar != S_OK) res = say(s, ar, why ? why : "a landed mark is damaged");
+    }
+    if (res == S_OK) {
+        text prefix = {0}, bare = {0};
+        add(&prefix, m->id), add(&prefix, ".landed.");
+        add(&bare, m->id), add(&bare, ".landed");
+        if (prefix.failed || bare.failed) {
+            res = say(s, S_DAMAGED, "out of memory");
+        } else {
+            size_t id_n = len(m->id);
+            size_t lo = 0, hi = s->count;
+            while (lo < hi) {
+                size_t mid = lo + (hi - lo) / 2;
+                if (compare(s->names[mid], bare.data) < 0) lo = mid + 1;
+                else hi = mid;
+            }
+            for (size_t i = lo; i < s->count; i++) {
+                const char *nm = s->names[i];
+                if (same(nm, bare.data)) { res = say(s, S_DAMAGED, "a landed mark is damaged"); break; }
+                if (!starts(nm, prefix.data)) break;
+                const char *ev = nm + id_n + 1;
+                if (!store_valid_landed_event(ev)) { res = say(s, S_DAMAGED, "a landed mark is damaged"); break; }
+                char *data = NULL;
+                size_t length = 0;
+                s_result er = event_of_len(s, m->id, ev, &data, &length);
+                if (er == S_NOTHING) {
+                    p_free(data);
+                    if (!read_arch) {
+                        s_result live = live_post(s, m->id);
+                        if (live == S_REFUSED) { res = S_REFUSED; break; }
+                        if (live != S_OK) { res = live; break; }
+                    }
+                    continue;
+                }
+                if (er != S_OK) { p_free(data); res = er; break; }
+                char by[72], when[24], session[72];
+                bool ok = store_parse_landed_payload(data, length, ev + 7, by, when, session);
+                p_free(data);
+                if (!ok) { res = say(s, S_DAMAGED, "a landed mark is damaged"); break; }
+                if (!collect_arch_landed_step_cb(&landed, by, session, when, ev + 7)) {
+                    res = say(s, S_DAMAGED, "out of memory");
+                    break;
+                }
+            }
+        }
+        text_free(&prefix), text_free(&bare);
+    }
+    if (res != S_OK || chain.failed || landed.failed) {
+        step_vec_free(&chain), step_vec_free(&landed);
+        return res != S_OK ? res : say(s, S_DAMAGED, "out of memory");
+    }
+    sort_landed_steps(&landed);
+    /* Determine insertion slot (0..chain.count) for each landed mark:
+       slot k means "after chain[k-1] and before chain[k]" (slot 0 = right after sent).
+       Chain link order 0..chain.count-1 is never reordered. */
+    size_t *slots = landed.count ? p_alloc(landed.count * sizeof *slots) : NULL;
+    if (landed.count && !slots) {
+        step_vec_free(&chain), step_vec_free(&landed);
+        return say(s, S_DAMAGED, "out of memory");
+    }
+    size_t first_taken = chain.count;
+    for (size_t i = 0; i < chain.count; i++) {
+        if (same(chain.items[i].what, "taken")) { first_taken = i; break; }
+    }
+    for (size_t li = 0; li < landed.count; li++) {
+        uint64_t lt = landed.items[li].time_us;
+        size_t pos = 0;
+        bool matched = false;
+        for (size_t ci = 0; ci < chain.count; ci++) {
+            bool term = same(chain.items[ci].what, "done") || same(chain.items[ci].what, "refused");
+            if (!term) {
+                if (chain.items[ci].time_us <= lt) pos = ci + 1, matched = true;
+            } else {
+                if (chain.items[ci].time_us < lt) pos = ci + 1, matched = true;
+            }
+        }
+        if (!matched && first_taken < chain.count) pos = first_taken + 1;
+        slots[li] = pos;
+    }
+    json_list arr = json_array(out);
+    size_t seq = 0;
+    emit_step_json(&arr, seq++, "sent", m->from, "", m->time, "", step_actors);
+    for (size_t li = 0; li < landed.count; li++) {
+        if (slots[li] == 0) {
+            const job_step *ls = &landed.items[li];
+            emit_step_json(&arr, seq++, "landed", ls->lane, ls->session, ls->time_iso, ls->commit, step_actors);
+        }
+    }
+    for (size_t ci = 0; ci < chain.count; ci++) {
+        const job_step *cs = &chain.items[ci];
+        emit_step_json(&arr, seq++, cs->what, cs->lane, cs->session, cs->time_iso, "", step_actors);
+        for (size_t li = 0; li < landed.count; li++) {
+            if (slots[li] == ci + 1) {
+                const job_step *ls = &landed.items[li];
+                emit_step_json(&arr, seq++, "landed", ls->lane, ls->session, ls->time_iso, ls->commit, step_actors);
+            }
+        }
+    }
+    json_array_end(&arr);
+    p_free(slots);
+    step_vec_free(&chain), step_vec_free(&landed);
+    if (out->failed || (step_actors && step_actors->failed)) return say(s, S_DAMAGED, "out of memory");
+    return S_OK;
+}
+
 static s_result write_seen_ex(store *s, const char *id, actor me, bool alert, unsigned alert_links) {
     if (!address_ok(nz(me.lane), false)) return say(s, S_REFUSED, "say who you are: --as project/lane");
     if (alert) {
@@ -1538,6 +1777,64 @@ s_result store_lane_any_seen(store *s, const message *m, const char *lane, bool 
     }
     text_free(&pfx);
     return archive_lane_any_seen(s, m->id, lane, seen_out);
+}
+
+static bool collect_seen_mark_cb(void *user, const char *event) {
+    return commit_vec_add((commit_vec *)user, event);
+}
+
+s_result store_seen_marks(store *s, const char *id, text *marks) {
+    if (!id_ok(nz(id))) return say(s, S_DAMAGED, "that is not a message id");
+    commit_vec v = {0};
+    text pfx = {0}, bare = {0};
+    add(&pfx, id), add(&pfx, ".seen.");
+    add(&bare, id), add(&bare, ".seen");
+    if (pfx.failed || bare.failed) {
+        text_free(&pfx), text_free(&bare);
+        return say(s, S_DAMAGED, "out of memory");
+    }
+    s_result res = S_OK;
+    size_t id_n = len(id);
+    size_t lo = 0, hi = s->count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (compare(s->names[mid], bare.data) < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    for (size_t i = lo; i < s->count; i++) {
+        const char *nm = s->names[i];
+        if (same(nm, bare.data)) { res = say(s, S_DAMAGED, "a seen mark is damaged"); break; }
+        if (!starts(nm, pfx.data)) break;
+        const char *ev = nm + id_n + 1;
+        if (!store_valid_seen_event(ev)) { res = say(s, S_DAMAGED, "a seen mark is damaged"); break; }
+        bool is_alert = false;
+        for (const char *p = ev; *p; p++)
+            if (*p == '~') { is_alert = true; break; }
+        if (is_alert) continue;
+        char *data = NULL;
+        size_t length = 0;
+        s_result er = event_of_len(s, id, ev, &data, &length);
+        if (er == S_NOTHING) { p_free(data); continue; }
+        if (er != S_OK) { p_free(data); res = er; break; }
+        bool ok = valid_seen_payload(data, length);
+        p_free(data);
+        if (!ok) { res = say(s, S_DAMAGED, "a seen mark is damaged"); break; }
+        if (!commit_vec_add(&v, ev)) { res = say(s, S_DAMAGED, "out of memory"); break; }
+    }
+    text_free(&pfx), text_free(&bare);
+    if (res == S_OK) {
+        const char *why = NULL;
+        s_result ar = archive_each_seen_mark(s->folder, id, collect_seen_mark_cb, &v, &why);
+        if (ar != S_OK) res = say(s, ar, why ? why : "a seen mark is damaged");
+    }
+    if (res == S_OK && !v.failed) {
+        for (size_t i = 0; i < v.count; i++) add(marks, v.items[i]), add(marks, "\n");
+        if (marks->failed) res = say(s, S_DAMAGED, "out of memory");
+    } else if (res == S_OK && v.failed) {
+        res = say(s, S_DAMAGED, "out of memory");
+    }
+    commit_vec_free(&v);
+    return res;
 }
 
 s_result store_seen_archived(store *s, const char *id, actor me) {

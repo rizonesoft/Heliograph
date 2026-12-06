@@ -3910,6 +3910,69 @@ s_result archive_read_job(store *s, const message *m, job *out) {
     return archive_read_job_ex(s, m, NULL, out);
 }
 
+s_result archive_each_step(store *s, const message *m,
+                           bool (*each)(void *user, const char *what, const char *lane, const char *session, const char *time_iso),
+                           void *user) {
+    job cur = {.state = OPEN};
+    char month[8];
+    if (!valid_id(m->id) || !archive_month(m->id, month)) {
+        s->why = "that is not a message id";
+        return S_DAMAGED;
+    }
+    if (check_arch_dirs(s->folder, month) != S_OK) {
+        s->why = "the archive folder is not a real directory";
+        return S_DAMAGED;
+    }
+    for (; cur.links < MOST_LINKS; cur.links++) {
+        text ev = {0};
+        arch_at at = {0};
+        link_suffix(&ev, cur.links);
+        if (!ev.failed) arch_at_of(&at, s->folder, month, m->id, ev.data);
+        char *data = NULL;
+        size_t length = 0;
+        p_result r = ev.failed || at.name.failed ? P_FAILED : arch_read(&at, MOST_FILE, &data, &length);
+        text_free(&ev), arch_at_free(&at);
+        if (r == P_MISSING) {
+            arch_gap_ctx g = {.id = m->id, .id_len = len(m->id), .min_link = cur.links, .has_higher = false};
+            p_result lr = arch_list(s->folder, month, scan_arch_gap, &g, NULL);
+            if (lr != P_OK) {
+                s->why = lr == P_HELD ? FOLDER_HELD : "the archive cannot be read";
+                return S_DAMAGED;
+            }
+            if (g.has_higher) {
+                s->why = "a step of this job is missing";
+                return S_DAMAGED;
+            }
+            if (cur.state != DONE && cur.state != REFUSED) {
+                s->why = "an archived job is incomplete";
+                return S_DAMAGED;
+            }
+            return S_OK;
+        }
+        if (r != P_OK || len(data) != length) {
+            if (r == P_OK) p_free(data);
+            s->why = r == P_HELD ? FOLDER_HELD : "a step of this job cannot be read";
+            return S_DAMAGED;
+        }
+        char what[16], by[72], session[72], when[24];
+        bool ok = store_apply_step_info(m, &cur, data, what, by, session, when);
+        p_free(data);
+        if (!ok) {
+            s->why = "a step of this job is damaged";
+            return S_DAMAGED;
+        }
+        if (!each(user, what, by, session, when)) {
+            s->why = "out of memory";
+            return S_DAMAGED;
+        }
+    }
+    if (cur.state != DONE && cur.state != REFUSED) {
+        s->why = "an archived job is incomplete";
+        return S_DAMAGED;
+    }
+    return S_OK;
+}
+
 s_result archive_write_seen(store *s, const char *id, const char *seen_event) {
     char month[8];
     if (!valid_id(id) || !archive_month(id, month)) {
@@ -4029,6 +4092,78 @@ s_result archive_lane_any_seen(store *s, const char *id, const char *lane, bool 
         list_free(&a.marks);
         *seen_out = true;
         return S_OK;
+    }
+    list_free(&a.marks);
+    return S_OK;
+}
+
+typedef struct {
+    const char *pfx;
+    const char *bare;
+    size_t id_n;
+    str_list marks;
+    bool bad;
+} arch_all_seen_ctx;
+
+static bool collect_arch_all_seen(void *user, const char *name) {
+    arch_all_seen_ctx *a = user;
+    if (same(name, a->bare)) return a->bad = true, true;
+    if (!starts(name, a->pfx)) return true;
+    const char *ev = name + a->id_n + 1;
+    if (!store_valid_seen_event(ev)) return a->bad = true, true;
+    for (const char *p = ev; *p; p++)
+        if (*p == '~') return true; /* exclude owner alert marks */
+    return list_push(&a->marks, ev, len(ev));
+}
+
+s_result archive_each_seen_mark(const char *folder, const char *id,
+                                bool (*each)(void *user, const char *event), void *user, const char **why) {
+    char month[8];
+    if (!valid_id(id) || !archive_month(id, month)) return S_OK;
+    s_result dirs = check_arch_dirs(folder, month);
+    if (dirs == S_NOTHING) return S_OK;
+    if (dirs != S_OK) {
+        if (why) *why = "the archive folder is not a real directory";
+        return S_DAMAGED;
+    }
+    if (!arch_post_exists(folder, id)) return S_OK;
+    text pfx = {0}, bare = {0};
+    add(&pfx, id), add(&pfx, ".seen.");
+    add(&bare, id), add(&bare, ".seen");
+    if (pfx.failed || bare.failed) {
+        text_free(&pfx), text_free(&bare);
+        if (why) *why = "out of memory";
+        return S_DAMAGED;
+    }
+    arch_all_seen_ctx a = {.pfx = pfx.data, .bare = bare.data, .id_n = len(id)};
+    p_result lr = arch_list(folder, month, collect_arch_all_seen, &a, NULL);
+    text_free(&pfx), text_free(&bare);
+    if (lr != P_OK || a.marks.failed || a.bad) {
+        list_free(&a.marks);
+        if (why) *why = a.marks.failed ? "out of memory" : a.bad ? "a seen mark is damaged" : lr == P_HELD ? FOLDER_HELD : "the archive folder cannot be read";
+        return S_DAMAGED;
+    }
+    sort_list(&a.marks);
+    for (size_t i = 0; i < a.marks.count; i++) {
+        arch_at at = {0};
+        arch_at_of(&at, folder, month, id, a.marks.items[i]);
+        char *data = NULL;
+        size_t length = 0;
+        p_result rr = at.name.failed ? P_FAILED : arch_read(&at, MOST_FILE, &data, &length);
+        arch_at_free(&at);
+        if (rr == P_MISSING) continue;
+        bool ok = rr == P_OK && length == len(ARCHIVE_SEEN) && same(data, ARCHIVE_SEEN);
+        p_free(data);
+        if (!ok) {
+            list_free(&a.marks);
+            if (why) *why = rr == P_HELD ? FOLDER_HELD : "a seen mark is damaged";
+            return S_DAMAGED;
+        }
+        if (!each(user, a.marks.items[i])) {
+            list_free(&a.marks);
+            if (why) *why = "out of memory";
+            return S_DAMAGED;
+        }
     }
     list_free(&a.marks);
     return S_OK;
@@ -4341,6 +4476,58 @@ s_result archive_each_landed(const char *folder, const char *id, bool (*each)(vo
             return S_DAMAGED;
         }
         if (!each(user, ev + 7)) {
+            list_free(&ctx.events);
+            if (why) *why = "out of memory";
+            return S_DAMAGED;
+        }
+    }
+    list_free(&ctx.events);
+    return S_OK;
+}
+
+s_result archive_each_landed_info(const char *folder, const char *id,
+                                  bool (*each)(void *user, const char *lane, const char *session, const char *time_iso, const char *commit),
+                                  void *user, const char **why) {
+    char month[8];
+    if (!valid_id(id) || !archive_month(id, month)) return S_OK;
+    text prefix = {0}, bare = {0};
+    add(&prefix, id), add(&prefix, ".landed.");
+    add(&bare, id), add(&bare, ".landed");
+    if (prefix.failed || bare.failed) {
+        text_free(&prefix), text_free(&bare);
+        if (why) *why = "out of memory";
+        return S_DAMAGED;
+    }
+    arch_landed_ctx ctx = {.prefix = prefix.data, .prefix_len = prefix.length, .bare = bare.data};
+    p_result lr = arch_list(folder, month, gather_arch_landed, &ctx, NULL);
+    text_free(&prefix), text_free(&bare);
+    if (lr == P_MISSING) {
+        list_free(&ctx.events);
+        return S_OK;
+    }
+    if (lr != P_OK || ctx.events.failed || ctx.bad) {
+        list_free(&ctx.events);
+        if (why) *why = ctx.bad ? "a landed mark is damaged" : lr == P_HELD ? FOLDER_HELD : "the archive month cannot be read";
+        return S_DAMAGED;
+    }
+    sort_list(&ctx.events);
+    for (size_t i = 0; i < ctx.events.count; i++) {
+        const char *ev = ctx.events.items[i];
+        arch_at ap = {0};
+        arch_at_of(&ap, folder, month, id, ev);
+        char *data = NULL;
+        size_t length = 0;
+        p_result r = ap.name.failed ? P_FAILED : arch_read(&ap, MOST_FILE, &data, &length);
+        arch_at_free(&ap);
+        char by[72], when[24], session[72];
+        bool ok = r == P_OK && store_parse_landed_payload(data, length, ev + 7, by, when, session);
+        p_free(data);
+        if (!ok) {
+            list_free(&ctx.events);
+            if (why) *why = r == P_HELD ? FOLDER_HELD : "a landed mark is damaged";
+            return S_DAMAGED;
+        }
+        if (!each(user, by, session, when, ev + 7)) {
             list_free(&ctx.events);
             if (why) *why = "out of memory";
             return S_DAMAGED;

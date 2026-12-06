@@ -400,10 +400,13 @@ static const char *const STATE_NAMES[] = {"open", "taken", "done", "refused"}; /
 typedef struct {
     const message *m;
     const job *now;      /* the replayed job, or NULL for a message that is not a job or a job that is damaged */
-    bool damaged, overdue, silent, stale, cut;
+    bool damaged, overdue, silent, stale, cut, operator_fields;
     const char *silent_target;
     int seen;            /* 1 seen, 0 not seen, -1 for no reader (null) */
     const char *landed;  /* a JSON array, or NULL */
+    const char *steps;   /* a JSON array for operator log jobs, or NULL */
+    const char *seen_by; /* a JSON array for operator log, or NULL */
+    const char *unread_targets; /* a JSON array for operator log, or NULL */
     size_t body_n;       /* bytes of the body given */
 } row;
 
@@ -440,12 +443,23 @@ static void json_message(json_list *o, const row *r) {
         json_key(o, "landed");
         if (known && r->landed) add(o->out, r->landed);
         else add(o->out, "null");
+        if (r->operator_fields) {
+            json_key(o, "steps");
+            if (known && r->steps) add(o->out, r->steps);
+            else add(o->out, "null");
+        }
         json_put_bool(o, "damaged", !known && !held_now()); /* unread for a held folder is not damage */
     }
     json_key(o, "seen");
     add(o->out, r->seen < 0 ? "null" : r->seen ? "true" : "false");
     json_put_bool(o, "overdue", r->overdue), json_put_bool(o, "silent", r->silent), json_put_bool(o, "stale", r->stale);
     json_put_text(o, "silent_target", r->silent_target);
+    if (r->operator_fields) {
+        json_key(o, "seen_by");
+        add(o->out, r->seen_by ? r->seen_by : "null");
+        json_key(o, "unread_targets");
+        add(o->out, r->unread_targets ? r->unread_targets : "null");
+    }
 }
 
 /* This reader's own seen mark: its session's when it names one, the lane's when not, the archived mark for an
@@ -553,15 +567,166 @@ typedef struct {
 } inbox_item;
 
 typedef struct {
+    char lane[72];
+    char repository[40];
+    bool has;
+} op_repo_cache;
+
+typedef struct {
+    char **lanes;
+    size_t lane_count, lane_cap;
+    session_info *sessions;
+    size_t session_count, session_cap;
+    op_repo_cache *repos;
+    size_t repo_count, repo_cap;
+    bool loaded, damaged, oom;
+} op_audience;
+
+static void op_audience_free(op_audience *a) {
+    for (size_t i = 0; i < a->lane_count; i++) p_free(a->lanes[i]);
+    p_free(a->lanes);
+    p_free(a->sessions);
+    p_free(a->repos);
+    *a = (op_audience){0};
+}
+
+static bool op_audience_add_lane(op_audience *a, const char *lane) {
+    if (!lane || !*lane || !address_ok(lane, false)) return true;
+    for (size_t i = 0; i < a->lane_count; i++)
+        if (same(a->lanes[i], lane)) return true;
+    if (a->lane_count == a->lane_cap) {
+        size_t next = a->lane_cap ? a->lane_cap * 2 : 16;
+        char **grown = p_alloc(next * sizeof *grown);
+        if (!grown) return a->oom = true, a->damaged = true, false;
+        if (a->lane_count) memcpy(grown, a->lanes, a->lane_count * sizeof *grown);
+        p_free(a->lanes);
+        a->lanes = grown, a->lane_cap = next;
+    }
+    char *dup = copy(lane, len(lane));
+    if (!dup) return a->oom = true, a->damaged = true, false;
+    a->lanes[a->lane_count++] = dup;
+    return true;
+}
+
+static bool op_audience_session_cb(void *user, const session_info *info) {
+    op_audience *a = user;
+    if (!op_audience_add_lane(a, info->lane)) return false;
+    if (a->session_count == a->session_cap) {
+        size_t next = a->session_cap ? a->session_cap * 2 : 16;
+        session_info *grown = p_alloc(next * sizeof *grown);
+        if (!grown) return a->oom = true, a->damaged = true, false;
+        if (a->session_count) memcpy(grown, a->sessions, a->session_count * sizeof *grown);
+        p_free(a->sessions);
+        a->sessions = grown, a->session_cap = next;
+    }
+    a->sessions[a->session_count++] = *info;
+    return true;
+}
+
+static void op_audience_load(store *s, op_audience *a) {
+    a->loaded = true;
+    if (place_each_session(s, op_audience_session_cb, a) != P_OK) {
+        a->damaged = true;
+        if (p_oom()) a->oom = true;
+    }
+    for (size_t i = 0; i < s->count && !a->oom; i++) {
+        size_t n = len(s->names[i]);
+        if (n <= 5 || !same(s->names[i] + n - 5, ".post")) continue;
+        char *id = copy(s->names[i], n - 5);
+        if (!id) { a->oom = true, a->damaged = true; break; }
+        message m = {0};
+        s_result mr = store_message_live(s, id, &m);
+        p_free(id);
+        if (mr == S_REFUSED && same(s->why, "there is no such message")) {
+            message_free(&m);
+            continue;
+        }
+        if (mr != S_OK) {
+            message_free(&m);
+            a->damaged = true;
+            if (p_oom() || same(s->why, "out of memory")) a->oom = true;
+            continue;
+        }
+        op_audience_add_lane(a, m.from);
+        op_audience_add_lane(a, m.to);
+        if (is_job(&m) && !a->oom) {
+            job now = {0};
+            s_result jr = store_job(s, &m, &now);
+            if (jr == S_OK) {
+                if (*now.by) op_audience_add_lane(a, now.by);
+                if (*now.taker) op_audience_add_lane(a, now.taker);
+                if (*now.closer) op_audience_add_lane(a, now.closer);
+            } else if (jr != S_REFUSED && (p_oom() || same(s->why, "out of memory"))) {
+                a->oom = true, a->damaged = true;
+            }
+        }
+        message_free(&m);
+    }
+    for (size_t i = 1; i < a->lane_count; i++) {
+        char *cur = a->lanes[i];
+        size_t j = i;
+        while (j > 0 && compare(a->lanes[j - 1], cur) > 0) a->lanes[j] = a->lanes[j - 1], j--;
+        a->lanes[j] = cur;
+    }
+}
+
+typedef struct {
+    const char *repo;
+    bool found;
+} op_repo_probe;
+
+static bool op_has_session_cb(void *user, const session_info *info) {
+    op_repo_probe *rp = user;
+    if (place_session_repo_when(info, rp->repo) > 0) {
+        rp->found = true;
+        return false;
+    }
+    return true;
+}
+
+static bool op_audience_lane_in_repo(store *s, op_audience *a, const char *lane, const char *repo, bool *out) {
+    *out = false;
+    for (size_t i = 0; i < a->repo_count; i++) {
+        if (same(a->repos[i].lane, lane) && same(a->repos[i].repository, repo)) {
+            *out = a->repos[i].has;
+            return true;
+        }
+    }
+    op_repo_probe rp = {.repo = repo, .found = false};
+    p_result pr = place_lane_sessions_repo(s, lane, repo, op_has_session_cb, &rp);
+    if (pr != P_OK && pr != P_MISSING) {
+        a->damaged = true;
+        if (p_oom()) a->oom = true;
+        return false;
+    }
+    bool has = rp.found;
+    if (a->repo_count == a->repo_cap) {
+        size_t next = a->repo_cap ? a->repo_cap * 2 : 16;
+        op_repo_cache *grown = p_alloc(next * sizeof *grown);
+        if (!grown) { a->oom = true, a->damaged = true; return false; }
+        if (a->repo_count) memcpy(grown, a->repos, a->repo_count * sizeof *grown);
+        p_free(a->repos);
+        a->repos = grown, a->repo_cap = next;
+    }
+    op_repo_cache *e = &a->repos[a->repo_count++];
+    *e = (op_repo_cache){.has = has};
+    memcpy(e->lane, lane, len(lane) + 1);
+    memcpy(e->repository, repo, len(repo) + 1);
+    *out = has;
+    return true;
+}
+
+typedef struct {
     text out;
     actor me;
     const char *urgency;
     const place *here;
     uint64_t clock_now;
     session_cache sessions;
+    op_audience audience;
     int shown, held, held_jobs, held_answers, held_notes;
     size_t budget;
-    bool all, scoped, opened, damaged, write_err;
+    bool all, scoped, opened, damaged, write_err, operator_json;
     bool json, with_held; /* with --json: the rows are gathered in rows, and the inbox adds its counts */
     text rows;
     actor reader;         /* who reads, apart from whose view the listing is limited to */
@@ -708,9 +873,255 @@ static bool non_job_stale_for_view(store *s, const message *m, actor reader, int
     return false;
 }
 
+typedef struct {
+    char lane[72];
+    char session[72];
+} target_pair;
+
+static bool bytes_eq(const char *a, const char *b, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        if (a[i] != b[i]) return false;
+    return true;
+}
+
+static bool hash32_matches(const char *session, const char *hash32) {
+    text h = {0};
+    add_sha256_hex(&h, session, len(session));
+    bool ok = !h.failed && h.length >= 32;
+    for (size_t i = 0; ok && i < 32; i++) ok = h.data[i] == hash32[i];
+    text_free(&h);
+    return ok;
+}
+
+static void resolve_seen_session(const op_audience *a, const message *m, const char *step_actors,
+                                 const char *lane, const char *hash32, char out[72]) {
+    for (size_t i = 0; i < a->session_count; i++) {
+        const session_info *si = &a->sessions[i];
+        if (same(si->lane, lane) && *si->session && hash32_matches(si->session, hash32)) {
+            memcpy(out, si->session, len(si->session) + 1);
+            return;
+        }
+    }
+    if (m->for_session && *m->for_session && same(lane, m->to) && hash32_matches(m->for_session, hash32)) {
+        memcpy(out, m->for_session, len(m->for_session) + 1);
+        return;
+    }
+    if (step_actors) {
+        const char *p = step_actors;
+        while (*p) {
+            const char *tab = p;
+            while (*tab && *tab != '\t' && *tab != '\n') tab++;
+            const char *nl = tab;
+            while (*nl && *nl != '\n') nl++;
+            if (*tab == '\t') {
+                size_t ln = (size_t)(tab - p), sn = (size_t)(nl - (tab + 1));
+                if (ln == len(lane) && sn > 0 && sn < 72 && bytes_eq(p, lane, ln)) {
+                    char cand[72];
+                    memcpy(cand, tab + 1, sn);
+                    cand[sn] = 0;
+                    if (hash32_matches(cand, hash32)) {
+                        memcpy(out, cand, sn + 1);
+                        return;
+                    }
+                }
+            }
+            p = *nl ? nl + 1 : nl;
+        }
+    }
+    memcpy(out, hash32, 33);
+}
+
+static bool marks_has_exact(const char *marks, const char *ev) {
+    if (!marks) return false;
+    size_t ev_n = len(ev);
+    const char *p = marks;
+    while (*p) {
+        const char *nl = p;
+        while (*nl && *nl != '\n') nl++;
+        if ((size_t)(nl - p) == ev_n && bytes_eq(p, ev, ev_n)) return true;
+        p = *nl ? nl + 1 : nl;
+    }
+    return false;
+}
+
+static bool marks_has_lane_any(const char *marks, const char *lane) {
+    if (!marks) return false;
+    text pfx = {0};
+    add(&pfx, "seen.");
+    for (const char *c = lane; *c; c++) add_bytes(&pfx, *c == '/' ? "+" : c, 1);
+    if (pfx.failed) return text_free(&pfx), false;
+    size_t pn = pfx.length;
+    bool found = false;
+    const char *p = marks;
+    while (*p && !found) {
+        const char *nl = p;
+        while (*nl && *nl != '\n') nl++;
+        size_t ln = (size_t)(nl - p);
+        if (ln >= pn && bytes_eq(p, pfx.data, pn) && (ln == pn || p[pn] == '+')) found = true;
+        p = *nl ? nl + 1 : nl;
+    }
+    text_free(&pfx);
+    return found;
+}
+
+static bool op_build_seen_and_unread(store *s, listing *l, const message *m, const job *now, bool job_ok,
+                                     const char *step_actors, text *seen_by_out, text *unread_out,
+                                     bool *seen_ok_out, bool *unread_ok_out) {
+    *seen_ok_out = false;
+    *unread_ok_out = false;
+    text marks = {0};
+    s_result mr = store_seen_marks(s, m->id, &marks);
+    if (mr != S_OK) {
+        text_free(&marks);
+        l->damaged = true;
+        if (m->archived) {
+            add(unread_out, "[]");
+            *unread_ok_out = !unread_out->failed;
+        }
+        return !(p_oom() || (s->why && same(s->why, "out of memory")));
+    }
+    /* Parse marks into sorted unique (lane, session) pairs for seen_by. */
+    target_pair *pairs = NULL;
+    size_t pcount = 0, pcap = 0;
+    bool oom = false;
+    const char *p = marks.data ? marks.data : "";
+    while (*p && !oom) {
+        const char *nl = p;
+        while (*nl && *nl != '\n') nl++;
+        size_t ln = (size_t)(nl - p);
+        if (ln > 5 && bytes_eq(p, "seen.", 5)) {
+            const char *who = p + 5;
+            size_t wn = ln - 5;
+            size_t plus_pos[2] = {0, 0};
+            int plus = 0;
+            for (size_t i = 0; i < wn; i++) {
+                if (who[i] == '+') {
+                    if (plus < 2) plus_pos[plus] = i;
+                    plus++;
+                }
+            }
+            target_pair tp = {0};
+            if (plus == 1 && wn < sizeof tp.lane) {
+                for (size_t i = 0; i < wn; i++) tp.lane[i] = who[i] == '+' ? '/' : who[i];
+                tp.lane[wn] = 0;
+            } else if (plus == 2 && plus_pos[1] < sizeof tp.lane && wn - plus_pos[1] - 1 == 32) {
+                for (size_t i = 0; i < plus_pos[1]; i++) tp.lane[i] = who[i] == '+' ? '/' : who[i];
+                tp.lane[plus_pos[1]] = 0;
+                char h32[33];
+                memcpy(h32, who + plus_pos[1] + 1, 32);
+                h32[32] = 0;
+                resolve_seen_session(&l->audience, m, step_actors, tp.lane, h32, tp.session);
+            }
+            if (*tp.lane) {
+                bool dup = false;
+                for (size_t i = 0; i < pcount && !dup; i++)
+                    dup = same(pairs[i].lane, tp.lane) && same(pairs[i].session, tp.session);
+                if (!dup) {
+                    if (pcount == pcap) {
+                        size_t next = pcap ? pcap * 2 : 8;
+                        target_pair *grown = p_alloc(next * sizeof *grown);
+                        if (!grown) { oom = true; break; }
+                        if (pcount) memcpy(grown, pairs, pcount * sizeof *grown);
+                        p_free(pairs);
+                        pairs = grown, pcap = next;
+                    }
+                    pairs[pcount++] = tp;
+                }
+            }
+        }
+        p = *nl ? nl + 1 : nl;
+    }
+    for (size_t i = 1; i < pcount; i++) {
+        target_pair cur = pairs[i];
+        size_t j = i;
+        while (j > 0) {
+            int c = compare(pairs[j - 1].lane, cur.lane);
+            if (c < 0 || (c == 0 && compare(pairs[j - 1].session, cur.session) <= 0)) break;
+            pairs[j] = pairs[j - 1];
+            j--;
+        }
+        pairs[j] = cur;
+    }
+    json_list sa = json_array(seen_by_out);
+    for (size_t i = 0; i < pcount; i++) {
+        json_key(&sa, NULL);
+        json_list so = json_object(seen_by_out);
+        json_put_text(&so, "lane", pairs[i].lane);
+        json_put_text(&so, "session", pairs[i].session);
+        json_object_end(&so);
+    }
+    json_array_end(&sa);
+    p_free(pairs);
+    if (oom || seen_by_out->failed) {
+        text_free(&marks);
+        l->damaged = true;
+        return false;
+    }
+    *seen_ok_out = true;
+
+    /* Compute unread_targets by §4 reader rules. */
+    if (m->archived || (is_job(m) && job_ok && now->state != OPEN)) {
+        add(unread_out, "[]");
+        *unread_ok_out = !unread_out->failed;
+        text_free(&marks);
+        return !unread_out->failed;
+    }
+    if ((is_job(m) && !job_ok) || l->audience.damaged) {
+        l->damaged = true;
+        text_free(&marks);
+        return !l->audience.oom;
+    }
+    bool targeted = m->for_session && *m->for_session;
+    bool has_repo = m->repository && *m->repository;
+    bool unread_err = false;
+    json_list ua = json_array(unread_out);
+    for (size_t i = 0; i < l->audience.lane_count; i++) {
+        const char *lane = l->audience.lanes[i];
+        if (!may_see(m, lane) || !lane_is_for(m, lane)) continue;
+        if (has_repo) {
+            bool in_repo = false;
+            if (!op_audience_lane_in_repo(s, &l->audience, lane, m->repository, &in_repo)) {
+                unread_err = true;
+                break;
+            }
+            if (!in_repo) continue;
+        }
+        bool is_seen = false;
+        if (targeted) {
+            text ev = {0};
+            if (!store_seen_event_name(&ev, (actor){.lane = lane, .session = m->for_session})) {
+                text_free(&ev);
+                unread_err = true;
+                l->audience.oom = true;
+                break;
+            }
+            is_seen = marks_has_exact(marks.data, ev.data);
+            text_free(&ev);
+        } else {
+            is_seen = marks_has_lane_any(marks.data, lane);
+        }
+        if (!is_seen) {
+            json_key(&ua, NULL);
+            json_list uo = json_object(unread_out);
+            json_put_text(&uo, "lane", lane);
+            json_put_text(&uo, "session", targeted ? m->for_session : "");
+            json_object_end(&uo);
+        }
+    }
+    json_array_end(&ua);
+    text_free(&marks);
+    if (unread_err || unread_out->failed) {
+        l->damaged = true;
+        return !l->audience.oom && !unread_out->failed;
+    }
+    *unread_ok_out = true;
+    return true;
+}
+
 /* A log row for --json, whole body and all its landed commits: from csv when the archive listing already read them
-   (csv_given; NULL then means they could not be read), else from the store. */
-static void log_row(listing *l, store *s, const message *m, const line_info *info, bool job_ok, bool csv_given, const char *csv) {
+   (csv_given; NULL then means they could not be read), else from the store. Returns true when appended, false when
+   skipped due to concurrent archival (S_REFUSED). */
+static bool log_row(listing *l, store *s, const message *m, const line_info *info, bool job_ok, bool csv_given, const char *csv) {
     bool err = false;
     int seen = seen_of(s, m, l->reader, &err);
     bool stale = false;
@@ -719,20 +1130,41 @@ static void log_row(listing *l, store *s, const message *m, const line_info *inf
         else stale = non_job_stale_for_view(s, m, l->reader, seen, err, l->clock_now, &err);
     }
     row r = {.m = m, .now = &info->now, .damaged = is_job(m) && (!job_ok || info->landed_bad || (csv_given && !csv)), .overdue = job_ok && info->overdue,
-             .silent = job_ok && info->silent, .stale = stale, .seen = seen, .body_n = len(or_empty(m->body))};
-    text landed = {0};
+             .silent = job_ok && info->silent, .stale = stale, .operator_fields = l->operator_json, .seen = seen, .body_n = len(or_empty(m->body))};
+    text landed = {0}, steps = {0}, step_actors = {0}, seen_by = {0}, unread = {0};
     s_result lr = S_OK;
     if (csv_given && csv && is_job(m) && job_ok) landed_array_of(&landed, csv), r.landed = landed.data;
     else if (!csv_given) lr = row_landed(s, &r, &landed);
     if (lr == S_REFUSED) { /* archived meanwhile: as the text path does, no row */
         text_free(&landed);
-        return;
+        return false;
+    }
+    if (l->operator_json) {
+        if (is_job(m) && !r.damaged && job_ok) {
+            s_result sr = store_job_steps(s, m, &info->now, &steps, &step_actors);
+            if (sr == S_REFUSED) {
+                text_free(&landed), text_free(&steps), text_free(&step_actors);
+                return false;
+            }
+            if (sr != S_OK || steps.failed) {
+                r.damaged = true;
+                l->damaged = true;
+            } else {
+                r.steps = steps.data;
+            }
+        }
+        bool seen_ok = false, unread_ok = false;
+        if (!op_build_seen_and_unread(s, l, m, &info->now, job_ok && !r.damaged, step_actors.data, &seen_by, &unread, &seen_ok, &unread_ok))
+            l->write_err = true;
+        r.seen_by = seen_ok ? seen_by.data : NULL;
+        r.unread_targets = unread_ok ? unread.data : NULL;
     }
     if (err || r.damaged) l->damaged = true;
     append_row(&l->rows, &r);
     if (l->rows.failed) l->write_err = true;
-    text_free(&landed);
+    text_free(&landed), text_free(&steps), text_free(&step_actors), text_free(&seen_by), text_free(&unread);
     l->shown++;
+    return true;
 }
 
 static bool into_log(store *s, const message *m, void *user) {
@@ -749,11 +1181,12 @@ static bool into_log(store *s, const message *m, void *user) {
         return true;
     }
     if (r != S_OK) l->damaged = true;
-    if (l->json) log_row(l, s, m, &info, r == S_OK, false, NULL);
+    bool appended = true;
+    if (l->json) appended = log_row(l, s, m, &info, r == S_OK, false, NULL);
     else emit_log_row(l, &one);
     text_free(&one);
     if (l->write_err) return false;
-    record_emitted(l, m->id);
+    if (appended) record_emitted(l, m->id);
     return true;
 }
 
@@ -982,6 +1415,7 @@ static s_result emit_inbox_json_row(store *s, listing *l, const inbox_item *it) 
 
 static int finish(listing *l, size_t damaged) {
     sessions_cache_free(&l->sessions);
+    op_audience_free(&l->audience);
     if (l->json) {
         bool good = !l->out.failed && !l->rows.failed && !l->write_err;
         if (good) { /* a failed buffer never reaches the reply */
@@ -1003,7 +1437,10 @@ static int finish(listing *l, size_t damaged) {
         text_free(&l->out), text_free(&l->rows);
         if (!good) return fail("the output cannot be written", 3);
     } else if (!print(&l->out) || l->write_err) return fail("the output cannot be written", 3);
-    if (damaged || l->damaged) return fail("something here is damaged: see helio check", 3);
+    if (damaged || l->damaged) {
+        if (l->operator_json) reply.damaged = true;
+        return fail(held_now() ? FOLDER_HELD : "something here is damaged: see helio check", 3);
+    }
     return l->shown ? 0 : 1;
 }
 
@@ -1097,8 +1534,14 @@ static int whole_log(store *s, actor reader, const place *here, bool all) {
         }
         scope_lane = scope.data;
     }
-    listing l = {.me = {.lane = scope_lane ? scope_lane : "", .session = ""}, .here = here, .clock_now = p_now(), .all = all, .scoped = scope_lane != NULL, .json = reply.on, .reader = reader};
-    size_t damaged = every(s, into_log, &l);
+    listing l = {.me = {.lane = scope_lane ? scope_lane : "", .session = ""}, .here = here, .clock_now = p_now(), .all = all,
+                 .scoped = scope_lane != NULL, .operator_json = reply.on && all && scope_lane == NULL, .json = reply.on, .reader = reader};
+    if (l.operator_json) {
+        op_audience_load(s, &l.audience);
+        if (l.audience.damaged) l.damaged = true;
+        if (l.audience.oom) l.write_err = true;
+    }
+    size_t damaged = l.write_err ? 0 : every(s, into_log, &l);
     if (all && !l.write_err) damaged += archive_every(s, l.emitted, l.emitted_count, log_visible, into_log_archived, &l);
     if (l.opened && !l.write_err && !emit(MARK_END)) l.write_err = true;
     for (size_t i = 0; i < l.emitted_count; i++) p_free(l.emitted[i]);
@@ -1186,6 +1629,14 @@ static int show(store *s, const char *id, actor me, const place *here, const opt
     if (body.failed) out.failed = true;
     text_free(&body);
     bool mine = is_for(&m, me);
+    bool show_repo_err = false;
+    if (!mine && !o->here.found && m.repository && *m.repository && lane_is_for(&m, me.lane)
+        && (!m.for_session || !*m.for_session || same(m.for_session, me.session ? me.session : ""))) {
+        op_repo_probe rp = {.repo = m.repository, .found = false};
+        p_result pr = place_lane_sessions_repo(s, me.lane, m.repository, op_has_session_cb, &rp);
+        if (pr != P_OK && pr != P_MISSING) show_repo_err = true;
+        else if (rp.found) mine = true;
+    }
     bool alert_outstanding = false, alert_err = false;
     unsigned alert_links = 0;
     if (!m.archived && lr == S_OK && m.for_session && *m.for_session && dest_owns(me.lane, &m)) {
@@ -1214,7 +1665,7 @@ static int show(store *s, const char *id, actor me, const place *here, const opt
         }
         sessions_cache_free(&sc);
     }
-    const char *late_why = NULL; /* damage known only after the row is built: exit 3 as log does */
+    const char *late_why = show_repo_err ? "the sessions cannot be read" : NULL; /* damage known only after the row is built: exit 3 as log does */
     if (reply.on) {
         /* The row as it stands before this call's own acknowledgment, with the whole body, and the flags log gives. */
         bool err = false, overdue = lr == S_OK && info.overdue, silent = false;
@@ -2372,8 +2823,10 @@ static int run(options *o, void (*pause)(void *user, const char *stage), void *p
     if (o->here.found && place_record_silent(&s, &o->here) != P_OK)
         fail("the project's silent threshold could not be saved", 0);
     /* The first call of the UTC day writes the day's snapshot, whatever the command, before its own change and before it
-       announces itself (a returning taker's own sign of life must not erase its silence from the report). */
-    bool summary_err = first_call_snapshot(&s, &o->here, which == 0 || which == 8);
+       announces itself (a returning taker's own sign of life must not erase its silence from the report).
+       The operator form of log --all (no lane, no helio.conf) is read-only and skips the snapshot. */
+    bool operator_log = which == 1 && o->all && !*o->me && !o->here.found;
+    bool summary_err = operator_log ? false : first_call_snapshot(&s, &o->here, which == 0 || which == 8);
     bool announce_first = which == 0 || which == 1, announced = false;
     if (announce_first && address_ok(o->me, false)) announce_best_effort(&s, o, "");
     else if (which == 8) announce_best_effort(&s, o, "claude");

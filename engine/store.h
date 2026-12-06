@@ -66,11 +66,17 @@ s_result store_end(store *s, const char *id, actor me, bool done, const char *no
 s_result store_landed(store *s, const char *id, const char *commit, actor me);
 bool store_normalize_commit(const char *in, char out[65]); /* 7..64 hex digits -> lowercase */
 bool store_valid_landed_event(const char *ev);             /* landed.<7..64 lowercase hex> */
+bool store_parse_landed_payload(const char *data, size_t length, const char *commit, char by[72], char when[24], char session[72]);
 bool store_valid_landed_payload(const char *data, size_t length, const char *commit);
 s_result store_landed_commits(store *s, const message *m, const job *now, bool compact, text *out);
 /* Every normalized landed commit as a JSON array of strings ("[]" for none), never shortened. */
 s_result store_landed_array(store *s, const message *m, const job *now, text *out);
+/* Every step of a job (sent, taken, released, landed, done, refused) as a JSON array of objects.
+   If step_actors is non-NULL, appends "<lane>\t<session>\n" for each step with a non-empty session. */
+s_result store_job_steps(store *s, const message *m, const job *now, text *out, text *step_actors);
 s_result store_seen(store *s, const char *id, actor me);
+/* Every validated live and archived non-alert seen mark for id, deduplicated and sorted, one event name per line. */
+s_result store_seen_marks(store *s, const char *id, text *marks);
 /* Whether me's own seen mark is there: live, and for an archived message the archive too. */
 s_result store_message_seen(store *s, const message *m, actor me, bool *seen_out);
 /* Whether lane has seen m via either its lane-level mark or any session-level mark of that lane. */
@@ -92,4 +98,5 @@ s_result store_was_seen(store *s, const char *id, actor me, bool alert, unsigned
 s_result store_job(store *s, const message *m, job *out);
 void clean(text *out, const char *in, bool one_line);
 s_result store_parse_post(char *data, size_t length, const char *id, message *out, const char **why);
+bool store_apply_step_info(const message *m, job *now, char *data, char what[16], char by[72], char session[72], char when[24]);
 bool store_apply_step(const message *m, job *now, char *data);
