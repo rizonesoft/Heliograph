@@ -13925,20 +13925,20 @@ class Lanes(Base):
         by_lane, _ = self.lanes_json(t0 + 420)
         self.assertEqual((by_lane["os/healthy"]["unread"], by_lane["os/healthy"]["now"]), (1, 0))  # only the initial "ok" note, not recovered-bcast
 
-        # 5. Held folder on Windows -> exit 3 with held=True and no false damaged flag.
+        # 5. Held archive folder on Windows -> exit 3 with held=True and no false damaged flag.
         if ON_WINDOWS:
             marker = self.store / f"held-marker-{time.monotonic_ns()}"
             holder = subprocess.Popen(
-                [str(RACER), "--hold", str(self.store / "messages"), "10000", str(marker)],
+                [str(RACER), "--hold", str(self.store / "archive"), "10000", str(marker)],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
             try:
                 deadline = time.monotonic() + 30
                 while not marker.exists():
-                    self.assertIsNone(holder.poll(), f"holder exited {holder.returncode} before holding messages")
-                    self.assertLess(time.monotonic(), deadline, "holder never held messages")
+                    self.assertIsNone(holder.poll(), f"holder exited {holder.returncode} before holding archive")
+                    self.assertLess(time.monotonic(), deadline, "holder never held archive")
                     time.sleep(0.005)
-                r_held = self.lanes_at(t0 + 300, "--json")
+                r_held = self.lanes_at(t0 + 420, "--json")
                 self.assertEqual(r_held.returncode, 3)
                 vh = json.loads(r_held.stdout)
                 self.assertEqual(vh.get("error"), "a store folder is held by another program; try again")
