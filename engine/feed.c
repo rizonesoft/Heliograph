@@ -656,6 +656,28 @@ static void emit_silence_episodes(feed_ctx *c, const char *id, const char *lane,
         emit_one_silent(c, id, lane, session, last + silent_us, target);
 }
 
+static bool target_span_can_cross(feed_ctx *c, const char *lane, const char *session, const char *repo, uint64_t start_mt, uint64_t silent_us) {
+    if (c->cursor == 0 || start_mt > c->cursor) return true;
+    if (silent_us > UINT64_MAX - start_mt || start_mt + silent_us > c->cursor) return true;
+    for (size_t i = 0; i < c->gap_count; i++) {
+        const feed_gap *g = &c->gaps[i];
+        if (!same(g->lane, lane)) continue;
+        if (*session && !same(g->session, session)) continue;
+        if (*repo && *g->repository && !same(g->repository, repo)) continue;
+        if (g->resumed_us > c->cursor) return true;
+    }
+    if (session && *session) ensure_named_session(c, lane, session);
+    else ensure_lane_sessions(c, lane);
+    for (size_t i = 0; i < c->session_count; i++) {
+        const session_info *si = &c->sessions[i];
+        if (!same(si->lane, lane)) continue;
+        if (*session && !same(si->session, session)) continue;
+        uint64_t sw = place_session_repo_when(si, repo);
+        if (sw > 0 && (silent_us > UINT64_MAX - sw || sw + silent_us > c->cursor)) return true;
+    }
+    return false;
+}
+
 static bool read_feed_rel(feed_ctx *c, const char *name, char **data_out, size_t *len_out) {
     text p = {0};
     add(&p, c->folder), add(&p, "/feed/"), add(&p, name);
@@ -1054,7 +1076,7 @@ static void check_target_silence_fields(feed_ctx *c, const char *id, const char 
             uint64_t ek_mt = 0, nt_mt = 0;
             if (!find_job_step_mt(c, id, k, NULL, &ek_mt)) break;
             bool has_nt = find_job_step_mt(c, id, k + 1, NULL, &nt_mt);
-            if (!has_nt || nt_mt > c->cursor) {
+            if (has_nt ? (nt_mt > c->cursor) : target_span_can_cross(c, to, for_s, repo, ek_mt, silent_us)) {
                 char st[16] = {0};
                 uint64_t rel_us = 0, sp_end = c->clock_now;
                 bool found_e = false, found_nt = false;
@@ -1197,6 +1219,21 @@ static void check_pending_target(feed_ctx *c, const char *id) {
     check_target_silence_fields(c, id, to, for_s, repo, kind, sent_us);
 }
 
+static bool scan_preupgrade_sil_bounds(feed_ctx *c, uint64_t *min_out, uint64_t *max_out);
+static bool any_session_in_silence_window(feed_ctx *c, uint64_t min_sil, uint64_t max_sil);
+
+static bool has_new_live_link(feed_ctx *c, const char *id) {
+    text pref = {0};
+    add(&pref, id), add(&pref, ".link.");
+    if (pref.failed) { text_free(&pref); return true; }
+    bool found = false;
+    for (size_t i = 0; i < c->msg_count; i++) {
+        if (starts(c->msgs[i].name, pref.data) && c->msgs[i].mtime_us > c->cursor) { found = true; break; }
+    }
+    text_free(&pref);
+    return found;
+}
+
 static void scan_feed_dir(feed_ctx *c) {
     text dir = {0};
     add(&dir, c->folder), add(&dir, "/feed");
@@ -1330,7 +1367,9 @@ static void scan_feed_dir(feed_ctx *c) {
             emit_one_silent(c, sid, lane, sess, when, same(targ_s, "1"));
         }
     }
-    /* Pass 2: .take.<kkkk> and .target silence evaluation (now that .gap records and feed_entries are loaded). */
+    /* Pass 2: .take.<kkkk>, .target, and .pending silence evaluation (now that .gap records and feed_entries are loaded). */
+    bool pend_checked = false, pend_bounds_ok = false, pend_any_sess = true;
+    uint64_t pend_min_sil = 0, pend_max_sil = 0;
     for (size_t i = 0; i < de.count && !c->oom; i++) {
         const char *nm = de.items[i].name;
         if (ends_with(nm, ".part") || same(nm, ".seeded") || same(nm, ".seeded2")) continue;
@@ -1375,7 +1414,21 @@ static void scan_feed_dir(feed_ctx *c) {
             bool has_target = !tnm.failed && find_feed_entry(c, tnm.data, NULL);
             bool skip_early = !e0_nm.failed && find_feed_entry(c, e0_nm.data, &e0_mt) && e0_mt <= c->cursor;
             text_free(&tnm), text_free(&e0_nm);
-            if (!has_target && !skip_early) check_pending_target(c, id);
+            if (!has_target && !skip_early) {
+                bool skip_old = false;
+                uint64_t id_us = 0;
+                if (c->cursor > 0 && parse_id_us(id, &id_us) && id_us > 0) {
+                    if (!pend_checked) {
+                        pend_checked = true;
+                        pend_bounds_ok = scan_preupgrade_sil_bounds(c, &pend_min_sil, &pend_max_sil);
+                        pend_any_sess = !pend_bounds_ok || any_session_in_silence_window(c, pend_min_sil, pend_max_sil);
+                    }
+                    if (pend_bounds_ok && !pend_any_sess && pend_max_sil <= UINT64_MAX - id_us
+                        && id_us + pend_max_sil <= c->cursor && !has_new_live_link(c, id))
+                        skip_old = true;
+                }
+                if (!skip_old) check_pending_target(c, id);
+            }
             p_free(id);
         } else {
             char *id = copy(nm, n - 7);
@@ -1802,6 +1855,16 @@ void feed_result_free(feed_result *r) {
     *r = (feed_result){0};
 }
 
+#ifdef HELIO_TEST_HOOKS
+static void (*feed_pause_fn)(void *, const char *);
+static void *feed_pause_user;
+
+void feed_pauses(void (*pause)(void *, const char *), void *user) {
+    feed_pause_fn = pause;
+    feed_pause_user = user;
+}
+#endif
+
 s_result feed_collect(const char *store_folder, const place *here, uint64_t cursor, uint64_t clock_now, bool json, feed_result *out) {
     *out = (feed_result){.next = cursor};
     feed_ctx c = {.folder = store_folder, .here = here, .cursor = cursor, .clock_now = clock_now};
@@ -1825,6 +1888,9 @@ s_result feed_collect(const char *store_folder, const place *here, uint64_t curs
     sort_dir_entries(msgs.items, msgs.count);
     c.msgs = msgs.items;
     c.msg_count = msgs.count;
+#ifdef HELIO_TEST_HOOKS
+    if (feed_pause_fn) feed_pause_fn(feed_pause_user, "after-feed-list");
+#endif
 
     for (size_t i = 0; i < msgs.count && !c.oom; i++)
         scan_message_entry(&c, msgs.items[i].name, msgs.items[i].mtime_us, true, NULL);

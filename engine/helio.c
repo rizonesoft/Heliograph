@@ -2770,6 +2770,9 @@ static const char *daily_archive_reason(archive_fail_kind kind) {
 
 static int run(options *o, void (*pause)(void *user, const char *stage), void *pause_user) {
     archive_pauses(pause, pause_user);
+#ifdef HELIO_TEST_HOOKS
+    feed_pauses(pause, pause_user);
+#endif
     const char *command = o->count ? o->words[0] : "inbox";
     if (o->since_flag && !same(command, "feed")) return fail("--since is only for feed", 2);
     if (same(command, "version")) { /* first: a version reads no folder and no store, and announces nothing */
@@ -3129,6 +3132,9 @@ int helio_paused(int count, char **args, void (*pause)(void *user, const char *s
     text_free(&reply.body), text_free(&reply.warnings), text_free(&reply.problems), text_free(&reply.fields), p_free(reply.error);
     reply = (typeof(reply)){0};
     archive_pauses(NULL, NULL); /* the pause belongs to this call only */
+#ifdef HELIO_TEST_HOOKS
+    feed_pauses(NULL, NULL);
+#endif
     p_free(o.me_env), p_free(o.folder_env), p_free(o.default_env), p_free(o.session_env);
     text_free(&o.lane), text_free(&o.to), text_free(&o.worker), place_close(&o.here);
     return code;

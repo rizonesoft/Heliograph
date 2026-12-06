@@ -14,3 +14,6 @@ typedef struct feed_result {
 
 void feed_result_free(feed_result *r);
 s_result feed_collect(const char *store_folder, const place *here, uint64_t cursor, uint64_t clock_now, bool json, feed_result *out);
+#ifdef HELIO_TEST_HOOKS
+void feed_pauses(void (*pause)(void *, const char *), void *user);
+#endif

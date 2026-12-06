@@ -15441,12 +15441,48 @@ class Feed(Base):
         r_g34_f = run_at(s_g34, t0 + 7_212_000_000, "feed", "--since", str(t0 + 10_000_000), "--json")
         self.assertEqual(r_g34_f.returncode, 0, (r_g34_f.stdout, r_g34_f.stderr))
         self.assertEqual([c["identity"] for c in json.loads(r_g34_f.stdout)["changes"] if c["kind"] == "silent"], [f"silent:{g34_id}:{t0 + 7_210_000_000}"])
-        # Gap 36: pending-only post archived before/during read still recovers crossing from archive/<YYYY-MM>/<id>.post.
-        (s_g34 / "feed" / f"{g34_id}.target").unlink()
-        put(s_g34 / "feed" / f"{g34_id}.pending", "pending\n")
-        r_g36_f = run_at(s_g34, t0 + 7_212_000_000, "feed", "--since", str(t0 + 10_000_000), "--json")
-        self.assertEqual(r_g36_f.returncode, 0, (r_g36_f.stdout, r_g36_f.stderr))
-        self.assertEqual([c["identity"] for c in json.loads(r_g36_f.stdout)["changes"] if c["kind"] == "silent"], [f"silent:{g34_id}:{t0 + 7_210_000_000}"])
+        # Gap 36 & 37: pending-only post archived BETWEEN feed's live listing and p_read still recovers crossing from archive/<YYYY-MM>/<id>.post.
+        s_g36 = self.neutral / "store_gap36"
+        s_g36.mkdir()
+        self.assertEqual(run_at(s_g36, t0, "init").returncode, 0)
+        self.assertEqual(run_at(s_g36, t0, "hello", "claude", "--session", "s36", me="os/dev").returncode, 0)
+        r_g36_w = run_at(s_g36, t0 + 10_000_000, "tell", "os/dev", "--key", "k-g36", "--for-session", "s36", "Subj36", me="os/lead", body=b"36")
+        self.assertEqual(r_g36_w.returncode, 0, (r_g36_w.stdout, r_g36_w.stderr))
+        g36_id = r_g36_w.stdout.decode().strip()
+        self.assertEqual(run_at(s_g36, t0 + 7_215_000_000, "show", g36_id, "--session", "s36", me="os/dev").returncode, 0)
+        (s_g36 / "feed" / f"{g36_id}.target").unlink()
+        put(s_g36 / "feed" / f"{g36_id}.pending", "pending\n")
+        self.assertTrue((s_g36 / "messages" / f"{g36_id}.post").exists())
+        p_g36 = subprocess.Popen(
+            [str(RACER), "--now", str(t0 + 7_220_000_000), "--pause-cli", "after-feed-list", str(s_g36), "feed", "--since", str(t0 + 10_000_000), "--json", "--store", str(s_g36)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=str(s_g36),
+        )
+        try:
+            deadline = time.monotonic() + 30
+            while not (s_g36 / "paused.after-feed-list").exists():
+                self.assertIsNone(p_g36.poll())
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+            self.assertEqual(run_at(s_g36, t0 + 35 * 86_400_000_000, "archive").returncode, 0)
+            self.assertFalse((s_g36 / "messages" / f"{g36_id}.post").exists())
+            put(s_g36 / "resume.after-feed-list", "go")
+            out_g36, err_g36 = p_g36.communicate(timeout=30)
+            self.assertEqual(p_g36.returncode, 0, (out_g36, err_g36))
+            self.assertEqual([c["identity"] for c in json.loads(out_g36)["changes"] if c["kind"] == "silent"], [f"silent:{g36_id}:{t0 + 7_210_000_000}"])
+        finally:
+            if p_g36.poll() is None:
+                p_g36.kill()
+                p_g36.communicate(timeout=10)
+            for fn in ("paused.after-feed-list", "resume.after-feed-list"):
+                (s_g36 / fn).unlink(missing_ok=True)
+        # Gap 35: an unchanged poll long after a .pending post's silence window does not reopen the post.
+        read_log_35 = self.neutral / "reads_gap35.log"
+        r_g35 = subprocess.run(
+            [str(RACER), "--now", str(t0 + 40 * 86_400_000_000), "--log-reads", str(read_log_35), "feed", "--since", str(t0 + 36 * 86_400_000_000), "--json", "--store", str(s_g36)],
+            capture_output=True, cwd=str(s_g36),
+        )
+        self.assertEqual(r_g35.returncode, 1, (r_g35.stdout, r_g35.stderr))
+        self.assertNotIn(f"{g36_id}.post", read_log_35.read_text() if read_log_35.exists() else "")
 
         # 3. Gap 33: archived repository-scoped job taken by an actor with NO repository configured, with legacy repo-less take marker.
         cfg_a = self.neutral / "cfg_g33_a"
