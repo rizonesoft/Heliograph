@@ -14106,10 +14106,16 @@ class OperatorLog(Base):
         self.assertTrue(by_id_arch[ref_id]["archived"])
         self.assertEqual(by_id_arch[ref_id]["steps"], by_id[ref_id]["steps"])
 
-        # 5. Interrupted-retry recovered state: restore live .post beside archived terminal chain + archived seen mark.
+        # 5. Interrupted-retry recovered state: restore live .post beside archived terminal chain + archived seen mark,
+        #    with one archived-only landed commit (bbbb222) and one live-only landed commit (aaaa111) proving merge.
         month = time.strftime("%Y-%m", time.gmtime(t0 // 1_000_000))
         arch_dir = self.store / "archive" / month
         shutil.copy2(arch_dir / f"{jid}.post", self.store / "messages" / f"{jid}.post")
+        shutil.move(str(arch_dir / f"{jid}.landed.aaaa111"), str(self.store / "messages" / f"{jid}.landed.aaaa111"))
+        self.assertTrue((arch_dir / f"{jid}.landed.bbbb222").exists())
+        self.assertFalse((self.store / "messages" / f"{jid}.landed.bbbb222").exists())
+        self.assertFalse((arch_dir / f"{jid}.landed.aaaa111").exists())
+        self.assertTrue((self.store / "messages" / f"{jid}.landed.aaaa111").exists())
         put(arch_dir / f"{jid}.seen.os+dev", "seen\n")
         rec_msgs = self.op_log(t_arch + 2_000_000)["messages"]
         by_id_rec = {m["id"]: m for m in rec_msgs}
@@ -14398,6 +14404,25 @@ class OperatorLog(Base):
         self.assertEqual(by_id_a[race_id]["unread_targets"], [])
         bad_sess.unlink()
 
+
+        # 4b. Unreadable targeted-note seen mark during audience discovery -> exit 3, damaged=True, broadcast unread_targets=None,
+        #     preserving readable broadcast seen_by=[] and archived row unread_targets=[].
+        r_tnote = run_at(self.store, t_arch + 5_100_000, "tell", "os/dev", "Targeted note", "--for-session", "s-bad", me="os/lead", body=b"t")
+        self.assertEqual(r_tnote.returncode, 0, r_tnote.stderr)
+        tnote_id = r_tnote.stdout.decode().strip()
+        r_bcast = run_at(self.store, t_arch + 5_200_000, "tell", "os/all", "Uncertain broadcast", me="os/lead", body=b"b")
+        self.assertEqual(r_bcast.returncode, 0, r_bcast.stderr)
+        bcast_id = r_bcast.stdout.decode().strip()
+        sbad_hash = hashlib.sha256(b"s-bad").hexdigest()[:32]
+        bad_tseen = self.store / "messages" / f"{tnote_id}.seen.os+dev+{sbad_hash}"
+        put(bad_tseen, "corrupt-target-mark\n")
+        v_taud = self.op_log(t_arch + 5_300_000, expected=3)
+        self.assertIs(v_taud.get("damaged"), True)
+        by_id_ta = {m["id"]: m for m in v_taud["messages"]}
+        self.assertIsNone(by_id_ta[bcast_id]["unread_targets"])
+        self.assertEqual(by_id_ta[bcast_id]["seen_by"], [])
+        self.assertEqual(by_id_ta[race_id]["unread_targets"], [])
+        bad_tseen.unlink()
 
         # 5. Concurrent take during operator log (paused at landed-array): row state, steps, and unread_targets stay mutually consistent.
         take_store = Path(tempfile.mkdtemp(prefix="helio-take-race-"))

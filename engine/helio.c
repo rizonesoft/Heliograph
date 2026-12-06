@@ -695,7 +695,11 @@ static void op_audience_load(store *s, op_audience *a, const place *here, uint64
             }
         } else if (targeted && !a->oom) {
             bool target_seen = false;
-            if (store_message_seen(s, &m, (actor){.lane = m.to, .session = m.for_session}, &target_seen) == S_OK && !target_seen) {
+            s_result tr = store_message_seen(s, &m, (actor){.lane = m.to, .session = m.for_session}, &target_seen);
+            if (tr != S_OK) {
+                a->damaged = true;
+                if (p_oom() || (s->why && same(s->why, "out of memory"))) a->oom = true;
+            } else if (!target_seen) {
                 bool sess_silent = false;
                 if (watch_classify_session_silent(s, here, &m, message_time(&m), clock_now, sc, &sess_silent)) {
                     if (sess_silent) op_audience_add_owner(a, m.to);
