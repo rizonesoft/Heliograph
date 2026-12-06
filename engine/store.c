@@ -1115,8 +1115,6 @@ s_result store_post(store *s, const message *m, const char *key, text *id) {
             } else {
                 if (*for_s && !*key) {
                     result = write_target_marker(s, id->data, m, stamp);
-                } else if (!*for_s && !*key) {
-                    result = write_nontarget_marker(s, id->data);
                 } else if (*for_s && *key) {
                     s_result lp = live_post(s, id->data);
                     if (lp == S_REFUSED) {
@@ -1134,6 +1132,10 @@ s_result store_post(store *s, const message *m, const char *key, text *id) {
                     }
                 }
                 if (result == S_OK) result = make_ex(s, id->data, "post", out.data, &published);
+                if (published && !*for_s && !*key) {
+                    s_result nt_r = write_nontarget_marker(s, id->data);
+                    if (result == S_OK) result = nt_r;
+                }
             }
             if (published && *key) {
                 if (s->pause) s->pause(s->pause_user, "after-post-write");
