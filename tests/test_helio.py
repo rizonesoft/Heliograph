@@ -10051,6 +10051,20 @@ class Sessions(Base):
         rc_rt, row_rt = self.read_session_repo("os/apps", "legacy-rt", "repo-b")
         self.assertEqual((rc_rt, row_rt["repository"], row_rt["hosts"]), (0, "repo-b", ""))
 
+        # (d) Unnamed session in a configured repository records its host and reads back via
+        # both --list-sessions and --read-session-repo with empty session id.
+        expected_host = "windows" if ON_WINDOWS else "linux"
+        repo_un = self.store / "repo-unnamed"
+        repo_un.mkdir()
+        put(repo_un / "helio.conf", "project: os\nlane: apps\nrepository: repo-unnamed\n")
+        r_un = self.helio("hello", "codex", me=None, cwd=repo_un)
+        self.assertEqual((r_un.returncode, r_un.stderr), (0, b""))
+        listed_un = [row for row in self.list_sessions() if row["session"] == "" and row["repository"] == "repo-unnamed"]
+        self.assertEqual(len(listed_un), 1, listed_un)
+        self.assertEqual((listed_un[0]["lane"], listed_un[0]["session"], listed_un[0]["repository"], listed_un[0]["hosts"]), ("os/apps", "", "repo-unnamed", expected_host))
+        rc_un, row_un = self.read_session_repo("os/apps", "", "repo-unnamed")
+        self.assertEqual((rc_un, row_un["session"], row_un["repository"], row_un["hosts"]), (0, "", "repo-unnamed", expected_host))
+
     def test_a_record_without_host_still_reads(self):
         expected_host = "windows" if ON_WINDOWS else "linux"
         # Pre-§3 key-value session record with no host: line reads cleanly with empty hosts.
