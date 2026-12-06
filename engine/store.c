@@ -2167,7 +2167,7 @@ s_result store_seen_archived(store *s, const char *id, actor me) {
     if (result == S_OK) {
         text fdir = {0}, key = {0}, h = {0}, fp = {0}, fb = {0}, fu = {0};
         add(&fdir, s->folder), add(&fdir, "/feed");
-        uint64_t when = seen_mt ? seen_mt : p_now(), tk = p_tick();
+        uint64_t when = created ? p_now() : (seen_mt ? seen_mt : p_now()), tk = p_tick();
         add(&key, id), add(&key, "\n"), add(&key, event.data);
         if (!key.failed) add_sha256_hex(&h, key.data, key.length);
         add(&fp, fdir.data ? fdir.data : ""), add(&fp, "/"), add_number(&fp, when, 0), add(&fp, "-");

@@ -69,13 +69,39 @@ def run(folder, *arguments, me="os/main", body="", cwd=None, extra_env=None):
     return subprocess.run(command, input=body.encode(), capture_output=True, timeout=60, cwd=cwd or folder, env=clean)
 
 
+def _snap_store_mtimes(folder):
+    snap = {}
+    root = Path(folder)
+    for sub in ("messages", "feed", "working", "sessions", "archive"):
+        d = root / sub
+        if not d.is_dir():
+            continue
+        for p in d.rglob("*"):
+            try:
+                if p.is_file():
+                    snap[str(p)] = p.stat().st_mtime_ns
+            except FileNotFoundError:
+                continue
+    return snap
+
+
 def run_at(folder, now_us, *arguments, me=None, body=b"", cwd=None, racer=(), extra_env=None):
     """One call under a fixed clock: [RACER, "--now", <us>, *racer options, <helio args>, "--store", folder]."""
     command = [str(RACER), "--now", str(now_us), *racer, *arguments, "--store", str(folder), *(["--as", me] if me else [])]
     clean = {k: v for k, v in os.environ.items() if k not in ("HELIO_AS", "HELIO_STORE", "HELIO_SESSION", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID")}
     if extra_env:
         clean.update(extra_env)
-    return subprocess.run(command, input=body, capture_output=True, timeout=60, cwd=cwd or folder, env=clean)
+    before = _snap_store_mtimes(folder) if ON_WINDOWS and arguments and arguments[0] != "feed" else None
+    res = subprocess.run(command, input=body, capture_output=True, timeout=60, cwd=cwd or folder, env=clean)
+    if before is not None:
+        ns = int(now_us) * 1000
+        for sp, mt in _snap_store_mtimes(folder).items():
+            if before.get(sp) != mt:
+                try:
+                    os.utime(sp, ns=(ns, ns))
+                except FileNotFoundError:
+                    continue
+    return res
 
 
 def run_group(command, input=None, stdout=None, cwd=None, env=None, timeout=60):
