@@ -172,3 +172,31 @@ RECONCILIATION: gaps
 - Implemented: exposed `store_ensure_feed_seeded` (`engine/store.h`, `engine/store.c`) and wired it into `init`, `hello`, `announce_best_effort` (`engine/helio.c`), and `watch_working` (`engine/watch.c`) so every brand-new store and every upgraded store touched by any session heartbeat or write is automatically seeded with `feed/.seeded2` and `feed/<id>.target`; once seeded, `scan_preupgrade_targets` does not run and unchanged polls open zero old `.post` bodies including broadcasts posted less than one threshold before `cursor` while a session is in its silence window (gaps 1, 4) in 655f86a
 - Implemented: restored `any_sess` in `scan_preupgrade_targets` (`engine/feed.c`) so a genuinely frozen pre-upgrade store (`feed/` absent, never written to by the upgraded binary) never drops a targeted-message silence event when a later session heartbeat pushes silence past `cursor`, with Case 6b regression coverage in `Feed.test_chain2_plan_regressions` (`tests/test_helio.py`); note that on a frozen unseeded store with read-only `helio feed`, unread pre-upgrade broadcast `.post` and unread pre-upgrade targeted `.post` files have identical directory metadata in `messages/`, so skipping `.post` opens there is mathematically incompatible with finding 5 while seeding on every writer closes the real upgrade path (finding 5, gaps 1, 4) in 655f86a
 - Implemented: strengthened Case 6a in `Feed.test_chain2_plan_regressions` (`tests/test_helio.py`) to assert `rlog6.exists()` and that `--log-reads` recorded the fresh post read before asserting zero opens of both an old broadcast (`> 1` threshold old) and a recent broadcast (`< 1` threshold before `cursor`) while session `s6` is inside its silence window (finding 6) in 655f86a
+
+## Reconciliation review: astra (`gpt-6.2-astra` via `codex`)
+
+- Writer: agy
+- Run: 2026-12-06T21:10:35Z
+- Candidate: 4b383e94cd57fde8c8c271af1aa9542f6026e5ab
+- Effort: low
+- Lenses: adversarial, integration, plan-delivery, record
+- Lines: 17
+- Digest: 29fc03ea95aadd7b
+
+1. **Open, P2. Unrelated old broadcasts are still opened.** Path: An operator upgrades an existing store and polls it before any upgraded writer runs. A session’s last heartbeat puts it in the silence window. Evidence: traced. An absent feed directory selects the unseeded path at `engine/feed.c:1258`. One qualifying session sets `any_sess` at `engine/feed.c:1653`, disables the old-post skip at `engine/feed.c:1667`, and sends the broadcast to `p_read` at `engine/feed.c:1687`. The repair recorded at `docs/reviews/01-heliograph/D01-T02-s6.md:172` covers stores that have already had a writer. Case 6a explicitly seeds its store before polling at `tests/test_helio.py:15675`.
+2. **Open on the repaired candidate, P2. Full WSL build success is unverified.** Path: The section can be stamped after changes to initialization, heartbeat and working declarations with only targeted suites exercised on those changes. Evidence: traced. The full build recorded at `docs/reviews/01-heliograph/D01-T02-s6.md:142` closed this gap on `ca56a24`. The later implementation at `docs/reviews/01-heliograph/D01-T02-s6.md:172` changes executable code. The supplied results for that code cover 76 targeted WSL tests. The full-build checkpoint is at `todo/01-heliograph/TODO-02-console-feeds.md:220`.
+3. **Open on the repaired candidate, P3. The specified Windows proof invocation is unverified.** The proof recorded at `docs/reviews/01-heliograph/D01-T02-s6.md:143` closed this gap on `ca56a24`. All eight native Windows Feed tests passed on the repaired code. The supplied record contains no run of the proof command named at `todo/01-heliograph/TODO-02-console-feeds.md:220` on that code.
+4. **Open, P2. Idle body reads still grow with the unindexed backlog.** Path: The operator repeats unchanged polls on the store in gap 1 while the session remains in its silence window. Evidence: traced. The loop at `engine/feed.c:1654` visits every message entry. Each unmarked broadcast reaches `engine/feed.c:1687` again. The writer acknowledges this case at `docs/reviews/01-heliograph/D01-T02-s6.md:173`. The original target explicitly covers an **unseeded** store at `docs/reviews/01-heliograph/D01-T02-s6.md:127`.
+5. **Closed. The pre-upgrade targeted-message silence event is restored.** The fallback calls `check_target_silence` at `engine/feed.c:1704`. Case 6b removes the index at `tests/test_helio.py:15704` and asserts the exact identity for the crossing at 14,200 seconds at `tests/test_helio.py:15710`. This verifies the repair recorded at `docs/reviews/01-heliograph/D01-T02-s6.md:173`.
+6. **Closed. The read-log assertion has a positive control.** Case 6a requires the log to exist at `tests/test_helio.py:15690` and requires the fresh post’s own read to appear at `tests/test_helio.py:15692` before checking either exclusion. This verifies `docs/reviews/01-heliograph/D01-T02-s6.md:174`.
+
+7. **New, open, P1. An unrelated marker lock can lose working history.** Path: On Windows, a process holds `.seeded2` against reads while an agent declares working paths. The agent later replaces its declaration before the console polls. Evidence: traced. The mutable declaration is written at `engine/watch.c:379`. A sharing violation reading the seed marker returns `S_DAMAGED` at `engine/store.c:852`. The new branch at `engine/watch.c:382` then skips `record_feed_working` even though the immutable event’s own destination is writable. A later declaration overwrites the only copy of the first one. Reporting the failure cannot recover that first event.
+
+The repair diff leaves the section text unchanged, including the old-body-read obligation at `todo/01-heliograph/TODO-02-console-feeds.md:214`.
+
+LENS adversarial: findings  
+LENS integration: findings  
+LENS plan-delivery: findings  
+LENS record: findings  
+HIGHEST: P1  
+RECONCILIATION: gaps

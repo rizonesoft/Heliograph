@@ -15709,6 +15709,28 @@ class Feed(Base):
         self.assertEqual(r_f6b.returncode, 0, (r_f6b.stdout, r_f6b.stderr))
         self.assertIn(f"silent:{t6b_id}:{t0 + 14_200_000_000}", [c["identity"] for c in json.loads(r_f6b.stdout)["changes"]])
 
+        # 7. Rec2 #7: unreadable/directory .seeded2 never blocks record_feed_working from saving immutable working history.
+        s7w = self.neutral / "store_rec2_working"
+        s7w.mkdir()
+        repo7w = self.neutral / "repo_rec2_working"
+        repo7w.mkdir()
+        put(repo7w / "helio.conf", "project: os\nlane: a\n")
+        self.assertEqual(run_at(s7w, t0, "init").returncode, 0)
+        # Replace feed/.seeded2 with a subdirectory so p_read on .seeded2 fails (same non-P_MISSING path as a Windows sharing violation).
+        (s7w / "feed" / ".seeded2").unlink(missing_ok=True)
+        (s7w / "feed" / ".seeded2").mkdir()
+        t_w1 = t0 + 10_000_000
+        t_w2 = t0 + 20_000_000
+        self.assertEqual(run_at(s7w, t_w1, "working", "src/first.c", me="os/a", cwd=repo7w).returncode, 0)
+        self.assertEqual(run_at(s7w, t_w2, "working", "src/second.c", me="os/a", cwd=repo7w).returncode, 0)
+        r_f7w = run_at(s7w, t_w2 + 1_000_000, "feed", "--since", str(t0), "--json")
+        self.assertEqual(r_f7w.returncode, 0, (r_f7w.stdout, r_f7w.stderr))
+        w7_ids = [c["identity"] for c in json.loads(r_f7w.stdout)["changes"] if c["kind"] == "working"]
+        h_first = hashlib.sha256(b"src/first.c").hexdigest()[:8]
+        h_second = hashlib.sha256(b"src/second.c").hexdigest()[:8]
+        self.assertIn(f"working:os/a:{t_w1}:{h_first}", w7_ids)
+        self.assertIn(f"working:os/a:{t_w2}:{h_second}", w7_ids)
+
 
 if __name__ == "__main__":
     unittest.main()

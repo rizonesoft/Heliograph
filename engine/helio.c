@@ -1984,7 +1984,10 @@ static s_result announce_session(store *s, const options *o, const char *agent) 
 
 static void announce_best_effort(store *s, const options *o, const char *agent) {
     if (announce_session(s, o, agent) != S_OK) fail(s->why, 0);
-    else (void)store_ensure_feed_seeded(s);
+    else {
+        store seed_s = *s;
+        (void)store_ensure_feed_seeded(&seed_s);
+    }
 }
 
 /* Lets a session's start or prompt show what waits for it. It is quiet when
@@ -3027,7 +3030,10 @@ static int run(options *o, void (*pause)(void *user, const char *stage), void *p
         /* With --json the reply is the record this call wrote, as the write verified it, never a concurrent writer's. */
         session_info record = {0};
         result = place_hello(&s, o->me, o->words[1], "", o->here.found ? o->here.repository : "", o->session, reply.on ? &record : NULL);
-        if (result == S_OK) (void)store_ensure_feed_seeded(&s);
+        if (result == S_OK) {
+            store seed_s = s;
+            (void)store_ensure_feed_seeded(&seed_s);
+        }
         if (s.pause) s.pause(s.pause_user, "after-hello"); /* test pause: a peer may announce now; the reply must stay this call's */
         if (result == S_OK && reply.on) {
             json_list *f = fields();
