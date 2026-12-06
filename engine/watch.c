@@ -318,7 +318,7 @@ static p_result preserve_prior_working(const char *store_folder, const char *wor
     p_result rr = p_read(work_path, MOST_PATHS + 64, &old, &old_len);
     if (rr == P_MISSING) return P_OK;
     if (rr != P_OK) return rr;
-    p_result fr = P_OK;
+    p_result fr = P_FAILED;
     if (len(old) == old_len) {
         uint64_t old_when = 0;
         const char *at = old;
@@ -326,11 +326,12 @@ static p_result preserve_prior_working(const char *store_folder, const char *wor
         if (at > old && *at == '\n') {
             const char *ps = at + 1, *end = ps;
             while (*end && *end != '\n') end++;
-            text prev = {0};
-            add_bytes(&prev, ps, (size_t)(end - ps));
-            if (prev.failed) fr = P_FAILED;
-            else fr = record_feed_working(store_folder, lane, old_when, prev.data ? prev.data : "");
-            text_free(&prev);
+            if (*end == '\n' && end[1] == '\0') {
+                text prev = {0};
+                add_bytes(&prev, ps, (size_t)(end - ps));
+                if (!prev.failed) fr = record_feed_working(store_folder, lane, old_when, prev.data ? prev.data : "");
+                text_free(&prev);
+            }
         }
     }
     p_free(old);
@@ -338,18 +339,26 @@ static p_result preserve_prior_working(const char *store_folder, const char *wor
 }
 
 static p_result record_feed_overlap(const char *store_folder, const char *a, const char *b, uint64_t when, const char *paths) {
-    text dir = {0}, p = {0}, body = {0}, uniq = {0};
+    text dir = {0}, p = {0}, body = {0}, uniq = {0}, ph = {0};
     add(&dir, store_folder), add(&dir, "/feed");
     if (dir.failed || p_folder(dir.data) != P_OK) { text_free(&dir); return P_FAILED; }
     const char *la = compare(a, b) <= 0 ? a : b;
     const char *lb = compare(a, b) <= 0 ? b : a;
-    uint64_t tk = p_tick();
-    add(&p, dir.data), add(&p, "/"), add_number(&p, when, 0), add(&p, "-"), add_number(&p, tk, 0), add(&p, ".overlap");
+    const char *ps = paths ? paths : "";
+    add_sha256_hex(&ph, ps, len(ps));
+    add(&p, dir.data), add(&p, "/"), add_number(&p, when, 0), add(&p, "-");
+    for (const char *c = la; *c; c++) add_bytes(&p, *c == '/' ? "+" : c, 1);
+    add(&p, "-");
+    for (const char *c = lb; *c; c++) add_bytes(&p, *c == '/' ? "+" : c, 1);
+    add(&p, "-");
+    if (!ph.failed && ph.length >= 8) add_bytes(&p, ph.data, 8);
+    else p.failed = true;
+    add(&p, ".overlap");
     add(&body, "lane_a: "), add(&body, la), add(&body, "\nlane_b: "), add(&body, lb);
-    add(&body, "\ntime: "), add_number(&body, when, 0), add(&body, "\npaths: "), add(&body, paths ? paths : ""), add(&body, "\nend: yes\n");
-    add_number(&uniq, tk, 0);
+    add(&body, "\ntime: "), add_number(&body, when, 0), add(&body, "\npaths: "), add(&body, ps), add(&body, "\nend: yes\n");
+    add_number(&uniq, p_tick(), 0);
     p_result r = (!p.failed && !body.failed && !uniq.failed) ? p_write(p.data, body.data, body.length, false, uniq.data) : P_FAILED;
-    text_free(&dir), text_free(&p), text_free(&body), text_free(&uniq);
+    text_free(&dir), text_free(&p), text_free(&body), text_free(&uniq), text_free(&ph);
     return r == P_EXISTS ? P_OK : r;
 }
 

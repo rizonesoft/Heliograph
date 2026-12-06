@@ -1766,10 +1766,15 @@ static void scan_working_fallback(feed_ctx *c) {
         if (rr != P_OK) { feed_note_damage(c, rr == P_HELD ? FOLDER_HELD : "a working record cannot be read"); continue; }
         uint64_t when = 0;
         const char *at = NULL;
-        if (len(data) == length && parse_u64_prefix(data, &when, &at) && at && *at == '\n') {
+        bool valid_w = len(data) == length && parse_u64_prefix(data, &when, &at) && at && *at == '\n';
+        const char *end = NULL;
+        if (valid_w) {
             at++;
-            const char *end = at;
+            end = at;
             while (*end && *end != '\n') end++;
+            if (*end != '\n' || end[1] != '\0') valid_w = false;
+        }
+        if (valid_w) {
             if (when > c->cursor) {
                 text ident = {0}, pay = {0}, iso = {0}, paths = {0}, ph = {0};
                 add_bytes(&paths, at, (size_t)(end - at));

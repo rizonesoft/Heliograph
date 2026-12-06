@@ -16091,6 +16091,55 @@ class Feed(Base):
         self.assertEqual(r_f13.returncode, 0, (r_f13.stdout, r_f13.stderr))
         self.assertIn(f"silent:{t13_id}:{t0 + 14_200_000_000}", [c["identity"] for c in json.loads(r_f13.stdout)["changes"]])
 
+        # 14. Chain 3 Comp Gaps 1 & 4: truncated working/<lane> produces exit 3, keeps cursor, preserves healthy rows, never fabricates/persists prefix, and recovers after repair.
+        s14 = self.neutral / "store_c3_comp_trunc"
+        s14.mkdir()
+        repo14 = self.neutral / "repo_c3_comp_trunc"
+        repo14.mkdir()
+        put(repo14 / "helio.conf", "project: os\nlane: a\n")
+        self.assertEqual(run_at(s14, t0, "init").returncode, 0)
+        r_p14 = run_at(s14, t0 + 1_000_000, "tell", "os/dev", "HealthyPost", me="os/lead", body=b"ok")
+        p14_id = r_p14.stdout.decode().strip()
+        t_w14 = t0 + 5_000_000
+        (s14 / "working").mkdir(exist_ok=True)
+        w14_path = s14 / "working" / "os+a"
+        # Truncated mid-path (no trailing newline).
+        w14_path.write_bytes(f"{t_w14}\nsrc/trun".encode("utf-8"))
+        r_f14 = run_at(s14, t0 + 10_000_000, "feed", "--since", "0", "--json")
+        self.assertEqual(r_f14.returncode, 3, (r_f14.stdout, r_f14.stderr))
+        v14 = json.loads(r_f14.stdout)
+        self.assertIs(v14.get("damaged"), True)
+        self.assertEqual(v14["next"], 0)
+        self.assertIn(f"post:{p14_id}", [c["identity"] for c in v14["changes"]])
+        self.assertEqual([c for c in v14["changes"] if c["kind"] == "working"], [])
+        # A subsequent working declaration must refuse to persist the truncated prefix as immutable history.
+        self.assertEqual(run_at(s14, t0 + 11_000_000, "working", "src/next.c", me="os/a", cwd=repo14).returncode, 3)
+        self.assertEqual(list((s14 / "feed").glob("*.working")), [])
+        # Restore the valid working/<lane> record -> exact working identity recovers cleanly.
+        w14_path.write_bytes(f"{t_w14}\nsrc/full.c\n".encode("utf-8"))
+        r_f14_ok = run_at(s14, t0 + 12_000_000, "feed", "--since", "0", "--json")
+        self.assertEqual(r_f14_ok.returncode, 0, (r_f14_ok.stdout, r_f14_ok.stderr))
+        h_full14 = hashlib.sha256(b"src/full.c").hexdigest()[:8]
+        self.assertIn(f"working:os/a:{t_w14}:{h_full14}", [c["identity"] for c in json.loads(r_f14_ok.stdout)["changes"]])
+
+        # 15. Chain 3 Comp Gap 2: repeated writes of the same overlap event at the same timestamp produce one deterministic .overlap file and one replayed identity.
+        s15 = self.neutral / "store_c3_comp_ov"
+        s15.mkdir()
+        repo15 = self.neutral / "repo_c3_comp_ov"
+        repo15.mkdir()
+        put(repo15 / "helio.conf", "project: os\nlane: a\n")
+        self.assertEqual(run_at(s15, t0, "init").returncode, 0)
+        t_ov15 = t0 + 5_000_000
+        self.assertEqual(run_at(s15, t_ov15, "working", "src/shared.c", me="os/a", cwd=repo15).returncode, 0)
+        self.assertEqual(run_at(s15, t_ov15, "working", "src/shared.c", me="os/b", cwd=repo15).returncode, 0)
+        self.assertEqual(run_at(s15, t_ov15, "working", "src/shared.c", me="os/b", cwd=repo15).returncode, 0)
+        ov_files = list((s15 / "feed").glob("*.overlap"))
+        self.assertEqual(len(ov_files), 1, ov_files)
+        r_f15 = run_at(s15, t_ov15 + 1_000_000, "feed", "--since", str(t0), "--json")
+        self.assertEqual(r_f15.returncode, 0, (r_f15.stdout, r_f15.stderr))
+        ov_ids15 = [c["identity"] for c in json.loads(r_f15.stdout)["changes"] if c["kind"] == "overlap"]
+        self.assertEqual(ov_ids15, [f"overlap:os/a:os/b:{t_ov15}:{hashlib.sha256(b'src/shared.c').hexdigest()[:8]}"])
+
 
 if __name__ == "__main__":
     unittest.main()
