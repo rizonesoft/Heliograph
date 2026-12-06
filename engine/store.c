@@ -1,5 +1,6 @@
 #include "archive.h"
 #include "json.h"
+#include "place.h"
 #include "store.h"
 #include "unicode_word.h"
 
@@ -1097,11 +1098,12 @@ static s_result change_job(store *s, const char *id, actor me, change what, cons
             }
             if (result == S_OK && jc) result = read_back_step(s, &m, &now, jc);
             if (result == S_OK && published) {
-                text fdir = {0}, fp = {0}, cp = {0};
+                text fdir = {0}, fp = {0}, cp = {0}, tp = {0};
                 add(&fdir, s->folder), add(&fdir, "/feed");
                 add(&fp, fdir.data ? fdir.data : ""), add(&fp, "/"), add(&fp, id), add(&fp, ".taken");
                 add(&cp, fdir.data ? fdir.data : ""), add(&cp, "/"), add(&cp, id), add(&cp, ".closed");
-                if (fdir.failed || fp.failed || cp.failed) {
+                add(&tp, fdir.data ? fdir.data : ""), add(&tp, "/"), add(&tp, id), add(&tp, ".target");
+                if (fdir.failed || fp.failed || cp.failed || tp.failed) {
                     result = say(s, S_DAMAGED, "out of memory");
                 } else if (what == TAKE) {
                     text next_ev = {0};
@@ -1125,18 +1127,54 @@ static s_result change_job(store *s, const char *id, actor me, change what, cons
                         if (fr != P_OK) result = say(s, S_DAMAGED, "the feed history cannot be written");
                     }
                 } else {
-                    text fb = {0}, fu = {0};
-                    add(&fb, "link: "), add_number(&fb, now.links, 0), add(&fb, "\nend: yes\n");
-                    add_number(&fu, p_tick(), 0);
-                    p_result cr = (fb.failed || fu.failed || p_folder(fdir.data) != P_OK)
-                                      ? P_FAILED
-                                      : p_write(cp.data, fb.data, fb.length, true, fu.data);
-                    text_free(&fb), text_free(&fu);
-                    p_result rmr = p_remove(fp.data);
-                    if (cr != P_OK || (rmr != P_OK && rmr != P_MISSING))
-                        result = say(s, S_DAMAGED, "the feed history cannot be written");
+                    uint64_t end_us = p_now();
+                    if (now.state == TAKEN && address_ok(now.taker, false)) {
+                        char proj[36] = {0};
+                        size_t pn = 0;
+                        while (now.taker[pn] && now.taker[pn] != '/' && pn + 1 < sizeof proj) proj[pn] = now.taker[pn], pn++;
+                        uint64_t silent_us = (uint64_t)PLACE_SILENT_DEFAULT * 60000000ull;
+                        if (place_silent_us(s, NULL, proj, &silent_us) == P_OK) {
+                            uint64_t last = now.when;
+                            if (*now.taker_session) {
+                                session_info si = {0};
+                                if (place_session(s, now.taker, now.taker_session, &si) == S_OK) {
+                                    uint64_t sw = place_session_repo_when(&si, m.repository);
+                                    if (sw > last && sw <= end_us) last = sw;
+                                }
+                            }
+                            if (silent_us <= UINT64_MAX - last && last + silent_us <= end_us) {
+                                text sp = {0}, sb = {0}, su = {0};
+                                uint64_t cross = last + silent_us, tk = p_tick();
+                                add(&sp, fdir.data), add(&sp, "/"), add_number(&sp, cross, 0), add(&sp, "-"), add_number(&sp, tk, 0), add(&sp, ".silent");
+                                add(&sb, "id: "), add(&sb, id), add(&sb, "\nlane: "), add(&sb, now.taker);
+                                add(&sb, "\nsession: "), add(&sb, now.taker_session);
+                                add(&sb, "\ntime: "), add_number(&sb, cross, 0), add(&sb, "\ntarget: 0\nend: yes\n");
+                                add_number(&su, tk, 0);
+                                p_result sr = (sp.failed || sb.failed || su.failed || p_folder(fdir.data) != P_OK)
+                                                  ? P_FAILED
+                                                  : p_write(sp.data, sb.data, sb.length, false, su.data);
+                                text_free(&sp), text_free(&sb), text_free(&su);
+                                if (sr != P_OK && sr != P_EXISTS)
+                                    result = say(s, S_DAMAGED, "the feed history cannot be written");
+                            }
+                        }
+                    }
+                    if (result == S_OK) {
+                        text fb = {0}, fu = {0};
+                        add(&fb, "state: "), add(&fb, states[what]), add(&fb, "\nwhen: "), add_number(&fb, end_us, 0);
+                        add(&fb, "\nlinks: "), add_number(&fb, now.links + 1, 0), add(&fb, "\nend: yes\n");
+                        add_number(&fu, p_tick(), 0);
+                        p_result cr = (fb.failed || fu.failed || p_folder(fdir.data) != P_OK)
+                                          ? P_FAILED
+                                          : p_write(cp.data, fb.data, fb.length, true, fu.data);
+                        text_free(&fb), text_free(&fu);
+                        p_result rmr = p_remove(fp.data);
+                        p_result rmt = (what == FINISH || what == REFUSE) ? p_remove(tp.data) : P_OK;
+                        if (cr != P_OK || (rmr != P_OK && rmr != P_MISSING) || (rmt != P_OK && rmt != P_MISSING))
+                            result = say(s, S_DAMAGED, "the feed history cannot be written");
+                    }
                 }
-                text_free(&fdir), text_free(&fp), text_free(&cp);
+                text_free(&fdir), text_free(&fp), text_free(&cp), text_free(&tp);
             }
         }
         if (result != S_NOTHING) break;
@@ -1778,6 +1816,43 @@ s_result store_job_steps(store *s, const message *m, const job *now, text *out, 
     return S_OK;
 }
 
+static bool store_kv_field(const char *data, const char *key, char *out, size_t room) {
+    size_t kn = len(key);
+    const char *p = data;
+    while (*p) {
+        const char *nl = p;
+        while (*nl && *nl != '\n') nl++;
+        size_t ln = (size_t)(nl - p);
+        if (ln >= kn + 2) {
+            bool match = true;
+            for (size_t i = 0; i < kn; i++)
+                if (p[i] != key[i]) { match = false; break; }
+            if (match && p[kn] == ':' && p[kn + 1] == ' ') {
+                size_t vn = ln - (kn + 2);
+                if (vn >= room) return false;
+                memcpy(out, p + kn + 2, vn);
+                out[vn] = 0;
+                return true;
+            }
+        }
+        p = *nl ? nl + 1 : nl;
+    }
+    return false;
+}
+
+static bool store_u64(const char *s, uint64_t *out) {
+    if (!s || *s < '0' || *s > '9') return false;
+    uint64_t v = 0;
+    for (const char *p = s; *p; p++) {
+        if (*p < '0' || *p > '9') return false;
+        uint64_t d = (uint64_t)(*p - '0');
+        if (v > (UINT64_MAX - d) / 10ull) return false;
+        v = v * 10ull + d;
+    }
+    *out = v;
+    return true;
+}
+
 static s_result write_seen_ex(store *s, const char *id, actor me, bool alert, unsigned alert_links) {
     if (!address_ok(nz(me.lane), false)) return say(s, S_REFUSED, "say who you are: --as project/lane");
     if (alert) {
@@ -1804,6 +1879,63 @@ static s_result write_seen_ex(store *s, const char *id, actor me, bool alert, un
             result = live;
         } else if (result != S_OK) {
             s->why = write_why;
+        }
+        if (result == S_OK && !alert && *nz(me.session)) {
+            text tp = {0}, fdir = {0};
+            add(&fdir, s->folder), add(&fdir, "/feed");
+            add(&tp, fdir.data ? fdir.data : ""), add(&tp, "/"), add(&tp, id), add(&tp, ".target");
+            char *tdata = NULL;
+            size_t tlen = 0;
+            p_result tr = (fdir.failed || tp.failed) ? P_FAILED : p_read(tp.data, MOST_FILE, &tdata, &tlen);
+            if (tr == P_OK) {
+                char to[72], for_s[72], repo[40] = {0}, kind[16], time_s[32];
+                uint64_t sent_us = 0;
+                if (len(tdata) == tlen && store_kv_field(tdata, "to", to, sizeof to)
+                    && store_kv_field(tdata, "for", for_s, sizeof for_s)
+                    && store_kv_field(tdata, "kind", kind, sizeof kind)
+                    && store_kv_field(tdata, "time", time_s, sizeof time_s) && store_u64(time_s, &sent_us)) {
+                    (void)store_kv_field(tdata, "repository", repo, sizeof repo);
+                    if (!same(kind, "request") && !same(kind, "handoff") && same(to, me.lane) && same(for_s, me.session)) {
+                        uint64_t seen_us = p_now();
+                        char proj[36] = {0};
+                        size_t pn = 0;
+                        while (to[pn] && to[pn] != '/' && pn + 1 < sizeof proj) proj[pn] = to[pn], pn++;
+                        uint64_t silent_us = (uint64_t)PLACE_SILENT_DEFAULT * 60000000ull;
+                        if (place_silent_us(s, NULL, proj, &silent_us) == P_OK) {
+                            uint64_t last = sent_us;
+                            session_info si = {0};
+                            if (place_session(s, to, for_s, &si) == S_OK) {
+                                uint64_t sw = place_session_repo_when(&si, repo);
+                                if (sw > last && sw <= seen_us) last = sw;
+                            }
+                            if (silent_us <= UINT64_MAX - last && last + silent_us <= seen_us) {
+                                text sp = {0}, sb = {0}, su = {0};
+                                uint64_t cross = last + silent_us, tk = p_tick();
+                                add(&sp, fdir.data), add(&sp, "/"), add_number(&sp, cross, 0), add(&sp, "-"), add_number(&sp, tk, 0), add(&sp, ".silent");
+                                add(&sb, "id: "), add(&sb, id), add(&sb, "\nlane: "), add(&sb, to);
+                                add(&sb, "\nsession: "), add(&sb, for_s);
+                                add(&sb, "\ntime: "), add_number(&sb, cross, 0), add(&sb, "\ntarget: 1\nend: yes\n");
+                                add_number(&su, tk, 0);
+                                p_result sr = (sp.failed || sb.failed || su.failed || p_folder(fdir.data) != P_OK)
+                                                  ? P_FAILED
+                                                  : p_write(sp.data, sb.data, sb.length, false, su.data);
+                                text_free(&sp), text_free(&sb), text_free(&su);
+                                if (sr != P_OK && sr != P_EXISTS)
+                                    result = say(s, S_DAMAGED, "the feed history cannot be written");
+                            }
+                        }
+                        if (result == S_OK) {
+                            p_result rmt = p_remove(tp.data);
+                            if (rmt != P_OK && rmt != P_MISSING)
+                                result = say(s, S_DAMAGED, "the feed history cannot be written");
+                        }
+                    }
+                }
+                p_free(tdata);
+            } else if (tr != P_MISSING) {
+                result = say(s, S_DAMAGED, "the feed history cannot be read");
+            }
+            text_free(&tp), text_free(&fdir);
         }
     } else if (result == S_NOTHING) {
         char *existing = NULL;

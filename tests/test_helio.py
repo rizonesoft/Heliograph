@@ -14569,6 +14569,10 @@ class Feed(Base):
         self.assertEqual(run_at(self.store, t0 + 80_000, "done", old_jid, "ok", "--session", "s1", me="os/dev").returncode, 0)
         self.assertEqual(run_at(self.store, t0 + 90_000, "show", old_ids[0], me="os/dev").returncode, 0)
         self.assertEqual(run_at(self.store, t0 + 95_000, "tell", "os/dev", "Old targeted", "--for-session", "s-old-targ", me="os/lead", body=b"old-t").returncode, 0)
+        r_otj = run_at(self.store, t0 + 96_000, "ask", "os/dev", "Old targeted job", "--for-session", "s-old-job", me="os/lead", body=b"old-tj")
+        otj_id = r_otj.stdout.decode().strip()
+        self.assertEqual(run_at(self.store, t0 + 97_000, "take", otj_id, "--session", "s-old-job", me="os/dev").returncode, 0)
+        self.assertEqual(run_at(self.store, t0 + 98_000, "release", otj_id, "--session", "s-old-job", me="os/dev").returncode, 0)
         self.assertEqual(run_at(self.store, t0 + 100_000, "working", "engine/old.c", me="os/dev", cwd=repo).returncode, 0)
         # Leftover .part temp file in messages/ must be ignored, not treated as damage.
         put(self.store / "messages" / f"{old_ids[0]}.seen.os+dev.1234.part", "seen\n")
@@ -14592,6 +14596,17 @@ class Feed(Base):
         self.assertEqual(rf.returncode, 0, (rf.stdout, rf.stderr))
         vf = json.loads(rf.stdout)
         self.assertEqual([c["identity"] for c in vf["changes"]], [f"post:{new_id}"])
+        new_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t1 // 1_000_000))
+        self.assertEqual(vf["changes"][0], {
+            "identity": f"post:{new_id}",
+            "kind": "post",
+            "time": t1,
+            "payload": {
+                "id": new_id, "time": new_iso, "from": "os/lead", "to": "os/dev",
+                "for_session": "", "repository": "", "kind": "headsup", "about": "",
+                "urgency": "next", "re": "", "due": None, "subject": "Brand new", "body": "new",
+            },
+        })
         opened = [line.strip() for line in read_log.read_text(encoding="utf-8").splitlines() if line.strip()]
         msg_reads = [p for p in opened if "/messages/" in p]
         work_reads = [p for p in opened if "/working/" in p]
@@ -14599,8 +14614,7 @@ class Feed(Base):
         self.assertTrue(msg_reads[0].endswith(f"{new_id}.post"), msg_reads)
         self.assertEqual(work_reads, [], opened)
 
-        # 3. Verify all 7 change kinds: two rapid working declarations + ended overlap, clock-only silence crossing + heartbeat + second crossing,
-        #    targeted silence crossing, delayed keyed retry, archived-only seen mark, interrupted move dedup, ordinary archive move (no fake event).
+        # 3. Verify all 7 change kinds with exact identities and payloads.
         t2 = t1 + 60_000_000
         # Two rapid working declarations by os/a and an overlap with os/b that ends before the poll.
         self.assertEqual(run_at(self.store, t2 + 1_000_000, "working", "engine/a.c", me="os/a", cwd=repo).returncode, 0)
@@ -14609,24 +14623,47 @@ class Feed(Base):
         r_w = self.feed_at(t2 + 4_000_000, "--since", str(t2), "--json")
         self.assertEqual(r_w.returncode, 0, (r_w.stdout, r_w.stderr))
         w_changes = json.loads(r_w.stdout)["changes"]
-        w_kinds = [c["kind"] for c in w_changes]
-        self.assertEqual(w_kinds.count("working"), 3, w_changes)
-        self.assertEqual(w_kinds.count("overlap"), 1, w_changes)
-        ov_ev = [c for c in w_changes if c["kind"] == "overlap"][0]
-        self.assertEqual(ov_ev["payload"]["lanes"], ["os/a", "os/b"])
+        w_by_id = {c["identity"]: c for c in w_changes}
+        w1_t, w2_t, w3_t = t2 + 1_000_000, t2 + 2_000_000, t2 + 3_000_000
+        w1_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(w1_t // 1_000_000))
+        w2_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(w2_t // 1_000_000))
+        w3_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(w3_t // 1_000_000))
+        self.assertEqual(w_by_id[f"working:os/a:{w1_t}"], {"identity": f"working:os/a:{w1_t}", "kind": "working", "time": w1_t, "payload": {"lane": "os/a", "paths": "engine/a.c", "time": w1_iso}})
+        self.assertEqual(w_by_id[f"working:os/b:{w2_t}"], {"identity": f"working:os/b:{w2_t}", "kind": "working", "time": w2_t, "payload": {"lane": "os/b", "paths": "engine/a.c", "time": w2_iso}})
+        self.assertEqual(w_by_id[f"working:os/a:{w3_t}"], {"identity": f"working:os/a:{w3_t}", "kind": "working", "time": w3_t, "payload": {"lane": "os/a", "paths": "engine/other.c", "time": w3_iso}})
+        self.assertEqual(w_by_id[f"overlap:os/a:os/b:{w2_t}"], {"identity": f"overlap:os/a:os/b:{w2_t}", "kind": "overlap", "time": w2_t, "payload": {"lanes": ["os/a", "os/b"], "paths": "engine/a.c", "time": w2_iso}})
 
-        # Clock-only taken-job silence crossing -> heartbeat -> second silence crossing (distinct identities).
-        t3 = t2 + 10_000_000
-        r_sj = run_at(self.store, t3, "ask", "os/dev", "Silent job", me="os/lead", body=b"s")
+        # step + landed + seen exact identity and payload assertions (live).
+        r_sj = run_at(self.store, t2 + 5_000_000, "ask", "os/dev", "Silent job", me="os/lead", body=b"s")
         sj_id = r_sj.stdout.decode().strip()
-        self.assertEqual(run_at(self.store, t3 + 1_000_000, "take", sj_id, "--session", "s-sil", me="os/dev").returncode, 0)
-        t_cross1 = t3 + 1_000_000 + 120 * 60 * 1_000_000  # default 120m silence threshold
+        self.assertEqual(run_at(self.store, t2 + 6_000_000, "take", sj_id, "--session", "s-sil", me="os/dev").returncode, 0)
+        self.assertEqual(run_at(self.store, t2 + 7_000_000, "landed", sj_id, "fedcba9", "--session", "s-sil", me="os/dev").returncode, 0)
+        self.assertEqual(run_at(self.store, t2 + 8_000_000, "show", sj_id, "--session", "s-sil", me="os/dev").returncode, 0)
+        r_ev = self.feed_at(t2 + 9_000_000, "--since", str(t2 + 4_500_000), "--json")
+        self.assertEqual(r_ev.returncode, 0, (r_ev.stdout, r_ev.stderr))
+        ev_by_id = {c["identity"]: c for c in json.loads(r_ev.stdout)["changes"]}
+        self.assertEqual(ev_by_id[f"step:{sj_id}:0"]["kind"], "step")
+        self.assertEqual(ev_by_id[f"step:{sj_id}:0"]["payload"], {"id": sj_id, "link": 0, "what": "taken", "lane": "os/dev", "session": "s-sil", "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime((t2 + 6_000_000) // 1_000_000))})
+        self.assertEqual(ev_by_id[f"landed:{sj_id}:fedcba9"]["kind"], "landed")
+        self.assertEqual(ev_by_id[f"landed:{sj_id}:fedcba9"]["payload"], {"id": sj_id, "what": "landed", "lane": "os/dev", "session": "s-sil", "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime((t2 + 7_000_000) // 1_000_000)), "commit": "fedcba9"})
+        h_sil = hashlib.sha256(b"s-sil").hexdigest()[:32]
+        self.assertEqual(ev_by_id[f"seen:{sj_id}:os/dev:{h_sil}"]["kind"], "seen")
+        self.assertEqual(ev_by_id[f"seen:{sj_id}:os/dev:{h_sil}"]["payload"], {"id": sj_id, "lane": "os/dev", "session": "s-sil", "session_key": h_sil})
+
+        # Clock-only taken-job silence crossing -> heartbeat -> second silence crossing -> release still retains completed episode!
+        # (show at t2 + 8s refreshed s-sil, so silence is measured from t2 + 8s).
+        t3 = t2 + 8_000_000
+        t_cross1 = t3 + 120 * 60 * 1_000_000  # default 120m silence threshold
         r_s1 = self.feed_at(t_cross1 + 10_000_000, "--since", str(t_cross1 - 1_000_000), "--json")
         self.assertEqual(r_s1.returncode, 0, (r_s1.stdout, r_s1.stderr))
         sil1 = [c for c in json.loads(r_s1.stdout)["changes"] if c["kind"] == "silent" and c["payload"]["id"] == sj_id]
         self.assertEqual(len(sil1), 1)
-        self.assertEqual(sil1[0]["identity"], f"silent:{sj_id}:{t_cross1}")
-        self.assertIs(sil1[0]["payload"]["target"], False)
+        self.assertEqual(sil1[0], {
+            "identity": f"silent:{sj_id}:{t_cross1}",
+            "kind": "silent",
+            "time": t_cross1,
+            "payload": {"id": sj_id, "lane": "os/dev", "session": "s-sil", "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t_cross1 // 1_000_000)), "target": False},
+        })
         # Heartbeat ends silence; polling from BEFORE t_cross1 STILL reconstructs t_cross1, and second crossing after another 120m produces a distinct identity!
         t_hb = t_cross1 + 20_000_000
         self.assertEqual(run_at(self.store, t_hb, "hello", "claude", "--session", "s-sil", me="os/dev").returncode, 0)
@@ -14641,8 +14678,13 @@ class Feed(Base):
         self.assertEqual(len(sil2), 1)
         self.assertEqual(sil2[0]["identity"], f"silent:{sj_id}:{t_cross2}")
         self.assertNotEqual(sil1[0]["identity"], sil2[0]["identity"])
+        # Release the silent job BEFORE polling -> completed silence episode at t_cross2 is STILL retained!
+        self.assertEqual(run_at(self.store, t_cross2 + 15_000_000, "release", sj_id, "--session", "s-sil", me="os/dev").returncode, 0)
+        r_rel_sil = self.feed_at(t_cross2 + 20_000_000, "--since", str(t_cross2 - 1_000_000), "--json")
+        self.assertEqual(r_rel_sil.returncode, 0, (r_rel_sil.stdout, r_rel_sil.stderr))
+        self.assertIn(f"silent:{sj_id}:{t_cross2}", [c["identity"] for c in json.loads(r_rel_sil.stdout)["changes"]])
 
-        # Targeted-message clock-only silence crossing (target=True).
+        # Targeted-message clock-only silence crossing (target=True) + retained after recipient show.
         t4 = t_cross2 + 60_000_000
         r_tm = run_at(self.store, t4, "tell", "os/dev", "Target silent", "--for-session", "s-targ", me="os/lead", body=b"t")
         tm_id = r_tm.stdout.decode().strip()
@@ -14652,15 +14694,53 @@ class Feed(Base):
         tsil = [c for c in json.loads(r_ts.stdout)["changes"] if c["kind"] == "silent" and c["payload"]["id"] == tm_id]
         self.assertEqual(len(tsil), 1)
         self.assertIs(tsil[0]["payload"]["target"], True)
+        # Recipient reads tm_id AFTER t_tcross -> completed silence episode is STILL retained on a later poll from before t_tcross!
+        self.assertEqual(run_at(self.store, t_tcross + 15_000_000, "show", tm_id, "--session", "s-targ", me="os/dev").returncode, 0)
+        r_tseen_sil = self.feed_at(t_tcross + 20_000_000, "--since", str(t_tcross - 1_000_000), "--json")
+        self.assertEqual(r_tseen_sil.returncode, 0, (r_tseen_sil.stdout, r_tseen_sil.stderr))
+        self.assertIn(f"silent:{tm_id}:{t_tcross}", [c["identity"] for c in json.loads(r_tseen_sil.stdout)["changes"]])
 
-        # Delayed keyed retry: post with older id_us (t0) written at t_late > cursor -> discovered via mtime!
+        # Pre-upgrade targeted message (store without feed/ directory) still emits its first clock-only crossing!
+        pre_store = Path(tempfile.mkdtemp(prefix="helio-feed-pre-"))
+        self.addCleanup(shutil.rmtree, pre_store, True)
+        self.assertEqual(run_at(pre_store, t4, "init", me=None, cwd=self.neutral).returncode, 0)
+        r_pre = run_at(pre_store, t4 + 1_000_000, "tell", "os/dev", "Pre-upgrade targ", "--for-session", "s-pre", me="os/lead", body=b"pre")
+        pre_id = r_pre.stdout.decode().strip()
+        shutil.rmtree(pre_store / "feed", ignore_errors=True)
+        t_pcross = t4 + 1_000_000 + 120 * 60 * 1_000_000
+        r_pf = run_at(pre_store, t_pcross + 10_000_000, "feed", "--since", str(t_pcross - 1_000_000), "--json", me=None, cwd=self.neutral)
+        self.assertEqual(r_pf.returncode, 0, (r_pf.stdout, r_pf.stderr))
+        self.assertIn(f"silent:{pre_id}:{t_pcross}", [c["identity"] for c in json.loads(r_pf.stdout)["changes"]])
+
+        # Real delayed keyed retry: writer pauses before post-write, cursor advances past t5, paused writer is killed,
+        # real retry at t_pub5 publishes the original id -> feed discovers it via mtime > cursor!
         t5 = t_tcross + 60_000_000
-        r_k = run_at(self.store, t5, "tell", "os/dev", "Delayed key", "--key", "k-delay", me="os/lead", body=b"dk")
-        dk_id = r_k.stdout.decode().strip()
-        # Simulate delayed publication: mtime is 5 minutes after cursor while id_us is t5.
-        t_cur5 = t5 + 300_000_000
+        clean_env = {k: v for k, v in os.environ.items() if k not in ("HELIO_AS", "HELIO_STORE", "HELIO_SESSION", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID")}
+        p_delay = subprocess.Popen(
+            [str(RACER), "--now", str(t5), "--pause-cli", "post-write", str(self.store),
+             "tell", "os/dev", "Delayed key", "--key", "k-delay", "--as", "os/lead", "--store", str(self.store)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.neutral, env=clean_env,
+        )
+        p_delay.stdin.write(b"dk")
+        p_delay.stdin.close()
+        try:
+            deadline = time.monotonic() + 30
+            while not (self.store / "paused.post-write").exists():
+                self.assertIsNone(p_delay.poll(), f"racer exited early: {p_delay.returncode}")
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+            t_cur5 = t5 + 300_000_000
+            self.assertEqual(run_at(self.store, t_cur5, "tell", "os/dev", "Cursor adv", me="os/lead", body=b"ca").returncode, 0)
+        finally:
+            if p_delay.poll() is None:
+                p_delay.kill()
+                p_delay.communicate(timeout=10)
+            for fn in ("paused.post-write", "resume.post-write"):
+                (self.store / fn).unlink(missing_ok=True)
         t_pub5 = t_cur5 + 60_000_000
-        os.utime(self.store / "messages" / f"{dk_id}.post", (t_pub5 / 1_000_000, t_pub5 / 1_000_000))
+        r_k = run_at(self.store, t_pub5, "tell", "os/dev", "Delayed key", "--key", "k-delay", me="os/lead", body=b"dk")
+        self.assertEqual(r_k.returncode, 0, r_k.stderr)
+        dk_id = r_k.stdout.decode().strip()
         r_dk = self.feed_at(t_pub5 + 1_000_000, "--since", str(t_cur5), "--json")
         self.assertEqual(r_dk.returncode, 0, (r_dk.stdout, r_dk.stderr))
         self.assertIn(f"post:{dk_id}", [c["identity"] for c in json.loads(r_dk.stdout)["changes"]])
@@ -14718,19 +14798,25 @@ class Feed(Base):
         finally:
             dup_arch.unlink(missing_ok=True)
 
-        # Archive symlink containment (Linux/WSL): a symlinked archive month must be refused with exit 3.
+        # Archive symlink/junction containment (Linux symlink / Windows junction): must be refused with exit 3.
+        outside = Path(tempfile.mkdtemp(prefix="helio-outside-"))
+        self.addCleanup(shutil.rmtree, outside, True)
+        put(outside / f"{new_id}.post", (self.store / "messages" / f"{new_id}.post").read_text(encoding="utf-8"))
+        bad_mon = self.store / "archive" / "2029-01"
         if not ON_WINDOWS:
-            outside = Path(tempfile.mkdtemp(prefix="helio-outside-"))
-            self.addCleanup(shutil.rmtree, outside, True)
-            put(outside / f"{new_id}.post", (self.store / "messages" / f"{new_id}.post").read_text(encoding="utf-8"))
-            bad_mon = self.store / "archive" / "2029-01"
             bad_mon.symlink_to(outside)
-            try:
-                r_sym = self.feed_at(t_arch + 4_000_000, "--since", str(t_arch + 1_000_000), "--json")
-                self.assertEqual(r_sym.returncode, 3, (r_sym.stdout, r_sym.stderr))
-                self.assertIs(json.loads(r_sym.stdout).get("damaged"), True)
-            finally:
+        else:
+            import _winapi
+            _winapi.CreateJunction(str(outside), str(bad_mon))
+        try:
+            r_sym = self.feed_at(t_arch + 4_000_000, "--since", str(t_arch + 1_000_000), "--json")
+            self.assertEqual(r_sym.returncode, 3, (r_sym.stdout, r_sym.stderr))
+            self.assertIs(json.loads(r_sym.stdout).get("damaged"), True)
+        finally:
+            if not ON_WINDOWS:
                 bad_mon.unlink()
+            else:
+                os.rmdir(bad_mon)
 
     def test_late_post_from_other_host_is_seen(self):
         t0 = 1_800_700_000_000_000
