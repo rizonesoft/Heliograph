@@ -370,6 +370,10 @@ bool place_parse_session(const char *data, size_t length, session_info *out) {
         size_t i = 0;
         while (i < length && data[i] >= '0' && data[i] <= '9') i++;
         if (i < length && data[i] != '\n' && data[i] != '\r') return false;
+        size_t tail = i;
+        if (tail < length && data[tail] == '\r') tail++;
+        if (tail < length && data[tail] == '\n') tail++;
+        if (tail != length) return false;
         if (!parse_u64(data, i, &out->when)) return false;
         out->legacy = true;
         return true;

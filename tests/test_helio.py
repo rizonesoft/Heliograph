@@ -9594,12 +9594,7 @@ class Sessions(Base):
 
     def session_file_fields(self, lane, session, repository=""):
         sdir = self.store / "sessions"
-        prefix = lane.replace("/", "+")
-        if session:
-            digest = hashlib.sha256(session.encode()).hexdigest()[:32]
-            base = f"{prefix}+r{digest}+{repository}" if repository else f"{prefix}+o{digest}"
-        else:
-            base = prefix
+        base = self.session_key_base(lane, session, repository)
         matches = []
         for p in sdir.iterdir():
             if p.name == base:
@@ -9947,6 +9942,11 @@ class Sessions(Base):
                 bad_rc, bad_row = self.read_session("os/apps", "bad-host")
                 self.assertEqual((bad_rc, bad_row), (3, None))
 
+        # Legacy timestamp-only parser must refuse trailing data such as a malformed host line.
+        put(self.store / "sessions/os+apps", "1700000000000000\nhost: macos\n")
+        leg_rc, leg_row = self.read_session("os/apps", "")
+        self.assertEqual((leg_rc, leg_row), (3, None))
+
     def test_hosts_union_across_hosts(self):
         peer_host = "linux" if ON_WINDOWS else "windows"
         clean = {k: v for k, v in os.environ.items() if k not in ("HELIO_AS", "HELIO_STORE", "HELIO_SESSION", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID")}
@@ -9966,15 +9966,16 @@ class Sessions(Base):
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=repo_same, env=clean,
             )
             try:
-                deadline = time.time() + 15
+                deadline = time.monotonic() + 15
                 while not (self.store / "paused.hello-create").exists():
-                    self.assertLess(time.time(), deadline)
+                    self.assertLess(time.monotonic(), deadline)
                     time.sleep(0.01)
                 r_lin = self.helio("hello", "codex", "--session", "union-same", me=None, cwd=repo_same)
                 self.assertEqual((r_lin.returncode, r_lin.stderr), (0, b""))
                 put(self.store / "resume.hello-create", "go")
+                retry_deadline = time.monotonic() + 15
                 while not (self.store / "paused.hello-retry").exists():
-                    self.assertLess(time.time(), deadline)
+                    self.assertLess(time.monotonic(), retry_deadline)
                     time.sleep(0.01)
                 put(self.store / "resume.hello-retry", "go")
                 _, win_err = p_win.communicate(timeout=30)
@@ -10050,6 +10051,21 @@ class Sessions(Base):
         )
         rc_rt, row_rt = self.read_session_repo("os/apps", "legacy-rt", "repo-b")
         self.assertEqual((rc_rt, row_rt["repository"], row_rt["hosts"]), (0, "repo-b", ""))
+
+        # Same-repository scoped union: canonical repo-a record (linux) + dedicated repo-a key (windows)
+        # must union to linux,windows when queried via place_session_repo for repo-a.
+        self.backdate_session(
+            "os/apps",
+            "scoped-union",
+            "time: 1000\norder: 1\nagent: claude\nagent-order: 1\nagent-time: 1000\nrepository: repo-a\nsession: scoped-union\nhost: linux\nend: yes\n",
+        )
+        scoped_repo_base = self.session_key_base("os/apps", "scoped-union", "repo-a")
+        put(
+            self.store / f"sessions/{scoped_repo_base}",
+            "time: 2000\norder: 2\nagent: claude\nagent-order: 2\nagent-time: 2000\nrepository: repo-a\nsession: scoped-union\nhost: windows\nend: yes\n",
+        )
+        rc_su, row_su = self.read_session_repo("os/apps", "scoped-union", "repo-a")
+        self.assertEqual((rc_su, row_su["repository"], row_su["hosts"]), (0, "repo-a", "linux,windows"))
 
         # (d) Unnamed session in a configured repository records its host and reads back via
         # both --list-sessions and --read-session-repo with empty session id.
