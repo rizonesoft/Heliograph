@@ -13711,6 +13711,14 @@ class Lanes(Base):
         self.assertEqual(by_lane["delta/owner"]["silent"], 0)
         by_lane, _ = self.lanes_json(t_alert2 + 40 + 125 * min_us)
         self.assertEqual(by_lane["delta/owner"]["silent"], 1)
+
+        # 9. Targeted job and non-job aimed directly at the owner lane itself (eps/owner --for-session s1/s2)
+        #    must still count SILENT alerts on eps/owner.
+        t_own = t_alert2 + 40 + 130 * min_us
+        self.assertEqual(run_at(self.store, t_own, "ask", "eps/owner", "owner-targeted-job", "--for-session", "os1", me="eps/main", body=b"oj").returncode, 0)
+        self.assertEqual(run_at(self.store, t_own + 10, "tell", "eps/owner", "owner-targeted-note", "--for-session", "os2", me="eps/main", body=b"on").returncode, 0)
+        by_lane, _ = self.lanes_json(t_own + 10 + 125 * min_us)
+        self.assertEqual(by_lane["eps/owner"]["silent"], 2)
         # Keep direct_late_id referenced cleanly.
         self.assertTrue(direct_late_id)
 
@@ -13729,9 +13737,20 @@ class Lanes(Base):
 
         # Explicit agent via real writer (writes end: yes, which must NOT mark session dead).
         self.assertEqual(run_at(self.store, t0, "hello", "claude", "--session", "s-fresh", me="os/apps", cwd=repo_a).returncode, 0)
-        # Fresh before 30m.
+        expected_last_t0 = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t0 // 1_000_000))
+        # Fresh before 30m: assert complete JSON row for the real hello writer.
         by_lane, _ = self.lanes_json(t0 + 29 * min_us)
-        self.assertEqual(by_lane["os/apps"]["sessions"][0]["live"], True)
+        self.assertEqual(
+            by_lane["os/apps"]["sessions"],
+            [{
+                "session": "s-fresh",
+                "agent": "claude",
+                "hosts": [expected_host],
+                "repository": "repo-a",
+                "live": True,
+                "last": expected_last_t0,
+            }],
+        )
         # Exact boundary at 30m -> expired (live: False).
         by_lane, _ = self.lanes_json(t0 + 30 * min_us)
         self.assertEqual(by_lane["os/apps"]["sessions"][0]["live"], False)
@@ -13888,7 +13907,25 @@ class Lanes(Base):
             for fn in ("paused.lanes-read", "resume.lanes-read"):
                 (self.store / fn).unlink(missing_ok=True)
 
-        # 4. Held folder on Windows -> exit 3 with held reason and no false damaged flag.
+        # 4. Recovered live post whose named-session seen mark lives only in archive/<YYYY-MM>/
+        #    must still count as seen for that lane (not unread/NOW).
+        r_rec = run_at(self.store, t0 + 400, "tell", "os/all", "recovered-bcast", "--now", me="os/main", body=b"rec")
+        self.assertEqual(r_rec.returncode, 0, r_rec.stderr)
+        rec_id = r_rec.stdout.decode().strip()
+        self.assertEqual(run_at(self.store, t0 + 410, "show", rec_id, "--session", "s9", me="os/healthy").returncode, 0)
+        # Move the seen mark to archive/<YYYY-MM>/ alongside an archived copy of the post (simulating killed keyed retry).
+        month = time.strftime("%Y-%m", time.gmtime(t0 // 1_000_000))
+        arch_dir = self.store / "archive" / month
+        arch_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(self.store / "messages" / f"{rec_id}.post", arch_dir / f"{rec_id}.post")
+        seen_digest = hashlib.sha256(b"s9").hexdigest()[:32]
+        live_seen = self.store / "messages" / f"{rec_id}.seen.os+healthy+{seen_digest}"
+        self.assertTrue(live_seen.exists())
+        shutil.move(str(live_seen), str(arch_dir / live_seen.name))
+        by_lane, _ = self.lanes_json(t0 + 420)
+        self.assertEqual((by_lane["os/healthy"]["unread"], by_lane["os/healthy"]["now"]), (1, 0))  # only the initial "ok" note, not recovered-bcast
+
+        # 5. Held folder on Windows -> exit 3 with held=True and no false damaged flag.
         if ON_WINDOWS:
             holder = subprocess.Popen(
                 [str(RACER), "--hold", str(self.store / "messages"), "10000"],
@@ -13900,6 +13937,7 @@ class Lanes(Base):
                 self.assertEqual(r_held.returncode, 3)
                 vh = json.loads(r_held.stdout)
                 self.assertEqual(vh.get("error"), "a store folder is held by another program; try again")
+                self.assertIs(vh.get("held"), True)
                 self.assertIn(vh.get("damaged"), (None, False))
             finally:
                 if holder.poll() is None:

@@ -1500,11 +1500,6 @@ s_result store_message_seen(store *s, const message *m, actor me, bool *seen_out
     return r;
 }
 
-static int store_str_cmp(const char *a, const char *b) {
-    while (*a && *a == *b) a++, b++;
-    return (unsigned char)*a - (unsigned char)*b;
-}
-
 s_result store_lane_any_seen(store *s, const message *m, const char *lane, bool *seen_out) {
     if (seen_out) *seen_out = false;
     if (!address_ok(nz(lane), false)) return say(s, S_DAMAGED, "invalid seen actor");
@@ -1522,7 +1517,7 @@ s_result store_lane_any_seen(store *s, const message *m, const char *lane, bool 
     size_t lo = 0, hi = s->count;
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
-        if (store_str_cmp(s->names[mid], pfx.data) < 0) lo = mid + 1;
+        if (compare(s->names[mid], pfx.data) < 0) lo = mid + 1;
         else hi = mid;
     }
     size_t id_len = len(m->id);
@@ -1542,7 +1537,7 @@ s_result store_lane_any_seen(store *s, const message *m, const char *lane, bool 
         return S_OK;
     }
     text_free(&pfx);
-    return S_OK;
+    return archive_lane_any_seen(s, m->id, lane, seen_out);
 }
 
 s_result store_seen_archived(store *s, const char *id, actor me) {

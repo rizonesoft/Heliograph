@@ -19,6 +19,7 @@ s_result archive_write_seen(store *s, const char *id, const char *seen_event);
 
 /* Whether archive/<YYYY-MM>/<id>.<seen_event> is there: S_OK with *seen_out set, S_DAMAGED when the mark is not valid. */
 s_result archive_was_seen(store *s, const char *id, const char *seen_event, bool *seen_out);
+s_result archive_lane_any_seen(store *s, const char *id, const char *lane, bool *seen_out);
 
 /* Checks archive/<YYYY-MM>/<id>.landed.<commit>. Returns S_OK (valid), S_NOTHING (missing), or S_DAMAGED. */
 s_result archive_read_landed_one(const char *folder, const char *id, const char *commit);

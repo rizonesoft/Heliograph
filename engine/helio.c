@@ -1730,9 +1730,13 @@ typedef struct {
 } lane_repo_cache;
 
 typedef struct {
-    message m;
+    char id[40];
+    char from[72];
+    char to[72];
+    char for_session[72];
+    char repository[40];
     job now;
-    bool is_job, job_ok, overdue, silent, owner_alert;
+    bool is_now, is_job, job_ok, overdue, silent, owner_alert;
 } lane_msg;
 
 typedef struct {
@@ -1748,11 +1752,6 @@ typedef struct {
     bool damaged, oom;
     const char *damage_why;
 } lanes_state;
-
-static int helio_str_cmp(const char *a, const char *b) {
-    while (*a && *a == *b) a++, b++;
-    return (unsigned char)*a - (unsigned char)*b;
-}
 
 static void lanes_copy_str(char *dst, size_t cap, const char *src) {
     if (!cap) return;
@@ -1891,7 +1890,7 @@ static void lanes_sort_rows(lane_row *rows, size_t count) {
     for (size_t i = 1; i < count; i++) {
         lane_row key = rows[i];
         size_t j = i;
-        while (j > 0 && helio_str_cmp(rows[j - 1].lane, key.lane) > 0) {
+        while (j > 0 && compare(rows[j - 1].lane, key.lane) > 0) {
             rows[j] = rows[j - 1];
             j--;
         }
@@ -1900,9 +1899,9 @@ static void lanes_sort_rows(lane_row *rows, size_t count) {
 }
 
 static int session_row_cmp(const session_info *a, const session_info *b) {
-    int c = helio_str_cmp(a->session, b->session);
+    int c = compare(a->session, b->session);
     if (c) return c;
-    return helio_str_cmp(a->repository, b->repository);
+    return compare(a->repository, b->repository);
 }
 
 static void lanes_sort_sessions(session_info *sessions, size_t count) {
@@ -1920,23 +1919,17 @@ static void lanes_sort_sessions(session_info *sessions, size_t count) {
 static void lanes_state_free(lanes_state *st) {
     for (size_t i = 0; i < st->count; i++) p_free(st->rows[i].sessions);
     p_free(st->rows);
-    for (size_t i = 0; i < st->msg_count; i++) message_free(&st->msgs[i].m);
     p_free(st->msgs);
     p_free(st->repos);
     sessions_cache_free(&st->sc);
     *st = (lanes_state){0};
 }
 
-static bool lane_has_session(const lane_row *lr, const char *session) {
-    for (size_t i = 0; i < lr->session_count; i++)
-        if (same(lr->sessions[i].session, session)) return true;
-    return false;
-}
-
 static int lanes_command(options *o, void (*pause)(void *user, const char *stage), void *pause_user) {
     store s = {0};
     if (store_open(&s, o->folder) != S_OK) {
         store_close(&s);
+        if (reply.on && held_now()) reply.damaged = true;
         if (o->from_default && fail_wsl_store(o->folder)) return 3;
         return fail(s.why, 3);
     }
@@ -1955,74 +1948,81 @@ static int lanes_command(options *o, void (*pause)(void *user, const char *stage
         if (n <= 5 || !same(s.names[i] + n - 5, ".post")) continue;
         char *id = copy(s.names[i], n - 5);
         if (!id) { st.oom = true, st.damaged = true; break; }
-        lane_msg lm = {0};
-        s_result mr = store_message_live(&s, id, &lm.m);
+        message m = {0};
+        s_result mr = store_message_live(&s, id, &m);
         p_free(id);
         if (p_oom() || (mr == S_DAMAGED && s.why && same(s.why, "out of memory"))) {
-            message_free(&lm.m);
+            message_free(&m);
             st.oom = true, st.damaged = true;
             break;
         }
         if (mr == S_REFUSED && s.why && same(s.why, "there is no such message")) {
-            message_free(&lm.m);
+            message_free(&m);
             continue;
         }
         if (mr != S_OK) {
-            message_free(&lm.m);
+            message_free(&m);
             lanes_note_damage(&st, s.why ? s.why : "a message is damaged");
             continue;
         }
-        lm.is_job = is_job(&lm.m);
+        lane_msg lm = {0};
+        lanes_copy_str(lm.id, sizeof lm.id, m.id);
+        lanes_copy_str(lm.from, sizeof lm.from, m.from);
+        lanes_copy_str(lm.to, sizeof lm.to, m.to);
+        lanes_copy_str(lm.for_session, sizeof lm.for_session, m.for_session);
+        lanes_copy_str(lm.repository, sizeof lm.repository, m.repository);
+        lm.is_now = same(m.urgency, "now");
+        lm.is_job = is_job(&m);
         if (lm.is_job) {
-            s_result jr = store_job(&s, &lm.m, &lm.now);
+            s_result jr = store_job(&s, &m, &lm.now);
             if (p_oom() || (jr == S_DAMAGED && s.why && same(s.why, "out of memory"))) {
-                message_free(&lm.m);
+                message_free(&m);
                 st.oom = true, st.damaged = true;
                 break;
             }
             if (jr == S_REFUSED) {
-                message_free(&lm.m);
+                message_free(&m);
                 continue;
             }
             if (jr != S_OK) {
                 lanes_note_damage(&st, s.why ? s.why : "a step of this job is damaged");
             } else {
                 lm.job_ok = true;
-                if (!watch_classify_job(&s, st.here, &lm.m, &lm.now, st.clock_now, &st.sc, &lm.overdue, &lm.silent)) {
-                    if (st.sc.oom || p_oom()) { message_free(&lm.m); st.oom = true, st.damaged = true; break; }
+                if (!watch_classify_job(&s, st.here, &m, &lm.now, st.clock_now, &st.sc, &lm.overdue, &lm.silent)) {
+                    if (st.sc.oom || p_oom()) { message_free(&m); st.oom = true, st.damaged = true; break; }
                     lanes_note_damage(&st, "the sessions cannot be read");
                 }
             }
         }
-        lanes_find_or_add(&st, lm.m.from);
-        lanes_find_or_add(&st, lm.m.to);
+        lanes_find_or_add(&st, lm.from);
+        lanes_find_or_add(&st, lm.to);
         if (lm.is_job && lm.job_ok) {
             lanes_find_or_add(&st, lm.now.by);
             lanes_find_or_add(&st, lm.now.taker);
             lanes_find_or_add(&st, lm.now.closer);
             if (lm.overdue || lm.silent) {
                 char ow[72];
-                lanes_project_owner(lm.m.from, ow);
+                lanes_project_owner(lm.from, ow);
                 lanes_find_or_add(&st, ow);
-                lanes_project_owner(lm.m.to, ow);
+                lanes_project_owner(lm.to, ow);
                 lanes_find_or_add(&st, ow);
             }
         }
-        if (lm.m.for_session && *lm.m.for_session && address_ok(lm.m.to, false)) {
+        if (*lm.for_session && address_ok(lm.to, false)) {
             char dest_ow[72];
-            lanes_project_owner(lm.m.to, dest_ow);
-            if (*dest_ow && !same(dest_ow, lm.m.to)) {
+            lanes_project_owner(lm.to, dest_ow);
+            if (*dest_ow) {
                 if (!lm.is_job) {
                     bool target_seen = false, alert_seen = false;
-                    s_result tr = store_message_seen(&s, &lm.m, (actor){.lane = lm.m.to, .session = lm.m.for_session}, &target_seen);
-                    s_result ar = tr == S_OK ? store_was_seen(&s, lm.m.id, (actor){.lane = dest_ow, .session = ""}, true, 0, &alert_seen) : tr;
+                    s_result tr = store_message_seen(&s, &m, (actor){.lane = lm.to, .session = lm.for_session}, &target_seen);
+                    s_result ar = tr == S_OK ? store_was_seen(&s, lm.id, (actor){.lane = dest_ow, .session = ""}, true, 0, &alert_seen) : tr;
                     if (ar != S_OK) {
-                        if (p_oom() || (s.why && same(s.why, "out of memory"))) { message_free(&lm.m); st.oom = true, st.damaged = true; break; }
+                        if (p_oom() || (s.why && same(s.why, "out of memory"))) { message_free(&m); st.oom = true, st.damaged = true; break; }
                         lanes_note_damage(&st, s.why ? s.why : "a seen mark is damaged");
                     } else if (!target_seen && !alert_seen) {
                         bool ss = false;
-                        if (!watch_classify_session_silent(&s, st.here, &lm.m, message_time(&lm.m), st.clock_now, &st.sc, &ss)) {
-                            if (st.sc.oom || p_oom()) { message_free(&lm.m); st.oom = true, st.damaged = true; break; }
+                        if (!watch_classify_session_silent(&s, st.here, &m, message_time(&m), st.clock_now, &st.sc, &ss)) {
+                            if (st.sc.oom || p_oom()) { message_free(&m); st.oom = true, st.damaged = true; break; }
                             lanes_note_damage(&st, "the sessions cannot be read");
                         } else if (ss) {
                             lm.owner_alert = true;
@@ -2031,15 +2031,15 @@ static int lanes_command(options *o, void (*pause)(void *user, const char *stage
                     }
                 } else if (lm.job_ok && lm.now.state == OPEN) {
                     bool alert_seen = false;
-                    s_result ar = store_was_seen(&s, lm.m.id, (actor){.lane = dest_ow, .session = ""}, true, lm.now.links, &alert_seen);
+                    s_result ar = store_was_seen(&s, lm.id, (actor){.lane = dest_ow, .session = ""}, true, lm.now.links, &alert_seen);
                     if (ar != S_OK) {
-                        if (p_oom() || (s.why && same(s.why, "out of memory"))) { message_free(&lm.m); st.oom = true, st.damaged = true; break; }
+                        if (p_oom() || (s.why && same(s.why, "out of memory"))) { message_free(&m); st.oom = true, st.damaged = true; break; }
                         lanes_note_damage(&st, s.why ? s.why : "a seen mark is damaged");
                     } else if (!alert_seen) {
                         bool ss = false;
-                        uint64_t since = lm.now.links > 0 ? lm.now.when : message_time(&lm.m);
-                        if (!watch_classify_session_silent(&s, st.here, &lm.m, since, st.clock_now, &st.sc, &ss)) {
-                            if (st.sc.oom || p_oom()) { message_free(&lm.m); st.oom = true, st.damaged = true; break; }
+                        uint64_t since = lm.now.links > 0 ? lm.now.when : message_time(&m);
+                        if (!watch_classify_session_silent(&s, st.here, &m, since, st.clock_now, &st.sc, &ss)) {
+                            if (st.sc.oom || p_oom()) { message_free(&m); st.oom = true, st.damaged = true; break; }
                             lanes_note_damage(&st, "the sessions cannot be read");
                         } else if (ss) {
                             lm.owner_alert = true;
@@ -2049,10 +2049,8 @@ static int lanes_command(options *o, void (*pause)(void *user, const char *stage
                 }
             }
         }
-        if (st.oom || !lanes_push_msg(&st, &lm)) {
-            message_free(&lm.m);
-            break;
-        }
+        message_free(&m);
+        if (st.oom || !lanes_push_msg(&st, &lm)) break;
     }
 
     lanes_sort_rows(st.rows, st.count);
@@ -2061,70 +2059,55 @@ static int lanes_command(options *o, void (*pause)(void *user, const char *stage
     /* Pass 2: count unread, now, open, silent and overdue against the complete lane set. */
     for (size_t mi = 0; mi < st.msg_count && !st.oom; mi++) {
         const lane_msg *lm = &st.msgs[mi];
-        const message *m = &lm->m;
-        bool targeted = m->for_session && *m->for_session;
-        bool has_repo = m->repository && *m->repository;
+        message stub = {.id = lm->id, .from = lm->from, .to = lm->to, .for_session = lm->for_session, .repository = lm->repository};
+        bool targeted = *lm->for_session != 0;
+        bool has_repo = *lm->repository != 0;
         for (size_t li = 0; li < st.count && !st.oom; li++) {
             lane_row *lr = &st.rows[li];
-            if (!may_see(m, lr->lane)) continue;
-            bool for_lane = lane_is_for(m, lr->lane);
-            if (for_lane && targeted && !same(m->to, lr->lane))
-                for_lane = lane_has_session(lr, m->for_session);
+            if (!may_see(&stub, lr->lane)) continue;
+            bool for_lane = lane_is_for(&stub, lr->lane);
             if (for_lane && has_repo) {
-                if (targeted) {
-                    session_info tmp = {0};
-                    s_result rr = place_session_repo(&s, lr->lane, m->for_session, m->repository, &tmp);
-                    if (rr == S_OK) for_lane = true;
-                    else if (rr == S_NOTHING) for_lane = false;
-                    else {
-                        if (p_oom() || (s.why && same(s.why, "out of memory"))) { st.oom = true, st.damaged = true; break; }
-                        lanes_note_damage(&st, s.why ? s.why : "the sessions cannot be read");
-                        for_lane = false;
-                    }
+                bool in_repo = false;
+                if (!lane_in_repo(&s, &st, lr->lane, lm->repository, &in_repo)) {
+                    if (st.oom) break;
+                    for_lane = false;
                 } else {
-                    bool in_repo = false;
-                    if (!lane_in_repo(&s, &st, lr->lane, m->repository, &in_repo)) {
-                        if (st.oom) break;
-                        for_lane = false;
-                    } else {
-                        for_lane = in_repo;
-                    }
+                    for_lane = in_repo;
                 }
             }
             if (!lm->is_job) {
                 if (for_lane) {
                     bool seen = false;
                     s_result sr = targeted
-                        ? store_message_seen(&s, m, (actor){.lane = lr->lane, .session = m->for_session}, &seen)
-                        : store_lane_any_seen(&s, m, lr->lane, &seen);
+                        ? store_message_seen(&s, &stub, (actor){.lane = lr->lane, .session = lm->for_session}, &seen)
+                        : store_lane_any_seen(&s, &stub, lr->lane, &seen);
                     if (sr != S_OK) {
                         if (p_oom() || (s.why && same(s.why, "out of memory"))) { st.oom = true, st.damaged = true; break; }
                         lanes_note_damage(&st, s.why ? s.why : "a seen mark is damaged");
                     } else if (!seen) {
                         lr->unread++;
-                        if (same(m->urgency, "now")) lr->now++;
+                        if (lm->is_now) lr->now++;
                     }
-                } else if (lm->owner_alert && dest_owns(lr->lane, m)) {
-                    lr->silent++;
                 }
+                if (lm->owner_alert && dest_owns(lr->lane, &stub)) lr->silent++;
             } else if (lm->job_ok) {
-                bool report_to = same(m->from, lr->lane) || owns(lr->lane, m);
+                bool report_to = same(lm->from, lr->lane) || owns(lr->lane, &stub);
                 bool is_taker = lm->now.state == TAKEN && same(lm->now.by, lr->lane);
                 if (for_lane && lm->now.state == OPEN) {
                     lr->open++;
                     bool seen = false;
                     s_result sr = targeted
-                        ? store_message_seen(&s, m, (actor){.lane = lr->lane, .session = m->for_session}, &seen)
-                        : store_lane_any_seen(&s, m, lr->lane, &seen);
+                        ? store_message_seen(&s, &stub, (actor){.lane = lr->lane, .session = lm->for_session}, &seen)
+                        : store_lane_any_seen(&s, &stub, lr->lane, &seen);
                     if (sr != S_OK) {
                         if (p_oom() || (s.why && same(s.why, "out of memory"))) { st.oom = true, st.damaged = true; break; }
                         lanes_note_damage(&st, s.why ? s.why : "a seen mark is damaged");
                     } else if (!seen) {
                         lr->unread++;
-                        if (same(m->urgency, "now")) lr->now++;
+                        if (lm->is_now) lr->now++;
                     }
                 }
-                bool lane_silent = (report_to && lm->silent) || (lm->now.state == OPEN && !for_lane && lm->owner_alert && dest_owns(lr->lane, m));
+                bool lane_silent = (report_to && lm->silent) || (lm->now.state == OPEN && lm->owner_alert && dest_owns(lr->lane, &stub));
                 if (lane_silent) lr->silent++;
                 bool lane_overdue = lm->overdue && (report_to || (for_lane && lm->now.state == OPEN) || is_taker);
                 if (lane_overdue) lr->overdue++;
@@ -2192,8 +2175,11 @@ static int lanes_command(options *o, void (*pause)(void *user, const char *stage
             json_object_end(&lo);
         }
         json_array_end(&arr);
-        if (st.oom || f->out->failed) code = fail("out of memory", 3);
-        else if (st.damaged) {
+        if (st.oom || f->out->failed) {
+            text_free(&reply.fields);
+            reply.members = (json_list){0};
+            code = fail("out of memory", 3);
+        } else if (st.damaged) {
             reply.damaged = true;
             code = fail(st.damage_why ? st.damage_why : "the store is damaged", 3);
         } else if (st.count == 0) code = 1;

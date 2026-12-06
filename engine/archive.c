@@ -3973,6 +3973,67 @@ s_result archive_was_seen(store *s, const char *id, const char *seen_event, bool
     return S_OK;
 }
 
+typedef struct {
+    const char *pfx;
+    size_t id_n;
+    str_list marks;
+} arch_lane_marks;
+
+static bool collect_arch_lane_mark(void *user, const char *name) {
+    arch_lane_marks *a = user;
+    if (!starts(name, a->pfx)) return true;
+    const char *ev = name + a->id_n + 1;
+    if (!store_valid_seen_event(ev)) return true;
+    return list_push(&a->marks, ev, len(ev));
+}
+
+s_result archive_lane_any_seen(store *s, const char *id, const char *lane, bool *seen_out) {
+    *seen_out = false;
+    char month[8];
+    if (!valid_id(id) || !archive_month(id, month)) return S_OK;
+    s_result dirs = check_arch_dirs(s->folder, month);
+    if (dirs == S_NOTHING) return S_OK;
+    if (dirs != S_OK) {
+        s->why = "the archive folder is not a real directory";
+        return S_DAMAGED;
+    }
+    if (!arch_post_exists(s->folder, id)) return S_OK;
+    text pfx = {0};
+    add(&pfx, id), add(&pfx, ".seen.");
+    for (const char *p = lane; *p; p++) add_bytes(&pfx, *p == '/' ? "+" : p, 1);
+    add(&pfx, "+");
+    if (pfx.failed) return text_free(&pfx), s->why = "out of memory", S_DAMAGED;
+    arch_lane_marks a = {.pfx = pfx.data, .id_n = len(id)};
+    p_result lr = arch_list(s->folder, month, collect_arch_lane_mark, &a, NULL);
+    text_free(&pfx);
+    if (lr != P_OK || a.marks.failed) {
+        list_free(&a.marks);
+        s->why = a.marks.failed ? "out of memory" : "the archive folder cannot be read";
+        return S_DAMAGED;
+    }
+    for (size_t i = 0; i < a.marks.count; i++) {
+        arch_at at = {0};
+        arch_at_of(&at, s->folder, month, id, a.marks.items[i]);
+        char *data = NULL;
+        size_t length = 0;
+        p_result rr = at.name.failed ? P_FAILED : arch_read(&at, MOST_FILE, &data, &length);
+        arch_at_free(&at);
+        if (rr == P_MISSING) continue;
+        bool ok = rr == P_OK && length == len(ARCHIVE_SEEN) && same(data, ARCHIVE_SEEN);
+        p_free(data);
+        if (!ok) {
+            list_free(&a.marks);
+            s->why = "a seen mark is damaged";
+            return S_DAMAGED;
+        }
+        list_free(&a.marks);
+        *seen_out = true;
+        return S_OK;
+    }
+    list_free(&a.marks);
+    return S_OK;
+}
+
 static bool valid_month_name(const char *name) {
     if (len(name) != 7 || name[4] != '-') return false;
     for (int i = 0; i < 7; i++)
