@@ -13613,8 +13613,10 @@ class Lanes(Base):
         targ_id = r.stdout.decode().strip()
         by_lane, _ = self.lanes_json(t0 + 65)
         self.assertEqual(by_lane["os/apps"]["unread"], 1)
-        # Another session showing it does NOT clear it.
+        # Another session showing it does NOT clear it; even a lane-level seen mark on disk must not
+        # clear a --for-session message (proving lanes checks the exact target session, not lane-any-seen).
         self.assertEqual(run_at(self.store, t0 + 70, "show", targ_id, "--session", "other-s", me="os/apps").returncode, 0)
+        put(self.store / f"messages/{targ_id}.seen.os+apps", "seen\n")
         by_lane, _ = self.lanes_json(t0 + 75)
         self.assertEqual(by_lane["os/apps"]["unread"], 1)
         # Target session showing it DOES clear it.
@@ -13654,10 +13656,16 @@ class Lanes(Base):
         self.assertEqual(by_lane["os/b-only"]["unread"], 0)  # repo-b only -> excluded
         self.assertEqual(by_lane["os/two-a"]["unread"], 1)   # two sessions in repo-a -> counted once
 
-        # 6. Cross-project overdue job where neither project owner has announced;
-        #    plus sender == owner job counted once.
+        # 6. Cross-project overdue job where neither project owner has announced:
+        #    query before alpha/owner ever appears as a sender to prove alert discovery creates both owners,
+        #    then add a sender == owner job to prove duplicate suppression (counted once).
         r = run_at(self.store, t0 + 200, "ask", "beta/dev", "cross-overdue", "--due", "1", me="alpha/lead", body=b"j1")
         self.assertEqual(r.returncode, 0, r.stderr)
+        by_lane, _ = self.lanes_json(t0 + 200 + 2 * min_us)
+        self.assertEqual(by_lane["alpha/owner"]["overdue"], 1)
+        self.assertEqual(by_lane["alpha/lead"]["overdue"], 1)
+        self.assertEqual(by_lane["beta/owner"]["overdue"], 1)
+        self.assertEqual((by_lane["beta/dev"]["open"], by_lane["beta/dev"]["overdue"]), (1, 1))
         r = run_at(self.store, t0 + 205, "ask", "beta/dev", "owner-sent-overdue", "--due", "1", me="alpha/owner", body=b"j2")
         self.assertEqual(r.returncode, 0, r.stderr)
         by_lane, _ = self.lanes_json(t0 + 205 + 2 * min_us)
@@ -13751,28 +13759,65 @@ class Lanes(Base):
                 "last": expected_last_t0,
             }],
         )
-        # Exact boundary at 30m -> expired (live: False).
+        # Exact boundary at 30m -> expired (live: False), full row checked.
         by_lane, _ = self.lanes_json(t0 + 30 * min_us)
-        self.assertEqual(by_lane["os/apps"]["sessions"][0]["live"], False)
-        # Future clock (clock_now < last) -> live: True.
+        self.assertEqual(
+            by_lane["os/apps"]["sessions"],
+            [{
+                "session": "s-fresh",
+                "agent": "claude",
+                "hosts": [expected_host],
+                "repository": "repo-a",
+                "live": False,
+                "last": expected_last_t0,
+            }],
+        )
+        # Future clock (clock_now < last) -> live: True, full row checked.
         by_lane, _ = self.lanes_json(t0 - 10 * min_us)
-        self.assertEqual(by_lane["os/apps"]["sessions"][0]["live"], True)
-        # Refreshed -> live: True again.
-        self.assertEqual(run_at(self.store, t0 + 35 * min_us, "hello", "claude", "--session", "s-fresh", me="os/apps", cwd=repo_a).returncode, 0)
+        self.assertEqual(
+            by_lane["os/apps"]["sessions"],
+            [{
+                "session": "s-fresh",
+                "agent": "claude",
+                "hosts": [expected_host],
+                "repository": "repo-a",
+                "live": True,
+                "last": expected_last_t0,
+            }],
+        )
+        # Refreshed -> live: True with advanced UTC last, full row checked.
+        t_refresh = t0 + 35 * min_us
+        expected_last_refresh = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t_refresh // 1_000_000))
+        self.assertEqual(run_at(self.store, t_refresh, "hello", "claude", "--session", "s-fresh", me="os/apps", cwd=repo_a).returncode, 0)
         by_lane, _ = self.lanes_json(t0 + 50 * min_us)
-        self.assertEqual(by_lane["os/apps"]["sessions"][0]["live"], True)
+        self.assertEqual(
+            by_lane["os/apps"]["sessions"],
+            [{
+                "session": "s-fresh",
+                "agent": "claude",
+                "hosts": [expected_host],
+                "repository": "repo-a",
+                "live": True,
+                "last": expected_last_refresh,
+            }],
+        )
 
-        # Multi-key session where repo-a has newer timestamp (t0 + 40m) and repo-b has higher order (order 2, t0 + 36m).
-        digest = hashlib.sha256(b"s-multi").hexdigest()[:32]
+        # Multi-key session driven through real helio hello announcements:
+        # repo-a written first at t_newest (order 1), repo-b written second at t_older (order 2 -> latest repository),
+        # so latest repository ("repo-b") and newest heartbeat (t_newest) come from different real records.
         t_newest = t0 + 40 * min_us
         t_older = t0 + 36 * min_us
+        self.assertEqual(run_at(self.store, t_newest, "hello", "codex", "--session", "s-multi", me="os/multi", cwd=repo_a).returncode, 0)
+        self.assertEqual(run_at(self.store, t_older, "hello", "codex", "--session", "s-multi", me="os/multi", cwd=repo_b).returncode, 0)
+        # Also seed a two-host merged session to verify deterministic ["linux", "windows"] host ordering.
+        digest_hosts = hashlib.sha256(b"s-hosts").hexdigest()[:32]
         put(
-            self.store / f"sessions/os+multi+r{digest}+repo-a",
-            f"time: {t_newest}\norder: 1\nagent: codex\nagent-order: 1\nagent-time: {t_newest}\nrepository: repo-a\nsession: s-multi\nhost: linux\nend: yes\n",
+            self.store / f"sessions/os+hosts+r{digest_hosts}+repo-a",
+            f"time: {t_newest}\norder: 1\nagent: codex\nagent-order: 1\nagent-time: {t_newest}\nrepository: repo-a\nsession: s-hosts\nhost: linux\nend: yes\n",
         )
         put(
-            self.store / f"sessions/os+multi+r{digest}+repo-b",
-            f"time: {t_older}\norder: 2\nagent: codex\nagent-order: 1\nagent-time: {t_newest}\nrepository: repo-b\nsession: s-multi\nhost: windows\nend: yes\n",
+            self.store / f"sessions/os+hosts+r{digest_hosts}+repo-b",
+            f"time: {t_older}\norder: 2\nagent: codex\nagent-order: 1\nagent-time: {t_newest}\nrepository: repo-b\nsession: s-hosts\nhost: windows\nend: yes\n",
         )
         # Inferred found_agent via CODEX_THREAD_ID.
         clean = {k: v for k, v in os.environ.items() if k not in ("HELIO_AS", "HELIO_STORE", "HELIO_SESSION", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID")}
@@ -13791,6 +13836,17 @@ class Lanes(Base):
             by_lane["os/multi"]["sessions"],
             [{
                 "session": "s-multi",
+                "agent": "codex",
+                "hosts": [expected_host],
+                "repository": "repo-b",
+                "live": True,
+                "last": expected_last_multi,
+            }],
+        )
+        self.assertEqual(
+            by_lane["os/hosts"]["sessions"],
+            [{
+                "session": "s-hosts",
                 "agent": "codex",
                 "hosts": ["linux", "windows"],
                 "repository": "repo-b",
