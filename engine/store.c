@@ -784,7 +784,7 @@ static bool seed_collect_cb(void *user, const char *name) {
     return true;
 }
 
-static bool store_kv_field(const char *data, const char *key, char *out, size_t room) {
+bool store_kv_field(const char *data, const char *key, char *out, size_t room) {
     size_t kn = len(key);
     const char *p = data;
     while (*p) {
@@ -951,6 +951,20 @@ static s_result ensure_feed_seeded(store *s) {
     return res;
 }
 
+static s_result write_target_marker(store *s, const char *id, const message *m, uint64_t stamp) {
+    s_result res = ensure_feed_seeded(s);
+    if (res != S_OK) return res;
+    text fnm = {0}, fbody = {0};
+    add(&fnm, id), add(&fnm, ".target");
+    add(&fbody, "to: "), add(&fbody, m->to), add(&fbody, "\nfor: "), add(&fbody, m->for_session);
+    if (*nz(m->repository)) add(&fbody, "\nrepository: "), add(&fbody, m->repository);
+    add(&fbody, "\nkind: "), add(&fbody, m->kind), add(&fbody, "\ntime: "), add_number(&fbody, stamp, 0), add(&fbody, "\nend: yes\n");
+    if (fnm.failed || fbody.failed) res = say(s, S_DAMAGED, "out of memory");
+    else res = write_feed_imm(s, fnm.data, fbody.data, fbody.length);
+    text_free(&fnm), text_free(&fbody);
+    return res;
+}
+
 s_result store_post(store *s, const message *m, const char *key, text *id) {
     const char *for_s = nz(m->for_session);
     const char *repo = nz(m->repository);
@@ -1052,19 +1066,7 @@ s_result store_post(store *s, const message *m, const char *key, text *id) {
             if (out.failed) {
                 result = say(s, S_DAMAGED, "out of memory");
             } else {
-                if (*for_s) {
-                    result = ensure_feed_seeded(s);
-                    if (result == S_OK) {
-                        text fnm = {0}, fbody = {0};
-                        add(&fnm, id->data), add(&fnm, ".target");
-                        add(&fbody, "to: "), add(&fbody, m->to), add(&fbody, "\nfor: "), add(&fbody, for_s);
-                        if (*nz(m->repository)) add(&fbody, "\nrepository: "), add(&fbody, m->repository);
-                        add(&fbody, "\nkind: "), add(&fbody, m->kind), add(&fbody, "\ntime: "), add_number(&fbody, stamp, 0), add(&fbody, "\nend: yes\n");
-                        if (fnm.failed || fbody.failed) result = say(s, S_DAMAGED, "out of memory");
-                        else result = write_feed_imm(s, fnm.data, fbody.data, fbody.length);
-                        text_free(&fnm), text_free(&fbody);
-                    }
-                }
+                if (*for_s && !*key) result = write_target_marker(s, id->data, m, stamp);
                 if (result == S_OK) result = make_ex(s, id->data, "post", out.data, &published);
             }
             if (published && *key) {
@@ -1085,6 +1087,7 @@ s_result store_post(store *s, const message *m, const char *key, text *id) {
                     message_free(&arch);
                     if (ar == S_DAMAGED) result = S_DAMAGED;
                     else if (result != S_OK) s->why = write_why;
+                    if (result == S_OK && *for_s) result = write_target_marker(s, id->data, m, stamp);
                 }
             } else if (result == S_NOTHING && *key) {
                 if (s->pause) s->pause(s->pause_user, "post-collision");

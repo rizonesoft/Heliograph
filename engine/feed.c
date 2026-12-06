@@ -996,14 +996,31 @@ static void check_target_silence(feed_ctx *c, const char *id, char *data, size_t
                 text_free(&snm);
             }
         } else {
-            bool arch_post = false, arch_seen = false;
-            uint64_t arch_mt = 0;
-            bool ok_arch = check_archived_post_and_seen(c, id, snm.data, &arch_post, &arch_seen, &arch_mt);
-            text_free(&snm);
-            if (!ok_arch || !arch_post) return;
-            if (arch_seen) {
-                if (arch_mt <= c->cursor) return;
-                if (arch_mt < end_us) end_us = arch_mt;
+            text sanm = {0};
+            add(&sanm, id), add(&sanm, ".seen_at");
+            uint64_t sa_when = 0;
+            bool has_sa = !sanm.failed && find_feed_entry(c, sanm.data, NULL);
+            if (has_sa) {
+                bool ok_sa = read_feed_when(c, sanm.data, &sa_when, NULL, 0);
+                text_free(&sanm);
+                if (!ok_sa) { text_free(&snm); return; }
+                bool arch_post = false;
+                bool ok_post = check_archived_post_and_seen(c, id, NULL, &arch_post, NULL, NULL);
+                text_free(&snm);
+                if (!ok_post || !arch_post) return;
+                if (sa_when <= c->cursor) return;
+                if (sa_when < end_us) end_us = sa_when;
+            } else {
+                text_free(&sanm);
+                bool arch_post = false, arch_seen = false;
+                uint64_t arch_mt = 0;
+                bool ok_arch = check_archived_post_and_seen(c, id, snm.data, &arch_post, &arch_seen, &arch_mt);
+                text_free(&snm);
+                if (!ok_arch || !arch_post) return;
+                if (arch_seen) {
+                    if (arch_mt <= c->cursor) return;
+                    if (arch_mt < end_us) end_us = arch_mt;
+                }
             }
         }
         bool skip = false;
@@ -1156,6 +1173,7 @@ static void scan_feed_dir(feed_ctx *c) {
         bool is_take = *dot == '.' && starts(dot + 1, "take.") && len(dot + 6) == 4;
         if (!is_take && !is_target) continue;
         if (is_take) {
+            if (c->feed_unseeded) continue;
             char *id = copy(nm, (size_t)(dot - nm));
             const char *kkkk = dot + 6;
             uint64_t k_num = 0;
@@ -1300,7 +1318,7 @@ static void scan_preupgrade_taken(feed_ctx *c) {
     }
 }
 
-static void scan_preupgrade_sil_bounds(feed_ctx *c, uint64_t *min_out, uint64_t *max_out) {
+static bool scan_preupgrade_sil_bounds(feed_ctx *c, uint64_t *min_out, uint64_t *max_out) {
     uint64_t def_sil = (uint64_t)PLACE_SILENT_DEFAULT * 60000000ull;
     *min_out = def_sil, *max_out = def_sil;
     if (c->here && c->here->found) {
@@ -1310,22 +1328,29 @@ static void scan_preupgrade_sil_bounds(feed_ctx *c, uint64_t *min_out, uint64_t 
     }
     text sdir = {0};
     add(&sdir, c->folder), add(&sdir, "/silent");
+    if (sdir.failed) { text_free(&sdir); c->oom = true, c->damaged = true; return false; }
     dir_entries sde = {0};
-    if (!sdir.failed && p_list_times(sdir.data, dir_entries_cb, &sde) == P_OK && !sde.failed) {
-        for (size_t i = 0; i < sde.count; i++) {
-            const char *fn = sde.items[i].name;
-            if (ends_with(fn, ".part")) continue;
-            size_t plen = len(fn);
-            if (plen == 0 || plen >= 36) continue;
-            uint64_t sil = 0;
-            if (feed_silent_us(c, fn, &sil)) {
-                if (sil < *min_out) *min_out = sil;
-                if (sil > *max_out) *max_out = sil;
-            }
-        }
+    p_result lr = p_list_times(sdir.data, dir_entries_cb, &sde);
+    text_free(&sdir);
+    if (lr == P_MISSING) { dir_entries_free(&sde); return true; }
+    if (lr != P_OK || sde.failed) {
+        dir_entries_free(&sde);
+        feed_note_damage(c, lr == P_HELD ? FOLDER_HELD : "the silent settings cannot be read");
+        return false;
+    }
+    bool ok = true;
+    for (size_t i = 0; i < sde.count; i++) {
+        const char *fn = sde.items[i].name;
+        if (ends_with(fn, ".part")) continue;
+        size_t plen = len(fn);
+        if (plen == 0 || plen >= 36) continue;
+        uint64_t sil = 0;
+        if (!feed_silent_us(c, fn, &sil)) { ok = false; break; }
+        if (sil < *min_out) *min_out = sil;
+        if (sil > *max_out) *max_out = sil;
     }
     dir_entries_free(&sde);
-    text_free(&sdir);
+    return ok;
 }
 
 static bool any_session_in_silence_window(feed_ctx *c, uint64_t min_sil, uint64_t max_sil) {
@@ -1354,8 +1379,8 @@ static bool any_session_in_silence_window(feed_ctx *c, uint64_t min_sil, uint64_
 static void scan_preupgrade_targets(feed_ctx *c) {
     if (!c->feed_unseeded) return;
     uint64_t min_sil = 0, max_sil = 0;
-    scan_preupgrade_sil_bounds(c, &min_sil, &max_sil);
-    bool any_sess = any_session_in_silence_window(c, min_sil, max_sil);
+    bool bounds_ok = scan_preupgrade_sil_bounds(c, &min_sil, &max_sil);
+    bool any_sess = bounds_ok ? any_session_in_silence_window(c, min_sil, max_sil) : true;
     for (size_t i = 0; i < c->msg_count && !c->oom; i++) {
         const char *nm = c->msgs[i].name;
         size_t n = len(nm);
@@ -1369,7 +1394,7 @@ static void scan_preupgrade_targets(feed_ctx *c) {
             text_free(&tnm);
             if (already) { p_free(id); continue; }
         }
-        if (c->cursor > 0 && c->msgs[i].mtime_us <= c->cursor && !any_sess) {
+        if (bounds_ok && c->cursor > 0 && c->msgs[i].mtime_us <= c->cursor && !any_sess) {
             uint64_t id_us = 0;
             if (parse_id_us(id, &id_us) && max_sil <= UINT64_MAX - id_us && id_us + max_sil <= c->cursor) {
                 bool link_active = false;

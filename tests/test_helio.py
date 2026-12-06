@@ -15027,7 +15027,7 @@ class Feed(Base):
         s3.mkdir()
         self.assertEqual(run_at(s3, t0, "init").returncode, 0)
         self.assertEqual(run_at(s3, t0, "hello", "claude", "--session", "s3", me="os/dev").returncode, 0)
-        r_j3 = run_at(s3, t0 + 1_000_000, "ask", "os/dev", "OldReleased", me="os/lead", body=b"b")
+        r_j3 = run_at(s3, t0 + 1_000_000, "ask", "os/dev", "--for-session", "s3", "OldReleased", me="os/lead", body=b"b")
         j3 = r_j3.stdout.decode().strip()
         self.assertEqual(run_at(s3, t0 + 2_000_000, "take", j3, "--session", "s3", me="os/dev").returncode, 0)
         self.assertEqual(run_at(s3, t0 + 3_000_000, "release", j3, "--session", "s3", me="os/dev", body=b"done for now").returncode, 0)
@@ -15099,12 +15099,15 @@ class Feed(Base):
         put(s6 / "feed" / ".seeded", "seeded\n")
         (s6 / "feed" / ".seeded2").unlink(missing_ok=True)
         put(s6 / "feed" / f"{j6}.take.0000", f"by: os/dev\nsession: s6\nwhen: {t0 + 2_000_000}\nend: yes\n")
+        # Heartbeat from repo-b at +100m should NOT suppress silence for repo-a even BEFORE migration completes!
+        self.assertEqual(run_at(s6, t0 + 6_000_000_000, "hello", "claude", "--session", "s6", me="os/dev", cwd=cfg_b).returncode, 0)
+        r_6_pre = run_at(s6, t0 + 7_203_000_000, "feed", "--since", str(t0 + 2_000_000), "--json")
+        self.assertEqual(r_6_pre.returncode, 0, (r_6_pre.stdout, r_6_pre.stderr))
+        self.assertEqual([c["identity"] for c in json.loads(r_6_pre.stdout)["changes"] if c["kind"] == "silent"], [f"silent:{j6}:{t0 + 7_202_000_000}"])
         # Trigger seeding with a targeted post so ensure_feed_seeded runs and upgrades to .seeded2.
         self.assertEqual(run_at(s6, t0 + 3_000_000, "tell", "os/dev", "--for-session", "s6", "SeedTrigger", me="os/lead", body=b"b").returncode, 0)
         self.assertTrue((s6 / "feed" / ".seeded2").exists())
         self.assertIn("repository: repo-a", (s6 / "feed" / f"{j6}.take.0000").read_text())
-        # Heartbeat from repo-b at +100m should NOT suppress silence for repo-a!
-        self.assertEqual(run_at(s6, t0 + 6_000_000_000, "hello", "claude", "--session", "s6", me="os/dev", cwd=cfg_b).returncode, 0)
         r_6 = run_at(s6, t0 + 7_203_000_000, "feed", "--since", str(t0 + 3_000_000), "--json")
         self.assertEqual(r_6.returncode, 0, (r_6.stdout, r_6.stderr))
         self.assertIn(f"silent:{j6}:{t0 + 7_202_000_000}", [c["identity"] for c in json.loads(r_6.stdout)["changes"]])
@@ -15195,12 +15198,49 @@ class Feed(Base):
         self.assertEqual(run_at(s10, t0 + 7_202_000_000, "show", t10, "--session", "s10", me="os/dev").returncode, 0)
         r_retry = run_at(s10, t0 + 7_203_000_000, "feed", "--since", str(t0 + 10_000_000), "--json")
         self.assertEqual(r_retry.returncode, 1, (r_retry.stdout, r_retry.stderr))
-        # Gap 22: archive after 35 days; with archived seen mtime <= cursor, calendar month lookup (2023-11) finds it and suppresses false silence.
+        # Gap 22 & Gap 29: real archive preserves live seen mtime in feed/<id>.seen_at (no manual backdating after archive).
         self.assertEqual(run_at(s10, t0 + 35 * 86_400_000_000, "archive").returncode, 0)
-        for sf in (s10 / "archive" / "2023-11").glob(f"{t10}.seen.*"):
-            os.utime(sf, ((t0 + 10_000_000) / 1_000_000, (t0 + 10_000_000) / 1_000_000))
+        self.assertTrue((s10 / "feed" / f"{t10}.seen_at").exists())
         r_10 = run_at(s10, t0 + 35 * 86_400_000_000 + 1_000_000, "feed", "--since", str(t0 + 10_000_000), "--json")
         self.assertEqual(r_10.returncode, 1, (r_10.stdout, r_10.stderr))
+
+        # 11. Gap 1 / Gap 9 (archived interrupted close): done killed at after-write, then archived -> no false silence.
+        s11 = self.neutral / "store_gap1_arch_close"
+        s11.mkdir()
+        self.assertEqual(run_at(s11, t0, "init").returncode, 0)
+        self.assertEqual(run_at(s11, t0, "hello", "claude", "--session", "s11", me="os/dev").returncode, 0)
+        r_j11 = run_at(s11, t0 + 1_000_000, "ask", "os/dev", "--for-session", "s11", "ArchClosedAfterWrite", me="os/lead", body=b"b")
+        j11 = r_j11.stdout.decode().strip()
+        self.assertEqual(run_at(s11, t0 + 2_000_000, "take", j11, "--session", "s11", me="os/dev").returncode, 0)
+        p_done = subprocess.Popen(
+            [str(RACER), "--now", str(t0 + 3_000_000), "--pause-cli", "after-write", str(s11), "done", j11, "--session", "s11", "--as", "os/dev", "--store", str(s11)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=str(s11),
+        )
+        try:
+            deadline = time.monotonic() + 30
+            while not (s11 / "paused.after-write").exists():
+                self.assertIsNone(p_done.poll())
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+        finally:
+            p_done.kill()
+            p_done.communicate(timeout=10)
+        self.assertFalse((s11 / "feed" / f"{j11}.end.0001").exists())
+        self.assertEqual(run_at(s11, t0 + 35 * 86_400_000_000, "archive").returncode, 0)
+        self.assertTrue((s11 / "feed" / f"{j11}.end.0001").exists())
+        r_11 = run_at(s11, t0 + 35 * 86_400_000_000 + 1_000_000, "feed", "--since", str(t0 + 3_000_000), "--json")
+        self.assertEqual(r_11.returncode, 1, (r_11.stdout, r_11.stderr))
+
+        # 12. Gap 27: refused keyed retry adding --for-session to an existing untargeted post never leaves feed/<id>.target.
+        s12 = self.neutral / "store_gap27"
+        s12.mkdir()
+        self.assertEqual(run_at(s12, t0, "init").returncode, 0)
+        r_u12 = run_at(s12, t0 + 1_000_000, "tell", "os/dev", "--key", "k-untargeted", "UntargetedOrig", me="os/lead", body=b"b")
+        self.assertEqual(r_u12.returncode, 0, r_u12.stderr)
+        u12 = r_u12.stdout.decode().strip()
+        r_c12 = run_at(s12, t0 + 2_000_000, "tell", "os/dev", "--key", "k-untargeted", "--for-session", "s12", "UntargetedOrig", me="os/lead", body=b"b")
+        self.assertEqual(r_c12.returncode, 2, (r_c12.stdout, r_c12.stderr))
+        self.assertFalse((s12 / "feed" / f"{u12}.target").exists())
 
 
 if __name__ == "__main__":

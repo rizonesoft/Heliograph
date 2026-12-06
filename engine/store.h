@@ -102,3 +102,4 @@ void clean(text *out, const char *in, bool one_line);
 s_result store_parse_post(char *data, size_t length, const char *id, message *out, const char **why);
 bool store_apply_step_info(const message *m, job *now, char *data, char what[16], char by[72], char session[72], char when[24]);
 bool store_apply_step(const message *m, job *now, char *data);
+bool store_kv_field(const char *data, const char *key, char *out, size_t room);
