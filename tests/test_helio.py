@@ -15242,6 +15242,50 @@ class Feed(Base):
         self.assertEqual(r_c12.returncode, 2, (r_c12.stdout, r_c12.stderr))
         self.assertFalse((s12 / "feed" / f"{u12}.target").exists())
 
+        # 13. Gap 9 (unmigrated .seeded with archived job) and Gap 30 (keyed targeted tell killed at after-post-write).
+        s13 = self.neutral / "store_gap9_30"
+        s13.mkdir()
+        self.assertEqual(run_at(s13, t0, "init").returncode, 0)
+        self.assertEqual(run_at(s13, t0, "hello", "claude", "--session", "s13", me="os/dev").returncode, 0)
+        r_j13 = run_at(s13, t0 + 1_000_000, "ask", "os/dev", "--for-session", "s13", "ArchUnmigrated", me="os/lead", body=b"b")
+        j13 = r_j13.stdout.decode().strip()
+        self.assertEqual(run_at(s13, t0 + 2_000_000, "take", j13, "--session", "s13", me="os/dev").returncode, 0)
+        self.assertEqual(run_at(s13, t0 + 7_205_000_000, "done", j13, "--session", "s13", me="os/dev").returncode, 0)
+        # Archive it, then downgrade .seeded2 -> .seeded (unmigrated store with archived take marker).
+        self.assertEqual(run_at(s13, t0 + 35 * 86_400_000_000, "archive").returncode, 0)
+        put(s13 / "feed" / ".seeded", "seeded\n")
+        (s13 / "feed" / ".seeded2").unlink(missing_ok=True)
+        r_13a = run_at(s13, t0 + 35 * 86_400_000_000 + 1_000_000, "feed", "--since", str(t0 + 2_000_000), "--json")
+        self.assertEqual(r_13a.returncode, 0, (r_13a.stdout, r_13a.stderr))
+        self.assertIn(f"silent:{j13}:{t0 + 7_202_000_000}", [c["identity"] for c in json.loads(r_13a.stdout)["changes"]])
+        # Gap 30: keyed targeted tell killed at after-post-write already has feed/<id>.target and emits silence after 120m.
+        s14 = self.neutral / "store_gap30"
+        s14.mkdir()
+        self.assertEqual(run_at(s14, t0, "init").returncode, 0)
+        self.assertEqual(run_at(s14, t0, "hello", "claude", "--session", "s14", me="os/dev").returncode, 0)
+        p_kt = subprocess.Popen(
+            [str(RACER), "--now", str(t0 + 10_000_000), "--pause-cli", "after-post-write", str(s14), "tell", "os/dev", "--key", "k-target-aw", "--for-session", "s14", "KeyedTargetAW", "--as", "os/lead", "--store", str(s14)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=str(s14),
+        )
+        p_kt.stdin.write(b"body")
+        p_kt.stdin.close()
+        try:
+            deadline = time.monotonic() + 30
+            while not (s14 / "paused.after-post-write").exists():
+                self.assertIsNone(p_kt.poll())
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+        finally:
+            p_kt.kill()
+            p_kt.communicate(timeout=10)
+        kt_ids = [p.name[:-5] for p in (s14 / "messages").glob("*.post")]
+        self.assertEqual(len(kt_ids), 1)
+        kt_id = kt_ids[0]
+        self.assertTrue((s14 / "feed" / f"{kt_id}.target").exists())
+        r_13b = run_at(s14, t0 + 7_212_000_000, "feed", "--since", str(t0 + 10_000_000), "--json")
+        self.assertEqual(r_13b.returncode, 0, (r_13b.stdout, r_13b.stderr))
+        self.assertIn(f"silent:{kt_id}:{t0 + 7_210_000_000}", [c["identity"] for c in json.loads(r_13b.stdout)["changes"]])
+
 
 if __name__ == "__main__":
     unittest.main()

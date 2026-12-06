@@ -841,24 +841,26 @@ typedef struct archive_slot_ctl {
 } archive_slot_ctl;
 static bool slot_ctl_beat(archive_slot_ctl *ctl);
 
-static void archive_write_feed_imm(const char *folder, const char *name, const char *body, size_t body_len) {
+static bool archive_write_feed_imm(const char *folder, const char *name, const char *body, size_t body_len) {
     text fdir = {0}, fp = {0}, fu = {0};
     add(&fdir, folder), add(&fdir, "/feed");
     add(&fp, fdir.data ? fdir.data : ""), add(&fp, "/"), add(&fp, name);
     add_number(&fu, p_tick(), 0);
-    if (!fdir.failed && !fp.failed && !fu.failed && p_folder(fdir.data) == P_OK)
-        (void)p_write(fp.data, body, body_len, false, fu.data);
+    p_result r = (fdir.failed || fp.failed || fu.failed || p_folder(fdir.data) != P_OK)
+                     ? P_FAILED
+                     : p_write(fp.data, body, body_len, false, fu.data);
     text_free(&fdir), text_free(&fp), text_free(&fu);
+    return r == P_OK || r == P_EXISTS;
 }
 
-static void archive_preserve_feed_link(const char *folder, const char *id, const char *kkkk, const char *ldata, size_t llen) {
+static bool archive_preserve_feed_link(const char *folder, const char *id, const char *kkkk, const char *ldata, size_t llen) {
     char st[16], by[72], sess[72], repo[40] = {0}, when[24], end[8];
     uint64_t step_us = 0;
     if (len(ldata) != llen || !store_kv_field(ldata, "state", st, sizeof st)
         || !store_kv_field(ldata, "by", by, sizeof by) || !store_kv_field(ldata, "session", sess, sizeof sess)
         || !store_kv_field(ldata, "time", when, sizeof when) || !read_time(when, &step_us)
         || !store_kv_field(ldata, "end", end, sizeof end) || !same(end, "yes"))
-        return;
+        return true;
     (void)store_kv_field(ldata, "repository", repo, sizeof repo);
     text fnm = {0}, fbody = {0};
     if (same(st, "taken")) {
@@ -870,18 +872,22 @@ static void archive_preserve_feed_link(const char *folder, const char *id, const
         add(&fnm, id), add(&fnm, ".end."), add(&fnm, kkkk);
         add(&fbody, "state: "), add(&fbody, st), add(&fbody, "\nwhen: "), add_number(&fbody, step_us, 0), add(&fbody, "\nend: yes\n");
     }
-    if (!fnm.failed && !fbody.failed) archive_write_feed_imm(folder, fnm.data, fbody.data, fbody.length);
+    bool ok = !fnm.failed && !fbody.failed && archive_write_feed_imm(folder, fnm.data, fbody.data, fbody.length);
     text_free(&fnm), text_free(&fbody);
+    return ok;
 }
 
-static void archive_preserve_seen_time(const char *folder, const char *id, const char *src_path) {
+static bool archive_preserve_seen_time(const char *folder, const char *id, const char *src_path) {
     uint64_t mt = 0;
-    if (p_file_mtime(src_path, &mt) != P_OK) return;
+    p_result mr = p_file_mtime(src_path, &mt);
+    if (mr == P_MISSING) return true;
+    if (mr != P_OK) return false;
     text fnm = {0}, fbody = {0};
     add(&fnm, id), add(&fnm, ".seen_at");
     add(&fbody, "when: "), add_number(&fbody, mt, 0), add(&fbody, "\nend: yes\n");
-    if (!fnm.failed && !fbody.failed) archive_write_feed_imm(folder, fnm.data, fbody.data, fbody.length);
+    bool ok = !fnm.failed && !fbody.failed && archive_write_feed_imm(folder, fnm.data, fbody.data, fbody.length);
     text_free(&fnm), text_free(&fbody);
+    return ok;
 }
 
 /* Verifies and removes live .seen.* (copying valid late marks first) and live .link.* (last-to-first,
@@ -1033,8 +1039,15 @@ static s_result sweep_item_tail(const char *folder, const batch_item *it, archiv
                 break;
             }
         }
-        archive_preserve_feed_link(folder, it->id, ev + 5, ldata, llen);
+        bool preserved = archive_preserve_feed_link(folder, it->id, ev + 5, ldata, llen);
         p_free(ldata);
+        if (!preserved) {
+            *why = "the feed history cannot be written";
+            set_fail_kind(kind_out, ARCHIVE_FAIL_WRITE);
+            res = S_DAMAGED;
+            text_free(&src), arch_at_free(&dst);
+            break;
+        }
         if (pause) pause(pause_user, "before-remove-link");
         if (!slot_ctl_beat(ctl)) {
             if (ctl && ctl->beat_failed) { *why = "slot heartbeat failed"; res = S_DAMAGED; }
@@ -1900,8 +1913,14 @@ static s_result move_non_job(const char *folder, batch_item *it, const message *
         arch_at sdst = {0};
         live_path(folder, &ssrc, it->id, present.items[i]);
         arch_at_of(&sdst, folder, it->month, it->id, present.items[i]);
-        if (has_target_seen && same(present.items[i], target_seen.data) && !ssrc.failed)
-            archive_preserve_seen_time(folder, it->id, ssrc.data);
+        if (has_target_seen && same(present.items[i], target_seen.data)
+            && (ssrc.failed || !archive_preserve_seen_time(folder, it->id, ssrc.data))) {
+            text_free(&ssrc), arch_at_free(&sdst), text_free(&target_seen);
+            list_free(&present);
+            add_report(report, it->id, "the feed history cannot be written");
+            set_fail_kind(kind_out, ARCHIVE_FAIL_WRITE);
+            return S_DAMAGED;
+        }
         if (pause) pause(pause_user, "before-copy-seen");
         /* A mark that vanished meanwhile was moved by a peer archiver: copy_durable finds its copy (S_NOTHING). */
         bool oom_seen = ssrc.failed || sdst.name.failed;
@@ -1909,6 +1928,7 @@ static s_result move_non_job(const char *folder, batch_item *it, const message *
                                : copy_durable(ssrc.data, &sdst, &why, kind_out);
         text_free(&ssrc), arch_at_free(&sdst);
         if (sr == S_DAMAGED) {
+            text_free(&target_seen);
             list_free(&present);
             add_report(report, it->id, why);
             return S_DAMAGED;

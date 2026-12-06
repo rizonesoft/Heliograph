@@ -1173,11 +1173,17 @@ static void scan_feed_dir(feed_ctx *c) {
         bool is_take = *dot == '.' && starts(dot + 1, "take.") && len(dot + 6) == 4;
         if (!is_take && !is_target) continue;
         if (is_take) {
-            if (c->feed_unseeded) continue;
             char *id = copy(nm, (size_t)(dot - nm));
             const char *kkkk = dot + 6;
             uint64_t k_num = 0;
             if (!id) { c->oom = true, c->damaged = true; break; }
+            if (c->feed_unseeded) {
+                text post_nm = {0};
+                add(&post_nm, id), add(&post_nm, ".post");
+                bool is_live = !post_nm.failed && has_msg_name(c, post_nm.data);
+                text_free(&post_nm);
+                if (is_live) { p_free(id); continue; }
+            }
             if (parse_u64_prefix(kkkk, &k_num, NULL)) {
                 uint64_t end_mt = 0;
                 if (find_job_step_mt(c, id, (unsigned)(k_num + 1), NULL, &end_mt) && end_mt <= c->cursor) {

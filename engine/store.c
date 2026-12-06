@@ -1070,6 +1070,13 @@ s_result store_post(store *s, const message *m, const char *key, text *id) {
                 if (result == S_OK) result = make_ex(s, id->data, "post", out.data, &published);
             }
             if (published && *key) {
+                if (*for_s && result == S_OK) {
+                    message pre_arch = {0};
+                    s_result par = archive_read_message(s, id->data, &pre_arch);
+                    message_free(&pre_arch);
+                    if (par == S_NOTHING) result = write_target_marker(s, id->data, m, stamp);
+                    else if (par == S_DAMAGED) result = S_DAMAGED;
+                }
                 if (s->pause) s->pause(s->pause_user, "after-post-write");
                 /* Second look after publication: if the keyed message was archived while we raced, remove our
                    late live post so the closed job can never reopen as open. */
@@ -1087,7 +1094,6 @@ s_result store_post(store *s, const message *m, const char *key, text *id) {
                     message_free(&arch);
                     if (ar == S_DAMAGED) result = S_DAMAGED;
                     else if (result != S_OK) s->why = write_why;
-                    if (result == S_OK && *for_s) result = write_target_marker(s, id->data, m, stamp);
                 }
             } else if (result == S_NOTHING && *key) {
                 if (s->pause) s->pause(s->pause_user, "post-collision");
