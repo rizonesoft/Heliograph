@@ -15242,22 +15242,25 @@ class Feed(Base):
         self.assertEqual(r_c12.returncode, 2, (r_c12.stdout, r_c12.stderr))
         self.assertFalse((s12 / "feed" / f"{u12}.target").exists())
 
-        # 13. Gap 9 (unmigrated .seeded with archived job) and Gap 30 (keyed targeted tell killed at after-post-write).
-        s13 = self.neutral / "store_gap9_30"
+        # 13. Gap 9 & Gap 32 (archived legacy repo-less .take.0000 with competing repo-b heartbeat) and Gap 30 (keyed targeted tell killed at after-post-write).
+        s13 = self.neutral / "store_gap9_32"
         s13.mkdir()
         self.assertEqual(run_at(s13, t0, "init").returncode, 0)
-        self.assertEqual(run_at(s13, t0, "hello", "claude", "--session", "s13", me="os/dev").returncode, 0)
-        r_j13 = run_at(s13, t0 + 1_000_000, "ask", "os/dev", "--for-session", "s13", "ArchUnmigrated", me="os/lead", body=b"b")
+        self.assertEqual(run_at(s13, t0, "hello", "claude", "--session", "s13", me="os/dev", cwd=cfg_a).returncode, 0)
+        r_j13 = run_at(s13, t0 + 1_000_000, "ask", "os/all", "ArchUnmigratedRepo", me="os/lead", body=b"b", cwd=cfg_a)
         j13 = r_j13.stdout.decode().strip()
-        self.assertEqual(run_at(s13, t0 + 2_000_000, "take", j13, "--session", "s13", me="os/dev").returncode, 0)
-        self.assertEqual(run_at(s13, t0 + 7_205_000_000, "done", j13, "--session", "s13", me="os/dev").returncode, 0)
-        # Archive it, then downgrade .seeded2 -> .seeded (unmigrated store with archived take marker).
+        self.assertEqual(run_at(s13, t0 + 2_000_000, "take", j13, "--session", "s13", me="os/dev", cwd=cfg_a).returncode, 0)
+        self.assertEqual(run_at(s13, t0 + 7_205_000_000, "done", j13, "--session", "s13", me="os/dev", cwd=cfg_a).returncode, 0)
+        # Archive it, then overwrite feed/<j13>.take.0000 with an 8d4760f repo-less marker and downgrade .seeded2 -> .seeded.
         self.assertEqual(run_at(s13, t0 + 35 * 86_400_000_000, "archive").returncode, 0)
+        put(s13 / "feed" / f"{j13}.take.0000", f"by: os/dev\nsession: s13\nwhen: {t0 + 2_000_000}\nend: yes\n")
         put(s13 / "feed" / ".seeded", "seeded\n")
         (s13 / "feed" / ".seeded2").unlink(missing_ok=True)
+        # Competing heartbeat from repo-b at +100m must NOT suppress repo-a's crossing or emit any false crossing.
+        self.assertEqual(run_at(s13, t0 + 6_000_000_000, "hello", "claude", "--session", "s13", me="os/dev", cwd=cfg_b).returncode, 0)
         r_13a = run_at(s13, t0 + 35 * 86_400_000_000 + 1_000_000, "feed", "--since", str(t0 + 2_000_000), "--json")
         self.assertEqual(r_13a.returncode, 0, (r_13a.stdout, r_13a.stderr))
-        self.assertIn(f"silent:{j13}:{t0 + 7_202_000_000}", [c["identity"] for c in json.loads(r_13a.stdout)["changes"]])
+        self.assertEqual([c["identity"] for c in json.loads(r_13a.stdout)["changes"] if c["kind"] == "silent"], [f"silent:{j13}:{t0 + 7_202_000_000}"])
         # Gap 30: keyed targeted tell killed at after-post-write already has feed/<id>.target and emits silence after 120m.
         s14 = self.neutral / "store_gap30"
         s14.mkdir()

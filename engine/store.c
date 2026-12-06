@@ -926,7 +926,7 @@ static s_result ensure_feed_seeded(store *s) {
                         if (same(st, "taken")) {
                             add(&fnm, id), add(&fnm, ".take."), add(&fnm, kkkk);
                             add(&fbody, "by: "), add(&fbody, by), add(&fbody, "\nsession: "), add(&fbody, sess);
-                            if (*repo) add(&fbody, "\nrepository: "), add(&fbody, repo);
+                            add(&fbody, "\nrepository: "), add(&fbody, repo);
                             add(&fbody, "\nwhen: "), add_number(&fbody, step_us, 0), add(&fbody, "\nend: yes\n");
                         } else {
                             add(&fnm, id), add(&fnm, ".end."), add(&fnm, kkkk);
@@ -1062,21 +1062,31 @@ s_result store_post(store *s, const message *m, const char *key, text *id) {
             add(&out, "\nlength: "), add_number(&out, body.length, 0);
             add(&out, "\nsubject: "), add(&out, subject.data), add(&out, "\n\n"), add(&out, body.data);
             if (*key && s->pause) s->pause(s->pause_user, "post-write");
-            bool published = false;
+            bool published = false, pre_wrote_target = false;
             if (out.failed) {
                 result = say(s, S_DAMAGED, "out of memory");
             } else {
-                if (*for_s && !*key) result = write_target_marker(s, id->data, m, stamp);
+                if (*for_s && !*key) {
+                    result = write_target_marker(s, id->data, m, stamp);
+                } else if (*for_s && *key) {
+                    s_result lp = live_post(s, id->data);
+                    if (lp == S_REFUSED) {
+                        message pre_arch = {0};
+                        s_result par = archive_read_message(s, id->data, &pre_arch);
+                        message_free(&pre_arch);
+                        if (par == S_NOTHING) {
+                            result = write_target_marker(s, id->data, m, stamp);
+                            if (result == S_OK) pre_wrote_target = true;
+                        } else if (par == S_DAMAGED) {
+                            result = S_DAMAGED;
+                        }
+                    } else if (lp != S_OK) {
+                        result = lp;
+                    }
+                }
                 if (result == S_OK) result = make_ex(s, id->data, "post", out.data, &published);
             }
             if (published && *key) {
-                if (*for_s && result == S_OK) {
-                    message pre_arch = {0};
-                    s_result par = archive_read_message(s, id->data, &pre_arch);
-                    message_free(&pre_arch);
-                    if (par == S_NOTHING) result = write_target_marker(s, id->data, m, stamp);
-                    else if (par == S_DAMAGED) result = S_DAMAGED;
-                }
                 if (s->pause) s->pause(s->pause_user, "after-post-write");
                 /* Second look after publication: if the keyed message was archived while we raced, remove our
                    late live post so the closed job can never reopen as open. */
@@ -1104,8 +1114,15 @@ s_result store_post(store *s, const message *m, const char *key, text *id) {
                     s_result ar = archive_read_message(s, id->data, &there);
                     result = ar == S_OK ? S_OK : ar == S_NOTHING ? say(s, S_REFUSED, "there is no such message") : S_DAMAGED;
                 }
-                if (result == S_OK && !same_post_content(&there, m, about.data, subject.data, body.data))
+                if (result == S_OK && !same_post_content(&there, m, about.data, subject.data, body.data)) {
+                    if (pre_wrote_target && !*nz(there.for_session)) {
+                        text tfp = {0};
+                        add(&tfp, s->folder), add(&tfp, "/feed/"), add(&tfp, id->data), add(&tfp, ".target");
+                        if (!tfp.failed) (void)p_remove(tfp.data);
+                        text_free(&tfp);
+                    }
                     result = say(s, S_REFUSED, "that key stands for another message");
+                }
                 if (result == S_OK && *for_s && !there.archived) {
                     result = ensure_feed_seeded(s);
                     if (result == S_OK) {
@@ -1309,7 +1326,7 @@ static s_result change_job(store *s, const char *id, actor me, change what, cons
                         const char *trepo = *nz(me.repository) ? me.repository : nz(m.repository);
                         add(&fnm, id), add(&fnm, ".take."), add_number(&fnm, now.links, 4);
                         add(&fbody, "by: "), add(&fbody, me.lane), add(&fbody, "\nsession: "), add(&fbody, nz(me.session));
-                        if (*trepo) add(&fbody, "\nrepository: "), add(&fbody, trepo);
+                        add(&fbody, "\nrepository: "), add(&fbody, trepo);
                         add(&fbody, "\nwhen: "), add_number(&fbody, step_us, 0), add(&fbody, "\nend: yes\n");
                     } else {
                         add(&fnm, id), add(&fnm, ".end."), add_number(&fnm, now.links, 4);

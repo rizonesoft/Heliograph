@@ -866,7 +866,7 @@ static bool archive_preserve_feed_link(const char *folder, const char *id, const
     if (same(st, "taken")) {
         add(&fnm, id), add(&fnm, ".take."), add(&fnm, kkkk);
         add(&fbody, "by: "), add(&fbody, by), add(&fbody, "\nsession: "), add(&fbody, sess);
-        if (*repo) add(&fbody, "\nrepository: "), add(&fbody, repo);
+        add(&fbody, "\nrepository: "), add(&fbody, repo);
         add(&fbody, "\nwhen: "), add_number(&fbody, step_us, 0), add(&fbody, "\nend: yes\n");
     } else {
         add(&fnm, id), add(&fnm, ".end."), add(&fnm, kkkk);
