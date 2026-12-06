@@ -891,6 +891,8 @@ static bool archive_preserve_seen_time(const char *folder, const char *id, const
 }
 
 static bool archive_preserve_seen_event(const char *folder, const char *id, const char *event_name, const char *src_path) {
+    for (const char *p = event_name; *p; p++)
+        if (*p == '~') return true; /* exclude owner alert acknowledgements */
     uint64_t mt = 0;
     p_result mr = p_file_mtime(src_path, &mt);
     if (mr == P_MISSING) return true;
@@ -898,10 +900,9 @@ static bool archive_preserve_seen_event(const char *folder, const char *id, cons
     text key = {0}, h = {0}, fnm = {0}, fbody = {0};
     add(&key, id), add(&key, "\n"), add(&key, event_name);
     if (!key.failed) add_sha256_hex(&h, key.data, key.length);
-    add_number(&fnm, mt, 0), add(&fnm, "-");
+    add(&fnm, id), add(&fnm, ".aseen.");
     if (!h.failed && h.length >= 16) add_bytes(&fnm, h.data, 16);
     else fnm.failed = true;
-    add(&fnm, ".aseen");
     add(&fbody, "id: "), add(&fbody, id), add(&fbody, "\nevent: "), add(&fbody, event_name);
     add(&fbody, "\ntime: "), add_number(&fbody, mt, 0), add(&fbody, "\nend: yes\n");
     bool ok = !key.failed && !h.failed && !fnm.failed && !fbody.failed && archive_write_feed_imm(folder, fnm.data, fbody.data, fbody.length);
@@ -4108,9 +4109,8 @@ s_result archive_each_step(store *s, const message *m,
     return S_OK;
 }
 
-s_result archive_write_seen(store *s, const char *id, const char *seen_event, bool *created_out, uint64_t *mtime_out) {
+s_result archive_write_seen(store *s, const char *id, const char *seen_event, bool *created_out) {
     if (created_out) *created_out = false;
-    if (mtime_out) *mtime_out = 0;
     char month[8];
     if (!valid_id(id) || !archive_month(id, month)) {
         s->why = "that is not a message id";
@@ -4127,13 +4127,6 @@ s_result archive_write_seen(store *s, const char *id, const char *seen_event, bo
     p_result r = at.name.failed || unique.failed ? P_FAILED : arch_write(&at, ARCHIVE_SEEN, len(ARCHIVE_SEEN), false, unique.data, "before-arch-seen");
     text_free(&unique);
     if (r == P_OK) {
-        if (mtime_out) {
-            text ap = {0};
-            add(&ap, s->folder), add(&ap, "/archive/"), add(&ap, month), add(&ap, "/"), add(&ap, at.name.data ? at.name.data : "");
-            uint64_t mt = 0;
-            if (!ap.failed && p_file_mtime(ap.data, &mt) == P_OK) *mtime_out = mt;
-            text_free(&ap);
-        }
         arch_at_free(&at);
         if (created_out) *created_out = true;
         return S_OK;
@@ -4142,16 +4135,9 @@ s_result archive_write_seen(store *s, const char *id, const char *seen_event, bo
         char *data = NULL;
         size_t length = 0;
         p_result rr = arch_read(&at, MOST_FILE, &data, &length);
+        arch_at_free(&at);
         bool ok = rr == P_OK && length == len(ARCHIVE_SEEN) && same(data, ARCHIVE_SEEN);
         p_free(data);
-        if (ok && mtime_out) {
-            text ap = {0};
-            add(&ap, s->folder), add(&ap, "/archive/"), add(&ap, month), add(&ap, "/"), add(&ap, at.name.data ? at.name.data : "");
-            uint64_t mt = 0;
-            if (!ap.failed && p_file_mtime(ap.data, &mt) == P_OK) *mtime_out = mt;
-            text_free(&ap);
-        }
-        arch_at_free(&at);
         if (ok) return S_OK;
         s->why = "a seen mark is damaged";
         return S_DAMAGED;

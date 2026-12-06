@@ -2162,18 +2162,16 @@ s_result store_seen_archived(store *s, const char *id, actor me) {
     seen_name_ex(&event, me, false, 0);
     if (event.failed) return text_free(&event), say(s, S_DAMAGED, "out of memory");
     bool created = false;
-    uint64_t seen_mt = 0;
-    s_result result = archive_write_seen(s, id, event.data, &created, &seen_mt);
-    if (result == S_OK) {
+    s_result result = archive_write_seen(s, id, event.data, &created);
+    if (result == S_OK && created) {
         text fdir = {0}, key = {0}, h = {0}, fp = {0}, fb = {0}, fu = {0};
         add(&fdir, s->folder), add(&fdir, "/feed");
-        uint64_t when = created ? p_now() : (seen_mt ? seen_mt : p_now()), tk = p_tick();
+        uint64_t when = p_now(), tk = p_tick();
         add(&key, id), add(&key, "\n"), add(&key, event.data);
         if (!key.failed) add_sha256_hex(&h, key.data, key.length);
-        add(&fp, fdir.data ? fdir.data : ""), add(&fp, "/"), add_number(&fp, when, 0), add(&fp, "-");
+        add(&fp, fdir.data ? fdir.data : ""), add(&fp, "/"), add(&fp, id), add(&fp, ".aseen.");
         if (!h.failed && h.length >= 16) add_bytes(&fp, h.data, 16);
         else fp.failed = true;
-        add(&fp, ".aseen");
         add(&fb, "id: "), add(&fb, id), add(&fb, "\nevent: "), add(&fb, event.data);
         add(&fb, "\ntime: "), add_number(&fb, when, 0), add(&fb, "\nend: yes\n");
         add_number(&fu, tk, 0);

@@ -432,6 +432,9 @@ bool place_parse_session(const char *data, size_t length, session_info *out) {
             uint8_t bit = host_bit_slice(line + 6, line_len - 6);
             if (!bit) return false;
             out->hosts |= bit;
+        } else if (line_len >= 10 && starts(line, "silent-us:")) {
+            if (line_len < 11 || line[10] != ' ') return false;
+            if (!parse_u64(line + 11, line_len - 11, &out->silent_us)) return false;
         } else if (line_len == 8 && starts(line, "end: yes")) {
             have_end = true;
         }
@@ -451,7 +454,7 @@ bool place_parse_session(const char *data, size_t length, session_info *out) {
     return whole;
 }
 
-static void format_session(text *out, uint64_t when, uint64_t order, const char *agent, uint64_t agent_order, uint64_t agent_when, const char *found_agent, uint64_t found_agent_when, const char *repository, const char *session, uint8_t hosts) {
+static void format_session(text *out, uint64_t when, uint64_t order, const char *agent, uint64_t agent_order, uint64_t agent_when, const char *found_agent, uint64_t found_agent_when, const char *repository, const char *session, uint8_t hosts, uint64_t silent_us) {
     add(out, "time: "), add_number(out, when, 0), add(out, "\n");
     add(out, "order: "), add_number(out, order, 0), add(out, "\n");
     add(out, "agent: "), add(out, agent ? agent : ""), add(out, "\n");
@@ -466,6 +469,7 @@ static void format_session(text *out, uint64_t when, uint64_t order, const char 
     add(out, "session: "), add(out, session ? session : ""), add(out, "\n");
     if (hosts & PLACE_HOST_LINUX) add(out, "host: linux\n");
     if (hosts & PLACE_HOST_WINDOWS) add(out, "host: windows\n");
+    if (silent_us) add(out, "silent-us: "), add_number(out, silent_us, 0), add(out, "\n");
     add(out, "end: yes\n");
 }
 
@@ -720,44 +724,22 @@ static s_result publish_session_key(store *s, const char *lane, const char *base
 
         uint8_t hosts = (have_existing ? existing.hosts : 0) | host_bit(p_host());
 
-        text next_path = {0}, data = {0};
-        session_seq_path(s, &next_path, base, next_seq);
-        format_session(&data, now, order, use_agent, agent_order, agent_when, use_found, found_when, rp, ss, hosts);
-        if (next_path.failed || data.failed) {
-            text_free(&next_path), text_free(&data);
-            return s->why = "out of memory", S_DAMAGED;
-        }
-
+        uint64_t cur_silent_us = (uint64_t)PLACE_SILENT_DEFAULT * 60000000ull;
         if (lane && *lane) {
             char proj[36] = {0};
             size_t pn = 0;
             while (lane[pn] && lane[pn] != '/' && pn + 1 < sizeof proj) proj[pn] = lane[pn], pn++;
-            uint64_t silent_us = (uint64_t)PLACE_SILENT_DEFAULT * 60000000ull;
-            bool gap = !have_existing;
-            if (!gap && place_silent_us(s, NULL, proj, &silent_us) == P_OK && now > existing.when && (now - existing.when) >= silent_us)
-                gap = true;
-            else if (gap)
-                (void)place_silent_us(s, NULL, proj, &silent_us);
-            if (gap) {
-                text fdir = {0}, fp = {0}, fb = {0}, fu = {0};
-                add(&fdir, s->folder), add(&fdir, "/feed");
-                uint64_t tk = p_tick();
-                add(&fp, fdir.data ? fdir.data : ""), add(&fp, "/"), add_number(&fp, now, 0), add(&fp, "-"), add_number(&fp, tk, 0), add(&fp, ".gap");
-                add(&fb, "lane: "), add(&fb, lane), add(&fb, "\nsession: "), add(&fb, ss ? ss : "");
-                if (rp && *rp) add(&fb, "\nrepository: "), add(&fb, rp);
-                add(&fb, "\nprev: "), add_number(&fb, have_existing ? existing.when : 0, 0);
-                add(&fb, "\nresumed: "), add_number(&fb, now, 0);
-                add(&fb, "\nsilent_us: "), add_number(&fb, silent_us, 0), add(&fb, "\nend: yes\n");
-                add_number(&fu, tk, 0);
-                p_result fr = (fdir.failed || fp.failed || fb.failed || fu.failed || p_folder(fdir.data) != P_OK)
-                                  ? P_FAILED
-                                  : p_write(fp.data, fb.data, fb.length, false, fu.data);
-                text_free(&fdir), text_free(&fp), text_free(&fb), text_free(&fu);
-                if (fr != P_OK && fr != P_EXISTS) {
-                    text_free(&next_path), text_free(&data);
-                    return s->why = "the feed history cannot be written", S_DAMAGED;
-                }
-            }
+            p_result sr = place_silent_us(s, NULL, proj, &cur_silent_us);
+            if (sr != P_OK)
+                return s->why = "the project's silent threshold cannot be read", S_DAMAGED;
+        }
+
+        text next_path = {0}, data = {0};
+        session_seq_path(s, &next_path, base, next_seq);
+        format_session(&data, now, order, use_agent, agent_order, agent_when, use_found, found_when, rp, ss, hosts, cur_silent_us);
+        if (next_path.failed || data.failed) {
+            text_free(&next_path), text_free(&data);
+            return s->why = "out of memory", S_DAMAGED;
         }
 
         if (s->pause) s->pause(s->pause_user, "hello-create");
@@ -787,6 +769,30 @@ static s_result publish_session_key(store *s, const char *lane, const char *base
                 text_free(&next_path);
                 if (s->pause) s->pause(s->pause_user, "hello-retry");
                 continue;
+            }
+            if (lane && *lane) {
+                uint64_t prev_sil = (have_existing && existing.silent_us) ? existing.silent_us : cur_silent_us;
+                bool gap = !have_existing || (now > existing.when && (now - existing.when) >= prev_sil);
+                if (gap) {
+                    text fdir = {0}, fp = {0}, fb = {0}, fu = {0};
+                    add(&fdir, s->folder), add(&fdir, "/feed");
+                    uint64_t tk = p_tick();
+                    add(&fp, fdir.data ? fdir.data : ""), add(&fp, "/"), add_number(&fp, now, 0), add(&fp, "-"), add_number(&fp, tk, 0), add(&fp, ".gap");
+                    add(&fb, "lane: "), add(&fb, lane), add(&fb, "\nsession: "), add(&fb, ss ? ss : "");
+                    if (rp && *rp) add(&fb, "\nrepository: "), add(&fb, rp);
+                    add(&fb, "\nprev: "), add_number(&fb, have_existing ? existing.when : 0, 0);
+                    add(&fb, "\nresumed: "), add_number(&fb, now, 0);
+                    add(&fb, "\nsilent_us: "), add_number(&fb, prev_sil, 0), add(&fb, "\nend: yes\n");
+                    add_number(&fu, tk, 0);
+                    p_result fr = (fdir.failed || fp.failed || fb.failed || fu.failed || p_folder(fdir.data) != P_OK)
+                                      ? P_FAILED
+                                      : p_write(fp.data, fb.data, fb.length, false, fu.data);
+                    text_free(&fdir), text_free(&fp), text_free(&fb), text_free(&fu);
+                    if (fr != P_OK && fr != P_EXISTS) {
+                        text_free(&next_path);
+                        return s->why = "the feed history cannot be written", S_DAMAGED;
+                    }
+                }
             }
             if (have_existing) {
                 text sweep = {0};

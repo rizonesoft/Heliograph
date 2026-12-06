@@ -503,7 +503,7 @@ static void scan_message_entry(feed_ctx *c, const char *name, uint64_t mtime_us,
     unsigned link_n = 0;
     bool is_link = starts(ev, "link.") && parse_link_num(ev + 5, &link_n);
     bool is_landed = starts(ev, "landed.") && store_valid_landed_event(ev);
-    bool is_seen = (from_live || c->cursor == 0) && starts(ev, "seen.");
+    bool is_seen = starts(ev, "seen.");
     if (is_seen) {
         for (const char *p = ev; *p; p++)
             if (*p == '~') { p_free(id); return; } /* exclude owner alert marks */
@@ -525,6 +525,20 @@ static void scan_message_entry(feed_ctx *c, const char *name, uint64_t mtime_us,
         }
     } else {
         if (mtime_us <= c->cursor) { p_free(id); return; }
+        if (is_seen && c->cursor > 0) {
+            /* Archive moves preserve live seen marks as feed/<id>.aseen.<hash16> with their original timestamp.
+               If that .aseen marker exists, skip the archive copy (avoiding fake T_archive events); if absent,
+               this archived receipt came from a store_seen_archived interrupted before writing .aseen, so recover it. */
+            text key = {0}, h = {0}, fnm = {0};
+            add(&key, id), add(&key, "\n"), add(&key, ev);
+            if (!key.failed) add_sha256_hex(&h, key.data, key.length);
+            add(&fnm, id), add(&fnm, ".aseen.");
+            if (!h.failed && h.length >= 16) add_bytes(&fnm, h.data, 16);
+            else fnm.failed = true;
+            bool has_aseen = !key.failed && !h.failed && !fnm.failed && find_feed_entry(c, fnm.data, NULL);
+            text_free(&key), text_free(&h), text_free(&fnm);
+            if (has_aseen) { p_free(id); return; }
+        }
     }
 
     char *data = NULL;
@@ -1260,11 +1274,15 @@ static void scan_feed_dir(feed_ctx *c) {
         size_t n = len(nm);
         bool is_work = n > 8 && same(nm + n - 8, ".working");
         bool is_ov = n > 8 && same(nm + n - 8, ".overlap");
-        bool is_aseen = n > 6 && same(nm + n - 6, ".aseen");
+        const char *fdot = nm;
+        while (*fdot && *fdot != '.') fdot++;
+        bool is_aseen = (n > 6 && same(nm + n - 6, ".aseen")) || (*fdot == '.' && starts(fdot + 1, "aseen.") && len(fdot + 7) == 16);
         bool is_gap = n > 4 && same(nm + n - 4, ".gap");
         bool is_silent = n > 7 && same(nm + n - 7, ".silent");
         if (!is_work && !is_ov && !is_aseen && !is_gap && !is_silent) continue;
-        {
+        if (is_aseen && *fdot == '.' && starts(fdot + 1, "aseen.")) {
+            if (mt <= c->cursor) continue;
+        } else {
             uint64_t when = 0;
             bool have_w = parse_u64_prefix(nm, &when, NULL);
             if (mt <= c->cursor && (!have_w || when <= c->cursor)) continue;
@@ -1345,7 +1363,9 @@ static void scan_feed_dir(feed_ctx *c) {
                       && kv_field(data, "end", end, sizeof end) && same(end, "yes");
             p_free(data);
             if (!ok) { feed_note_damage(c, "a feed record is damaged"); continue; }
-            if (when > c->cursor) {
+            bool is_alert = false;
+            for (const char *ap = ev; *ap; ap++) if (*ap == '~') { is_alert = true; break; }
+            if (!is_alert && when > c->cursor) {
                 char *seen_buf = copy("seen\n", 5);
                 if (!seen_buf) { c->oom = true, c->damaged = true; break; }
                 handle_seen(c, aid, ev, seen_buf, 5, when, false, 2);
