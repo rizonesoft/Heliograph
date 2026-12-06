@@ -808,26 +808,30 @@ static bool store_kv_field(const char *data, const char *key, char *out, size_t 
     return false;
 }
 
-static s_result write_feed_imm(store *s, const char *name, const char *body, size_t body_len) {
+static s_result write_feed_file(store *s, const char *name, const char *body, size_t body_len, bool replace) {
     text fdir = {0}, fp = {0}, fu = {0};
     add(&fdir, s->folder), add(&fdir, "/feed");
     add(&fp, fdir.data ? fdir.data : ""), add(&fp, "/"), add(&fp, name);
     add_number(&fu, p_tick(), 0);
     p_result r = (fdir.failed || fp.failed || fu.failed || p_folder(fdir.data) != P_OK)
                      ? P_FAILED
-                     : p_write(fp.data, body, body_len, false, fu.data);
+                     : p_write(fp.data, body, body_len, replace, fu.data);
     text_free(&fdir), text_free(&fp), text_free(&fu);
     if (r == P_OK || r == P_EXISTS) return S_OK;
     if (r == P_UNFLUSHED) return say(s, S_DAMAGED, "the store cannot be flushed");
     return say(s, S_DAMAGED, "the feed history cannot be written");
 }
 
-/* Seeds feed/ from existing live messages/ links and targeted posts the first time feed/ is created,
-   so a pre-upgrade store that receives its first new write never loses existing silence spans. */
+static s_result write_feed_imm(store *s, const char *name, const char *body, size_t body_len) {
+    return write_feed_file(s, name, body, body_len, false);
+}
+
+/* Seeds feed/ from existing live messages/ links and targeted posts the first time feed/ is created
+   (or when upgrading from .seeded to .seeded2), so a store never loses existing silence spans or repo tags. */
 static s_result ensure_feed_seeded(store *s) {
     text fdir = {0}, sp = {0}, mdir = {0};
     add(&fdir, s->folder), add(&fdir, "/feed");
-    add(&sp, fdir.data ? fdir.data : ""), add(&sp, "/.seeded");
+    add(&sp, fdir.data ? fdir.data : ""), add(&sp, "/.seeded2");
     add(&mdir, s->folder), add(&mdir, "/messages");
     if (fdir.failed || sp.failed || mdir.failed) {
         text_free(&fdir), text_free(&sp), text_free(&mdir);
@@ -930,7 +934,7 @@ static s_result ensure_feed_seeded(store *s) {
                             add(&fbody, "\nend: yes\n");
                         }
                         if (fnm.failed || fbody.failed) res = say(s, S_DAMAGED, "out of memory");
-                        else res = write_feed_imm(s, fnm.data, fbody.data, fbody.length);
+                        else res = write_feed_file(s, fnm.data, fbody.data, fbody.length, same(st, "taken"));
                         text_free(&fnm), text_free(&fbody);
                     }
                     p_free(data);
@@ -942,7 +946,7 @@ static s_result ensure_feed_seeded(store *s) {
         }
     }
     seed_vec_free(&names);
-    if (res == S_OK && complete) res = write_feed_imm(s, ".seeded", "seeded\n", 7);
+    if (res == S_OK && complete) res = write_feed_imm(s, ".seeded2", "seeded\n", 7);
     text_free(&fdir), text_free(&sp), text_free(&mdir);
     return res;
 }
@@ -1045,19 +1049,23 @@ s_result store_post(store *s, const message *m, const char *key, text *id) {
             add(&out, "\nsubject: "), add(&out, subject.data), add(&out, "\n\n"), add(&out, body.data);
             if (*key && s->pause) s->pause(s->pause_user, "post-write");
             bool published = false;
-            result = out.failed ? say(s, S_DAMAGED, "out of memory") : make_ex(s, id->data, "post", out.data, &published);
-            if (published && *for_s && result == S_OK) {
-                result = ensure_feed_seeded(s);
-                if (result == S_OK) {
-                    text fnm = {0}, fbody = {0};
-                    add(&fnm, id->data), add(&fnm, ".target");
-                    add(&fbody, "to: "), add(&fbody, m->to), add(&fbody, "\nfor: "), add(&fbody, for_s);
-                    if (*nz(m->repository)) add(&fbody, "\nrepository: "), add(&fbody, m->repository);
-                    add(&fbody, "\nkind: "), add(&fbody, m->kind), add(&fbody, "\ntime: "), add_number(&fbody, stamp, 0), add(&fbody, "\nend: yes\n");
-                    if (fnm.failed || fbody.failed) result = say(s, S_DAMAGED, "out of memory");
-                    else result = write_feed_imm(s, fnm.data, fbody.data, fbody.length);
-                    text_free(&fnm), text_free(&fbody);
+            if (out.failed) {
+                result = say(s, S_DAMAGED, "out of memory");
+            } else {
+                if (*for_s) {
+                    result = ensure_feed_seeded(s);
+                    if (result == S_OK) {
+                        text fnm = {0}, fbody = {0};
+                        add(&fnm, id->data), add(&fnm, ".target");
+                        add(&fbody, "to: "), add(&fbody, m->to), add(&fbody, "\nfor: "), add(&fbody, for_s);
+                        if (*nz(m->repository)) add(&fbody, "\nrepository: "), add(&fbody, m->repository);
+                        add(&fbody, "\nkind: "), add(&fbody, m->kind), add(&fbody, "\ntime: "), add_number(&fbody, stamp, 0), add(&fbody, "\nend: yes\n");
+                        if (fnm.failed || fbody.failed) result = say(s, S_DAMAGED, "out of memory");
+                        else result = write_feed_imm(s, fnm.data, fbody.data, fbody.length);
+                        text_free(&fnm), text_free(&fbody);
+                    }
                 }
+                if (result == S_OK) result = make_ex(s, id->data, "post", out.data, &published);
             }
             if (published && *key) {
                 if (s->pause) s->pause(s->pause_user, "after-post-write");
@@ -1943,16 +1951,6 @@ s_result store_job_steps(store *s, const message *m, const job *now, text *out, 
     return S_OK;
 }
 
-static s_result write_target_seen_marker(store *s, const char *id) {
-    text fnm = {0}, fbody = {0};
-    add(&fnm, id), add(&fnm, ".tseen");
-    add(&fbody, "when: "), add_number(&fbody, p_now(), 0), add(&fbody, "\nend: yes\n");
-    s_result r = (fnm.failed || fbody.failed) ? say(s, S_DAMAGED, "out of memory")
-                                              : write_feed_imm(s, fnm.data, fbody.data, fbody.length);
-    text_free(&fnm), text_free(&fbody);
-    return r;
-}
-
 static s_result write_seen_ex(store *s, const char *id, actor me, bool alert, unsigned alert_links) {
     if (!address_ok(nz(me.lane), false)) return say(s, S_REFUSED, "say who you are: --as project/lane");
     if (alert) {
@@ -1996,8 +1994,6 @@ static s_result write_seen_ex(store *s, const char *id, actor me, bool alert, un
             result = er;
         }
     }
-    if (result == S_OK && !alert && *nz(me.session))
-        result = write_target_seen_marker(s, id);
     text_free(&event);
     return result;
 }
@@ -2137,8 +2133,6 @@ s_result store_seen_archived(store *s, const char *id, actor me) {
         if (fr != P_OK && fr != P_EXISTS)
             result = say(s, S_DAMAGED, "the feed history cannot be written");
     }
-    if (result == S_OK && *nz(me.session))
-        result = write_target_seen_marker(s, id);
     text_free(&event);
     return result;
 }
