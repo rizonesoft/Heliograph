@@ -1669,6 +1669,12 @@ static bool md_is_thematic_break(const char *s, size_t n) {
     return cnt >= 3;
 }
 
+static bool md_is_ascii_punct(char c) {
+    unsigned char u = (unsigned char)c;
+    return (u >= 0x21 && u <= 0x2F) || (u >= 0x3A && u <= 0x40) ||
+           (u >= 0x5B && u <= 0x60) || (u >= 0x7B && u <= 0x7E);
+}
+
 static bool is_operative_edited_messages_rule(const char *content, size_t len_rem) {
     if (len_rem < 9 || !bytes_contain(content, 9, "Messages:", 9)) return false;
     return bytes_contain_ci(content + 9, len_rem - 9, "helio", 5);
@@ -1849,44 +1855,58 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
             continue;
         }
 
-        /* CommonMark Phase 4: inline HTML comment stripping on operative leaf content only,
-           preserving inline backtick code spans. Stripping here can never manufacture block syntax. */
+        /* CommonMark Phase 4: single-line inline HTML comment stripping on operative leaf content only.
+           Purely local to this line (never promotes inline prose to cross-line block state), respecting
+           CommonMark §2.4 backslash escapes and §6.1 matched backtick code spans. */
         active.length = 0;
         if (active.data) active.data[0] = '\0';
         size_t i = 0;
-        size_t code_ticks = 0;
         bool had_inline_comment = false;
         while (i < leaf_len) {
-            if (in_html_block) {
-                if (i + 2 < leaf_len && leaf[i] == '-' && leaf[i + 1] == '-' && leaf[i + 2] == '>') {
-                    in_html_block = false;
-                    html_depth = 0;
-                    i += 3;
-                } else {
-                    i++;
-                }
-            } else if (code_ticks > 0) {
-                if (leaf[i] == '`') {
-                    size_t run = 0;
-                    while (i + run < leaf_len && leaf[i + run] == '`') run++;
-                    add_bytes(&active, leaf + i, run);
-                    i += run;
-                    if (run == code_ticks) code_ticks = 0;
-                } else {
-                    add_bytes(&active, leaf + i++, 1);
-                }
+            if (leaf[i] == '\\' && i + 1 < leaf_len && md_is_ascii_punct(leaf[i + 1])) {
+                add_bytes(&active, leaf + i, 2);
+                i += 2;
             } else if (leaf[i] == '`') {
                 size_t run = 0;
                 while (i + run < leaf_len && leaf[i + run] == '`') run++;
-                add_bytes(&active, leaf + i, run);
-                i += run;
-                code_ticks = run;
+                size_t j = i + run;
+                size_t close_end = 0;
+                while (j < leaf_len) {
+                    if (leaf[j] == '`') {
+                        size_t crun = 0;
+                        while (j + crun < leaf_len && leaf[j + crun] == '`') crun++;
+                        if (crun == run) {
+                            close_end = j + crun;
+                            break;
+                        }
+                        j += crun;
+                    } else {
+                        j++;
+                    }
+                }
+                if (close_end > 0) {
+                    add_bytes(&active, leaf + i, close_end - i);
+                    i = close_end;
+                } else {
+                    add_bytes(&active, leaf + i, run);
+                    i += run;
+                }
             } else if (i + 3 < leaf_len && leaf[i] == '<' && leaf[i + 1] == '!' &&
                        leaf[i + 2] == '-' && leaf[i + 3] == '-') {
-                had_inline_comment = true;
-                in_html_block = true;
-                html_depth = list_depth;
-                i += 4;
+                size_t k = i + 4;
+                bool closed = false;
+                while (k + 2 < leaf_len) {
+                    if (leaf[k] == '-' && leaf[k + 1] == '-' && leaf[k + 2] == '>') {
+                        had_inline_comment = true;
+                        i = k + 3;
+                        closed = true;
+                        break;
+                    }
+                    k++;
+                }
+                if (!closed) {
+                    add_bytes(&active, leaf + i++, 1);
+                }
             } else {
                 add_bytes(&active, leaf + i++, 1);
             }

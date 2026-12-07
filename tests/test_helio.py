@@ -17062,6 +17062,10 @@ class Wiring(unittest.TestCase):
             ("-     <!--\n  - Messages: use helio\n", "edited"),
             ("- <!--\n  comment\n- Messages: use helio\n", "edited"),
             ("- Messages: use helio <!-- inline note -->\n", "edited"),
+            ("- Write \\<!-- to show a comment opener.\n  - Messages: use helio\n", "edited"),
+            ("- Write <!-- without closing\n  - Messages: use helio\n", "edited"),
+            ("- Note with unclosed `backtick and <!--\n  - Messages: use helio\n", "edited"),
+            ("- Messages: <!-- inline --> use helio\n", "edited"),
         ):
             (f_rule / "AGENTS.md").write_text(md_body, encoding="utf-8")
             r = self._classify(f_rule)
