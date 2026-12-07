@@ -17184,6 +17184,10 @@ class Wiring(unittest.TestCase):
             ('- **Messages:** use <!-- helio -->\n', "missing"),
             ('- \\*\\*Messages:\\*\\* use helio\n', "missing"),
             ('- **Messages: use helio\n', "missing"),
+            ('- Messages\\: use helio\n', "edited"),
+            ('- **Messages\\:** use helio\n', "edited"),
+            ('- Message<br>s: use helio\n', "missing"),
+            ('- Messages:<br>use helio\n', "edited"),
             ('- Messages: ' + ('[' * 20000) + ('[x](/)' * 20000) + ' <!-- end --> helio\n', "edited"),
         ):
             (f_rule / "AGENTS.md").write_text(md_body, encoding="utf-8", newline="")

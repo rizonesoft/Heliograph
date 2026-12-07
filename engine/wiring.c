@@ -2782,7 +2782,12 @@ static void strip_and_check_agents_paragraph(const char *p, size_t n, const md_r
     size_t i = 0;
     while (i < n && !active->failed) {
         if (p[i] == '\\' && i + 1 < n && md_is_ascii_punct(p[i + 1])) {
-            add_bytes(active, p + i, 2);
+            char esc = p[i + 1];
+            if (esc == '*' || esc == '_' || esc == '`') {
+                add_bytes(active, p + i, 2);
+            } else {
+                add_bytes(active, p + i + 1, 1);
+            }
             i += 2;
         } else if (p[i] == '`') {
             size_t run = 0;
@@ -2836,6 +2841,16 @@ static void strip_and_check_agents_paragraph(const char *p, size_t n, const md_r
                 size_t rem_sq = (last_sq > i) ? (last_sq - i) : 0;
                 size_t tlen = md_match_html_open_tag(p + i, n - i, true, rem_gt, rem_dq, rem_sq);
                 if (tlen > 0) {
+                    size_t te = i + 1;
+                    while (te < i + tlen &&
+                           ((p[te] >= 'A' && p[te] <= 'Z') || (p[te] >= 'a' && p[te] <= 'z') ||
+                            (p[te] >= '0' && p[te] <= '9') || p[te] == '-')) {
+                        te++;
+                    }
+                    if (md_tag_eq_ci(p + i + 1, te - (i + 1), "br") ||
+                        md_tag_eq_ci(p + i + 1, te - (i + 1), "hr")) {
+                        add_bytes(active, "\n", 1);
+                    }
                     i += tlen;
                     continue;
                 }
