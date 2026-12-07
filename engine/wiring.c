@@ -1615,14 +1615,17 @@ static size_t md_leading_indent(const char *line, size_t n, size_t *idx_out) {
    cannot interrupt an open paragraph. */
 static int md_parse_list_item(const char *line, size_t n, size_t start, size_t start_col,
                               size_t *content_idx_out, size_t *content_col_out,
-                              bool *can_interrupt_out) {
+                              bool *can_interrupt_out, char *delim_out) {
     size_t i = start;
     size_t col = start_col;
     bool is_ordered = false;
     unsigned start_num = 0;
+    char delim = 0;
     if (can_interrupt_out) *can_interrupt_out = false;
+    if (delim_out) *delim_out = 0;
     if (i >= n) return 0;
     if (line[i] == '-' || line[i] == '*' || line[i] == '+') {
+        delim = line[i];
         i++;
         col++;
     } else if (line[i] >= '0' && line[i] <= '9') {
@@ -1634,6 +1637,7 @@ static int md_parse_list_item(const char *line, size_t n, size_t start, size_t s
             col++;
         }
         if (i >= n || (line[i] != '.' && line[i] != ')')) return 0;
+        delim = line[i];
         i++;
         col++;
     } else {
@@ -1641,6 +1645,7 @@ static int md_parse_list_item(const char *line, size_t n, size_t start, size_t s
     }
     /* Must be followed by at least one space/tab or end of line. */
     if (i < n && line[i] != ' ' && line[i] != '\t') return 0;
+    if (delim_out) *delim_out = delim;
     size_t after_marker_col = col;
     while (i < n && (line[i] == ' ' || line[i] == '\t')) {
         if (line[i] == ' ') col++;
@@ -1712,8 +1717,74 @@ static bool md_tag_eq_ci(const char *s, size_t n, const char *lit) {
     return i == n;
 }
 
-/* CommonMark 0.31.2 §4.6 HTML block start conditions (Types 1-6, all of which can interrupt paragraphs). */
-static int md_html_block_start(const char *s, size_t n) {
+/* CommonMark 0.31.2 §4.6 HTML block Type 7: complete open or closing tag followed only by optional spaces/tabs.
+   Cannot interrupt an open paragraph. */
+static bool md_is_html_type7_line(const char *s, size_t n) {
+    if (n < 3 || s[0] != '<') return false;
+    size_t i = 1;
+    bool closing = false;
+    if (s[i] == '/') {
+        closing = true;
+        i++;
+    }
+    if (i >= n || !((s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z'))) return false;
+    i++;
+    while (i < n && ((s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z') ||
+                     (s[i] >= '0' && s[i] <= '9') || s[i] == '-')) {
+        i++;
+    }
+    if (closing) {
+        while (i < n && (s[i] == ' ' || s[i] == '\t')) i++;
+        if (i >= n || s[i] != '>') return false;
+        i++;
+    } else {
+        /* Optional attributes per CommonMark §6.6 open tag. */
+        while (i < n) {
+            size_t ws = i;
+            while (i < n && (s[i] == ' ' || s[i] == '\t')) i++;
+            if (i < n && s[i] == '>') { i++; break; }
+            if (i + 1 < n && s[i] == '/' && s[i + 1] == '>') { i += 2; break; }
+            if (i == ws || i >= n) return false;
+            /* Attribute name: [A-Za-z_:][A-Za-z0-9_.:-]* */
+            char c = s[i];
+            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == ':')) return false;
+            i++;
+            while (i < n && ((s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z') ||
+                             (s[i] >= '0' && s[i] <= '9') || s[i] == '_' || s[i] == '.' ||
+                             s[i] == ':' || s[i] == '-')) {
+                i++;
+            }
+            size_t saved = i;
+            while (i < n && (s[i] == ' ' || s[i] == '\t')) i++;
+            if (i < n && s[i] == '=') {
+                i++;
+                while (i < n && (s[i] == ' ' || s[i] == '\t')) i++;
+                if (i >= n) return false;
+                if (s[i] == '\'' || s[i] == '"') {
+                    char q = s[i++];
+                    while (i < n && s[i] != q) i++;
+                    if (i >= n) return false;
+                    i++;
+                } else {
+                    size_t vstart = i;
+                    while (i < n && s[i] != ' ' && s[i] != '\t' && s[i] != '"' && s[i] != '\'' &&
+                           s[i] != '=' && s[i] != '<' && s[i] != '>' && s[i] != '`') {
+                        i++;
+                    }
+                    if (i == vstart) return false;
+                }
+            } else {
+                i = saved;
+            }
+        }
+        if (i == 0 || s[i - 1] != '>') return false;
+    }
+    while (i < n && (s[i] == ' ' || s[i] == '\t')) i++;
+    return i == n;
+}
+
+/* CommonMark 0.31.2 §4.6 HTML block start conditions (Types 1-6 can interrupt paragraphs; Type 7 only when allow_type7). */
+static int md_html_block_start(const char *s, size_t n, bool allow_type7) {
     if (n < 2 || s[0] != '<') return 0;
     if (n >= 4 && s[1] == '!' && s[2] == '-' && s[3] == '-') return 2;
     if (s[1] == '?') return 3;
@@ -1740,19 +1811,21 @@ static int md_html_block_start(const char *s, size_t n) {
          md_tag_eq_ci(s + tstart, tlen, "style") || md_tag_eq_ci(s + tstart, tlen, "textarea"))) {
         return 1;
     }
-    if (!after_type6) return 0;
-    static const char *const type6_tags[] = {
-        "address", "article", "aside", "base", "basefont", "blockquote", "body", "caption",
-        "center", "col", "colgroup", "dd", "details", "dialog", "dir", "div", "dl", "dt",
-        "fieldset", "figcaption", "figure", "footer", "form", "frame", "frameset",
-        "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "hr", "html", "iframe",
-        "legend", "li", "link", "main", "menu", "menuitem", "nav", "noframes", "ol",
-        "optgroup", "option", "p", "param", "search", "section", "summary", "table",
-        "tbody", "td", "tfoot", "th", "thead", "title", "tr", "track", "ul"
-    };
-    for (size_t k = 0; k < sizeof(type6_tags) / sizeof(type6_tags[0]); k++) {
-        if (md_tag_eq_ci(s + tstart, tlen, type6_tags[k])) return 6;
+    if (after_type6) {
+        static const char *const type6_tags[] = {
+            "address", "article", "aside", "base", "basefont", "blockquote", "body", "caption",
+            "center", "col", "colgroup", "dd", "details", "dialog", "dir", "div", "dl", "dt",
+            "fieldset", "figcaption", "figure", "footer", "form", "frame", "frameset",
+            "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "hr", "html", "iframe",
+            "legend", "li", "link", "main", "menu", "menuitem", "nav", "noframes", "ol",
+            "optgroup", "option", "p", "param", "search", "section", "summary", "table",
+            "tbody", "td", "tfoot", "th", "thead", "title", "tr", "track", "ul"
+        };
+        for (size_t k = 0; k < sizeof(type6_tags) / sizeof(type6_tags[0]); k++) {
+            if (md_tag_eq_ci(s + tstart, tlen, type6_tags[k])) return 6;
+        }
     }
+    if (allow_type7 && md_is_html_type7_line(s, n)) return 7;
     return 0;
 }
 
@@ -1924,6 +1997,7 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
     size_t html_depth = 0;
     bool in_blockquote = false;
     size_t list_cols[32] = {0};
+    char list_delim[32] = {0};
     size_t list_depth = 0;
     size_t empty_pushed = 0;
     text para = {0};
@@ -1966,13 +2040,13 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
             }
         }
 
-        /* CommonMark §4.6 Types 1-6 / §5.2: HTML blocks live inside their enclosing container depth.
-           Types 1-5 end on the first line matching their closing delimiter; Type 6 ends on a blank line. */
+        /* CommonMark §4.6 Types 1-7 / §5.2: HTML blocks live inside their enclosing container depth.
+           Types 1-5 end on the first line matching their closing delimiter; Types 6-7 end on a blank line. */
         if (html_block_kind > 0) {
             size_t h_start = 0;
             size_t h_indent = md_leading_indent(line, llen, &h_start);
             if (h_start >= llen) {
-                if (html_block_kind == 6) {
+                if (html_block_kind == 6 || html_block_kind == 7) {
                     html_block_kind = 0;
                     html_depth = 0;
                 }
@@ -2033,20 +2107,23 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
         }
 
         /* Check whether this line starts a paragraph-interrupting block at cand_depth:
-           thematic break, list item (per §5.2 interruption rule when para is open), fenced code,
-           HTML block Types 1-6 (§4.6), ATX heading, blockquote, or setext underline. */
+           thematic break, list item (per §5.2 interruption rule + sibling-list continuation when para is open),
+           fenced code, HTML block Types 1-6 (or Type 7 when no paragraph is open), ATX heading, blockquote,
+           or setext underline. */
         const char *raw_leaf = line + start_idx;
         size_t raw_leaf_len = llen - start_idx;
         bool starts_thematic = md_is_thematic_break(raw_leaf, raw_leaf_len);
         size_t probe_idx = 0, probe_col = 0;
         bool probe_can_interrupt = false;
-        int probe_list = starts_thematic ? 0 : md_parse_list_item(line, llen, start_idx, indent, &probe_idx, &probe_col, &probe_can_interrupt);
-        bool list_interrupts = (probe_list != 0) && (para.length == 0 || probe_can_interrupt);
+        char probe_delim = 0;
+        int probe_list = starts_thematic ? 0 : md_parse_list_item(line, llen, start_idx, indent, &probe_idx, &probe_col, &probe_can_interrupt, &probe_delim);
+        bool is_sibling = (probe_list != 0) && (cand_depth < list_depth) && (list_delim[cand_depth] == probe_delim);
+        bool list_interrupts = (probe_list != 0) && (para.length == 0 || probe_can_interrupt || is_sibling);
         char fch = 0;
         size_t flen = 0;
         bool extra = false;
         bool starts_fence = (!starts_thematic && !list_interrupts) && md_fence_marker(raw_leaf, raw_leaf_len, &fch, &flen, &extra);
-        int starts_html = (!starts_thematic && !list_interrupts) ? md_html_block_start(raw_leaf, raw_leaf_len) : 0;
+        int starts_html = (!starts_thematic && !list_interrupts) ? md_html_block_start(raw_leaf, raw_leaf_len, para.length == 0) : 0;
         bool starts_atx = (!starts_thematic && !list_interrupts) && md_is_atx_heading(raw_leaf, raw_leaf_len);
         bool starts_bq = (!starts_thematic && !list_interrupts) && raw_leaf_len > 0 && raw_leaf[0] == '>';
         bool starts_setext = (!starts_thematic && !list_interrupts && para.length > 0) && md_is_setext_underline(raw_leaf, raw_leaf_len);
@@ -2097,11 +2174,14 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
                 is_thematic = true;
                 break;
             }
-            int mk = md_parse_list_item(line, llen, cur_idx, cur_col, &content_idx, &content_col, NULL);
+            char mdelim = 0;
+            int mk = md_parse_list_item(line, llen, cur_idx, cur_col, &content_idx, &content_col, NULL, &mdelim);
             if (mk == 0) break;
             is_list = true;
             if (list_depth < 32) {
-                list_cols[list_depth++] = content_col;
+                list_cols[list_depth] = content_col;
+                list_delim[list_depth] = mdelim;
+                list_depth++;
                 pushed_here++;
             }
             cur_idx = content_idx;
@@ -2118,7 +2198,7 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
         empty_pushed = empty_marker ? pushed_here : 0;
         if (code_after_marker || empty_marker || is_thematic) continue;
 
-        /* CommonMark Phase 3: leaf block openers on raw container content (fenced code, HTML blocks 1-6, ATX heading, blockquote). */
+        /* CommonMark Phase 3: leaf block openers on raw container content (fenced code, HTML blocks 1-7, ATX heading, blockquote). */
         const char *leaf = line + cur_idx;
         size_t leaf_len = llen - cur_idx;
         if (md_fence_marker(leaf, leaf_len, &fch, &flen, &extra)) {
@@ -2128,9 +2208,9 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
             fence_depth = list_depth;
             continue;
         }
-        int hk = md_html_block_start(leaf, leaf_len);
+        int hk = md_html_block_start(leaf, leaf_len, true);
         if (hk > 0) {
-            if (hk == 6 || !md_html_block_ends(leaf, leaf_len, hk)) {
+            if (hk == 6 || hk == 7 || !md_html_block_ends(leaf, leaf_len, hk)) {
                 html_block_kind = hk;
                 html_depth = list_depth;
             }
