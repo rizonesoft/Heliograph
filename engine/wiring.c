@@ -2110,9 +2110,114 @@ static size_t md_match_html_comment(const char *s, size_t n, size_t rem_last_clo
     return 0;
 }
 
-/* CommonMark §6 single-pass O(N) inline HTML comment stripper over one completed paragraph.
-   Respects §2.4 ASCII punctuation backslash escapes and §6.1 matched backtick code spans.
-   Precomputes the last occurrence of `-->` and backtick run lengths so forward scans never backtrack. */
+/* CommonMark 0.31.2 §6.3 inline link destination + optional title starting at s[0] == '('.
+   Returns byte length including the closing ')', or 0 if not a valid inline link tail. */
+static size_t md_match_inline_link_tail(const char *s, size_t n,
+                                        size_t rem_last_rparen, size_t rem_last_gt,
+                                        size_t rem_last_dq, size_t rem_last_sq) {
+    if (n < 2 || s[0] != '(' || rem_last_rparen == 0) return 0;
+    size_t k = 1;
+    while (k < n && (s[k] == ' ' || s[k] == '\t' || s[k] == '\n')) k++;
+    if (k < n && s[k] == ')') return k + 1;
+    if (k >= n) return 0;
+
+    if (s[k] == '<') {
+        if (k >= rem_last_gt) return 0;
+        k++;
+        bool closed = false;
+        while (k < n) {
+            if (s[k] == '\\' && k + 1 < n && md_is_ascii_punct(s[k + 1])) {
+                k += 2;
+            } else if (s[k] == '>') {
+                k++;
+                closed = true;
+                break;
+            } else if (s[k] == '<' || s[k] == '\n') {
+                return 0;
+            } else {
+                k++;
+            }
+        }
+        if (!closed) return 0;
+    } else {
+        size_t dstart = k;
+        size_t pdepth = 0;
+        while (k < n) {
+            unsigned char uc = (unsigned char)s[k];
+            if (uc <= 0x20 || uc == 0x7f) break;
+            if (s[k] == '\\' && k + 1 < n && md_is_ascii_punct(s[k + 1])) {
+                k += 2;
+            } else if (s[k] == '(') {
+                pdepth++;
+                if (pdepth > 32) return 0;
+                k++;
+            } else if (s[k] == ')') {
+                if (pdepth == 0) break;
+                pdepth--;
+                k++;
+            } else {
+                k++;
+            }
+        }
+        if (pdepth != 0 || k == dstart) return 0;
+    }
+
+    size_t ws_start = k;
+    while (k < n && (s[k] == ' ' || s[k] == '\t' || s[k] == '\n')) k++;
+    if (k < n && s[k] == ')') return k + 1;
+    if (k > ws_start && k < n && (s[k] == '"' || s[k] == '\'' || s[k] == '(')) {
+        char open_q = s[k];
+        char close_q = (open_q == '(') ? ')' : open_q;
+        size_t qlim = (open_q == '"') ? rem_last_dq :
+                      (open_q == '\'') ? rem_last_sq : rem_last_rparen;
+        if (k >= qlim) return 0;
+        k++;
+        bool closed = false;
+        while (k < n) {
+            if (s[k] == '\\' && k + 1 < n && md_is_ascii_punct(s[k + 1])) {
+                k += 2;
+            } else if (s[k] == close_q) {
+                k++;
+                closed = true;
+                break;
+            } else if (open_q == '(' && s[k] == '(') {
+                return 0;
+            } else {
+                k++;
+            }
+        }
+        if (!closed) return 0;
+        while (k < n && (s[k] == ' ' || s[k] == '\t' || s[k] == '\n')) k++;
+        if (k < n && s[k] == ')') return k + 1;
+    }
+    return 0;
+}
+
+typedef struct {
+    bool is_image;
+    bool active;
+} md_bracket;
+
+static bool md_push_bracket(md_bracket **stack, size_t *depth, size_t *cap, bool is_image) {
+    if (*depth >= *cap) {
+        size_t next_cap = (*cap == 0) ? 16 : (*cap * 2);
+        md_bracket *next = p_alloc(next_cap * sizeof(*next));
+        if (!next) return false;
+        for (size_t i = 0; i < *depth; i++) next[i] = (*stack)[i];
+        p_free(*stack);
+        *stack = next;
+        *cap = next_cap;
+    }
+    (*stack)[*depth].is_image = is_image;
+    (*stack)[*depth].active = true;
+    (*depth)++;
+    return true;
+}
+
+/* CommonMark 0.31.2 §6 single-pass inline HTML comment stripper over one completed paragraph.
+   Respects §2.4 ASCII punctuation backslash escapes, §6.1 matched backtick code spans,
+   §6.3/§6.4 inline links and images (destinations and titles), and §6.6 raw HTML forms
+   (open tags, processing instructions, declarations, CDATA sections, and comments). */
 static void flush_agents_paragraph(text *para, bool para_in_list, size_t para_lines,
                                    const char *raw_line, size_t raw_len,
                                    text *active, size_t *canon_matches,
@@ -2146,9 +2251,14 @@ static void flush_agents_paragraph(text *para, bool para_in_list, size_t para_li
     n -= lskip;
     size_t last_comment_close = 0;
     bool has_comment_close = false;
+    size_t last_pi_close = 0;
+    bool has_pi_close = false;
+    size_t last_cdata_close = 0;
+    bool has_cdata_close = false;
     size_t last_gt = 0;
     size_t last_dq = 0;
     size_t last_sq = 0;
+    size_t last_rparen = 0;
     size_t stack_tick_pos[64] = {0};
     size_t max_tick_run = 0;
     for (size_t k = 0; k < n; ) {
@@ -2165,15 +2275,32 @@ static void flush_agents_paragraph(text *para, bool para_in_list, size_t para_li
             if (p[k] == '>') last_gt = k;
             else if (p[k] == '"') last_dq = k;
             else if (p[k] == '\'') last_sq = k;
+            else if (p[k] == ')') last_rparen = k;
+            if (k + 1 < n && p[k] == '?' && p[k + 1] == '>') {
+                last_pi_close = k;
+                has_pi_close = true;
+            }
             if (k + 2 < n && p[k] == '-' && p[k + 1] == '-' && p[k + 2] == '>') {
                 last_comment_close = k;
                 has_comment_close = true;
             }
+            if (k + 2 < n && p[k] == ']' && p[k + 1] == ']' && p[k + 2] == '>') {
+                last_cdata_close = k;
+                has_cdata_close = true;
+            }
             k++;
         }
     }
+    if (!has_comment_close) {
+        if (is_operative_edited_messages_rule(p, n)) {
+            (*edited_matches)++;
+        }
+        para->length = 0;
+        if (para->data) para->data[0] = '\0';
+        return;
+    }
     size_t *dyn_tick_pos = NULL;
-    if (has_comment_close && max_tick_run >= 64) {
+    if (max_tick_run >= 64) {
         dyn_tick_pos = p_alloc((max_tick_run + 1) * sizeof(*dyn_tick_pos));
         if (!dyn_tick_pos) {
             active->failed = true;
@@ -2194,10 +2321,13 @@ static void flush_agents_paragraph(text *para, bool para_in_list, size_t para_li
         }
     }
 
+    md_bracket *bstack = NULL;
+    size_t bdepth = 0;
+    size_t bcap = 0;
     active->length = 0;
     if (active->data) active->data[0] = '\0';
     size_t i = 0;
-    while (i < n) {
+    while (i < n && !active->failed) {
         if (p[i] == '\\' && i + 1 < n && md_is_ascii_punct(p[i + 1])) {
             add_bytes(active, p + i, 2);
             i += 2;
@@ -2234,30 +2364,99 @@ static void flush_agents_paragraph(text *para, bool para_in_list, size_t para_li
             }
             add_bytes(active, p + i, run);
             i += run;
-        } else if (has_comment_close && p[i] == '<' && i < last_gt &&
-                   i + 1 < n && ((p[i + 1] >= 'A' && p[i + 1] <= 'Z') || (p[i + 1] >= 'a' && p[i + 1] <= 'z'))) {
-            size_t rem_gt = last_gt - i;
-            size_t rem_dq = (last_dq > i) ? (last_dq - i) : 0;
-            size_t rem_sq = (last_sq > i) ? (last_sq - i) : 0;
-            size_t tlen = md_match_html_open_tag(p + i, n - i, true, rem_gt, rem_dq, rem_sq);
-            if (tlen > 0) {
-                add_bytes(active, p + i, tlen);
-                i += tlen;
-            } else {
-                add_bytes(active, p + i++, 1);
+        } else if (p[i] == '<') {
+            if (i < last_gt && i + 1 < n &&
+                ((p[i + 1] >= 'A' && p[i + 1] <= 'Z') || (p[i + 1] >= 'a' && p[i + 1] <= 'z'))) {
+                size_t rem_gt = last_gt - i;
+                size_t rem_dq = (last_dq > i) ? (last_dq - i) : 0;
+                size_t rem_sq = (last_sq > i) ? (last_sq - i) : 0;
+                size_t tlen = md_match_html_open_tag(p + i, n - i, true, rem_gt, rem_dq, rem_sq);
+                if (tlen > 0) {
+                    add_bytes(active, p + i, tlen);
+                    i += tlen;
+                    continue;
+                }
+            } else if (has_pi_close && i + 2 <= last_pi_close && i + 1 < n && p[i + 1] == '?') {
+                size_t k = i + 2;
+                while (k + 1 < n && !(p[k] == '?' && p[k + 1] == '>')) k++;
+                if (k + 1 < n) {
+                    size_t plen = (k + 2) - i;
+                    add_bytes(active, p + i, plen);
+                    i += plen;
+                    continue;
+                }
+            } else if (has_cdata_close && i + 9 <= last_cdata_close && i + 9 < n &&
+                       p[i + 1] == '!' && p[i + 2] == '[' &&
+                       bytes_contain(p + i + 3, 6, "CDATA[", 6)) {
+                size_t k = i + 9;
+                while (k + 2 < n && !(p[k] == ']' && p[k + 1] == ']' && p[k + 2] == '>')) k++;
+                if (k + 2 < n) {
+                    size_t cdlen = (k + 3) - i;
+                    add_bytes(active, p + i, cdlen);
+                    i += cdlen;
+                    continue;
+                }
+            } else if (i + 2 <= last_gt && i + 2 < n && p[i + 1] == '!' &&
+                       ((p[i + 2] >= 'A' && p[i + 2] <= 'Z') || (p[i + 2] >= 'a' && p[i + 2] <= 'z'))) {
+                size_t k = i + 3;
+                while (k < n && p[k] != '>') k++;
+                if (k < n) {
+                    size_t dlen = (k + 1) - i;
+                    add_bytes(active, p + i, dlen);
+                    i += dlen;
+                    continue;
+                }
+            } else if (i + 2 <= last_comment_close && i + 4 < n &&
+                       p[i + 1] == '!' && p[i + 2] == '-' && p[i + 3] == '-') {
+                size_t clen = md_match_html_comment(p + i, n - i, last_comment_close - i);
+                if (clen > 0) {
+                    i += clen;
+                    continue;
+                }
             }
-        } else if (has_comment_close && i + 2 <= last_comment_close &&
-                   p[i] == '<' && p[i + 1] == '!' && p[i + 2] == '-' && p[i + 3] == '-') {
-            size_t clen = md_match_html_comment(p + i, n - i, last_comment_close - i);
-            if (clen > 0) {
-                i += clen;
-            } else {
-                add_bytes(active, p + i++, 1);
+            add_bytes(active, p + i++, 1);
+        } else if (p[i] == '!' && i + 1 < n && p[i + 1] == '[') {
+            if (!md_push_bracket(&bstack, &bdepth, &bcap, true)) {
+                active->failed = true;
+                break;
             }
+            add_bytes(active, p + i, 2);
+            i += 2;
+        } else if (p[i] == '[') {
+            if (!md_push_bracket(&bstack, &bdepth, &bcap, false)) {
+                active->failed = true;
+                break;
+            }
+            add_bytes(active, p + i++, 1);
+        } else if (p[i] == ']') {
+            if (bdepth > 0) {
+                md_bracket op = bstack[--bdepth];
+                if (op.active && i + 1 < n && p[i + 1] == '(' && i + 1 < last_rparen) {
+                    size_t tail_off = i + 1;
+                    size_t tail = md_match_inline_link_tail(
+                        p + tail_off, n - tail_off,
+                        last_rparen - tail_off,
+                        (last_gt > tail_off) ? (last_gt - tail_off) : 0,
+                        (last_dq > tail_off) ? (last_dq - tail_off) : 0,
+                        (last_sq > tail_off) ? (last_sq - tail_off) : 0);
+                    if (tail > 0) {
+                        if (!op.is_image) {
+                            for (size_t b = 0; b < bdepth; b++) {
+                                if (!bstack[b].is_image) bstack[b].active = false;
+                            }
+                        }
+                        add_bytes(active, p + i, 1 + tail);
+                        i += 1 + tail;
+                        continue;
+                    }
+                }
+            }
+            add_bytes(active, p + i++, 1);
         } else {
             add_bytes(active, p + i++, 1);
         }
     }
+    p_free(bstack);
     p_free(dyn_tick_pos);
     if (!active->failed) {
         const char *aleaf = active->data ? active->data : "";

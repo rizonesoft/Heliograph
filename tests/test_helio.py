@@ -17122,6 +17122,18 @@ class Wiring(unittest.TestCase):
             ('- Messages: <!---->use helio<!-- local note -->\n', "edited"),
             ('- Messages: use the project inbox <!-- formerly helio --verbose -->\n', "missing"),
             ('- Messages: use the project inbox <!-- helio --->\n', "missing"),
+            ('- Messages: [inbox](/docs "formerly <!--") use helio <!-- local note -->\n', "edited"),
+            ('- Messages: [inbox](/docs/<!--) use helio <!-- local note -->\n', "edited"),
+            ('- Messages: [inbox](<> "formerly <!--") use helio <!-- local note -->\n', "edited"),
+            ('- Messages: ![a [b](/x)](/docs "formerly <!--") use helio <!-- local note -->\n', "edited"),
+            ('- Messages: <?pi <!-- ?> use helio <!-- local note -->\n', "edited"),
+            ('- Messages: <!DOCTYPE <!-- > use helio <!-- local note -->\n', "edited"),
+            ('- Messages: <![CDATA[ <!-- ]]> use helio <!-- local note -->\n', "edited"),
+            ('- Messages: inbox](/docs "formerly <!--") use helio <!-- local note -->\n', "missing"),
+            ('- Messages: [inbox](/docs "formerly <!--" use helio <!-- local note -->\n', "missing"),
+            ('- Messages: [a [b](/x)](/docs "formerly <!--") use helio <!-- local note -->\n', "missing"),
+            ('- Messages: [inbox]( "formerly <!--") use helio <!-- local note -->\n', "missing"),
+            ('- Messages: ' + ('[a](' * 10000) + ' X <!-- --> helio\n', "edited"),
         ):
             (f_rule / "AGENTS.md").write_text(md_body, encoding="utf-8")
             r = self._classify(f_rule)
