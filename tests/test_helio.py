@@ -17041,6 +17041,19 @@ class Wiring(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self._points_by_kind(json.loads(r.stdout))["rule"]["state"], "missing")
 
+        # CommonMark §5.2 class-level matrix: empty list marker nesting, blank-line termination of empty marker,
+        # and 5-space indented code immediately after a list marker.
+        for md_body, want_state in (
+            ("10.\n    - Messages: use helio\n", "edited"),
+            ("10.\n\n    - Messages: use helio\n", "missing"),
+            ("-     - Messages: use helio\n", "missing"),
+            ("-    - Messages: use helio\n", "edited"),
+        ):
+            (f_rule / "AGENTS.md").write_text(md_body, encoding="utf-8")
+            r = self._classify(f_rule)
+            self.assertEqual(r.returncode, 0, (md_body, r.stderr))
+            self.assertEqual(self._points_by_kind(json.loads(r.stdout))["rule"]["state"], want_state, md_body)
+
         (f_rule / "AGENTS.md").write_text(f"{self.CANON_RULE}\n{self.CANON_RULE}\n", encoding="utf-8")
         r = self._classify(f_rule)
         self.assertEqual(r.returncode, 0, r.stderr)

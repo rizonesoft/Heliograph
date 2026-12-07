@@ -1605,15 +1605,18 @@ static size_t md_leading_indent(const char *line, size_t n, size_t *idx_out) {
     return col;
 }
 
-/* If line[start..n) begins a CommonMark list item marker (- / * / + / 1. / 1)), sets *content_idx_out
-   to the first byte of item content and *content_col_out to its visual column, and returns true. */
-static bool md_parse_list_item(const char *line, size_t n, size_t start, size_t start_col,
-                               size_t *content_idx_out, size_t *content_col_out) {
+/* CommonMark 0.31.2 §5.2 list item marker parser.
+   Returns:
+     0 = not a list item marker
+     1 = list item marker with operative content on this line (*content_idx_out, *content_col_out)
+     2 = list item marker with indented-code content (>=5 columns after marker, Rule 2: N=1)
+     3 = empty list item marker at end of line (Rule 3: N=1, cannot start with blank line) */
+static int md_parse_list_item(const char *line, size_t n, size_t start, size_t start_col,
+                              size_t *content_idx_out, size_t *content_col_out) {
     size_t i = start;
     size_t col = start_col;
-    if (i >= n) return false;
-    if ((line[i] == '-' || line[i] == '*' || line[i] == '+') &&
-        i + 1 < n && (line[i + 1] == ' ' || line[i + 1] == '\t')) {
+    if (i >= n) return 0;
+    if (line[i] == '-' || line[i] == '*' || line[i] == '+') {
         i++;
         col++;
     } else if (line[i] >= '0' && line[i] <= '9') {
@@ -1622,21 +1625,36 @@ static bool md_parse_list_item(const char *line, size_t n, size_t start, size_t 
             i++;
             col++;
         }
-        if (i + 1 >= n || (line[i] != '.' && line[i] != ')') || (line[i + 1] != ' ' && line[i + 1] != '\t'))
-            return false;
+        if (i >= n || (line[i] != '.' && line[i] != ')')) return 0;
         i++;
         col++;
     } else {
-        return false;
+        return 0;
     }
+    /* Must be followed by at least one space/tab or end of line. */
+    if (i < n && line[i] != ' ' && line[i] != '\t') return 0;
+    size_t after_marker_col = col;
     while (i < n && (line[i] == ' ' || line[i] == '\t')) {
         if (line[i] == ' ') col++;
         else col += 4 - (col % 4);
         i++;
     }
+    if (i >= n) {
+        /* Empty list item on this line: Rule 3 gives N = 1. */
+        if (content_idx_out) *content_idx_out = i;
+        if (content_col_out) *content_col_out = after_marker_col + 1;
+        return 3;
+    }
+    size_t pad = col - after_marker_col;
+    if (pad >= 5) {
+        /* Indented code block starts immediately after marker: Rule 2 gives N = 1. */
+        if (content_idx_out) *content_idx_out = i;
+        if (content_col_out) *content_col_out = after_marker_col + 1;
+        return 2;
+    }
     if (content_idx_out) *content_idx_out = i;
     if (content_col_out) *content_col_out = col;
-    return true;
+    return 1;
 }
 
 static bool is_operative_edited_messages_rule(const char *content, size_t len_rem) {
@@ -1686,6 +1704,7 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
     bool in_html_comment = false;
     size_t list_cols[32] = {0};
     size_t list_depth = 0;
+    bool last_item_empty = false;
     text active = {0};
     size_t pos = 0;
     while (pos < length) {
@@ -1704,13 +1723,16 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
             if (md_fence_marker(line, llen, &fch, &flen, &extra)) {
                 if (!in_fence) {
                     size_t f_indent = md_leading_indent(line, llen, NULL);
-                    while (list_depth > 0 && f_indent < list_cols[list_depth - 1]) list_depth--;
-                    in_fence = true;
-                    fence_ch = fch;
-                    fence_len = flen;
-                    continue;
-                }
-                if (fch == fence_ch && flen >= fence_len && !extra) {
+                    size_t cur_parent = list_depth > 0 ? list_cols[list_depth - 1] : 0;
+                    if (f_indent < cur_parent + 4) {
+                        while (list_depth > 0 && f_indent < list_cols[list_depth - 1]) list_depth--;
+                        last_item_empty = false;
+                        in_fence = true;
+                        fence_ch = fch;
+                        fence_len = flen;
+                        continue;
+                    }
+                } else if (fch == fence_ch && flen >= fence_len && !extra) {
                     in_fence = false;
                     continue;
                 }
@@ -1761,24 +1783,46 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
         size_t alen = active.length;
         size_t start_idx = 0;
         size_t indent = md_leading_indent(aline, alen, &start_idx);
-        if (start_idx >= alen) continue;
+        if (start_idx >= alen) {
+            /* CommonMark §5.2 Rule 3: an empty list item cannot begin with a blank line. */
+            if (last_item_empty && list_depth > 0) list_depth--;
+            last_item_empty = false;
+            continue;
+        }
 
         /* CommonMark list-container nesting: pop lists narrower than this line, then ignore indented code blocks. */
         while (list_depth > 0 && indent < list_cols[list_depth - 1]) list_depth--;
         size_t parent_col = list_depth > 0 ? list_cols[list_depth - 1] : 0;
-        if (indent >= parent_col + 4) continue;
+        if (indent >= parent_col + 4) {
+            last_item_empty = false;
+            continue;
+        }
 
         size_t cur_idx = start_idx;
         size_t cur_col = indent;
         bool is_list = false;
+        bool code_after_marker = false;
+        bool empty_marker = false;
         size_t content_idx = 0;
         size_t content_col = 0;
-        while (md_parse_list_item(aline, alen, cur_idx, cur_col, &content_idx, &content_col)) {
+        for (;;) {
+            int mk = md_parse_list_item(aline, alen, cur_idx, cur_col, &content_idx, &content_col);
+            if (mk == 0) break;
             is_list = true;
             if (list_depth < 32) list_cols[list_depth++] = content_col;
             cur_idx = content_idx;
             cur_col = content_col;
+            if (mk == 2) {
+                code_after_marker = true;
+                break;
+            }
+            if (mk == 3) {
+                empty_marker = true;
+                break;
+            }
         }
+        last_item_empty = empty_marker;
+        if (code_after_marker || empty_marker) continue;
 
         unsigned v = rule_matching_version(aline, alen);
         if (v > 0) {
