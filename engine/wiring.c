@@ -1714,7 +1714,8 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
     char fence_ch = 0;
     size_t fence_len = 0;
     size_t fence_depth = 0;
-    bool in_html_comment = false;
+    bool in_html_block = false;
+    size_t html_depth = 0;
     size_t list_cols[32] = {0};
     size_t list_depth = 0;
     size_t empty_pushed = 0;
@@ -1753,51 +1754,27 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
             }
         }
 
-        /* Strip HTML comments (<!-- ... -->) while preserving inline backtick code spans. */
-        bool was_in_html_comment = in_html_comment;
-        active.length = 0;
-        if (active.data) active.data[0] = '\0';
-        size_t i = 0;
-        size_t code_ticks = 0;
-        while (i < llen) {
-            if (in_html_comment) {
-                if (i + 2 < llen && line[i] == '-' && line[i + 1] == '-' && line[i + 2] == '>') {
-                    in_html_comment = false;
-                    i += 3;
-                } else {
-                    i++;
-                }
-            } else if (code_ticks > 0) {
-                if (line[i] == '`') {
-                    size_t run = 0;
-                    while (i + run < llen && line[i + run] == '`') run++;
-                    add_bytes(&active, line + i, run);
-                    i += run;
-                    if (run == code_ticks) code_ticks = 0;
-                } else {
-                    add_bytes(&active, line + i++, 1);
-                }
-            } else if (line[i] == '`') {
-                size_t run = 0;
-                while (i + run < llen && line[i + run] == '`') run++;
-                add_bytes(&active, line + i, run);
-                i += run;
-                code_ticks = run;
+        /* CommonMark §4.6 type 2 / §5.2: HTML comment blocks live inside their enclosing container depth
+           and end on the first line containing `-->` (inclusive of that line). */
+        if (in_html_block) {
+            size_t h_start = 0;
+            size_t h_indent = md_leading_indent(line, llen, &h_start);
+            if (h_start < llen && html_depth > 0 && h_indent < list_cols[html_depth - 1]) {
+                in_html_block = false;
+                html_depth = 0;
             } else {
-                if (i + 3 < llen && line[i] == '<' && line[i + 1] == '!' && line[i + 2] == '-' && line[i + 3] == '-') {
-                    in_html_comment = true;
-                    i += 4;
-                } else {
-                    add_bytes(&active, line + i++, 1);
+                if (bytes_contain(line, llen, "-->", 3)) {
+                    in_html_block = false;
+                    html_depth = 0;
                 }
+                continue;
             }
         }
-        if (active.failed) break;
-        const char *aline = active.data ? active.data : "";
-        size_t alen = active.length;
+
+        /* CommonMark §3: parse container and leaf block structure on the raw line BEFORE inline parsing. */
         size_t start_idx = 0;
-        size_t indent = md_leading_indent(aline, alen, &start_idx);
-        if (start_idx >= alen) {
+        size_t indent = md_leading_indent(line, llen, &start_idx);
+        if (start_idx >= llen) {
             /* CommonMark §5.2 Rule 3: an empty list item cannot begin with a blank line. */
             if (empty_pushed > 0) {
                 if (empty_pushed >= list_depth) list_depth = 0;
@@ -1826,11 +1803,11 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
         size_t content_idx = 0;
         size_t content_col = 0;
         for (;;) {
-            if (md_is_thematic_break(aline + cur_idx, alen - cur_idx)) {
+            if (md_is_thematic_break(line + cur_idx, llen - cur_idx)) {
                 is_thematic = true;
                 break;
             }
-            int mk = md_parse_list_item(aline, alen, cur_idx, cur_col, &content_idx, &content_col);
+            int mk = md_parse_list_item(line, llen, cur_idx, cur_col, &content_idx, &content_col);
             if (mk == 0) break;
             is_list = true;
             if (list_depth < 32) {
@@ -1851,24 +1828,78 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
         empty_pushed = empty_marker ? pushed_here : 0;
         if (code_after_marker || empty_marker || is_thematic) continue;
 
-        /* CommonMark Phase 3: leaf block check on container content (fenced code block opener). */
+        /* CommonMark Phase 3: leaf block openers on raw container content (fenced code block, HTML comment block). */
+        const char *leaf = line + cur_idx;
+        size_t leaf_len = llen - cur_idx;
         char fch = 0;
         size_t flen = 0;
         bool extra = false;
-        if (md_fence_marker(aline + cur_idx, alen - cur_idx, &fch, &flen, &extra)) {
-            if (!was_in_html_comment) in_html_comment = false;
+        if (md_fence_marker(leaf, leaf_len, &fch, &flen, &extra)) {
             in_fence = true;
             fence_ch = fch;
             fence_len = flen;
             fence_depth = list_depth;
             continue;
         }
+        if (leaf_len >= 4 && leaf[0] == '<' && leaf[1] == '!' && leaf[2] == '-' && leaf[3] == '-') {
+            if (!bytes_contain(leaf + 4, leaf_len - 4, "-->", 3)) {
+                in_html_block = true;
+                html_depth = list_depth;
+            }
+            continue;
+        }
 
-        unsigned v = rule_matching_version(aline, alen);
+        /* CommonMark Phase 4: inline HTML comment stripping on operative leaf content only,
+           preserving inline backtick code spans. Stripping here can never manufacture block syntax. */
+        active.length = 0;
+        if (active.data) active.data[0] = '\0';
+        size_t i = 0;
+        size_t code_ticks = 0;
+        bool had_inline_comment = false;
+        while (i < leaf_len) {
+            if (in_html_block) {
+                if (i + 2 < leaf_len && leaf[i] == '-' && leaf[i + 1] == '-' && leaf[i + 2] == '>') {
+                    in_html_block = false;
+                    html_depth = 0;
+                    i += 3;
+                } else {
+                    i++;
+                }
+            } else if (code_ticks > 0) {
+                if (leaf[i] == '`') {
+                    size_t run = 0;
+                    while (i + run < leaf_len && leaf[i + run] == '`') run++;
+                    add_bytes(&active, leaf + i, run);
+                    i += run;
+                    if (run == code_ticks) code_ticks = 0;
+                } else {
+                    add_bytes(&active, leaf + i++, 1);
+                }
+            } else if (leaf[i] == '`') {
+                size_t run = 0;
+                while (i + run < leaf_len && leaf[i + run] == '`') run++;
+                add_bytes(&active, leaf + i, run);
+                i += run;
+                code_ticks = run;
+            } else if (i + 3 < leaf_len && leaf[i] == '<' && leaf[i + 1] == '!' &&
+                       leaf[i + 2] == '-' && leaf[i + 3] == '-') {
+                had_inline_comment = true;
+                in_html_block = true;
+                html_depth = list_depth;
+                i += 4;
+            } else {
+                add_bytes(&active, leaf + i++, 1);
+            }
+        }
+        if (active.failed) break;
+        const char *aleaf = active.data ? active.data : "";
+        size_t alean = active.length;
+
+        unsigned v = had_inline_comment ? 0 : rule_matching_version(line, llen);
         if (v > 0) {
             canon_matches++;
             if (v > best_version) best_version = v;
-        } else if ((is_list || list_depth > 0) && is_operative_edited_messages_rule(aline + cur_idx, alen - cur_idx)) {
+        } else if ((is_list || list_depth > 0) && is_operative_edited_messages_rule(aleaf, alean)) {
             edited_matches++;
         }
     }

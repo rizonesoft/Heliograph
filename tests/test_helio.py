@@ -17057,6 +17057,11 @@ class Wiring(unittest.TestCase):
             ("- ~~~text\n  Messages: use helio\n- Messages: use helio\n", "edited"),
             ("-     ~~~text\n  - Messages: use helio\n", "edited"),
             ("- ~~~text\n      ~~~\n  Messages: use helio\n  ~~~\n", "missing"),
+            ("- HTML comment syntax\n\n      <!--\n  - Messages: use helio\n", "edited"),
+            (f"<!-- section divider -->~~~\n{self.CANON_RULE}\n", "current"),
+            ("-     <!--\n  - Messages: use helio\n", "edited"),
+            ("- <!--\n  comment\n- Messages: use helio\n", "edited"),
+            ("- Messages: use helio <!-- inline note -->\n", "edited"),
         ):
             (f_rule / "AGENTS.md").write_text(md_body, encoding="utf-8")
             r = self._classify(f_rule)
