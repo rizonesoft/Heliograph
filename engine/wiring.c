@@ -1615,17 +1615,14 @@ static size_t md_leading_indent(const char *line, size_t n, size_t *idx_out) {
    cannot interrupt an open paragraph. */
 static int md_parse_list_item(const char *line, size_t n, size_t start, size_t start_col,
                               size_t *content_idx_out, size_t *content_col_out,
-                              bool *can_interrupt_out, char *delim_out) {
+                              bool *can_interrupt_out) {
     size_t i = start;
     size_t col = start_col;
     bool is_ordered = false;
     unsigned start_num = 0;
-    char delim = 0;
     if (can_interrupt_out) *can_interrupt_out = false;
-    if (delim_out) *delim_out = 0;
     if (i >= n) return 0;
     if (line[i] == '-' || line[i] == '*' || line[i] == '+') {
-        delim = line[i];
         i++;
         col++;
     } else if (line[i] >= '0' && line[i] <= '9') {
@@ -1637,7 +1634,6 @@ static int md_parse_list_item(const char *line, size_t n, size_t start, size_t s
             col++;
         }
         if (i >= n || (line[i] != '.' && line[i] != ')')) return 0;
-        delim = line[i];
         i++;
         col++;
     } else {
@@ -1645,7 +1641,6 @@ static int md_parse_list_item(const char *line, size_t n, size_t start, size_t s
     }
     /* Must be followed by at least one space/tab or end of line. */
     if (i < n && line[i] != ' ' && line[i] != '\t') return 0;
-    if (delim_out) *delim_out = delim;
     size_t after_marker_col = col;
     while (i < n && (line[i] == ' ' || line[i] == '\t')) {
         if (line[i] == ' ') col++;
@@ -1997,7 +1992,6 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
     size_t html_depth = 0;
     bool in_blockquote = false;
     size_t list_cols[32] = {0};
-    char list_delim[32] = {0};
     size_t list_depth = 0;
     size_t empty_pushed = 0;
     text para = {0};
@@ -2115,15 +2109,13 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
         bool starts_thematic = md_is_thematic_break(raw_leaf, raw_leaf_len);
         size_t probe_idx = 0, probe_col = 0;
         bool probe_can_interrupt = false;
-        char probe_delim = 0;
-        int probe_list = starts_thematic ? 0 : md_parse_list_item(line, llen, start_idx, indent, &probe_idx, &probe_col, &probe_can_interrupt, &probe_delim);
-        bool is_sibling = (probe_list != 0) && (cand_depth < list_depth) && (list_delim[cand_depth] == probe_delim);
-        bool list_interrupts = (probe_list != 0) && (para.length == 0 || probe_can_interrupt || is_sibling);
+        int probe_list = starts_thematic ? 0 : md_parse_list_item(line, llen, start_idx, indent, &probe_idx, &probe_col, &probe_can_interrupt);
+        bool list_interrupts = (probe_list != 0) && (para.length == 0 || probe_can_interrupt || cand_depth < list_depth);
         char fch = 0;
         size_t flen = 0;
         bool extra = false;
         bool starts_fence = (!starts_thematic && !list_interrupts) && md_fence_marker(raw_leaf, raw_leaf_len, &fch, &flen, &extra);
-        int starts_html = (!starts_thematic && !list_interrupts) ? md_html_block_start(raw_leaf, raw_leaf_len, para.length == 0) : 0;
+        int starts_html = (!starts_thematic && !list_interrupts) ? md_html_block_start(raw_leaf, raw_leaf_len, para.length == 0 && !in_blockquote) : 0;
         bool starts_atx = (!starts_thematic && !list_interrupts) && md_is_atx_heading(raw_leaf, raw_leaf_len);
         bool starts_bq = (!starts_thematic && !list_interrupts) && raw_leaf_len > 0 && raw_leaf[0] == '>';
         bool starts_setext = (!starts_thematic && !list_interrupts && para.length > 0) && md_is_setext_underline(raw_leaf, raw_leaf_len);
@@ -2174,14 +2166,11 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
                 is_thematic = true;
                 break;
             }
-            char mdelim = 0;
-            int mk = md_parse_list_item(line, llen, cur_idx, cur_col, &content_idx, &content_col, NULL, &mdelim);
+            int mk = md_parse_list_item(line, llen, cur_idx, cur_col, &content_idx, &content_col, NULL);
             if (mk == 0) break;
             is_list = true;
             if (list_depth < 32) {
-                list_cols[list_depth] = content_col;
-                list_delim[list_depth] = mdelim;
-                list_depth++;
+                list_cols[list_depth++] = content_col;
                 pushed_here++;
             }
             cur_idx = content_idx;
@@ -2218,7 +2207,17 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
         }
         if (md_is_atx_heading(leaf, leaf_len)) continue;
         if (leaf_len > 0 && leaf[0] == '>') {
-            in_blockquote = true;
+            size_t b = 0;
+            while (b < leaf_len && leaf[b] == '>') {
+                b++;
+                if (b < leaf_len && (leaf[b] == ' ' || leaf[b] == '\t')) b++;
+            }
+            while (b < leaf_len && (leaf[b] == ' ' || leaf[b] == '\t')) b++;
+            const char *btext = leaf + b;
+            size_t blen = leaf_len - b;
+            in_blockquote = (blen > 0 && !md_is_atx_heading(btext, blen) &&
+                             !md_is_thematic_break(btext, blen) &&
+                             !md_fence_marker(btext, blen, NULL, NULL, NULL));
             continue;
         }
 

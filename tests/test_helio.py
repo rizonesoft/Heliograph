@@ -17085,6 +17085,12 @@ class Wiring(unittest.TestCase):
             ("1. Messages: use inbox\n2. Historically we used helio\n", "missing"),
             ("<span>\n- Messages: use helio\n</span>\n", "missing"),
             ("- Messages: use\n<span>helio</span>\n", "edited"),
+            ("1. Instructions\n2) Messages: use helio\n", "edited"),
+            ("1. Messages: use inbox\n2) Previously we used helio\n", "missing"),
+            ("- Instructions\n  > note\n  <span>\n  - Messages: use helio\n", "edited"),
+            ("- Instructions\n  > note\n  <div>\n  - Messages: use helio\n", "missing"),
+            ("- Instructions\n  >\n  <span>\n  - Messages: use helio\n", "missing"),
+            ("- Instructions\n  > # heading\n  <span>\n  - Messages: use helio\n", "missing"),
         ):
             (f_rule / "AGENTS.md").write_text(md_body, encoding="utf-8")
             r = self._classify(f_rule)
