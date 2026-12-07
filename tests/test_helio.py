@@ -17143,6 +17143,9 @@ class Wiring(unittest.TestCase):
             ('- Messages: [outer [inbox][\u00c9QUIPE]](/docs "formerly <!-- helio -->")\n\n[\u00e9quipe]: /inbox\n', "missing"),
             ('- Messages: [outer [inbox][\u1e9e]](/docs "formerly <!-- helio -->")\n\n[ss]: /inbox\n', "missing"),
             ('- Messages: [outer [inbox][a\u00a0b]](/docs "formerly <!-- helio -->")\n\n[a b]: /inbox\n', "missing"),
+            ('- Messages: [outer <https://example.org/[x](/)>](/docs "formerly <!--") use helio <!-- local note -->\n', "edited"),
+            ('- Messages: [outer <https://example.org/ [x](/)>](/docs "formerly <!--") use helio <!-- local note -->\n', "missing"),
+            ('- Messages: [outer <a`b@example.org>](/docs "formerly <!--") use helio <!-- local note -->\n', "edited"),
             ('- Messages: ' + ('[' * 20000) + ('[x](/)' * 20000) + ' <!-- end --> helio\n', "edited"),
         ):
             (f_rule / "AGENTS.md").write_text(md_body, encoding="utf-8")

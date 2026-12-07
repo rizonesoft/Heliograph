@@ -2322,6 +2322,87 @@ static bool is_operative_edited_messages_rule(const char *content, size_t len_re
 
 /* CommonMark 0.31.2 §6.6 inline HTML comment matcher starting at s[0] == '<':
    matches `<!-->`, `<!--->`, or `<!--` followed by text not containing `-->` closed by `-->`. */
+/* CommonMark 0.31.2 §6.5 URI and email autolink matcher starting at s[0] == '<'.
+   Returns byte length including '>', or 0 if not a valid autolink. */
+static size_t md_match_autolink(const char *s, size_t n, size_t rem_last_gt) {
+    if (n < 4 || s[0] != '<' || rem_last_gt < 3) return 0;
+    /* URI autolink: <scheme:...> where scheme is ASCII letter + 1..31 of [A-Za-z0-9+.-]. */
+    if ((s[1] >= 'A' && s[1] <= 'Z') || (s[1] >= 'a' && s[1] <= 'z')) {
+        size_t k = 2;
+        while (k < n && k <= 32 &&
+               ((s[k] >= 'A' && s[k] <= 'Z') || (s[k] >= 'a' && s[k] <= 'z') ||
+                (s[k] >= '0' && s[k] <= '9') || s[k] == '+' || s[k] == '.' || s[k] == '-')) {
+            k++;
+        }
+        if (k >= 3 && k <= 33 && k < n && s[k] == ':') {
+            k++;
+            while (k < n) {
+                unsigned char uc = (unsigned char)s[k];
+                if (s[k] == '>') return k + 1;
+                if (uc <= 0x20 || uc == 0x7f || s[k] == '<') break;
+                k++;
+            }
+        }
+    }
+    /* Email autolink: <local@domain> per CommonMark §6.5. */
+    size_t k = 1;
+    while (k < n) {
+        char c = s[k];
+        bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                  c == '.' || c == '!' || c == '#' || c == '$' || c == '%' || c == '&' ||
+                  c == '\'' || c == '*' || c == '+' || c == '/' || c == '=' || c == '?' ||
+                  c == '^' || c == '_' || c == '`' || c == '{' || c == '|' || c == '}' ||
+                  c == '~' || c == '-';
+        if (!ok) break;
+        k++;
+    }
+    if (k > 1 && k < n && s[k] == '@') {
+        k++;
+        bool valid_domain = false;
+        while (k < n) {
+            size_t lstart = k;
+            if (!((s[k] >= 'A' && s[k] <= 'Z') || (s[k] >= 'a' && s[k] <= 'z') ||
+                  (s[k] >= '0' && s[k] <= '9'))) {
+                valid_domain = false;
+                break;
+            }
+            while (k < n && ((s[k] >= 'A' && s[k] <= 'Z') || (s[k] >= 'a' && s[k] <= 'z') ||
+                             (s[k] >= '0' && s[k] <= '9') || s[k] == '-')) {
+                k++;
+            }
+            size_t llen = k - lstart;
+            if (llen == 0 || llen > 63 || s[k - 1] == '-') {
+                valid_domain = false;
+                break;
+            }
+            valid_domain = true;
+            if (k < n && s[k] == '.') {
+                k++;
+                valid_domain = false;
+                continue;
+            }
+            break;
+        }
+        if (valid_domain && k < n && s[k] == '>') return k + 1;
+    }
+    return 0;
+}
+
+/* CommonMark 0.31.2 §6.6 closing tag matcher starting at s[0] == '<' and s[1] == '/'. */
+static size_t md_match_html_close_tag(const char *s, size_t n, size_t rem_last_gt) {
+    if (n < 4 || s[0] != '<' || s[1] != '/' || rem_last_gt < 3) return 0;
+    size_t k = 2;
+    if (!((s[k] >= 'A' && s[k] <= 'Z') || (s[k] >= 'a' && s[k] <= 'z'))) return 0;
+    k++;
+    while (k < n && ((s[k] >= 'A' && s[k] <= 'Z') || (s[k] >= 'a' && s[k] <= 'z') ||
+                     (s[k] >= '0' && s[k] <= '9') || s[k] == '-')) {
+        k++;
+    }
+    while (k < n && (s[k] == ' ' || s[k] == '\t' || s[k] == '\n')) k++;
+    if (k < n && s[k] == '>') return k + 1;
+    return 0;
+}
+
 static size_t md_match_html_comment(const char *s, size_t n, size_t rem_last_close) {
     if (n < 5 || s[0] != '<' || s[1] != '!' || s[2] != '-' || s[3] != '-') return 0;
     if (s[4] == '>') return 5;
@@ -2670,6 +2751,14 @@ static void strip_and_check_agents_paragraph(const char *p, size_t n, const md_r
             add_bytes(active, p + i, run);
             i += run;
         } else if (p[i] == '<') {
+            if (i < last_gt) {
+                size_t alen = md_match_autolink(p + i, n - i, last_gt - i);
+                if (alen > 0) {
+                    add_bytes(active, p + i, alen);
+                    i += alen;
+                    continue;
+                }
+            }
             if (i < last_gt && i + 1 < n &&
                 ((p[i + 1] >= 'A' && p[i + 1] <= 'Z') || (p[i + 1] >= 'a' && p[i + 1] <= 'z'))) {
                 size_t rem_gt = last_gt - i;
@@ -2679,6 +2768,13 @@ static void strip_and_check_agents_paragraph(const char *p, size_t n, const md_r
                 if (tlen > 0) {
                     add_bytes(active, p + i, tlen);
                     i += tlen;
+                    continue;
+                }
+            } else if (i < last_gt && i + 1 < n && p[i + 1] == '/') {
+                size_t ctlen = md_match_html_close_tag(p + i, n - i, last_gt - i);
+                if (ctlen > 0) {
+                    add_bytes(active, p + i, ctlen);
+                    i += ctlen;
                     continue;
                 }
             } else if (has_pi_close && i + 2 <= last_pi_close && i + 1 < n && p[i + 1] == '?') {
