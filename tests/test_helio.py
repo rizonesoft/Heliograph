@@ -16766,10 +16766,19 @@ class Wiring(unittest.TestCase):
                 "heredoc_continued_before_delim",
                 self._settings_json(
                     ss_entries=[{"hooks": [{"type": "command", "command": "cat <<EOF\ncontinued\\\nEOF\n# $(helio hook claude)\nEOF", "timeout": 5}]}],
-                    up_entries=self._canon_hook_entry(),
+                    up_entries=[{"hooks": [{"type": "command", "command": "cat <<EOF\nhello\nE\\\nOF\n# $(helio hook claude)", "timeout": 5}]}],
                 ),
                 "edited",
-                "current",
+                "missing",
+            ),
+            (
+                "bash_c_end_of_options",
+                self._settings_json(
+                    ss_entries=[{"hooks": [{"type": "command", "command": "bash -c -- 'helio hook claude'", "timeout": 5}]}],
+                    up_entries=[{"hooks": [{"type": "command", "command": "bash -c -e -- 'helio hook claude'", "timeout": 5}]}],
+                ),
+                "edited",
+                "edited",
             ),
             (
                 "single_obj_wrapper",

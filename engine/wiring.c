@@ -388,59 +388,56 @@ static int next_shell_token(const char *s, size_t n, size_t *pos, text *out,
 static bool skip_heredoc_body(const char *s, size_t n, size_t *pos, const char *delim,
                               bool strip_tabs, bool expand, unsigned depth) {
     size_t dlen = len(delim);
-    size_t body_start = *pos;
-    size_t body_end = n;
-    bool prev_continued = false;
+    text body = {0};
+    text line = {0};
     while (*pos < n) {
-        size_t start = *pos;
-        while (*pos < n && s[*pos] != '\n') (*pos)++;
-        size_t end = *pos;
-        if (*pos < n && s[*pos] == '\n') (*pos)++;
-        if (end > start && s[end - 1] == '\r') end--;
-        size_t cmp_start = start;
-        if (strip_tabs) {
-            while (cmp_start < end && s[cmp_start] == '\t') cmp_start++;
+        line.length = 0;
+        if (line.data) line.data[0] = '\0';
+        for (;;) {
+            size_t start = *pos;
+            while (*pos < n && s[*pos] != '\n') (*pos)++;
+            size_t end = *pos;
+            bool had_nl = (*pos < n && s[*pos] == '\n');
+            if (had_nl) (*pos)++;
+            if (end > start && s[end - 1] == '\r') end--;
+            if (strip_tabs && line.length == 0) {
+                while (start < end && s[start] == '\t') start++;
+            }
+            if (expand && had_nl) {
+                size_t bs = 0;
+                for (size_t k = end; k > start && s[k - 1] == '\\'; k--) bs++;
+                if ((bs & 1u) != 0) {
+                    /* Line continuation: drop the final backslash and newline and continue this logical line. */
+                    add_bytes(&line, s + start, (end - 1) - start);
+                    if (*pos < n && !line.failed) continue;
+                    break;
+                }
+            }
+            add_bytes(&line, s + start, end - start);
+            break;
         }
-        if (!prev_continued && end - cmp_start == dlen) {
+        if (line.failed) break;
+        if (line.length == dlen) {
             bool eq = true;
             for (size_t i = 0; i < dlen; i++) {
-                if (s[cmp_start + i] != delim[i]) {
+                if (line.data[i] != delim[i]) {
                     eq = false;
                     break;
                 }
             }
-            if (eq) {
-                body_end = start;
-                break;
-            }
+            if (eq) break;
         }
         if (expand) {
-            size_t bs = 0;
-            for (size_t k = end; k > start && s[k - 1] == '\\'; k--) bs++;
-            prev_continued = (bs & 1u) != 0;
+            if (line.length > 0) add_bytes(&body, line.data, line.length);
+            add_bytes(&body, "\n", 1);
+            if (body.failed) break;
         }
     }
-    if (expand && body_end > body_start) {
-        /* POSIX §2.2.1: remove backslash-newline line continuations across unquoted heredoc bodies before scanning
-           for substitutions, so even $\<LF>(helio hook claude) is recognized. */
-        text joined = {0};
-        for (size_t i = body_start; i < body_end;) {
-            if (s[i] == '\\' && i + 1 < body_end) {
-                if (s[i + 1] == '\n') { i += 2; continue; }
-                if (s[i + 1] == '\r' && i + 2 < body_end && s[i + 2] == '\n') { i += 3; continue; }
-                add_bytes(&joined, s + i, 2);
-                i += 2;
-            } else {
-                add_bytes(&joined, s + i, 1);
-                i++;
-            }
-        }
-        bool hit = !joined.failed && joined.length > 0 &&
-                   text_has_helio_subst(joined.data, joined.length, true, depth);
-        text_free(&joined);
-        return hit;
-    }
-    return false;
+    text_free(&line);
+    bool hit = expand && !body.failed && body.length > 0 &&
+               text_has_helio_subst(body.data, body.length, true, depth);
+    text_free(&body);
+    return hit;
 }
 
 static bool token_is_helio_exe(const char *tok) {
@@ -498,6 +495,7 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
     bool hd_expand[8] = {0};
     size_t hd_count = 0;
     enum { WRAP_NONE, WRAP_TIMEOUT, WRAP_ENV, WRAP_COMMAND, WRAP_NICE, WRAP_TIME, WRAP_SH_OPTS, WRAP_SH_SCRIPT } wrap = WRAP_NONE;
+    bool sh_saw_c = false;
     int helio_stage = 0; /* 0: not helio; 1: expecting subcommand; 2: saw "hook", expecting "claude" */
     text tok = {0};
     bool result = false;
@@ -527,6 +525,7 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
             skip_next_word = false;
             want_heredoc = 0;
             wrap = WRAP_NONE;
+            sh_saw_c = false;
             helio_stage = 0;
             continue;
         }
@@ -581,6 +580,7 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
         }
         if (wrap == WRAP_SH_SCRIPT) {
             wrap = WRAP_NONE;
+            sh_saw_c = false;
             at_cmd = false;
             if (command_mentions_helio_depth(w, len(w), depth + 1)) {
                 result = true;
@@ -590,8 +590,8 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
         }
         if (wrap == WRAP_SH_OPTS) {
             if (same(w, "--")) {
-                wrap = WRAP_NONE;
-                at_cmd = false;
+                wrap = sh_saw_c ? WRAP_SH_SCRIPT : WRAP_NONE;
+                if (!sh_saw_c) at_cmd = false;
                 continue;
             }
             if (w[0] == '-' && w[1] == '-') {
@@ -605,7 +605,8 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
                     if (*f == 'o' || *f == 'O') {
                         saw_optarg = true;
                     } else if (w[0] == '-' && *f == 'c') {
-                        wrap = WRAP_SH_SCRIPT;
+                        /* -c is a boolean flag: the script is the first non-option operand (after any flags/--). */
+                        sh_saw_c = true;
                     }
                 }
                 if (saw_optarg) skip_next_word = true;
@@ -613,6 +614,13 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
             }
             wrap = WRAP_NONE;
             at_cmd = false;
+            if (sh_saw_c) {
+                sh_saw_c = false;
+                if (command_mentions_helio_depth(w, len(w), depth + 1)) {
+                    result = true;
+                    break;
+                }
+            }
             continue;
         }
         if (!at_cmd) continue;
@@ -693,6 +701,7 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
         }
         if (token_is_posix_shell(w)) {
             wrap = WRAP_SH_OPTS;
+            sh_saw_c = false;
             at_cmd = false;
             continue;
         }
