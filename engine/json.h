@@ -5,6 +5,10 @@
 
 /* A JSON string of the n bytes at s (s may hold any bytes). */
 void json_string(text *out, const char *s, size_t n);
+/* Length of a well-formed UTF-8 sequence at s (n bytes left), or 0 if ill-formed. */
+size_t json_utf8_length(const unsigned char *s, size_t n);
+/* Length of one maximal ill-formed UTF-8 subpart at s (n bytes left) to replace with a single U+FFFD. */
+size_t json_utf8_bad_run(const unsigned char *s, size_t n);
 /* A JSON string of s, or null when s is NULL. */
 void json_text(text *out, const char *s);
 

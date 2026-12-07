@@ -36,12 +36,15 @@ struct json_node {
     size_t capacity;
 };
 
-/* Parses length bytes of strict RFC 8259 JSON. Returns a tree owned by the caller (free with json_tree_free), or NULL
-   on error (writing "not JSON (line <n>)" to error when error is non-NULL and not out of memory). */
+/* Parses length bytes of RFC 8259 JSON. Returns a tree owned by the caller (free with json_tree_free), or NULL on
+   error (writing "not JSON (line <n>)" to error when error is non-NULL and not out of memory). Escaped lone UTF-16
+   surrogates (\uD800..\uDFFF) are preserved via WTF-8 in string nodes and re-emitted as \udXXX by json_tree_write;
+   literal invalid UTF-8 bytes in input are refused. */
 json_node *json_read(const char *data, size_t length, text *error);
 
-/* Serializes root into out (2-space indented with trailing newline, falling back to compact when indentation would
-   exceed JSON_MAX_BYTES). Numbers are written verbatim from their stored text; object member order is preserved. */
+/* Serializes root into out (2-space indented with trailing newline, stopping early and falling back to compact when
+   pretty output would exceed JSON_MAX_BYTES). If even compact output exceeds JSON_MAX_BYTES, sets out->failed = true
+   without writing oversized output. Numbers are written verbatim; object member order is preserved. */
 void json_tree_write(text *out, const json_node *root);
 
 /* Frees a tree returned by json_read (safe on NULL). */

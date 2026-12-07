@@ -16227,7 +16227,7 @@ class JsonRead(unittest.TestCase):
         return subprocess.run([str(JSONREAD_CHECK), str(path)], capture_output=True)
 
     def test_round_trip_keeps_unknown_keys_and_order(self):
-        # 1. Real .claude/settings.json copied from ~/impossible/Calculator (embedded for CI portability).
+        # 1. Real .claude/settings.json copied from ~/impossible/Calculator (committed fixture; never reads live local settings).
         r1 = self._run_check_bytes(CALCULATOR_SETTINGS_JSON.encode("utf-8"), "calc.json")
         self.assertEqual(r1.returncode, 0, r1.stderr.decode("utf-8", "replace"))
         out1 = r1.stdout.decode("utf-8")
@@ -16235,18 +16235,6 @@ class JsonRead(unittest.TestCase):
         r1b = self._run_check_bytes(r1.stdout, "calc2.json")
         self.assertEqual(r1b.returncode, 0, r1b.stderr.decode("utf-8", "replace"))
         self.assertEqual(r1b.stdout, r1.stdout)
-
-        # If the sibling ~/impossible/Calculator/.claude/settings.json exists locally, round-trip it independently too.
-        live_calc = Path.home() / "impossible" / "Calculator" / ".claude" / "settings.json"
-        if live_calc.is_file():
-            live_raw = live_calc.read_bytes()
-            rl = self._run_check_bytes(live_raw, "live_calc.json")
-            self.assertEqual(rl.returncode, 0, rl.stderr.decode("utf-8", "replace"))
-            _assert_json_strict_equal(
-                self,
-                _json_parse_strict(rl.stdout.decode("utf-8")),
-                _json_parse_strict(live_raw.decode("utf-8")),
-            )
 
         # 2. Unknown keys, repeated member names, embedded NUL in member name, empty containers, bools, and null.
         tricky = (
@@ -16286,15 +16274,15 @@ class JsonRead(unittest.TestCase):
         r = self._run_check_bytes(src.encode("utf-8"), "nums.json")
         self.assertEqual(r.returncode, 0, r.stderr.decode("utf-8", "replace"))
         out = r.stdout.decode("utf-8")
-        for token in (
-            '"a": 1.0',
-            '"b": 1e3',
-            '"c": -0',
-            '"d": 0.00050',
-            '"e": -1.25E+10',
-            '"f": 999999999999999999999999999999',
-        ):
-            self.assertIn(token, out)
+        parsed = json.loads(out, parse_int=str, parse_float=str)
+        self.assertEqual(parsed, {
+            "a": "1.0",
+            "b": "1e3",
+            "c": "-0",
+            "d": "0.00050",
+            "e": "-1.25E+10",
+            "f": "999999999999999999999999999999",
+        })
 
     def test_refuses_deep_and_huge(self):
         # Depth 64 allowed for arrays and objects.
@@ -16335,6 +16323,20 @@ class JsonRead(unittest.TestCase):
             self.assertEqual(r.returncode, 2, (name, r.stdout, r.stderr))
             self.assertIn("not JSON (line 1)", r.stderr.decode("utf-8", "replace"))
 
+        # Mutating an exactly 1 MiB object by adding a member pushes even compact output over 1 MiB:
+        # json_tree_write must signal failure instead of emitting output json_read would refuse.
+        p_1m = self.tmp / "exact_1m_1.json"
+        r_mut = subprocess.run([str(JSONREAD_CHECK), str(p_1m), "--add-member", "extra", "val"], capture_output=True)
+        self.assertEqual(r_mut.returncode, 3, (r_mut.stdout, r_mut.stderr))
+        self.assertEqual(r_mut.stdout, b"")
+        self.assertIn("output exceeds 1 MiB", r_mut.stderr.decode("utf-8", "replace"))
+
+        # Deeply nested wide array (compact ~100 KiB, pretty > 6 MiB): stops pretty pass at 1 MiB and emits compact.
+        deep_wide = ("[" * 64 + ",".join(["0"] * 50000) + "]" * 64).encode("utf-8")
+        r_dw = self._run_check_bytes(deep_wide, "deep_wide.json")
+        self.assertEqual(r_dw.returncode, 0, r_dw.stderr.decode("utf-8", "replace"))
+        self.assertEqual(r_dw.stdout, deep_wide)
+
     def test_refuses_comments_and_trailing_commas(self):
         cases = [
             ("utf8_bom", b"\xef\xbb\xbf{}", 1),
@@ -16362,9 +16364,7 @@ class JsonRead(unittest.TestCase):
             ("plus_sign", b"+1", 1),
             ("bad_escape", b'"\\x"', 1),
             ("short_u_escape", b'"\\u123"', 1),
-            ("lone_high_surrogate", b'"\\uD800"', 1),
-            ("lone_low_surrogate", b'"\\uDC00"', 1),
-            ("broken_surrogate_pair", b'"\\uD800x"', 1),
+            ("raw_utf8_surrogate", b'"\xed\xa0\x80"', 1),
             ("unescaped_ctrl", b'"a\nb"', 1),
             ("invalid_utf8", b'"\xff"', 1),
             ("overlong_utf8", b'"\xc0\xaf"', 1),
@@ -16408,6 +16408,7 @@ class JsonRead(unittest.TestCase):
         src = (
             '{"escapes":"\\"\\\\\\/\\b\\f\\n\\r\\t\\u0000\\u0041",'
             '"emoji":"\\uD83D\\uDE00",'
+            '"lone_high":"\\uD800","lone_low":"\\uDC00","broken_pair":"\\uD800x","dead":"\\udead",'
             '"utf8":"caf\\u00e9 \u2603"}'
         )
         r = self._run_check_bytes(src.encode("utf-8"), "strings.json")

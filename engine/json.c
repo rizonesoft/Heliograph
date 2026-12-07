@@ -5,7 +5,8 @@ static const char REPLACEMENT[] = "\xef\xbf\xbd"; /* U+FFFD */
 
 /* The length of the well-formed UTF-8 sequence at s (n bytes left), or 0 when it is not one: a stray continuation
    byte, a cut-short sequence, an overlong form, a surrogate or a code point past U+10FFFF. */
-static size_t utf8_length(const unsigned char *s, size_t n) {
+size_t json_utf8_length(const unsigned char *s, size_t n) {
+    if (n == 0) return 0;
     unsigned char c = s[0];
     if (c < 0x80) return 1;
     size_t want = c >= 0xc2 && c <= 0xdf ? 2 : c >= 0xe0 && c <= 0xef ? 3 : c >= 0xf0 && c <= 0xf4 ? 4 : 0;
@@ -22,7 +23,8 @@ static size_t utf8_length(const unsigned char *s, size_t n) {
 /* Bytes that cannot start a valid sequence there are skipped one maximal ill-formed run at a time, as Python's
    errors="replace" and the Unicode standard's recommended practice do: a lead byte and the continuation bytes that
    could still have belonged to it give one U+FFFD. */
-static size_t bad_run(const unsigned char *s, size_t n) {
+size_t json_utf8_bad_run(const unsigned char *s, size_t n) {
+    if (n == 0) return 0;
     unsigned char c = s[0];
     size_t want = c >= 0xc2 && c <= 0xdf ? 2 : c >= 0xe0 && c <= 0xef ? 3 : c >= 0xf0 && c <= 0xf4 ? 4 : 0;
     if (!want) return 1;
@@ -51,9 +53,9 @@ void json_string(text *out, const char *s, size_t n) {
             char esc[6] = {'\\', 'u', '0', '0', HEX[c >> 4], HEX[c & 15]};
             add_bytes(out, esc, 6), i++;
         } else {
-            size_t k = utf8_length(p + i, n - i);
+            size_t k = json_utf8_length(p + i, n - i);
             if (k) add_bytes(out, s + i, k), i += k;
-            else add_bytes(out, REPLACEMENT, 3), i += bad_run(p + i, n - i);
+            else add_bytes(out, REPLACEMENT, 3), i += json_utf8_bad_run(p + i, n - i);
         }
     }
     add_bytes(out, "\"", 1);

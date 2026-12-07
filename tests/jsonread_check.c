@@ -6,8 +6,40 @@
 #include <signal.h>
 #endif
 
+static bool append_string_member(json_node *root, const char *key, const char *val) {
+    if (!root || root->kind != JSON_OBJECT) return false;
+    if (root->count == root->capacity) {
+        size_t next_cap = root->capacity ? root->capacity * 2 : 8;
+        json_member *grown = p_alloc(next_cap * sizeof(*grown));
+        if (!grown) return false;
+        if (root->count > 0) memcpy(grown, root->members, root->count * sizeof(*grown));
+        p_free(root->members);
+        root->members = grown;
+        root->capacity = next_cap;
+    }
+    size_t klen = len(key), vlen = len(val);
+    char *kcopy = copy(key, klen);
+    char *vcopy = copy(val, vlen);
+    json_node *vnode = p_alloc(sizeof(*vnode));
+    if (!kcopy || !vcopy || !vnode) {
+        p_free(kcopy);
+        p_free(vcopy);
+        p_free(vnode);
+        return false;
+    }
+    vnode->kind = JSON_STRING;
+    vnode->text = vcopy;
+    vnode->text_len = vlen;
+    root->members[root->count].key = kcopy;
+    root->members[root->count].key_len = klen;
+    root->members[root->count].value = vnode;
+    root->count++;
+    return true;
+}
+
 static int run_check(int count, char **args) {
-    if (count != 2 || !args[1] || !args[1][0]) {
+    bool add_member = (count == 5 && same(args[2], "--add-member"));
+    if ((count != 2 && !add_member) || !args[1] || !args[1][0]) {
         p_error("usage: jsonread_check <file>\n");
         return 2;
     }
@@ -43,12 +75,17 @@ static int run_check(int count, char **args) {
         return 2;
     }
     text_free(&err);
+    if (add_member && !append_string_member(root, args[3], args[4])) {
+        json_tree_free(root);
+        p_error("cannot add member\n");
+        return 3;
+    }
     text out = {0};
     json_tree_write(&out, root);
     json_tree_free(root);
     if (out.failed || p_oom()) {
         text_free(&out);
-        p_error("out of memory\n");
+        p_error(p_oom() ? "out of memory\n" : "output exceeds 1 MiB\n");
         return 3;
     }
     bool ok = p_print(out.data ? out.data : "");
