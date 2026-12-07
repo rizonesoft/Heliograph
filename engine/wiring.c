@@ -128,7 +128,21 @@ static bool is_shell_redir(char c) {
     return c == '<' || c == '>';
 }
 
-static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth);
+typedef struct {
+    bool dynamic;
+    bool kw_helio;
+    bool kw_hook;
+    bool kw_claude;
+} ownership_scan;
+
+static void scan_note_word(ownership_scan *sc, const char *w, size_t n) {
+    if (!sc || !w || n < 4) return;
+    if (!sc->kw_helio && bytes_contain_ci(w, n, "helio", 5)) sc->kw_helio = true;
+    if (!sc->kw_hook && bytes_contain_ci(w, n, "hook", 4)) sc->kw_hook = true;
+    if (!sc->kw_claude && bytes_contain_ci(w, n, "claude", 6)) sc->kw_claude = true;
+}
+
+static bool command_mentions_helio_impl(const char *s, size_t n, unsigned depth, ownership_scan *sc);
 
 /* Advances *pos past a $(...) substitution starting at s[*pos] == '$' && s[*pos+1] == '('.
    Sets *inner_start and *inner_end to the interior command slice. Iterative (zero C stack recursion) so
@@ -185,7 +199,7 @@ static void scan_dollar_paren(const char *s, size_t n, size_t *pos, size_t *inne
 
 /* Scans unquoted/double-quoted text s[0..n) for executable command substitutions $(...) or `...`
    and checks whether any nested command invokes `helio hook claude`. */
-static bool text_has_helio_subst(const char *s, size_t n, bool in_dquote, unsigned depth) {
+static bool text_has_helio_subst(const char *s, size_t n, bool in_dquote, unsigned depth, ownership_scan *sc) {
     if (depth >= 16) return false;
     for (size_t i = 0; i < n;) {
         if (s[i] == '\\' && i + 1 < n) {
@@ -202,7 +216,7 @@ static bool text_has_helio_subst(const char *s, size_t n, bool in_dquote, unsign
         if (s[i] == '$' && i + 1 < n && s[i + 1] == '(') {
             size_t start = 0, end = 0;
             scan_dollar_paren(s, n, &i, &start, &end);
-            if (command_mentions_helio_depth(s + start, end - start, depth + 1)) return true;
+            if (command_mentions_helio_impl(s + start, end - start, depth + 1, sc)) return true;
             continue;
         }
         if (s[i] == '`') {
@@ -218,7 +232,7 @@ static bool text_has_helio_subst(const char *s, size_t n, bool in_dquote, unsign
                 add_bytes(&inner, s + j++, 1);
             }
             if (!inner.failed && inner.length > 0 &&
-                command_mentions_helio_depth(inner.data, inner.length, depth + 1)) {
+                command_mentions_helio_impl(inner.data, inner.length, depth + 1, sc)) {
                 text_free(&inner);
                 return true;
             }
@@ -243,7 +257,8 @@ static bool text_has_helio_subst(const char *s, size_t n, bool in_dquote, unsign
    Unquoted '#' at the start of a word skips the rest of the line up to '\n' (preserving '\n' as a separator). */
 static int next_shell_token(const char *s, size_t n, size_t *pos, text *out,
                             bool *quoted_before_eq_out, bool *any_quote_out,
-                            bool *was_newline_out, bool *subst_hit_out, bool *has_var_out, unsigned depth) {
+                            bool *was_newline_out, bool *subst_hit_out, bool *has_var_out,
+                            unsigned depth, ownership_scan *sc) {
     out->length = 0;
     if (out->data) out->data[0] = '\0';
     if (quoted_before_eq_out) *quoted_before_eq_out = false;
@@ -322,7 +337,7 @@ static int next_shell_token(const char *s, size_t n, size_t *pos, text *out,
                     (*pos)++;
                 }
             }
-            if (subst_hit_out && text_has_helio_subst(s + rstart, *pos - rstart, false, depth)) *subst_hit_out = true;
+            if (subst_hit_out && text_has_helio_subst(s + rstart, *pos - rstart, false, depth, sc)) *subst_hit_out = true;
             return 3;
         }
         return 4;
@@ -368,7 +383,7 @@ static int next_shell_token(const char *s, size_t n, size_t *pos, text *out,
             }
             size_t qend = *pos;
             if (*pos < n && s[*pos] == '"') (*pos)++;
-            if (subst_hit_out && text_has_helio_subst(s + qstart, qend - qstart, true, depth)) *subst_hit_out = true;
+            if (subst_hit_out && text_has_helio_subst(s + qstart, qend - qstart, true, depth, sc)) *subst_hit_out = true;
         } else if (c == '\\' && *pos + 1 < n) {
             if (s[*pos + 1] == '\n') { *pos += 2; continue; }
             if (s[*pos + 1] == '\r' && *pos + 2 < n && s[*pos + 2] == '\n') { *pos += 3; continue; }
@@ -379,7 +394,7 @@ static int next_shell_token(const char *s, size_t n, size_t *pos, text *out,
         } else if (c == '$' && *pos + 1 < n && s[*pos + 1] == '(') {
             size_t start = 0, end = 0, before = *pos;
             scan_dollar_paren(s, n, pos, &start, &end);
-            if (subst_hit_out && command_mentions_helio_depth(s + start, end - start, depth + 1)) *subst_hit_out = true;
+            if (subst_hit_out && command_mentions_helio_impl(s + start, end - start, depth + 1, sc)) *subst_hit_out = true;
             add_bytes(out, s + before, *pos - before);
         } else if (c == '`') {
             size_t start = *pos + 1;
@@ -390,7 +405,7 @@ static int next_shell_token(const char *s, size_t n, size_t *pos, text *out,
                 add_bytes(&inner, s + j++, 1);
             }
             if (subst_hit_out && !inner.failed && inner.length > 0 &&
-                command_mentions_helio_depth(inner.data, inner.length, depth + 1)) {
+                command_mentions_helio_impl(inner.data, inner.length, depth + 1, sc)) {
                 *subst_hit_out = true;
             }
             text_free(&inner);
@@ -407,7 +422,7 @@ static int next_shell_token(const char *s, size_t n, size_t *pos, text *out,
 }
 
 static bool skip_heredoc_body(const char *s, size_t n, size_t *pos, const char *delim,
-                              bool strip_tabs, bool expand, unsigned depth) {
+                              bool strip_tabs, bool expand, unsigned depth, ownership_scan *sc) {
     size_t dlen = len(delim);
     text body = {0};
     text line = {0};
@@ -455,7 +470,7 @@ static bool skip_heredoc_body(const char *s, size_t n, size_t *pos, const char *
     }
     text_free(&line);
     bool hit = expand && !body.failed && body.length > 0 &&
-               text_has_helio_subst(body.data, body.length, true, depth);
+               text_has_helio_subst(body.data, body.length, true, depth, sc);
     text_free(&body);
     return hit;
 }
@@ -734,7 +749,11 @@ static bool env_split_string(const char *s, word_queue *q, bool *saw_dynamic_out
    (`bash -n -c`), other helio subcommands, and non-helio argument text. Sets *saw_dynamic_out when an
    unresolved dynamic command construct (variable expansion in command position or env -S, eval, source, .)
    is encountered so callers can preserve ownership conservatively without executing user shell code. */
-static bool command_mentions_helio_impl(const char *s, size_t n, unsigned depth, bool *saw_dynamic_out) {
+static bool is_help_or_version_opt(const char *w) {
+    return same(w, "--help") || same(w, "--version") || same(w, "-h") || same(w, "-V");
+}
+
+static bool command_mentions_helio_impl(const char *s, size_t n, unsigned depth, ownership_scan *sc) {
     if (!s || n < 5 || depth >= 16) return false;
     size_t pos = 0;
     bool at_cmd = true;
@@ -771,7 +790,8 @@ static bool command_mentions_helio_impl(const char *s, size_t n, unsigned depth,
         } else {
             /* POSIX 2.7.4: heredoc delimiter words undergo quote removal only, never expansion. */
             kind = next_shell_token(s, n, &pos, &tok, &quoted_before_eq, &any_quote, &was_nl,
-                                    want_heredoc ? NULL : &subst_hit, want_heredoc ? NULL : &has_var, depth);
+                                    want_heredoc ? NULL : &subst_hit, want_heredoc ? NULL : &has_var,
+                                    depth, want_heredoc ? NULL : sc);
             if (subst_hit) {
                 result = true;
                 break;
@@ -782,7 +802,7 @@ static bool command_mentions_helio_impl(const char *s, size_t n, unsigned depth,
         if (kind == 2) {
             if (was_nl && hd_count > 0) {
                 for (size_t i = 0; i < hd_count; i++) {
-                    if (!result && skip_heredoc_body(s, n, &pos, hds[i].delim, hds[i].strip, hds[i].expand, depth))
+                    if (!result && skip_heredoc_body(s, n, &pos, hds[i].delim, hds[i].strip, hds[i].expand, depth, sc))
                         result = true;
                     p_free(hds[i].delim);
                     hds[i].delim = NULL;
@@ -832,6 +852,8 @@ static bool command_mentions_helio_impl(const char *s, size_t n, unsigned depth,
             want_heredoc = 0;
             continue;
         }
+        /* Record keywords only from active (non-comment, non-heredoc-delimiter) tokens. */
+        scan_note_word(sc, w, len(w));
         if (skip_next_word) {
             skip_next_word = false;
             continue;
@@ -869,7 +891,7 @@ static bool command_mentions_helio_impl(const char *s, size_t n, unsigned depth,
             sh_saw_c = false;
             sh_noexec = false;
             at_cmd = false;
-            if (run_script && command_mentions_helio_impl(w, len(w), depth + 1, saw_dynamic_out)) {
+            if (run_script && command_mentions_helio_impl(w, len(w), depth + 1, sc)) {
                 result = true;
                 break;
             }
@@ -909,7 +931,7 @@ static bool command_mentions_helio_impl(const char *s, size_t n, unsigned depth,
             at_cmd = false;
             if (sh_saw_c && !sh_noexec) {
                 sh_saw_c = false;
-                if (command_mentions_helio_impl(w, len(w), depth + 1, saw_dynamic_out)) {
+                if (command_mentions_helio_impl(w, len(w), depth + 1, sc)) {
                     result = true;
                     break;
                 }
@@ -922,6 +944,11 @@ static bool command_mentions_helio_impl(const char *s, size_t n, unsigned depth,
 
         if (wrap == WRAP_TIMEOUT) {
             if (same(w, "--")) continue;
+            if (same(w, "--help") || same(w, "--version")) {
+                wrap = WRAP_NONE;
+                at_cmd = false;
+                continue;
+            }
             if (w[0] == '-') {
                 if (same(w, "-k") || same(w, "-s") || same(w, "--kill-after") || same(w, "--signal"))
                     skip_next_word = true;
@@ -931,7 +958,8 @@ static bool command_mentions_helio_impl(const char *s, size_t n, unsigned depth,
             continue;
         }
         if (wrap == WRAP_ENV_SPLIT) {
-            if (env_split_string(w, &queued, saw_dynamic_out)) {
+            if (has_var && sc) sc->dynamic = true;
+            if (env_split_string(w, &queued, sc ? &sc->dynamic : NULL)) {
                 wrap = WRAP_ENV;
             } else {
                 wrap = WRAP_NONE;
@@ -942,6 +970,11 @@ static bool command_mentions_helio_impl(const char *s, size_t n, unsigned depth,
         if (wrap == WRAP_ENV) {
             if (same(w, "--")) {
                 wrap = WRAP_NONE;
+                continue;
+            }
+            if (same(w, "--help") || same(w, "--version")) {
+                wrap = WRAP_NONE;
+                at_cmd = false;
                 continue;
             }
             if (same(w, "-u") || same(w, "--unset") || same(w, "-C") || same(w, "--chdir") ||
@@ -955,7 +988,8 @@ static bool command_mentions_helio_impl(const char *s, size_t n, unsigned depth,
                 continue;
             }
             if (len(w) > 15 && bytes_contain(w, 15, "--split-string=", 15)) {
-                if (!env_split_string(w + 15, &queued, saw_dynamic_out)) {
+                if (has_var && sc) sc->dynamic = true;
+                if (!env_split_string(w + 15, &queued, sc ? &sc->dynamic : NULL)) {
                     wrap = WRAP_NONE;
                     at_cmd = false;
                 }
@@ -965,7 +999,8 @@ static bool command_mentions_helio_impl(const char *s, size_t n, unsigned depth,
                 for (const char *f = w + 1; *f; f++) {
                     if (*f == 'S') {
                         if (f[1] != '\0') {
-                            if (!env_split_string(f + 1, &queued, saw_dynamic_out)) {
+                            if (has_var && sc) sc->dynamic = true;
+                            if (!env_split_string(f + 1, &queued, sc ? &sc->dynamic : NULL)) {
                                 wrap = WRAP_NONE;
                                 at_cmd = false;
                             }
@@ -1001,6 +1036,11 @@ static bool command_mentions_helio_impl(const char *s, size_t n, unsigned depth,
                 wrap = WRAP_NONE;
                 continue;
             }
+            if (same(w, "--help") || same(w, "--version")) {
+                wrap = WRAP_NONE;
+                at_cmd = false;
+                continue;
+            }
             if (same(w, "-i") || same(w, "-o") || same(w, "-e") ||
                 same(w, "--input") || same(w, "--output") || same(w, "--error")) {
                 skip_next_word = true;
@@ -1014,7 +1054,34 @@ static bool command_mentions_helio_impl(const char *s, size_t n, unsigned depth,
                 wrap = WRAP_NONE;
                 continue;
             }
-            if (w[0] == '-') continue;
+            if (is_help_or_version_opt(w)) {
+                wrap = WRAP_NONE;
+                at_cmd = false;
+                continue;
+            }
+            if (same(w, "-c") || same(w, "--ctty") || same(w, "-f") || same(w, "--fork") ||
+                same(w, "-w") || same(w, "--wait")) {
+                continue;
+            }
+            if (w[0] == '-' && w[1] != '-' && w[1] != '\0') {
+                bool bad = false;
+                for (const char *f = w + 1; *f; f++) {
+                    if (*f != 'c' && *f != 'f' && *f != 'w') {
+                        bad = true;
+                        break;
+                    }
+                }
+                if (bad) {
+                    wrap = WRAP_NONE;
+                    at_cmd = false;
+                }
+                continue;
+            }
+            if (w[0] == '-') {
+                wrap = WRAP_NONE;
+                at_cmd = false;
+                continue;
+            }
             wrap = WRAP_NONE;
         }
         if (wrap == WRAP_COMMAND) {
@@ -1039,6 +1106,11 @@ static bool command_mentions_helio_impl(const char *s, size_t n, unsigned depth,
                 wrap = WRAP_NONE;
                 continue;
             }
+            if (same(w, "--help") || same(w, "--version")) {
+                wrap = WRAP_NONE;
+                at_cmd = false;
+                continue;
+            }
             if (same(w, "-n") || same(w, "--adjustment")) {
                 skip_next_word = true;
                 continue;
@@ -1049,6 +1121,15 @@ static bool command_mentions_helio_impl(const char *s, size_t n, unsigned depth,
         if (wrap == WRAP_TIME) {
             if (same(w, "--")) {
                 wrap = WRAP_NONE;
+                continue;
+            }
+            if (is_help_or_version_opt(w)) {
+                wrap = WRAP_NONE;
+                at_cmd = false;
+                continue;
+            }
+            if (same(w, "-o") || same(w, "--output") || same(w, "-f") || same(w, "--format")) {
+                skip_next_word = true;
                 continue;
             }
             if (w[0] == '-') continue;
@@ -1068,7 +1149,7 @@ static bool command_mentions_helio_impl(const char *s, size_t n, unsigned depth,
         if (token_is_exe(w, "nohup") || same(w, "builtin")) continue;
 
         if (same(w, "eval") || same(w, "source") || same(w, ".") || has_var) {
-            if (saw_dynamic_out) *saw_dynamic_out = true;
+            if (sc) sc->dynamic = true;
             at_cmd = false;
             continue;
         }
@@ -1095,21 +1176,12 @@ static bool command_mentions_helio_impl(const char *s, size_t n, unsigned depth,
     return result;
 }
 
-static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth) {
-    return command_mentions_helio_impl(s, n, depth, NULL);
-}
-
 /* Returns 0 (not helio hook), 1 (statically verified helio hook claude), or
-   2 (unresolved dynamic command construct mentioning helio, hook, and claude; preserve as edited). */
+   2 (unresolved dynamic command construct mentioning helio, hook, and claude in active tokens; preserve as edited). */
 static int command_ownership_kind(const char *s, size_t n) {
-    bool saw_dynamic = false;
-    if (command_mentions_helio_impl(s, n, 0, &saw_dynamic)) return 1;
-    if (saw_dynamic &&
-        bytes_contain_ci(s, n, "helio", 5) &&
-        bytes_contain_ci(s, n, "hook", 4) &&
-        bytes_contain_ci(s, n, "claude", 6)) {
-        return 2;
-    }
+    ownership_scan sc = {0};
+    if (command_mentions_helio_impl(s, n, 0, &sc)) return 1;
+    if (sc.dynamic && sc.kw_helio && sc.kw_hook && sc.kw_claude) return 2;
     return 0;
 }
 
@@ -1502,7 +1574,7 @@ static unsigned rule_matching_version(const char *line, size_t n) {
 
 static bool md_fence_marker(const char *line, size_t n, char *ch_out, size_t *len_out, bool *trailing_nonspace) {
     size_t i = 0;
-    while (i < n && i < 3 && line[i] == ' ') i++;
+    while (i < n && (line[i] == ' ' || line[i] == '\t')) i++;
     if (i >= n || (line[i] != '`' && line[i] != '~')) return false;
     char ch = line[i];
     size_t cnt = 0;
@@ -1520,6 +1592,20 @@ static bool md_fence_marker(const char *line, size_t n, char *ch_out, size_t *le
     if (len_out) *len_out = cnt;
     if (trailing_nonspace) *trailing_nonspace = extra;
     return true;
+}
+
+static bool is_operative_edited_messages_rule(const char *line, size_t n) {
+    size_t i = 0;
+    while (i < n && (line[i] == ' ' || line[i] == '\t')) i++;
+    if (i + 2 > n) return false;
+    if ((line[i] == '-' || line[i] == '*' || line[i] == '+') && (line[i + 1] == ' ' || line[i + 1] == '\t')) {
+        i += 2;
+        while (i < n && (line[i] == ' ' || line[i] == '\t')) i++;
+    } else {
+        return false;
+    }
+    if (i + 9 > n || !bytes_contain(line + i, 9, "Messages:", 9)) return false;
+    return bytes_contain_ci(line + i + 9, n - (i + 9), "helio", 5);
 }
 
 static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char **why) {
@@ -1557,7 +1643,7 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
     }
     unsigned best_version = 0;
     size_t canon_matches = 0;
-    bool saw_edited = false;
+    size_t edited_matches = 0;
     bool in_fence = false;
     char fence_ch = 0;
     size_t fence_len = 0;
@@ -1592,10 +1678,11 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
         }
         if (in_fence) continue;
 
-        /* Strip HTML comments (<!-- ... -->) across single or multiple lines. */
+        /* Strip HTML comments (<!-- ... -->) while preserving inline backtick code spans. */
         active.length = 0;
         if (active.data) active.data[0] = '\0';
         size_t i = 0;
+        size_t code_ticks = 0;
         while (i < llen) {
             if (in_html_comment) {
                 if (i + 2 < llen && line[i] == '-' && line[i + 1] == '-' && line[i + 2] == '>') {
@@ -1604,6 +1691,22 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
                 } else {
                     i++;
                 }
+            } else if (code_ticks > 0) {
+                if (line[i] == '`') {
+                    size_t run = 0;
+                    while (i + run < llen && line[i + run] == '`') run++;
+                    add_bytes(&active, line + i, run);
+                    i += run;
+                    if (run == code_ticks) code_ticks = 0;
+                } else {
+                    add_bytes(&active, line + i++, 1);
+                }
+            } else if (line[i] == '`') {
+                size_t run = 0;
+                while (i + run < llen && line[i + run] == '`') run++;
+                add_bytes(&active, line + i, run);
+                i += run;
+                code_ticks = run;
             } else {
                 if (i + 3 < llen && line[i] == '<' && line[i + 1] == '!' && line[i + 2] == '-' && line[i + 3] == '-') {
                     in_html_comment = true;
@@ -1622,18 +1725,17 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
         if (v > 0) {
             canon_matches++;
             if (v > best_version) best_version = v;
-        } else if (bytes_contain(aline, alen, "Messages:", 9) &&
-                   bytes_contain(aline, alen, "helio", 5)) {
-            saw_edited = true;
+        } else if (is_operative_edited_messages_rule(aline, alen)) {
+            edited_matches++;
         }
     }
     text_free(&active);
     p_free(data);
-    if (canon_matches > 1) {
+    if (canon_matches + edited_matches > 1) {
         pt->state = WIRING_EDITED;
         pt->version = 0;
         copy_str(pt->what, sizeof pt->what, "duplicate operative Messages rule");
-    } else if (saw_edited) {
+    } else if (edited_matches > 0) {
         pt->state = WIRING_EDITED;
         pt->version = 0;
         copy_str(pt->what, sizeof pt->what, "edited rule");
@@ -1775,6 +1877,8 @@ static s_result scan_ref_file(p_dir *dir, const char *name, const char *rel_path
 }
 
 static bool skip_subdir_name(const char *name) {
+    if (same(p_host(), "windows"))
+        return same_ci(name, ".git") || same_ci(name, "node_modules") || same_ci(name, "build");
     return same(name, ".git") || same(name, "node_modules") || same(name, "build");
 }
 
@@ -1847,7 +1951,7 @@ static s_result scan_ref_dir(p_dir *start_dir, const char *start_prefix, uint8_t
     }
     s_result res = S_OK;
     while (depth > 0 && res == S_OK) {
-        if (out->ref_limit_hit || out->refs_traversal_limit_hit) break;
+        if (out->ref_limit_hit) break;
         dir_frame *top = &stack[depth - 1];
         if (top->idx >= top->nl.count) {
             free_name_list(&top->nl);
@@ -1876,7 +1980,7 @@ static s_result scan_ref_dir(p_dir *start_dir, const char *start_prefix, uint8_t
             break;
         }
         if (kind == P_ENTRY_DIR) {
-            if (!skip_subdir_name(name)) {
+            if (!out->refs_traversal_limit_hit && !skip_subdir_name(name)) {
                 p_dir *sub = NULL;
                 p_result sr = p_dir_open_child(top->dir, name, &sub);
                 if (sr == P_OK) {

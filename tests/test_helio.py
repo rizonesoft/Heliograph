@@ -16890,6 +16890,27 @@ class Wiring(unittest.TestCase):
                 "edited",
             ),
             (
+                "dynamic_subst_and_env_s_var_and_comment_keywords",
+                self._settings_json(
+                    ss_entries=[{"hooks": [{"type": "command", "command": 'echo "$($HELIO hook claude)"', "timeout": 5}]}],
+                    up_entries=[{"hooks": [{"type": "command", "command": 'RUNNER=helio; env -S "$RUNNER hook claude"', "timeout": 5}]}],
+                ),
+                "edited",
+                "edited",
+            ),
+            (
+                "time_output_opt_and_setsid_help_and_comment_only_keywords",
+                self._settings_json(
+                    ss_entries=[{"hooks": [{"type": "command", "command": "/usr/bin/time -o metrics.log helio hook claude", "timeout": 5}]}],
+                    up_entries=[
+                        {"hooks": [{"type": "command", "command": "setsid --help helio hook claude", "timeout": 5}]},
+                        {"hooks": [{"type": "command", "command": '"$LINTER" # replaced helio hook claude', "timeout": 5}]},
+                    ],
+                ),
+                "edited",
+                "missing",
+            ),
+            (
                 "single_obj_wrapper",
                 self._settings_json(
                     ss_entries=[{"hooks": {"type": "command", "command": self.CANON_CMD, "timeout": 5}}],
@@ -16960,6 +16981,19 @@ class Wiring(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self._points_by_kind(json.loads(r.stdout))["rule"]["state"], "current")
 
+        (f_rule / "AGENTS.md").write_text(f"Use `<!--` to start a comment.\n{self.CANON_RULE}\n", encoding="utf-8")
+        r = self._classify(f_rule)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self._points_by_kind(json.loads(r.stdout))["rule"]["state"], "current")
+
+        (f_rule / "AGENTS.md").write_text(
+            f"See the `Messages:` entry for helio.\n- Example:\n      ```markdown\n      {self.CANON_RULE}\n      ```\n",
+            encoding="utf-8",
+        )
+        r = self._classify(f_rule)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self._points_by_kind(json.loads(r.stdout))["rule"]["state"], "missing")
+
         (f_rule / "AGENTS.md").write_text(f"{self.CANON_RULE}\n{self.CANON_RULE}\n", encoding="utf-8")
         r = self._classify(f_rule)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -16974,7 +17008,8 @@ class Wiring(unittest.TestCase):
         (f_rule / "AGENTS.md").write_text(f"{self.CANON_RULE}\n- Messages: `helio` extra edited rule.\n", encoding="utf-8")
         r = self._classify(f_rule)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self._points_by_kind(json.loads(r.stdout))["rule"]["state"], "edited")
+        rp_mixed = self._points_by_kind(json.loads(r.stdout))["rule"]
+        self.assertEqual((rp_mixed["state"], rp_mixed["what"]), ("edited", "duplicate operative Messages rule"))
 
         # 5. Linked .claude directory pointing outside is refused (exit 3), never classified as local wiring.
         ext_claude = self.tmp / "external_claude"
@@ -17105,11 +17140,12 @@ class Wiring(unittest.TestCase):
         self.assertEqual(len(doc_reads), 200, doc_reads[:10])
         self.assertEqual(doc_reads, [f"f{i:03d}.md" for i in range(200)])
 
-        # Bounded directory traversal: wide directory (>4096 entries) and tree of >512 empty directories both
-        # stop at the traversal bound and report partial reason "traversal limit".
+        # Bounded directory traversal: wide directory (>4096 entries) still inspects up to 200 collected files
+        # while reporting partial reason "traversal limit", and >512 empty directories stop at the dir bound.
         wide_proj = self.tmp / "wide_proj"
         (wide_proj / "docs").mkdir(parents=True)
-        for i in range(4120):
+        (wide_proj / "docs" / "e0000.txt").write_text("helio in wide dir\n", encoding="utf-8")
+        for i in range(1, 4120):
             (wide_proj / "docs" / f"e{i:04d}.txt").write_bytes(b"")
         r_wide = self._classify(wide_proj)
         self.assertEqual(r_wide.returncode, 0, r_wide.stderr)
@@ -17117,6 +17153,8 @@ class Wiring(unittest.TestCase):
         self.assertTrue(wdata["refs_traversal_limit_hit"])
         self.assertFalse(wdata["refs_complete"])
         self.assertIn("traversal limit", wdata["refs_partial_reason"])
+        self.assertEqual(wdata["files_inspected"], 200)
+        self.assertIn("docs/e0000.txt", [x["file"] for x in wdata["references"]])
 
         empty_tree = self.tmp / "empty_dirs_proj"
         (empty_tree / "docs").mkdir(parents=True)
@@ -17141,14 +17179,16 @@ class Wiring(unittest.TestCase):
         want_rel = "docs/" + "/".join(f"d{i:02d}" for i in range(35)) + "/h.md"
         self.assertEqual([x["file"] for x in json.loads(r_deep.stdout)["references"]], [want_rel])
 
-        # Windows case-insensitive exclusion: .claude/Settings.json is an owned point, not a reference.
+        # Windows case-insensitive exclusion: .claude/Settings.json and docs/Build/ are excluded.
         if ON_WINDOWS:
             ci_proj = self.tmp / "ci_settings_proj"
             (ci_proj / ".claude").mkdir(parents=True)
+            (ci_proj / "docs" / "Build").mkdir(parents=True)
             (ci_proj / ".claude" / "Settings.json").write_text(
                 self._settings_json(ss_entries=self._canon_hook_entry(), up_entries=self._canon_hook_entry()),
                 encoding="utf-8",
             )
+            (ci_proj / "docs" / "Build" / "out.md").write_text("helio generated\n", encoding="utf-8")
             r_ci = self._classify(ci_proj)
             self.assertEqual(r_ci.returncode, 0, r_ci.stderr)
             self.assertEqual(json.loads(r_ci.stdout)["references"], [])
