@@ -2496,10 +2496,11 @@ typedef struct {
     bool is_image;
     bool has_inner_bracket;
     size_t text_start;
+    size_t out_pos;
 } md_bracket;
 
 static bool md_push_bracket(md_bracket **stack, size_t *depth, size_t *cap,
-                            bool is_image, size_t text_start) {
+                            bool is_image, size_t text_start, size_t out_pos) {
     if (*depth > 0) {
         (*stack)[*depth - 1].has_inner_bracket = true;
     }
@@ -2515,6 +2516,7 @@ static bool md_push_bracket(md_bracket **stack, size_t *depth, size_t *cap,
     (*stack)[*depth].is_image = is_image;
     (*stack)[*depth].has_inner_bracket = false;
     (*stack)[*depth].text_start = text_start;
+    (*stack)[*depth].out_pos = out_pos;
     (*depth)++;
     return true;
 }
@@ -2664,46 +2666,11 @@ static bool md_has_closing_ticks(const char *s, size_t n, size_t from, size_t ru
     return false;
 }
 
-static bool md_match_link_opener_at(const char *s, size_t n, size_t pos, const md_refset *refs) {
-    if (pos >= n || s[pos] != '[') return false;
-    size_t k = pos + 1;
-    while (k < n) {
-        if (s[k] == '\\' && k + 1 < n && md_is_ascii_punct(s[k + 1])) {
-            k += 2;
-            continue;
-        }
-        if (s[k] == '[') return false;
-        if (s[k] == ']') {
-            if (k + 1 < n && s[k + 1] == '(') {
-                size_t rem = n - (k + 1);
-                if (md_match_inline_link_tail(s + k + 1, rem, rem, rem, rem, rem) > 0) return true;
-            }
-            if (refs && refs->count > 0) {
-                if (k + 1 < n && s[k + 1] == '[') {
-                    size_t ilen = 0;
-                    size_t tlen = md_scan_link_label(s + k + 1, n - (k + 1), n - (k + 1), &ilen);
-                    if (tlen > 0) {
-                        if (ilen == 0) {
-                            return md_is_valid_link_label_inner(s + pos + 1, k - (pos + 1)) &&
-                                   md_refset_contains(refs, s + pos + 1, k - (pos + 1));
-                        }
-                        return md_refset_contains(refs, s + k + 2, ilen);
-                    }
-                }
-                return md_is_valid_link_label_inner(s + pos + 1, k - (pos + 1)) &&
-                       md_refset_contains(refs, s + pos + 1, k - (pos + 1));
-            }
-            return false;
-        }
-        k++;
-    }
-    return false;
-}
-
-static bool is_operative_edited_messages_rule(const char *content, size_t len_rem, const md_refset *refs) {
+static bool is_operative_edited_messages_rule(const char *content, size_t len_rem) {
     size_t i = 0;
     while (i < len_rem && (content[i] == ' ' || content[i] == '\t')) i++;
-    /* Peel valid matched inline wrappers before "Messages". */
+    /* Peel matched inline emphasis/strong or code-span wrappers before "Messages".
+       HTML tags, comments, and matched link/image syntax have already been stripped in Phase 2. */
     for (;;) {
         if (i >= len_rem) return false;
         if (content[i] == '*' || content[i] == '_') {
@@ -2726,48 +2693,11 @@ static bool is_operative_edited_messages_rule(const char *content, size_t len_re
             }
             break;
         }
-        if (content[i] == '<' && i + 1 < len_rem &&
-            ((content[i + 1] >= 'A' && content[i + 1] <= 'Z') ||
-             (content[i + 1] >= 'a' && content[i + 1] <= 'z'))) {
-            size_t rem = len_rem - i;
-            size_t tlen = md_match_html_open_tag(content + i, rem, true, rem, rem, rem);
-            if (tlen > 0) {
-                i += tlen;
-                continue;
-            }
-            break;
-        }
-        if (content[i] == '[' && md_match_link_opener_at(content, len_rem, i, refs)) {
-            i++;
-            continue;
-        }
         break;
     }
     if (len_rem - i < 8 || !bytes_contain(content + i, 8, "Messages", 8)) return false;
     i += 8;
-    /* Peel any closing wrappers between "Messages" and ":". */
-    while (i < len_rem && content[i] != ':') {
-        if (content[i] == '*' || content[i] == '_' || content[i] == '`') {
-            i++;
-        } else if (content[i] == '<' && i + 1 < len_rem && content[i + 1] == '/') {
-            size_t ctlen = md_match_html_close_tag(content + i, len_rem - i, len_rem - i);
-            if (ctlen == 0) break;
-            i += ctlen;
-        } else if (content[i] == ']') {
-            i++;
-            if (i < len_rem && content[i] == '(') {
-                size_t rem = len_rem - i;
-                size_t tail = md_match_inline_link_tail(content + i, rem, rem, rem, rem, rem);
-                if (tail > 0) i += tail;
-            } else if (i < len_rem && content[i] == '[') {
-                size_t ilen = 0;
-                size_t tlen = md_scan_link_label(content + i, len_rem - i, len_rem - i, &ilen);
-                if (tlen > 0) i += tlen;
-            }
-        } else {
-            break;
-        }
-    }
+    while (i < len_rem && (content[i] == '*' || content[i] == '_' || content[i] == '`')) i++;
     if (i >= len_rem || content[i] != ':') return false;
     i++;
     return bytes_contain_ci(content + i, len_rem - i, "helio", 5);
@@ -2822,12 +2752,6 @@ static void strip_and_check_agents_paragraph(const char *p, size_t n, const md_r
             }
             k++;
         }
-    }
-    if (!has_comment_close) {
-        if (is_operative_edited_messages_rule(p, n, refs)) {
-            (*edited_matches)++;
-        }
-        return;
     }
     size_t *dyn_tick_pos = NULL;
     if (max_tick_run >= 64) {
@@ -2886,7 +2810,10 @@ static void strip_and_check_agents_paragraph(const char *p, size_t n, const md_r
                     }
                 }
                 if (close_end > 0) {
-                    add_bytes(active, p + i, close_end - i);
+                    for (size_t c = i; c < close_end && !active->failed; c++) {
+                        if (p[c] == '\0') add_bytes(active, "\xef\xbf\xbd", 3);
+                        else add_bytes(active, p + c, 1);
+                    }
                     i = close_end;
                     continue;
                 }
@@ -2909,14 +2836,12 @@ static void strip_and_check_agents_paragraph(const char *p, size_t n, const md_r
                 size_t rem_sq = (last_sq > i) ? (last_sq - i) : 0;
                 size_t tlen = md_match_html_open_tag(p + i, n - i, true, rem_gt, rem_dq, rem_sq);
                 if (tlen > 0) {
-                    add_bytes(active, p + i, tlen);
                     i += tlen;
                     continue;
                 }
             } else if (i < last_gt && i + 1 < n && p[i + 1] == '/') {
                 size_t ctlen = md_match_html_close_tag(p + i, n - i, last_gt - i);
                 if (ctlen > 0) {
-                    add_bytes(active, p + i, ctlen);
                     i += ctlen;
                     continue;
                 }
@@ -2924,9 +2849,7 @@ static void strip_and_check_agents_paragraph(const char *p, size_t n, const md_r
                 size_t k = i + 2;
                 while (k + 1 < n && !(p[k] == '?' && p[k + 1] == '>')) k++;
                 if (k + 1 < n) {
-                    size_t plen = (k + 2) - i;
-                    add_bytes(active, p + i, plen);
-                    i += plen;
+                    i = k + 2;
                     continue;
                 }
             } else if (has_cdata_close && i + 9 <= last_cdata_close && i + 9 < n &&
@@ -2935,9 +2858,7 @@ static void strip_and_check_agents_paragraph(const char *p, size_t n, const md_r
                 size_t k = i + 9;
                 while (k + 2 < n && !(p[k] == ']' && p[k + 1] == ']' && p[k + 2] == '>')) k++;
                 if (k + 2 < n) {
-                    size_t cdlen = (k + 3) - i;
-                    add_bytes(active, p + i, cdlen);
-                    i += cdlen;
+                    i = k + 3;
                     continue;
                 }
             } else if (i + 2 <= last_gt && i + 2 < n && p[i + 1] == '!' &&
@@ -2945,12 +2866,10 @@ static void strip_and_check_agents_paragraph(const char *p, size_t n, const md_r
                 size_t k = i + 3;
                 while (k < n && p[k] != '>') k++;
                 if (k < n) {
-                    size_t dlen = (k + 1) - i;
-                    add_bytes(active, p + i, dlen);
-                    i += dlen;
+                    i = k + 1;
                     continue;
                 }
-            } else if (i + 2 <= last_comment_close && i + 4 < n &&
+            } else if (has_comment_close && i + 2 <= last_comment_close && i + 4 < n &&
                        p[i + 1] == '!' && p[i + 2] == '-' && p[i + 3] == '-') {
                 size_t clen = md_match_html_comment(p + i, n - i, last_comment_close - i);
                 if (clen > 0) {
@@ -2960,14 +2879,14 @@ static void strip_and_check_agents_paragraph(const char *p, size_t n, const md_r
             }
             add_bytes(active, p + i++, 1);
         } else if (p[i] == '!' && i + 1 < n && p[i + 1] == '[') {
-            if (!md_push_bracket(&bstack, &bdepth, &bcap, true, i + 2)) {
+            if (!md_push_bracket(&bstack, &bdepth, &bcap, true, i + 2, active->length)) {
                 active->failed = true;
                 break;
             }
             add_bytes(active, p + i, 2);
             i += 2;
         } else if (p[i] == '[') {
-            if (!md_push_bracket(&bstack, &bdepth, &bcap, false, i + 1)) {
+            if (!md_push_bracket(&bstack, &bdepth, &bcap, false, i + 1, active->length)) {
                 active->failed = true;
                 break;
             }
@@ -2980,7 +2899,7 @@ static void strip_and_check_agents_paragraph(const char *p, size_t n, const md_r
                 if (bdepth < deactivated_below) deactivated_below = bdepth;
                 if (bdepth > 0) bstack[bdepth - 1].has_inner_bracket = true;
                 if (op_active) {
-                    /* Case 1: Inline link/image ](dest [title]) */
+                    /* Case 1: Inline link/image ](dest [title]) - strip delimiters and target. */
                     if (i + 1 < n && p[i + 1] == '(' && i + 1 < last_rparen) {
                         size_t tail_off = i + 1;
                         size_t tail = md_match_inline_link_tail(
@@ -2991,7 +2910,12 @@ static void strip_and_check_agents_paragraph(const char *p, size_t n, const md_r
                             (last_sq > tail_off) ? (last_sq - tail_off) : 0);
                         if (tail > 0) {
                             if (!op.is_image) deactivated_below = bdepth;
-                            add_bytes(active, p + i, 1 + tail);
+                            if (active->data && op.out_pos < active->length) {
+                                active->data[op.out_pos] = '\0';
+                                if (op.is_image && op.out_pos + 1 < active->length) {
+                                    active->data[op.out_pos + 1] = '\0';
+                                }
+                            }
                             i += 1 + tail;
                             continue;
                         }
@@ -3021,7 +2945,12 @@ static void strip_and_check_agents_paragraph(const char *p, size_t n, const md_r
                             }
                             if (matched_ref) {
                                 if (!op.is_image) deactivated_below = bdepth;
-                                add_bytes(active, p + i, 1 + rlab_total);
+                                if (active->data && op.out_pos < active->length) {
+                                    active->data[op.out_pos] = '\0';
+                                    if (op.is_image && op.out_pos + 1 < active->length) {
+                                        active->data[op.out_pos + 1] = '\0';
+                                    }
+                                }
                                 i += 1 + rlab_total;
                                 continue;
                             }
@@ -3030,13 +2959,22 @@ static void strip_and_check_agents_paragraph(const char *p, size_t n, const md_r
                                    md_refset_contains(refs, p + op.text_start, i - op.text_start)) {
                             /* Shortcut reference: [label] (not followed by a link label or []) */
                             if (!op.is_image) deactivated_below = bdepth;
-                            add_bytes(active, p + i++, 1);
+                            if (active->data && op.out_pos < active->length) {
+                                active->data[op.out_pos] = '\0';
+                                if (op.is_image && op.out_pos + 1 < active->length) {
+                                    active->data[op.out_pos + 1] = '\0';
+                                }
+                            }
+                            i++;
                             continue;
                         }
                     }
                 }
             }
             add_bytes(active, p + i++, 1);
+        } else if (p[i] == '\0') {
+            add_bytes(active, "\xef\xbf\xbd", 3);
+            i++;
         } else {
             add_bytes(active, p + i++, 1);
         }
@@ -3044,8 +2982,16 @@ static void strip_and_check_agents_paragraph(const char *p, size_t n, const md_r
     p_free(bstack);
     p_free(dyn_tick_pos);
     if (!active->failed) {
+        if (active->data) {
+            size_t w = 0;
+            for (size_t r = 0; r < active->length; r++) {
+                if (active->data[r] != '\0') active->data[w++] = active->data[r];
+            }
+            active->length = w;
+            active->data[w] = '\0';
+        }
         const char *aleaf = active->data ? active->data : "";
-        if (is_operative_edited_messages_rule(aleaf, active->length, refs)) {
+        if (is_operative_edited_messages_rule(aleaf, active->length)) {
             (*edited_matches)++;
         }
     }
@@ -3057,8 +3003,7 @@ static void strip_and_check_agents_paragraph(const char *p, size_t n, const md_r
 static void finish_agents_paragraph(text *para, bool para_operative, bool para_in_list,
                                     size_t para_lines, const char *raw_line, size_t raw_len,
                                     md_refset *refs, md_saved_list *saved, bool *oom,
-                                    size_t *canon_matches, unsigned *best_version,
-                                    size_t *edited_matches) {
+                                    size_t *canon_matches, unsigned *best_version) {
     if (para->length == 0) return;
     const char *p = para->data ? para->data : "";
     size_t n = para->length;
@@ -3080,13 +3025,7 @@ static void finish_agents_paragraph(text *para, bool para_operative, bool para_i
             }
         }
         if (para_in_list && lskip < n) {
-            const char *rem = p + lskip;
-            size_t rem_len = n - lskip;
-            if (bytes_contain(rem, rem_len, "-->", 3) || rem[0] == '[') {
-                if (!md_saved_list_push(saved, rem, rem_len)) *oom = true;
-            } else if (is_operative_edited_messages_rule(rem, rem_len, NULL)) {
-                (*edited_matches)++;
-            }
+            if (!md_saved_list_push(saved, p + lskip, n - lskip)) *oom = true;
         }
     }
     para->length = 0;
@@ -3243,7 +3182,7 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
             if (leaf_kind == MD_LEAF_PARA) {
                 finish_agents_paragraph(&para, para_operative, para_in_list, para_lines,
                                         para_raw_line, para_raw_len, &refs, &saved, &stack_oom,
-                                        &canon_matches, &best_version, &edited_matches);
+                                        &canon_matches, &best_version);
                 leaf_kind = MD_LEAF_NONE;
                 para_operative = false;
                 para_in_list = false;
@@ -3318,7 +3257,7 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
         if (leaf_kind == MD_LEAF_PARA) {
             finish_agents_paragraph(&para, para_operative, para_in_list, para_lines,
                                     para_raw_line, para_raw_len, &refs, &saved, &stack_oom,
-                                    &canon_matches, &best_version, &edited_matches);
+                                    &canon_matches, &best_version);
             leaf_kind = MD_LEAF_NONE;
             para_operative = false;
             para_in_list = false;
@@ -3418,7 +3357,7 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
     if (!stack_oom && !para.failed && leaf_kind == MD_LEAF_PARA) {
         finish_agents_paragraph(&para, para_operative, para_in_list, para_lines,
                                 para_raw_line, para_raw_len, &refs, &saved, &stack_oom,
-                                &canon_matches, &best_version, &edited_matches);
+                                &canon_matches, &best_version);
     }
     if (!stack_oom && !para.failed) {
         for (size_t s = 0; s < saved.count && !active.failed; s++) {
