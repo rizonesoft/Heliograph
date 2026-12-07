@@ -100,7 +100,7 @@ static bool bytes_contain(const char *hay, size_t hay_len, const char *needle, s
 }
 
 static bool is_shell_hspace(char c) {
-    return c == ' ' || c == '\t' || c == '\r';
+    return c == ' ' || c == '\t';
 }
 
 static bool is_shell_op(char c) {
@@ -558,14 +558,119 @@ static char env_s_escape_char(char nx) {
     }
 }
 
+typedef struct {
+    char *name;
+    char *val;
+} env_binding;
+
+typedef struct {
+    env_binding *items;
+    size_t count;
+    size_t cap;
+} env_table;
+
+static void env_table_clear(env_table *t) {
+    if (!t) return;
+    for (size_t i = 0; i < t->count; i++) {
+        p_free(t->items[i].name);
+        p_free(t->items[i].val);
+    }
+    t->count = 0;
+}
+
+static void env_table_free(env_table *t) {
+    if (!t) return;
+    env_table_clear(t);
+    p_free(t->items);
+    t->items = NULL;
+    t->cap = 0;
+}
+
+static void env_table_set(env_table *t, const char *assign) {
+    if (!t || !assign) return;
+    const char *eq = NULL;
+    for (const char *p = assign; *p; p++) {
+        if (*p == '=') {
+            eq = p;
+            break;
+        }
+    }
+    if (!eq || eq == assign) return;
+    size_t nlen = (size_t)(eq - assign);
+    const char *v = eq + 1;
+    size_t vlen = len(v);
+    for (size_t i = 0; i < t->count; i++) {
+        if (len(t->items[i].name) == nlen && bytes_contain(t->items[i].name, nlen, assign, nlen)) {
+            char *nv = copy(v, vlen);
+            if (nv) {
+                p_free(t->items[i].val);
+                t->items[i].val = nv;
+            }
+            return;
+        }
+    }
+    if (t->count == t->cap) {
+        size_t ncap = t->cap ? t->cap * 2 : 8;
+        env_binding *ni = (env_binding *)p_alloc(ncap * sizeof(env_binding));
+        if (!ni) return;
+        if (t->count > 0) memcpy(ni, t->items, t->count * sizeof(env_binding));
+        p_free(t->items);
+        t->items = ni;
+        t->cap = ncap;
+    }
+    char *kn = copy(assign, nlen);
+    char *kv = copy(v, vlen);
+    if (!kn || !kv) {
+        p_free(kn);
+        p_free(kv);
+        return;
+    }
+    t->items[t->count].name = kn;
+    t->items[t->count].val = kv;
+    t->count++;
+}
+
+static const char *env_table_get(const env_table *t, const char *name, size_t nlen) {
+    if (!t || !name || !nlen) return NULL;
+    for (size_t i = 0; i < t->count; i++) {
+        if (len(t->items[i].name) == nlen && bytes_contain(t->items[i].name, nlen, name, nlen))
+            return t->items[i].val;
+    }
+    return NULL;
+}
+
+static bool env_s_expand_var(const char *s, size_t n, size_t *i, text *cur, const env_table *env) {
+    /* GNU env -S expands ${VARNAME} outside single quotes; invalid ${...} is a syntax error. */
+    size_t j = *i + 2;
+    if (j >= n) return false;
+    unsigned char first = (unsigned char)s[j];
+    if (!((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_')) return false;
+    size_t start = j++;
+    while (j < n && s[j] != '}') {
+        unsigned char c = (unsigned char)s[j];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'))
+            return false;
+        j++;
+    }
+    if (j >= n || s[j] != '}') return false;
+    const char *val = env_table_get(env, s + start, j - start);
+    if (val && *val) add_bytes(cur, val, len(val));
+    *i = j + 1;
+    return true;
+}
+
 /* GNU env -S argv-splitter: splits into plain argv words (whitespace, quotes, GNU env -S escapes
-   including unquoted \_ word boundary, double-quoted \_ space, \c stop, and # comment)
-   with NO shell command separators (; | & etc.), splicing tokens into env's own argument stream. */
-static void env_split_string(const char *s, word_queue *q) {
-    if (!s) return;
+   including unquoted \_ word boundary, double-quoted \_ space, \c stop, ${VAR} expansion, and # comment)
+   with NO shell command separators (; | & etc.), splicing tokens into env's own argument stream.
+   Returns false on GNU env -S syntax errors (such as \c inside double quotes or unclosed quotes),
+   matching GNU env refusing to launch. */
+static bool env_split_string(const char *s, word_queue *q, const env_table *env) {
+    if (!s) return true;
+    size_t saved_count = q->count;
     size_t i = 0;
     size_t n = len(s);
     text cur = {0};
+    bool ok = true;
     while (i < n) {
         while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
         if (i >= n || s[i] == '#') break;
@@ -584,7 +689,11 @@ static void env_split_string(const char *s, word_queue *q) {
                 if (!seen_eq) q_before_eq = true;
                 i++;
                 while (i < n && s[i] != '\'') add_bytes(&cur, s + i++, 1);
-                if (i < n && s[i] == '\'') i++;
+                if (i >= n) {
+                    ok = false;
+                    break;
+                }
+                i++;
             } else if (c == '"') {
                 if (!seen_eq) q_before_eq = true;
                 i++;
@@ -592,19 +701,28 @@ static void env_split_string(const char *s, word_queue *q) {
                     if (s[i] == '\\' && i + 1 < n) {
                         char nx = s[i + 1];
                         if (nx == 'c') {
-                            stop = true;
-                            i += 2;
+                            /* GNU env refuses \c inside double-quoted -S strings. */
+                            ok = false;
                             break;
                         }
                         char ch = env_s_escape_char(nx);
                         add_bytes(&cur, &ch, 1);
                         i += 2;
+                    } else if (s[i] == '$' && i + 1 < n && s[i + 1] == '{') {
+                        if (!env_s_expand_var(s, n, &i, &cur, env)) {
+                            ok = false;
+                            break;
+                        }
                     } else {
                         add_bytes(&cur, s + i++, 1);
                     }
                 }
-                if (stop) break;
-                if (i < n && s[i] == '"') i++;
+                if (!ok) break;
+                if (i >= n) {
+                    ok = false;
+                    break;
+                }
+                i++;
             } else if (c == '\\' && i + 1 < n) {
                 char nx = s[i + 1];
                 if (nx == '_') {
@@ -620,18 +738,34 @@ static void env_split_string(const char *s, word_queue *q) {
                 char ch = env_s_escape_char(nx);
                 add_bytes(&cur, &ch, 1);
                 i += 2;
+            } else if (c == '$' && i + 1 < n && s[i + 1] == '{') {
+                if (!env_s_expand_var(s, n, &i, &cur, env)) {
+                    ok = false;
+                    break;
+                }
             } else {
                 if (c == '=') seen_eq = true;
                 add_bytes(&cur, s + i++, 1);
             }
         }
-        if (cur.failed) break;
+        if (!ok || cur.failed) {
+            ok = false;
+            break;
+        }
         if (cur.length > 0 || q_before_eq) {
-            if (!word_queue_push(q, cur.data ? cur.data : "", cur.length, q_before_eq)) break;
+            if (!word_queue_push(q, cur.data ? cur.data : "", cur.length, q_before_eq)) {
+                ok = false;
+                break;
+            }
         }
         if (stop) break;
     }
     text_free(&cur);
+    if (!ok) {
+        for (size_t k = saved_count; k < q->count; k++) p_free(q->items[k]);
+        q->count = saved_count;
+    }
+    return ok;
 }
 
 /* POSIX simple-command parser for hook ownership:
@@ -649,6 +783,7 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
     size_t hd_count = 0;
     size_t hd_cap = 0;
     word_queue queued = {0};
+    env_table cmd_env = {0};
     enum {
         WRAP_NONE, WRAP_TIMEOUT, WRAP_ENV, WRAP_ENV_SPLIT, WRAP_COMMAND,
         WRAP_NICE, WRAP_TIME, WRAP_EXEC, WRAP_STDBUF, WRAP_SH_OPTS, WRAP_SH_SCRIPT
@@ -697,6 +832,7 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
             wrap = WRAP_NONE;
             sh_saw_c = false;
             helio_stage = 0;
+            env_table_clear(&cmd_env);
             continue;
         }
         if (kind == 3) continue;
@@ -815,8 +951,12 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
             continue;
         }
         if (wrap == WRAP_ENV_SPLIT) {
-            wrap = WRAP_ENV;
-            env_split_string(w, &queued);
+            if (env_split_string(w, &queued, &cmd_env)) {
+                wrap = WRAP_ENV;
+            } else {
+                wrap = WRAP_NONE;
+                at_cmd = false;
+            }
             continue;
         }
         if (wrap == WRAP_ENV) {
@@ -835,14 +975,20 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
                 continue;
             }
             if (len(w) > 15 && bytes_contain(w, 15, "--split-string=", 15)) {
-                env_split_string(w + 15, &queued);
+                if (!env_split_string(w + 15, &queued, &cmd_env)) {
+                    wrap = WRAP_NONE;
+                    at_cmd = false;
+                }
                 continue;
             }
             if (w[0] == '-' && w[1] != '-' && w[1] != '\0') {
                 for (const char *f = w + 1; *f; f++) {
                     if (*f == 'S') {
                         if (f[1] != '\0') {
-                            env_split_string(f + 1, &queued);
+                            if (!env_split_string(f + 1, &queued, &cmd_env)) {
+                                wrap = WRAP_NONE;
+                                at_cmd = false;
+                            }
                         } else {
                             wrap = WRAP_ENV_SPLIT;
                         }
@@ -855,7 +1001,11 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
                 }
                 continue;
             }
-            if (w[0] == '-' || (!quoted_before_eq && is_env_assign(w))) continue;
+            if (!quoted_before_eq && is_env_assign(w)) {
+                env_table_set(&cmd_env, w);
+                continue;
+            }
+            if (w[0] == '-') continue;
             wrap = WRAP_NONE;
         }
         if (wrap == WRAP_EXEC) {
@@ -921,7 +1071,10 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
             wrap = WRAP_NONE;
         }
 
-        if (!quoted_before_eq && is_env_assign(w)) continue;
+        if (!quoted_before_eq && is_env_assign(w)) {
+            env_table_set(&cmd_env, w);
+            continue;
+        }
         if (!quoted_before_eq && is_shell_cmd_keyword(w)) continue;
         if (token_is_exe(w, "timeout")) { wrap = WRAP_TIMEOUT; continue; }
         if (token_is_exe(w, "env"))     { wrap = WRAP_ENV;     continue; }
@@ -948,6 +1101,7 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
     for (size_t i = 0; i < hd_count; i++) p_free(hds[i].delim);
     p_free(hds);
     word_queue_free(&queued);
+    env_table_free(&cmd_env);
     text_free(&tok);
     return result;
 }

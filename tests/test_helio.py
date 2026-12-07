@@ -16824,6 +16824,28 @@ class Wiring(unittest.TestCase):
                 "missing",
             ),
             (
+                "env_split_var_and_crlf_heredoc_and_bad_c",
+                self._settings_json(
+                    ss_entries=[
+                        {"hooks": [{"type": "command", "command": "HELIOSHELL=bash /usr/bin/env -S '${HELIOSHELL} -c' 'helio hook claude'", "timeout": 5}]},
+                    ],
+                    up_entries=[
+                        {"hooks": [{"type": "command", "command": "/usr/bin/env -S 'bash -c \"helio hook claude\\c ignored\"'", "timeout": 5}]},
+                    ],
+                ),
+                "edited",
+                "missing",
+            ),
+            (
+                "crlf_both_delimiters_heredoc",
+                self._settings_json(
+                    ss_entries=[{"hooks": [{"type": "command", "command": "cat <<EOF\r\ntext\r\nEOF\r\nhelio hook claude", "timeout": 5}]}],
+                    up_entries=self._canon_hook_entry(),
+                ),
+                "edited",
+                "current",
+            ),
+            (
                 "single_obj_wrapper",
                 self._settings_json(
                     ss_entries=[{"hooks": {"type": "command", "command": self.CANON_CMD, "timeout": 5}}],
