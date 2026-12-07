@@ -99,22 +99,83 @@ static bool bytes_contain(const char *hay, size_t hay_len, const char *needle, s
     return false;
 }
 
-static bool is_word_char(unsigned char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+static bool is_shell_sep(char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
 }
 
-/* Matches any command invoking helio as a standalone program token (e.g. `helio ...`, `/path/helio`, `helio.exe`,
-   `helio hook "claude"`), without matching unrelated identifiers like `heliograph-notes`. */
+static bool is_shell_op(char c) {
+    return c == ';' || c == '&' || c == '|' || c == '(' || c == ')';
+}
+
+/* Extracts the next shell word from s[pos..n), stripping surrounding/inline single and double quotes.
+   Returns 0 at end of input, 1 for a word written into out, or 2 for a command separator operator (;, &, |, (, )). */
+static int next_shell_token(const char *s, size_t n, size_t *pos, text *out) {
+    out->length = 0;
+    if (out->data) out->data[0] = '\0';
+    while (*pos < n && is_shell_sep(s[*pos])) (*pos)++;
+    if (*pos >= n) return 0;
+    if (is_shell_op(s[*pos])) {
+        char op = s[(*pos)++];
+        if ((op == '&' || op == '|') && *pos < n && s[*pos] == op) (*pos)++;
+        return 2;
+    }
+    while (*pos < n && !is_shell_sep(s[*pos]) && !is_shell_op(s[*pos])) {
+        char c = s[*pos];
+        if (c == '\'' || c == '"') {
+            char q = c;
+            (*pos)++;
+            while (*pos < n && s[*pos] != q) {
+                if (q == '"' && s[*pos] == '\\' && *pos + 1 < n) (*pos)++;
+                add_bytes(out, s + (*pos)++, 1);
+            }
+            if (*pos < n && s[*pos] == q) (*pos)++;
+        } else if (c == '\\' && *pos + 1 < n) {
+            (*pos)++;
+            add_bytes(out, s + (*pos)++, 1);
+        } else {
+            add_bytes(out, s + (*pos)++, 1);
+        }
+    }
+    return 1;
+}
+
+static bool token_is_helio_exe(const char *tok) {
+    if (!tok || !*tok) return false;
+    const char *base = tok;
+    for (const char *p = tok; *p; p++)
+        if (*p == '/' || *p == '\\') base = p + 1;
+    return same_ci(base, "helio") || same_ci(base, "helio.exe");
+}
+
+/* Matches a shell command that invokes `helio hook claude` (including quoted args or path-qualified helio),
+   without matching unrelated hooks like `echo helio`. */
 static bool command_mentions_helio(const char *s, size_t n) {
     if (!s || n < 5) return false;
-    for (size_t i = 0; i + 5 <= n; i++) {
-        if (ascii_lower(s[i]) != 'h' || ascii_lower(s[i + 1]) != 'e' || ascii_lower(s[i + 2]) != 'l' ||
-            ascii_lower(s[i + 3]) != 'i' || ascii_lower(s[i + 4]) != 'o') continue;
-        bool left_ok = (i == 0) || !is_word_char((unsigned char)s[i - 1]);
-        size_t after = i + 5;
-        bool right_ok = (after == n) || !is_word_char((unsigned char)s[after]);
-        if (left_ok && right_ok) return true;
+    size_t pos = 0;
+    int stage = 0; /* 0: waiting for helio exe; 1: saw helio, expect "hook"; 2: saw helio hook, expect "claude" */
+    text tok = {0};
+    for (;;) {
+        int kind = next_shell_token(s, n, &pos, &tok);
+        if (kind == 0 || tok.failed) break;
+        if (kind == 2) {
+            stage = 0;
+            continue;
+        }
+        const char *w = tok.data ? tok.data : "";
+        if (stage == 1) {
+            if (same(w, "hook")) stage = 2;
+            else stage = token_is_helio_exe(w) ? 1 : 0;
+        } else if (stage == 2) {
+            if (same(w, "claude")) {
+                text_free(&tok);
+                return true;
+            }
+            stage = token_is_helio_exe(w) ? 1 : 0;
+        } else {
+            if (token_is_helio_exe(w)) stage = 1;
+        }
     }
+    text_free(&tok);
     return false;
 }
 

@@ -16566,8 +16566,21 @@ class Wiring(unittest.TestCase):
         r_link = self._classify(root_link)
         self.assertEqual(r_link.returncode, 3, (r_link.stdout, r_link.stderr))
         if not ON_WINDOWS:
-            r_link_slash = self._classify(str(root_link) + "/")
-            self.assertEqual(r_link_slash.returncode, 3, (r_link_slash.stdout, r_link_slash.stderr))
+            for suffix in ("/", "/.", "/./"):
+                r_sp = self._classify(str(root_link) + suffix)
+                self.assertEqual(r_sp.returncode, 3, (suffix, r_sp.stdout, r_sp.stderr))
+        else:
+            r_dot = self._classify(str(root_link) + "\\.")
+            self.assertEqual(r_dot.returncode, 3, (r_dot.stdout, r_dot.stderr))
+            drive = self.tmp.drive
+            if drive:
+                r_dr = subprocess.run(
+                    [str(RACER), "--wiring-classify", f"{drive}{f_cur.name}"],
+                    cwd=str(self.tmp),
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_dr.returncode, 3, (r_dr.stdout, r_dr.stderr))
 
     def test_point_classes(self):
         # 1. Hand-wired folder: canonical hooks + rule read current (v2) while unstamped helio.conf reads unversioned.
@@ -16591,13 +16604,14 @@ class Wiring(unittest.TestCase):
         self.assertEqual((pts["hook:UserPromptSubmit"]["state"], pts["hook:UserPromptSubmit"]["version"]), ("current", 2))
         self.assertEqual((pts["rule"]["state"], pts["rule"]["version"]), ("current", 2))
 
-        # 2. Unrelated sibling hook alongside canonical helio hook stays current.
+        # 2. Unrelated sibling hook (including `echo helio`) alongside canonical helio hook stays current,
+        #    and `echo helio` alone reports missing.
         sib = self.tmp / "sib"
         (sib / ".claude").mkdir(parents=True)
         (sib / ".claude" / "settings.json").write_text(
             self._settings_json(
-                ss_entries=[{"hooks": [{"type": "command", "command": "echo hi", "timeout": 10}]}] + self._canon_hook_entry(),
-                up_entries=self._canon_hook_entry(),
+                ss_entries=[{"hooks": [{"type": "command", "command": "echo helio", "timeout": 10}]}] + self._canon_hook_entry(),
+                up_entries=[{"hooks": [{"type": "command", "command": "echo helio", "timeout": 10}]}],
             ),
             encoding="utf-8",
         )
@@ -16605,7 +16619,7 @@ class Wiring(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         pts = self._points_by_kind(json.loads(r.stdout))
         self.assertEqual(pts["hook:SessionStart"]["state"], "current")
-        self.assertEqual(pts["hook:UserPromptSubmit"]["state"], "current")
+        self.assertEqual(pts["hook:UserPromptSubmit"]["state"], "missing")
 
         # 3. Edited hooks tested independently: modified timeout, non-empty matcher, duplicate helio hooks, non-array event.
         edited_cases = [

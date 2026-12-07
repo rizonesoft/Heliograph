@@ -974,9 +974,10 @@ static char *inside(const p_dir *dir, const char *name) {
 }
 
 static size_t win_root_prefix(const char *p) {
-    /* Drive root "C:\" or "C:/" */
-    if (((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':') {
-        return (p[2] == '\\' || p[2] == '/') ? 3 : 2;
+    /* Drive root "C:\" or "C:/" (drive-relative "C:foo" returns 0 and is rejected by caller). */
+    if (((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' &&
+        (p[2] == '\\' || p[2] == '/')) {
+        return 3;
     }
     /* UNC root "\\server\share\" */
     if ((p[0] == '\\' || p[0] == '/') && (p[1] == '\\' || p[1] == '/')) {
@@ -990,9 +991,15 @@ static size_t win_root_prefix(const char *p) {
     return 0;
 }
 
+static bool win_is_drive_relative(const char *p) {
+    return ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' &&
+           p[2] != '\\' && p[2] != '/';
+}
+
 p_result p_dir_open_root(const char *folder, p_dir **out) {
     *out = NULL;
     if (!folder || !*folder) return P_FAILED;
+    if (win_is_drive_relative(folder)) return P_FAILED;
     p_dir *dir = p_alloc(sizeof *dir);
     if (!dir) return P_FAILED;
     im_text full = {0};
@@ -1018,8 +1025,17 @@ p_result p_dir_open_root(const char *folder, p_dir **out) {
         return P_FAILED;
     }
     rlen = win_root_prefix(full.data);
-    while (full.length > rlen && (full.data[full.length - 1] == '\\' || full.data[full.length - 1] == '/')) {
-        full.data[--full.length] = '\0';
+    while (full.length > rlen) {
+        char last = full.data[full.length - 1];
+        if (last == '\\' || last == '/') {
+            full.data[--full.length] = '\0';
+        } else if (full.length >= rlen + 2 && last == '.' &&
+                   (full.data[full.length - 2] == '\\' || full.data[full.length - 2] == '/')) {
+            full.length -= 2;
+            full.data[full.length] = '\0';
+        } else {
+            break;
+        }
     }
     /* Hold every ancestor component above the final folder without FILE_SHARE_DELETE so no ancestor junction
        or directory can be renamed or retargeted while child reads resolve through dir->path. */
@@ -1034,6 +1050,14 @@ p_result p_dir_open_root(const char *folder, p_dir **out) {
         while (p[n] && p[n] != '\\' && p[n] != '/') n++;
         const char *after = p + n;
         while (*after == '\\' || *after == '/') after++;
+        if (n == 1 && p[0] == '.') {
+            p = after;
+            continue;
+        }
+        if (n == 2 && p[0] == '.' && p[1] == '.') {
+            r = P_FAILED;
+            break;
+        }
         if (prefix.length > 0 && prefix.data[prefix.length - 1] != '\\' && prefix.data[prefix.length - 1] != '/')
             im_add(&prefix, "\\");
         im_add_bytes(&prefix, p, n);
@@ -1059,19 +1083,19 @@ p_result p_dir_open_root(const char *folder, p_dir **out) {
     /* Handle opening a bare drive/share root itself. */
     if (r == P_OK && dir->count == 0) {
         HANDLE h = INVALID_HANDLE_VALUE;
-        r = hold_folder(full.data, &h);
+        r = hold_folder(prefix.data, &h);
         if (r == P_OK && !p_dir_add_handle(dir, h)) {
             CloseHandle(h);
             r = P_FAILED;
         }
     }
-    im_text_free(&prefix);
+    im_text_free(&full);
     if (r != P_OK) {
-        im_text_free(&full);
+        im_text_free(&prefix);
         p_dir_close(dir);
         return r;
     }
-    dir->path = full.data;
+    dir->path = prefix.data;
     *out = dir;
     return P_OK;
 }

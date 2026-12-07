@@ -549,7 +549,19 @@ p_result p_dir_open_root(const char *folder, p_dir **out) {
     *out = NULL;
     if (!folder || !*folder) return P_FAILED;
     size_t n = strlen(folder);
-    while (n > 1 && folder[n - 1] == '/') n--;
+    while (n > 1) {
+        if (folder[n - 1] == '/') {
+            n--;
+        } else if (n >= 2 && folder[n - 2] == '/' && folder[n - 1] == '.') {
+            n -= 2;
+            if (n == 0) {
+                n = 1;
+                break;
+            }
+        } else {
+            break;
+        }
+    }
     char *trimmed = p_alloc(n + 1);
     if (!trimmed) return P_FAILED;
     memcpy(trimmed, folder, n);
