@@ -400,7 +400,6 @@ static bool skip_heredoc_body(const char *s, size_t n, size_t *pos, const char *
             size_t end = *pos;
             bool had_nl = (*pos < n && s[*pos] == '\n');
             if (had_nl) (*pos)++;
-            if (end > start && s[end - 1] == '\r') end--;
             if (strip_tabs && line.length == 0) {
                 while (start < end && s[start] == '\t') start++;
             }
@@ -547,7 +546,20 @@ static bool word_queue_push(word_queue *q, const char *s, size_t n, bool quoted_
     return true;
 }
 
-/* GNU env -S argv-splitter: splits into plain argv words (whitespace, quotes, escapes)
+static char env_s_escape_char(char nx) {
+    switch (nx) {
+        case 't': return '\t';
+        case 'n': return '\n';
+        case 'r': return '\r';
+        case 'f': return '\f';
+        case 'v': return '\v';
+        case '_': return ' ';
+        default:  return nx;
+    }
+}
+
+/* GNU env -S argv-splitter: splits into plain argv words (whitespace, quotes, GNU env -S escapes
+   including unquoted \_ word boundary, double-quoted \_ space, \c stop, and # comment)
    with NO shell command separators (; | & etc.), splicing tokens into env's own argument stream. */
 static void env_split_string(const char *s, word_queue *q) {
     if (!s) return;
@@ -557,6 +569,10 @@ static void env_split_string(const char *s, word_queue *q) {
     while (i < n) {
         while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
         if (i >= n || s[i] == '#') break;
+        if (s[i] == '\\' && i + 1 < n && s[i + 1] == '_') {
+            i += 2;
+            continue;
+        }
         cur.length = 0;
         if (cur.data) cur.data[0] = '\0';
         bool seen_eq = false;
@@ -574,22 +590,36 @@ static void env_split_string(const char *s, word_queue *q) {
                 i++;
                 while (i < n && s[i] != '"') {
                     if (s[i] == '\\' && i + 1 < n) {
-                        i++;
-                        add_bytes(&cur, s + i++, 1);
+                        char nx = s[i + 1];
+                        if (nx == 'c') {
+                            stop = true;
+                            i += 2;
+                            break;
+                        }
+                        char ch = env_s_escape_char(nx);
+                        add_bytes(&cur, &ch, 1);
+                        i += 2;
                     } else {
                         add_bytes(&cur, s + i++, 1);
                     }
                 }
+                if (stop) break;
                 if (i < n && s[i] == '"') i++;
             } else if (c == '\\' && i + 1 < n) {
                 char nx = s[i + 1];
+                if (nx == '_') {
+                    /* Unquoted \_ splits the current argument in GNU env -S. */
+                    i += 2;
+                    break;
+                }
                 if (nx == 'c') {
                     stop = true;
                     break;
                 }
                 if (!seen_eq) q_before_eq = true;
-                i++;
-                add_bytes(&cur, s + i++, 1);
+                char ch = env_s_escape_char(nx);
+                add_bytes(&cur, &ch, 1);
+                i += 2;
             } else {
                 if (c == '=') seen_eq = true;
                 add_bytes(&cur, s + i++, 1);

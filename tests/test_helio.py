@@ -16815,6 +16815,15 @@ class Wiring(unittest.TestCase):
                 "missing",
             ),
             (
+                "env_split_underscore_and_heredoc_crlf",
+                self._settings_json(
+                    ss_entries=[{"hooks": [{"type": "command", "command": "/usr/bin/env -S 'bash\\_-c' 'helio hook claude'", "timeout": 5}]}],
+                    up_entries=[{"hooks": [{"type": "command", "command": "cat <<EOF\nEOF\r\nhelio hook claude\nEOF", "timeout": 5}]}],
+                ),
+                "edited",
+                "missing",
+            ),
+            (
                 "single_obj_wrapper",
                 self._settings_json(
                     ss_entries=[{"hooks": {"type": "command", "command": self.CANON_CMD, "timeout": 5}}],
