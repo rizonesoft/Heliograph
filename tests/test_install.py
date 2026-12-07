@@ -5339,7 +5339,7 @@ class TestPhaseInstaller(unittest.TestCase):
                         shutil.copytree(REPO / folder, checkout / folder)
                 # Minimal nonrecursive test suite with the required cross-host race test name so REAL app_build.py + prove.py run!
                 (checkout / "tests").mkdir()
-                for racer_f in ("racer.c", "racer_linux.c", "racer_windows.c"):
+                for racer_f in ("racer.c", "racer_linux.c", "racer_windows.c", "jsonread_check.c"):
                     shutil.copy2(REPO / "tests" / racer_f, checkout / "tests" / racer_f)
                 (checkout / "tests" / "test_smoke.py").write_text(
                     "import os, pathlib, subprocess, tempfile, time, unittest\n"

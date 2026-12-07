@@ -1517,9 +1517,9 @@ def run_phase_install(
         shutil.copy2(build_win_bin, snap_win)
         os.chmod(snap_wsl, 0o555)
         os.chmod(snap_win, 0o555)
-        # Also copy companion test binaries (`racer.exe`, `linux/racer`) if present so Windows test discovery
-        # (including `test_many_sessions_take_each_job_once`) executes cleanly against the isolated snapshot dir.
-        for rel_extra in (Path("racer.exe"), Path("linux") / "racer"):
+        # Also copy companion test binaries (`racer.exe`, `linux/racer`, `jsonread_check.exe`, `linux/jsonread_check`)
+        # if present so Windows test discovery executes cleanly against the isolated snapshot dir.
+        for rel_extra in (Path("racer.exe"), Path("linux") / "racer", Path("jsonread_check.exe"), Path("linux") / "jsonread_check"):
             src_extra = repo / "build" / "linux" / rel_extra
             if src_extra.is_file():
                 dst_extra = snap_root / rel_extra
