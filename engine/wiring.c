@@ -99,29 +99,80 @@ static bool bytes_contain(const char *hay, size_t hay_len, const char *needle, s
     return false;
 }
 
-static bool is_shell_sep(char c) {
-    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+static bool is_shell_hspace(char c) {
+    return c == ' ' || c == '\t' || c == '\r';
 }
 
 static bool is_shell_op(char c) {
-    return c == ';' || c == '&' || c == '|' || c == '(' || c == ')';
+    return c == ';' || c == '&' || c == '|' || c == '(' || c == ')' || c == '\n';
 }
 
-/* Extracts the next shell word from s[pos..n), stripping surrounding/inline single and double quotes.
-   Returns 0 at end of input, 1 for a word written into out, or 2 for a command separator operator (;, &, |, (, )). */
-static int next_shell_token(const char *s, size_t n, size_t *pos, text *out) {
+static bool is_shell_redir(char c) {
+    return c == '<' || c == '>';
+}
+
+/* POSIX-aware shell lexer for hook commands:
+   0 = end of input
+   1 = word (unquoted into out; *quoted_out is true if any quote/escape appeared)
+   2 = command separator (;, &, &&, |, ||, (, ), \n)
+   3 = redirection operator (<, >, >>, <<, 2>&1, etc.; caller skips target word if separate)
+   Unquoted '#' at the start of a word skips the rest of the line up to '\n' (preserving '\n' as a separator). */
+static int next_shell_token(const char *s, size_t n, size_t *pos, text *out, bool *quoted_out) {
     out->length = 0;
     if (out->data) out->data[0] = '\0';
-    while (*pos < n && is_shell_sep(s[*pos])) (*pos)++;
-    if (*pos >= n) return 0;
+    if (quoted_out) *quoted_out = false;
+    for (;;) {
+        while (*pos < n && is_shell_hspace(s[*pos])) (*pos)++;
+        if (*pos >= n) return 0;
+        if (s[*pos] == '#') {
+            while (*pos < n && s[*pos] != '\n') (*pos)++;
+            continue;
+        }
+        break;
+    }
     if (is_shell_op(s[*pos])) {
         char op = s[(*pos)++];
         if ((op == '&' || op == '|') && *pos < n && s[*pos] == op) (*pos)++;
         return 2;
     }
-    while (*pos < n && !is_shell_sep(s[*pos]) && !is_shell_op(s[*pos])) {
+    /* Optional leading fd digits directly before < or > (e.g. 2>&1, 2>/dev/null). */
+    size_t scan = *pos;
+    while (scan < n && s[scan] >= '0' && s[scan] <= '9') scan++;
+    if (scan < n && is_shell_redir(s[scan])) {
+        char op = s[scan++];
+        if (scan < n && (s[scan] == op || s[scan] == '&')) scan++;
+        if (scan < n && (s[scan] == '-' || (s[scan] >= '0' && s[scan] <= '9'))) {
+            while (scan < n && !is_shell_hspace(s[scan]) && !is_shell_op(s[scan]) && !is_shell_redir(s[scan])) scan++;
+            *pos = scan;
+            return 3; /* self-contained redir like 2>&1 */
+        }
+        *pos = scan;
+        /* If target is attached without space (e.g. >/dev/null), consume it too; else signal caller. */
+        if (*pos < n && !is_shell_hspace(s[*pos]) && !is_shell_op(s[*pos]) && !is_shell_redir(s[*pos])) {
+            while (*pos < n && !is_shell_hspace(s[*pos]) && !is_shell_op(s[*pos]) && !is_shell_redir(s[*pos])) {
+                char c = s[*pos];
+                if (c == '\'' || c == '"') {
+                    char q = c;
+                    (*pos)++;
+                    while (*pos < n && s[*pos] != q) {
+                        if (q == '"' && s[*pos] == '\\' && *pos + 1 < n) (*pos)++;
+                        (*pos)++;
+                    }
+                    if (*pos < n && s[*pos] == q) (*pos)++;
+                } else if (c == '\\' && *pos + 1 < n) {
+                    *pos += 2;
+                } else {
+                    (*pos)++;
+                }
+            }
+            return 3;
+        }
+        return 4; /* redir operator whose target is the next token */
+    }
+    while (*pos < n && !is_shell_hspace(s[*pos]) && !is_shell_op(s[*pos]) && !is_shell_redir(s[*pos])) {
         char c = s[*pos];
         if (c == '\'' || c == '"') {
+            if (quoted_out) *quoted_out = true;
             char q = c;
             (*pos)++;
             while (*pos < n && s[*pos] != q) {
@@ -130,6 +181,7 @@ static int next_shell_token(const char *s, size_t n, size_t *pos, text *out) {
             }
             if (*pos < n && s[*pos] == q) (*pos)++;
         } else if (c == '\\' && *pos + 1 < n) {
+            if (quoted_out) *quoted_out = true;
             (*pos)++;
             add_bytes(out, s + (*pos)++, 1);
         } else {
@@ -158,79 +210,137 @@ static bool is_env_assign(const char *w) {
     return false;
 }
 
-/* Matches a shell command that invokes `helio hook claude` in command position (including quoted args,
-   path-qualified `helio`/`helio.exe`, env assignments, and `timeout`/`env`/`exec`/`nohup` wrappers),
-   without matching argument text such as `echo helio hook claude`. */
+static bool is_shell_cmd_keyword(const char *w) {
+    return same(w, "if") || same(w, "then") || same(w, "elif") || same(w, "else") ||
+           same(w, "do") || same(w, "while") || same(w, "until") || same(w, "!") || same(w, "{");
+}
+
+/* POSIX simple-command parser for hook ownership:
+   Returns true iff the command invokes `helio` (or path-qualified `helio`/`helio.exe`) in executable command
+   position with `hook` and `claude` arguments, handling comments (`# ... \n`), redirections, shell keywords,
+   env assignments, and command-running wrappers (`command`, `timeout`, `env`, `exec`, `nohup`, `nice`, `time`),
+   while rejecting comments (`: # disabled; helio hook claude`), query builtins (`command -v helio`), and
+   non-helio argument text (`echo helio hook claude`). */
 static bool command_mentions_helio(const char *s, size_t n) {
     if (!s || n < 5) return false;
     size_t pos = 0;
     bool at_cmd = true;
-    int skip_timeout = 0; /* 1: expecting duration or -opt before wrapped command; 2: skip next optarg */
-    bool in_env = false;
-    int stage = 0; /* 0: none; 1: saw helio at cmd pos; 2: saw helio hook */
+    bool skip_next_word = false;
+    enum { WRAP_NONE, WRAP_TIMEOUT, WRAP_ENV, WRAP_COMMAND, WRAP_NICE, WRAP_TIME } wrap = WRAP_NONE;
+    int helio_stage = 0; /* 0: not in helio cmd; 1: in helio cmd; 2: saw "hook" arg */
     text tok = {0};
     for (;;) {
-        int kind = next_shell_token(s, n, &pos, &tok);
+        bool quoted = false;
+        int kind = next_shell_token(s, n, &pos, &tok, &quoted);
         if (kind == 0 || tok.failed) break;
         if (kind == 2) {
             at_cmd = true;
-            skip_timeout = 0;
-            in_env = false;
-            stage = 0;
+            skip_next_word = false;
+            wrap = WRAP_NONE;
+            helio_stage = 0;
+            continue;
+        }
+        if (kind == 3) continue;
+        if (kind == 4) {
+            skip_next_word = true;
+            continue;
+        }
+        if (skip_next_word) {
+            skip_next_word = false;
             continue;
         }
         const char *w = tok.data ? tok.data : "";
-        if (stage == 1) {
-            if (same(w, "hook")) stage = 2;
-            else stage = 0;
+        if (helio_stage == 1) {
+            if (same(w, "hook")) helio_stage = 2;
             continue;
         }
-        if (stage == 2) {
+        if (helio_stage == 2) {
             if (same(w, "claude")) {
                 text_free(&tok);
                 return true;
             }
-            stage = 0;
+            helio_stage = same(w, "hook") ? 2 : 1;
             continue;
         }
         if (!at_cmd) continue;
-        if (skip_timeout == 2) {
-            skip_timeout = 1;
-            continue;
-        }
-        if (skip_timeout == 1) {
-            if (same(w, "--")) {
-                continue;
-            }
+
+        if (wrap == WRAP_TIMEOUT) {
+            if (same(w, "--")) continue;
             if (w[0] == '-') {
                 if (same(w, "-k") || same(w, "-s") || same(w, "--kill-after") || same(w, "--signal"))
-                    skip_timeout = 2;
+                    skip_next_word = true;
                 continue;
             }
-            /* Duration token consumed; the next token is in command position. */
-            skip_timeout = 0;
+            /* Duration consumed; next word is in command position. */
+            wrap = WRAP_NONE;
             continue;
         }
-        if (in_env) {
+        if (wrap == WRAP_ENV) {
             if (same(w, "--")) {
-                in_env = false;
+                wrap = WRAP_NONE;
                 continue;
             }
-            if (w[0] == '-' || is_env_assign(w)) continue;
-            in_env = false;
+            if (same(w, "-u") || same(w, "--unset") || same(w, "-C") || same(w, "--chdir")) {
+                skip_next_word = true;
+                continue;
+            }
+            if (w[0] == '-' || (!quoted && is_env_assign(w))) continue;
+            wrap = WRAP_NONE;
+            /* Fall through: w is the wrapped command word! */
         }
-        if (is_env_assign(w)) continue;
-        if (same(w, "timeout")) {
-            skip_timeout = 1;
-            continue;
+        if (wrap == WRAP_COMMAND) {
+            if (same(w, "--")) {
+                wrap = WRAP_NONE;
+                continue;
+            }
+            if (w[0] == '-' && w[1] != '\0') {
+                /* command -v / -V is a lookup query, not an invocation of helio. */
+                for (const char *f = w + 1; *f; f++) {
+                    if (*f == 'v' || *f == 'V') {
+                        wrap = WRAP_NONE;
+                        at_cmd = false;
+                        break;
+                    }
+                }
+                continue;
+            }
+            wrap = WRAP_NONE;
+            /* Fall through: w is the wrapped command word! */
         }
-        if (same(w, "env")) {
-            in_env = true;
-            continue;
+        if (wrap == WRAP_NICE) {
+            if (same(w, "--")) {
+                wrap = WRAP_NONE;
+                continue;
+            }
+            if (same(w, "-n") || same(w, "--adjustment")) {
+                skip_next_word = true;
+                continue;
+            }
+            if (w[0] == '-') continue;
+            wrap = WRAP_NONE;
+            /* Fall through: w is the wrapped command word! */
         }
-        if (same(w, "exec") || same(w, "nohup")) continue;
+        if (wrap == WRAP_TIME) {
+            if (same(w, "--")) {
+                wrap = WRAP_NONE;
+                continue;
+            }
+            if (w[0] == '-') continue;
+            wrap = WRAP_NONE;
+            /* Fall through: w is the wrapped command word! */
+        }
+
+        if (!quoted && is_env_assign(w)) continue;
+        if (!quoted && is_shell_cmd_keyword(w)) continue;
+        if (same(w, "timeout")) { wrap = WRAP_TIMEOUT; continue; }
+        if (same(w, "env"))     { wrap = WRAP_ENV;     continue; }
+        if (same(w, "command")) { wrap = WRAP_COMMAND; continue; }
+        if (same(w, "nice"))    { wrap = WRAP_NICE;    continue; }
+        if (same(w, "time"))    { wrap = WRAP_TIME;    continue; }
+        if (same(w, "exec") || same(w, "nohup") || same(w, "builtin")) continue;
+
         if (token_is_helio_exe(w)) {
-            stage = 1;
+            helio_stage = 1;
             at_cmd = false;
             continue;
         }

@@ -16673,6 +16673,42 @@ class Wiring(unittest.TestCase):
                 "current",
             ),
             (
+                "command_builtin_invokes",
+                self._settings_json(
+                    ss_entries=[{"hooks": [{"type": "command", "command": "command helio hook claude", "timeout": 5}]}],
+                    up_entries=[{"hooks": [{"type": "command", "command": "command -p helio --store /tmp/s hook claude", "timeout": 5}]}],
+                ),
+                "edited",
+                "edited",
+            ),
+            (
+                "shell_keyword_and_newline_comment",
+                self._settings_json(
+                    ss_entries=[{"hooks": [{"type": "command", "command": "if true; then helio hook claude; fi", "timeout": 5}]}],
+                    up_entries=[{"hooks": [{"type": "command", "command": ": # comment\nhelio hook claude", "timeout": 5}]}],
+                ),
+                "edited",
+                "edited",
+            ),
+            (
+                "commented_out_disabled",
+                self._settings_json(
+                    ss_entries=[{"hooks": [{"type": "command", "command": ":; # helio hook claude", "timeout": 5}]}],
+                    up_entries=[{"hooks": [{"type": "command", "command": ": # disabled; helio hook claude", "timeout": 5}]}],
+                ),
+                "missing",
+                "missing",
+            ),
+            (
+                "command_v_query_only",
+                self._settings_json(
+                    ss_entries=[{"hooks": [{"type": "command", "command": "command -v helio hook claude", "timeout": 5}]}],
+                    up_entries=self._canon_hook_entry(),
+                ),
+                "missing",
+                "current",
+            ),
+            (
                 "single_obj_wrapper",
                 self._settings_json(
                     ss_entries=[{"hooks": {"type": "command", "command": self.CANON_CMD, "timeout": 5}}],
