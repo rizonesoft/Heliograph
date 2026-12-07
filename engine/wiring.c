@@ -113,13 +113,52 @@ static bool is_shell_redir(char c) {
 
 static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth);
 
+/* Advances *pos past a $(...) substitution starting at s[*pos] == '$' && s[*pos+1] == '('.
+   Sets *inner_start and *inner_end to the interior command slice. Handles nested parens, quotes, and escapes. */
+static void scan_dollar_paren(const char *s, size_t n, size_t *pos, size_t *inner_start, size_t *inner_end) {
+    size_t start = *pos + 2;
+    size_t j = start;
+    int paren = 1;
+    while (j < n && paren > 0) {
+        if (s[j] == '\\' && j + 1 < n) {
+            j += 2;
+        } else if (s[j] == '\'') {
+            j++;
+            while (j < n && s[j] != '\'') j++;
+            if (j < n) j++;
+        } else if (s[j] == '"') {
+            j++;
+            while (j < n && s[j] != '"') {
+                if (s[j] == '\\' && j + 1 < n) j += 2;
+                else if (s[j] == '$' && j + 1 < n && s[j + 1] == '(') {
+                    size_t s2 = 0, e2 = 0;
+                    scan_dollar_paren(s, n, &j, &s2, &e2);
+                } else j++;
+            }
+            if (j < n) j++;
+        } else if (s[j] == '(') {
+            paren++;
+            j++;
+        } else if (s[j] == ')') {
+            paren--;
+            j++;
+        } else {
+            j++;
+        }
+    }
+    *inner_start = start;
+    *inner_end = (paren == 0) ? j - 1 : j;
+    *pos = j;
+}
+
 /* Scans unquoted/double-quoted text s[0..n) for executable command substitutions $(...) or `...`
    and checks whether any nested command invokes `helio hook claude`. */
 static bool text_has_helio_subst(const char *s, size_t n, bool in_dquote, unsigned depth) {
     if (depth >= 16) return false;
     for (size_t i = 0; i < n;) {
         if (s[i] == '\\' && i + 1 < n) {
-            i += 2;
+            if (s[i + 1] == '\r' && i + 2 < n && s[i + 2] == '\n') i += 3;
+            else i += 2;
             continue;
         }
         if (!in_dquote && s[i] == '\'') {
@@ -129,36 +168,9 @@ static bool text_has_helio_subst(const char *s, size_t n, bool in_dquote, unsign
             continue;
         }
         if (s[i] == '$' && i + 1 < n && s[i + 1] == '(') {
-            size_t start = i + 2;
-            size_t j = start;
-            int paren = 1;
-            while (j < n && paren > 0) {
-                if (s[j] == '\\' && j + 1 < n) {
-                    j += 2;
-                } else if (s[j] == '\'') {
-                    j++;
-                    while (j < n && s[j] != '\'') j++;
-                    if (j < n) j++;
-                } else if (s[j] == '"') {
-                    j++;
-                    while (j < n && s[j] != '"') {
-                        if (s[j] == '\\' && j + 1 < n) j += 2;
-                        else j++;
-                    }
-                    if (j < n) j++;
-                } else if (s[j] == '(') {
-                    paren++;
-                    j++;
-                } else if (s[j] == ')') {
-                    paren--;
-                    j++;
-                } else {
-                    j++;
-                }
-            }
-            size_t end = paren == 0 ? j - 1 : j;
+            size_t start = 0, end = 0;
+            scan_dollar_paren(s, n, &i, &start, &end);
             if (command_mentions_helio_depth(s + start, end - start, depth + 1)) return true;
-            i = j;
             continue;
         }
         if (s[i] == '`') {
@@ -166,7 +178,11 @@ static bool text_has_helio_subst(const char *s, size_t n, bool in_dquote, unsign
             size_t j = start;
             text inner = {0};
             while (j < n && s[j] != '`') {
-                if (s[j] == '\\' && j + 1 < n && (s[j + 1] == '$' || s[j + 1] == '`' || s[j + 1] == '\\')) j++;
+                if (s[j] == '\\' && j + 1 < n) {
+                    if (s[j + 1] == '\n') { j += 2; continue; }
+                    if (s[j + 1] == '\r' && j + 2 < n && s[j + 2] == '\n') { j += 3; continue; }
+                    if (s[j + 1] == '$' || s[j + 1] == '`' || s[j + 1] == '\\') j++;
+                }
                 add_bytes(&inner, s + j++, 1);
             }
             if (!inner.failed && inner.length > 0 &&
@@ -205,6 +221,14 @@ static int next_shell_token(const char *s, size_t n, size_t *pos, text *out,
     for (;;) {
         while (*pos < n && is_shell_hspace(s[*pos])) (*pos)++;
         if (*pos >= n) return 0;
+        if (s[*pos] == '\\' && *pos + 1 < n && s[*pos + 1] == '\n') {
+            *pos += 2;
+            continue;
+        }
+        if (s[*pos] == '\\' && *pos + 2 < n && s[*pos + 1] == '\r' && s[*pos + 2] == '\n') {
+            *pos += 3;
+            continue;
+        }
         if (s[*pos] == '#') {
             while (*pos < n && s[*pos] != '\n') (*pos)++;
             continue;
@@ -285,42 +309,43 @@ static int next_shell_token(const char *s, size_t n, size_t *pos, text *out,
             (*pos)++;
             size_t qstart = *pos;
             while (*pos < n && s[*pos] != '"') {
-                if (s[*pos] == '\\' && *pos + 1 < n) (*pos)++;
-                add_bytes(out, s + (*pos)++, 1);
+                if (s[*pos] == '\\' && *pos + 1 < n) {
+                    if (s[*pos + 1] == '\n') { *pos += 2; continue; }
+                    if (s[*pos + 1] == '\r' && *pos + 2 < n && s[*pos + 2] == '\n') { *pos += 3; continue; }
+                    (*pos)++;
+                    add_bytes(out, s + (*pos)++, 1);
+                } else if (s[*pos] == '$' && *pos + 1 < n && s[*pos + 1] == '(') {
+                    size_t s2 = 0, e2 = 0, before = *pos;
+                    scan_dollar_paren(s, n, pos, &s2, &e2);
+                    add_bytes(out, s + before, *pos - before);
+                } else if (s[*pos] == '`') {
+                    size_t before = *pos;
+                    (*pos)++;
+                    while (*pos < n && s[*pos] != '`') {
+                        if (s[*pos] == '\\' && *pos + 1 < n) *pos += 2;
+                        else (*pos)++;
+                    }
+                    if (*pos < n) (*pos)++;
+                    add_bytes(out, s + before, *pos - before);
+                } else {
+                    add_bytes(out, s + (*pos)++, 1);
+                }
             }
             size_t qend = *pos;
             if (*pos < n && s[*pos] == '"') (*pos)++;
             if (subst_hit_out && text_has_helio_subst(s + qstart, qend - qstart, true, depth)) *subst_hit_out = true;
         } else if (c == '\\' && *pos + 1 < n) {
+            if (s[*pos + 1] == '\n') { *pos += 2; continue; }
+            if (s[*pos + 1] == '\r' && *pos + 2 < n && s[*pos + 2] == '\n') { *pos += 3; continue; }
             if (!seen_eq && quoted_before_eq_out) *quoted_before_eq_out = true;
             if (any_quote_out) *any_quote_out = true;
             (*pos)++;
             add_bytes(out, s + (*pos)++, 1);
         } else if (c == '$' && *pos + 1 < n && s[*pos + 1] == '(') {
-            size_t start = *pos + 2;
-            size_t j = start;
-            int paren = 1;
-            while (j < n && paren > 0) {
-                if (s[j] == '\\' && j + 1 < n) j += 2;
-                else if (s[j] == '\'') {
-                    j++;
-                    while (j < n && s[j] != '\'') j++;
-                    if (j < n) j++;
-                } else if (s[j] == '"') {
-                    j++;
-                    while (j < n && s[j] != '"') {
-                        if (s[j] == '\\' && j + 1 < n) j += 2;
-                        else j++;
-                    }
-                    if (j < n) j++;
-                } else if (s[j] == '(') paren++, j++;
-                else if (s[j] == ')') paren--, j++;
-                else j++;
-            }
-            size_t end = paren == 0 ? j - 1 : j;
+            size_t start = 0, end = 0, before = *pos;
+            scan_dollar_paren(s, n, pos, &start, &end);
             if (subst_hit_out && command_mentions_helio_depth(s + start, end - start, depth + 1)) *subst_hit_out = true;
-            add_bytes(out, s + *pos, j - *pos);
-            *pos = j;
+            add_bytes(out, s + before, *pos - before);
         } else if (c == '`') {
             size_t start = *pos + 1;
             size_t j = start;
@@ -388,6 +413,16 @@ static bool token_is_helio_exe(const char *tok) {
     return same_ci(base, "helio") || same_ci(base, "helio.exe");
 }
 
+static bool token_is_posix_shell(const char *tok) {
+    if (!tok || !*tok) return false;
+    const char *base = tok;
+    for (const char *p = tok; *p; p++)
+        if (*p == '/' || *p == '\\') base = p + 1;
+    return same_ci(base, "sh") || same_ci(base, "bash") || same_ci(base, "dash") ||
+           same_ci(base, "ash") || same_ci(base, "ksh") || same_ci(base, "zsh") ||
+           same_ci(base, "sh.exe") || same_ci(base, "bash.exe");
+}
+
 static bool helio_opt_takes_value(const char *w) {
     return same(w, "--store") || same(w, "--as") || same(w, "--session") || same(w, "--repository") ||
            same(w, "--lane") || same(w, "--agent") || same(w, "--cwd");
@@ -424,7 +459,7 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
     bool hd_strip[8] = {0};
     bool hd_expand[8] = {0};
     size_t hd_count = 0;
-    enum { WRAP_NONE, WRAP_TIMEOUT, WRAP_ENV, WRAP_COMMAND, WRAP_NICE, WRAP_TIME } wrap = WRAP_NONE;
+    enum { WRAP_NONE, WRAP_TIMEOUT, WRAP_ENV, WRAP_COMMAND, WRAP_NICE, WRAP_TIME, WRAP_SH_OPTS, WRAP_SH_SCRIPT } wrap = WRAP_NONE;
     int helio_stage = 0; /* 0: not helio; 1: expecting subcommand; 2: saw "hook", expecting "claude" */
     text tok = {0};
     bool result = false;
@@ -506,6 +541,38 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
             helio_stage = 0;
             continue;
         }
+        if (wrap == WRAP_SH_SCRIPT) {
+            wrap = WRAP_NONE;
+            at_cmd = false;
+            if (command_mentions_helio_depth(w, len(w), depth + 1)) {
+                result = true;
+                break;
+            }
+            continue;
+        }
+        if (wrap == WRAP_SH_OPTS) {
+            if (same(w, "--")) {
+                wrap = WRAP_NONE;
+                at_cmd = false;
+                continue;
+            }
+            if (w[0] == '-' && w[1] != '\0') {
+                if (same(w, "-o") || same(w, "+o")) {
+                    skip_next_word = true;
+                    continue;
+                }
+                for (const char *f = w + 1; *f; f++) {
+                    if (*f == 'c') {
+                        wrap = WRAP_SH_SCRIPT;
+                        break;
+                    }
+                }
+                continue;
+            }
+            wrap = WRAP_NONE;
+            at_cmd = false;
+            continue;
+        }
         if (!at_cmd) continue;
 
         if (wrap == WRAP_TIMEOUT) {
@@ -579,6 +646,11 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
 
         if (token_is_helio_exe(w)) {
             helio_stage = 1;
+            at_cmd = false;
+            continue;
+        }
+        if (token_is_posix_shell(w)) {
+            wrap = WRAP_SH_OPTS;
             at_cmd = false;
             continue;
         }

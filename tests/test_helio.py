@@ -16729,8 +16729,17 @@ class Wiring(unittest.TestCase):
             (
                 "unquoted_heredoc_subst",
                 self._settings_json(
-                    ss_entries=[{"hooks": [{"type": "command", "command": "cat <<EOF\n$(helio hook claude)\nEOF", "timeout": 5}]}],
+                    ss_entries=[{"hooks": [{"type": "command", "command": "cat <<EOF\n$(helio hook \\\nclaude)\nEOF", "timeout": 5}]}],
                     up_entries=[{"hooks": [{"type": "command", "command": "printf '%s\\n' '$(helio hook claude)'", "timeout": 5}]}],
+                ),
+                "edited",
+                "missing",
+            ),
+            (
+                "sh_c_and_nested_dquote_subst",
+                self._settings_json(
+                    ss_entries=[{"hooks": [{"type": "command", "command": "sh -c 'helio hook claude'", "timeout": 5}]}],
+                    up_entries=[{"hooks": [{"type": "command", "command": 'printf "%s\\n" "$(printf "%s" "example; helio hook claude; done")"', "timeout": 5}]}],
                 ),
                 "edited",
                 "missing",
