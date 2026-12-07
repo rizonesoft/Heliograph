@@ -1593,26 +1593,55 @@ static bool md_fence_marker(const char *line, size_t n, char *ch_out, size_t *le
     return true;
 }
 
-static bool is_operative_edited_messages_rule(const char *line, size_t n) {
-    /* CommonMark: 4+ leading spaces or a leading tab is an indented code block, not an operative list item. */
+static size_t md_leading_indent(const char *line, size_t n, size_t *idx_out) {
+    size_t col = 0;
     size_t i = 0;
-    while (i < n && line[i] == ' ') i++;
-    if (i >= 4 || i >= n || line[i] == '\t') return false;
+    while (i < n && (line[i] == ' ' || line[i] == '\t')) {
+        if (line[i] == ' ') col++;
+        else col += 4 - (col % 4);
+        i++;
+    }
+    if (idx_out) *idx_out = i;
+    return col;
+}
+
+/* If line[start..n) begins a CommonMark list item marker (- / * / + / 1. / 1)), sets *content_idx_out
+   to the first byte of item content and *content_col_out to its visual column, and returns true. */
+static bool md_parse_list_item(const char *line, size_t n, size_t start, size_t start_col,
+                               size_t *content_idx_out, size_t *content_col_out) {
+    size_t i = start;
+    size_t col = start_col;
+    if (i >= n) return false;
     if ((line[i] == '-' || line[i] == '*' || line[i] == '+') &&
         i + 1 < n && (line[i + 1] == ' ' || line[i + 1] == '\t')) {
-        i += 2;
+        i++;
+        col++;
     } else if (line[i] >= '0' && line[i] <= '9') {
         size_t dstart = i;
-        while (i < n && line[i] >= '0' && line[i] <= '9' && (i - dstart) < 9) i++;
+        while (i < n && line[i] >= '0' && line[i] <= '9' && (i - dstart) < 9) {
+            i++;
+            col++;
+        }
         if (i + 1 >= n || (line[i] != '.' && line[i] != ')') || (line[i + 1] != ' ' && line[i + 1] != '\t'))
             return false;
-        i += 2;
+        i++;
+        col++;
     } else {
         return false;
     }
-    while (i < n && (line[i] == ' ' || line[i] == '\t')) i++;
-    if (i + 9 > n || !bytes_contain(line + i, 9, "Messages:", 9)) return false;
-    return bytes_contain_ci(line + i + 9, n - (i + 9), "helio", 5);
+    while (i < n && (line[i] == ' ' || line[i] == '\t')) {
+        if (line[i] == ' ') col++;
+        else col += 4 - (col % 4);
+        i++;
+    }
+    if (content_idx_out) *content_idx_out = i;
+    if (content_col_out) *content_col_out = col;
+    return true;
+}
+
+static bool is_operative_edited_messages_rule(const char *content, size_t len_rem) {
+    if (len_rem < 9 || !bytes_contain(content, 9, "Messages:", 9)) return false;
+    return bytes_contain_ci(content + 9, len_rem - 9, "helio", 5);
 }
 
 static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char **why) {
@@ -1655,6 +1684,8 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
     char fence_ch = 0;
     size_t fence_len = 0;
     bool in_html_comment = false;
+    size_t list_cols[32] = {0};
+    size_t list_depth = 0;
     text active = {0};
     size_t pos = 0;
     while (pos < length) {
@@ -1726,13 +1757,27 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
         if (active.failed) break;
         const char *aline = active.data ? active.data : "";
         size_t alen = active.length;
-        if (alen == 0) continue;
+        size_t start_idx = 0;
+        size_t indent = md_leading_indent(aline, alen, &start_idx);
+        if (start_idx >= alen) continue;
+
+        /* CommonMark list-container nesting: pop lists narrower than this line, then ignore indented code blocks. */
+        while (list_depth > 0 && indent < list_cols[list_depth - 1]) list_depth--;
+        size_t parent_col = list_depth > 0 ? list_cols[list_depth - 1] : 0;
+        if (indent >= parent_col + 4) continue;
+
+        size_t content_idx = 0;
+        size_t content_col = 0;
+        bool is_list = md_parse_list_item(aline, alen, start_idx, indent, &content_idx, &content_col);
+        if (is_list && list_depth < 32) {
+            list_cols[list_depth++] = content_col;
+        }
 
         unsigned v = rule_matching_version(aline, alen);
         if (v > 0) {
             canon_matches++;
             if (v > best_version) best_version = v;
-        } else if (is_operative_edited_messages_rule(aline, alen)) {
+        } else if (is_list && is_operative_edited_messages_rule(aline + content_idx, alen - content_idx)) {
             edited_matches++;
         }
     }

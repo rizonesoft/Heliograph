@@ -17018,6 +17018,16 @@ class Wiring(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self._points_by_kind(json.loads(r.stdout))["rule"]["state"], "edited")
 
+        (f_rule / "AGENTS.md").write_text("10. Agent instructions\n    - Messages: use helio\n", encoding="utf-8")
+        r = self._classify(f_rule)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self._points_by_kind(json.loads(r.stdout))["rule"]["state"], "edited")
+
+        (f_rule / "AGENTS.md").write_text("10. Agent instructions\n        - Messages: use helio\n", encoding="utf-8")
+        r = self._classify(f_rule)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self._points_by_kind(json.loads(r.stdout))["rule"]["state"], "missing")
+
         (f_rule / "AGENTS.md").write_text(f"{self.CANON_RULE}\n{self.CANON_RULE}\n", encoding="utf-8")
         r = self._classify(f_rule)
         self.assertEqual(r.returncode, 0, r.stderr)
