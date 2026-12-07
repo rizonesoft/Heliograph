@@ -813,12 +813,52 @@ bool p_error(const char *text) {
    is refused when it is a reparse point. Names inside are then reached through that unchangeable path; a file is
    opened as itself too and refused when it is a reparse point. Over \\wsl.localhost a Linux symlink is a reparse
    point Windows cannot traverse, so it is refused the same way. */
-enum { MOST_HELD = 4 };
 struct p_dir {
     char *path;
-    HANDLE held[MOST_HELD];
+    HANDLE *held;
     int count;
+    int cap;
 };
+
+static bool p_dir_add_handle(p_dir *dir, HANDLE h) {
+    if (dir->count == dir->cap) {
+        int next = dir->cap ? dir->cap * 2 : 8;
+        HANDLE *grown = p_alloc((size_t)next * sizeof(*grown));
+        if (!grown) return false;
+        for (int i = 0; i < dir->count; i++) grown[i] = dir->held[i];
+        p_free(dir->held);
+        dir->held = grown;
+        dir->cap = next;
+    }
+    dir->held[dir->count++] = h;
+    return true;
+}
+
+/* Holds an ancestor directory (or ancestor junction) without FILE_SHARE_DELETE so it cannot be renamed, deleted,
+   or retargeted while child reads resolve through its path. */
+static p_result hold_ancestor(const char *path, HANDLE *out) {
+    wchar_t *wide = wide_alloc(path);
+    if (!wide) return P_FAILED;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    DWORD err = 0;
+    p_wait wait = {.once = call_held()};
+    for (;;) {
+        h = CreateFileW(wide, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        if (h != INVALID_HANDLE_VALUE) break;
+        err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) break;
+        if (!passing_win(&wait, err)) break;
+    }
+    im_free(wide);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return P_MISSING;
+        if (held_refusal(err)) return holds_held++, P_HELD;
+        return P_FAILED;
+    }
+    *out = h;
+    return P_OK;
+}
 
 static p_result hold_folder(const char *path, HANDLE *out) {
     wchar_t *wide = wide_alloc(path);
@@ -866,6 +906,7 @@ static p_result hold_folder(const char *path, HANDLE *out) {
 void p_dir_close(p_dir *dir) {
     if (!dir) return;
     for (int i = dir->count; i-- > 0;) CloseHandle(dir->held[i]);
+    p_free(dir->held);
     im_free(dir->path);
     im_free(dir);
 }
@@ -884,7 +925,7 @@ p_result p_dir_open(const char *root, const char *rel, p_dir **out) {
     for (const char *p = rel; r == P_OK && *p;) {
         size_t n = 0;
         while (p[n] && p[n] != '/' && p[n] != '\\') n++;
-        if (!n || dir->count == MOST_HELD || (n == 1 && p[0] == '.') || (n == 2 && p[0] == '.' && p[1] == '.')) {
+        if (!n || (n == 1 && p[0] == '.') || (n == 2 && p[0] == '.' && p[1] == '.')) {
             r = P_FAILED;
             break;
         }
@@ -894,8 +935,12 @@ p_result p_dir_open(const char *root, const char *rel, p_dir **out) {
             r = P_FAILED;
             break;
         }
-        r = hold_folder(path.data, &dir->held[dir->count]);
-        if (r == P_OK) dir->count++;
+        HANDLE h = INVALID_HANDLE_VALUE;
+        r = hold_folder(path.data, &h);
+        if (r == P_OK && !p_dir_add_handle(dir, h)) {
+            CloseHandle(h);
+            r = P_FAILED;
+        }
         p += n;
         if (*p) p++;
     }
@@ -928,21 +973,21 @@ static char *inside(const p_dir *dir, const char *name) {
     return t.data;
 }
 
-static char *final_path_from_handle(HANDLE h) {
-    DWORD need = GetFinalPathNameByHandleW(h, NULL, 0, FILE_NAME_NORMALIZED);
-    if (!need) return NULL;
-    wchar_t *wbuf = p_alloc(((size_t)need + 1) * sizeof(wchar_t));
-    if (!wbuf) return NULL;
-    DWORD got = GetFinalPathNameByHandleW(h, wbuf, need + 1, FILE_NAME_NORMALIZED);
-    if (!got || got > need) {
-        p_free(wbuf);
-        return NULL;
+static size_t win_root_prefix(const char *p) {
+    /* Drive root "C:\" or "C:/" */
+    if (((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':') {
+        return (p[2] == '\\' || p[2] == '/') ? 3 : 2;
     }
-    wbuf[got] = 0;
-    char *utf8 = im_utf8(wbuf);
-    p_free(wbuf);
-    if (!utf8) oom_seen = true;
-    return utf8;
+    /* UNC root "\\server\share\" */
+    if ((p[0] == '\\' || p[0] == '/') && (p[1] == '\\' || p[1] == '/')) {
+        size_t i = 2;
+        while (p[i] && p[i] != '\\' && p[i] != '/') i++;
+        if (p[i] == '\\' || p[i] == '/') i++;
+        while (p[i] && p[i] != '\\' && p[i] != '/') i++;
+        if (p[i] == '\\' || p[i] == '/') i++;
+        return i;
+    }
+    return 0;
 }
 
 p_result p_dir_open_root(const char *folder, p_dir **out) {
@@ -950,32 +995,83 @@ p_result p_dir_open_root(const char *folder, p_dir **out) {
     if (!folder || !*folder) return P_FAILED;
     p_dir *dir = p_alloc(sizeof *dir);
     if (!dir) return P_FAILED;
-    im_text path = {0};
-    im_add(&path, folder);
-    if (path.failed) {
+    im_text full = {0};
+    size_t rlen = win_root_prefix(folder);
+    if (rlen == 0) {
+        char *cwd = NULL;
+        if (p_cwd(&cwd) != P_OK || !cwd) {
+            p_dir_close(dir);
+            return P_FAILED;
+        }
+        im_add(&full, cwd);
+        p_free(cwd);
+        if (full.length > 0 && full.data[full.length - 1] != '\\' && full.data[full.length - 1] != '/')
+            im_add(&full, "\\");
+        im_add(&full, folder);
+    } else {
+        im_add(&full, folder);
+    }
+    if (full.failed) {
         oom_seen = true;
-        im_text_free(&path);
+        im_text_free(&full);
         p_dir_close(dir);
         return P_FAILED;
     }
-    p_result r = hold_folder(path.data, &dir->held[0]);
+    rlen = win_root_prefix(full.data);
+    while (full.length > rlen && (full.data[full.length - 1] == '\\' || full.data[full.length - 1] == '/')) {
+        full.data[--full.length] = '\0';
+    }
+    /* Hold every ancestor component above the final folder without FILE_SHARE_DELETE so no ancestor junction
+       or directory can be renamed or retargeted while child reads resolve through dir->path. */
+    im_text prefix = {0};
+    im_add_bytes(&prefix, full.data, rlen);
+    p_result r = prefix.failed ? (oom_seen = true, P_FAILED) : P_OK;
+    const char *p = full.data + rlen;
+    while (r == P_OK && *p) {
+        while (*p == '\\' || *p == '/') p++;
+        if (!*p) break;
+        size_t n = 0;
+        while (p[n] && p[n] != '\\' && p[n] != '/') n++;
+        const char *after = p + n;
+        while (*after == '\\' || *after == '/') after++;
+        if (prefix.length > 0 && prefix.data[prefix.length - 1] != '\\' && prefix.data[prefix.length - 1] != '/')
+            im_add(&prefix, "\\");
+        im_add_bytes(&prefix, p, n);
+        if (prefix.failed) {
+            oom_seen = true;
+            r = P_FAILED;
+            break;
+        }
+        HANDLE h = INVALID_HANDLE_VALUE;
+        if (*after) {
+            /* Ancestor component: hold without FILE_SHARE_DELETE (allow ancestor junctions, just pin them). */
+            r = hold_ancestor(prefix.data, &h);
+        } else {
+            /* Final target folder: hold AND refuse reparse points / junctions. */
+            r = hold_folder(prefix.data, &h);
+        }
+        if (r == P_OK && !p_dir_add_handle(dir, h)) {
+            CloseHandle(h);
+            r = P_FAILED;
+        }
+        p = after;
+    }
+    /* Handle opening a bare drive/share root itself. */
+    if (r == P_OK && dir->count == 0) {
+        HANDLE h = INVALID_HANDLE_VALUE;
+        r = hold_folder(full.data, &h);
+        if (r == P_OK && !p_dir_add_handle(dir, h)) {
+            CloseHandle(h);
+            r = P_FAILED;
+        }
+    }
+    im_text_free(&prefix);
     if (r != P_OK) {
-        im_text_free(&path);
+        im_text_free(&full);
         p_dir_close(dir);
         return r;
     }
-    dir->count = 1;
-    char *resolved = final_path_from_handle(dir->held[0]);
-    if (resolved) {
-        im_text_free(&path);
-        dir->path = resolved;
-    } else if (oom_seen) {
-        im_text_free(&path);
-        p_dir_close(dir);
-        return P_FAILED;
-    } else {
-        dir->path = path.data;
-    }
+    dir->path = full.data;
     *out = dir;
     return P_OK;
 }
@@ -990,13 +1086,19 @@ p_result p_dir_open_child(p_dir *parent, const char *name, p_dir **out) {
         im_free(child_path);
         return P_FAILED;
     }
-    p_result r = hold_folder(child_path, &dir->held[0]);
+    HANDLE h = INVALID_HANDLE_VALUE;
+    p_result r = hold_folder(child_path, &h);
     if (r != P_OK) {
         im_free(child_path);
         p_dir_close(dir);
         return r;
     }
-    dir->count = 1;
+    if (!p_dir_add_handle(dir, h)) {
+        CloseHandle(h);
+        im_free(child_path);
+        p_dir_close(dir);
+        return P_FAILED;
+    }
     dir->path = child_path;
     *out = dir;
     return P_OK;
