@@ -327,7 +327,8 @@ static int next_shell_token(const char *s, size_t n, size_t *pos, text *out,
                 if (s[*pos] == '\\' && *pos + 1 < n) {
                     if (s[*pos + 1] == '\n') { *pos += 2; continue; }
                     if (s[*pos + 1] == '\r' && *pos + 2 < n && s[*pos + 2] == '\n') { *pos += 3; continue; }
-                    (*pos)++;
+                    char nx = s[*pos + 1];
+                    if (nx == '$' || nx == '`' || nx == '"' || nx == '\\') (*pos)++;
                     add_bytes(out, s + (*pos)++, 1);
                 } else if (s[*pos] == '$' && *pos + 1 < n && s[*pos + 1] == '(') {
                     size_t s2 = 0, e2 = 0, before = *pos;
@@ -440,22 +441,35 @@ static bool skip_heredoc_body(const char *s, size_t n, size_t *pos, const char *
     return hit;
 }
 
-static bool token_is_helio_exe(const char *tok) {
-    if (!tok || !*tok) return false;
+static const char *token_basename(const char *tok) {
     const char *base = tok;
     for (const char *p = tok; *p; p++)
         if (*p == '/' || *p == '\\') base = p + 1;
-    return same_ci(base, "helio") || same_ci(base, "helio.exe");
+    return base;
+}
+
+static bool token_is_exe(const char *tok, const char *name) {
+    if (!tok || !*tok || !name || !*name) return false;
+    const char *base = token_basename(tok);
+    size_t nlen = len(name);
+    size_t blen = len(base);
+    if (blen == nlen) return same_ci(base, name);
+    if (blen == nlen + 4 && same_ci(base + nlen, ".exe")) {
+        for (size_t i = 0; i < nlen; i++) {
+            if (ascii_lower(base[i]) != ascii_lower(name[i])) return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+static bool token_is_helio_exe(const char *tok) {
+    return token_is_exe(tok, "helio");
 }
 
 static bool token_is_posix_shell(const char *tok) {
-    if (!tok || !*tok) return false;
-    const char *base = tok;
-    for (const char *p = tok; *p; p++)
-        if (*p == '/' || *p == '\\') base = p + 1;
-    return same_ci(base, "sh") || same_ci(base, "bash") || same_ci(base, "dash") ||
-           same_ci(base, "ash") || same_ci(base, "ksh") || same_ci(base, "zsh") ||
-           same_ci(base, "sh.exe") || same_ci(base, "bash.exe");
+    return token_is_exe(tok, "sh") || token_is_exe(tok, "bash") || token_is_exe(tok, "dash") ||
+           token_is_exe(tok, "ash") || token_is_exe(tok, "ksh") || token_is_exe(tok, "zsh");
 }
 
 static bool helio_opt_takes_value(const char *w) {
@@ -494,7 +508,10 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
     bool hd_strip[8] = {0};
     bool hd_expand[8] = {0};
     size_t hd_count = 0;
-    enum { WRAP_NONE, WRAP_TIMEOUT, WRAP_ENV, WRAP_COMMAND, WRAP_NICE, WRAP_TIME, WRAP_SH_OPTS, WRAP_SH_SCRIPT } wrap = WRAP_NONE;
+    enum {
+        WRAP_NONE, WRAP_TIMEOUT, WRAP_ENV, WRAP_ENV_SPLIT, WRAP_COMMAND,
+        WRAP_NICE, WRAP_TIME, WRAP_EXEC, WRAP_STDBUF, WRAP_SH_OPTS, WRAP_SH_SCRIPT
+    } wrap = WRAP_NONE;
     bool sh_saw_c = false;
     int helio_stage = 0; /* 0: not helio; 1: expecting subcommand; 2: saw "hook", expecting "claude" */
     text tok = {0};
@@ -504,7 +521,9 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
         bool any_quote = false;
         bool was_nl = false;
         bool subst_hit = false;
-        int kind = next_shell_token(s, n, &pos, &tok, &quoted_before_eq, &any_quote, &was_nl, &subst_hit, depth);
+        /* POSIX 2.7.4: heredoc delimiter words undergo quote removal only, never expansion. */
+        int kind = next_shell_token(s, n, &pos, &tok, &quoted_before_eq, &any_quote, &was_nl,
+                                    want_heredoc ? NULL : &subst_hit, depth);
         if (subst_hit) {
             result = true;
             break;
@@ -589,7 +608,7 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
             continue;
         }
         if (wrap == WRAP_SH_OPTS) {
-            if (same(w, "--")) {
+            if (same(w, "--") || same(w, "-")) {
                 wrap = sh_saw_c ? WRAP_SH_SCRIPT : WRAP_NONE;
                 if (!sh_saw_c) at_cmd = false;
                 continue;
@@ -635,16 +654,90 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
             wrap = WRAP_NONE;
             continue;
         }
+        if (wrap == WRAP_ENV_SPLIT) {
+            wrap = WRAP_NONE;
+            at_cmd = false;
+            if (command_mentions_helio_depth(w, len(w), depth + 1)) {
+                result = true;
+                break;
+            }
+            continue;
+        }
         if (wrap == WRAP_ENV) {
             if (same(w, "--")) {
                 wrap = WRAP_NONE;
                 continue;
             }
-            if (same(w, "-u") || same(w, "--unset") || same(w, "-C") || same(w, "--chdir")) {
+            if (same(w, "-u") || same(w, "--unset") || same(w, "-C") || same(w, "--chdir") ||
+                same(w, "-a") || same(w, "--argv0") || same(w, "--block-signal") ||
+                same(w, "--default-signal") || same(w, "--ignore-signal")) {
                 skip_next_word = true;
                 continue;
             }
+            if (same(w, "-S") || same(w, "--split-string")) {
+                wrap = WRAP_ENV_SPLIT;
+                continue;
+            }
+            if (len(w) > 15 && bytes_contain(w, 15, "--split-string=", 15)) {
+                wrap = WRAP_NONE;
+                at_cmd = false;
+                if (command_mentions_helio_depth(w + 15, len(w) - 15, depth + 1)) {
+                    result = true;
+                    break;
+                }
+                continue;
+            }
+            if (w[0] == '-' && w[1] != '-' && w[1] != '\0') {
+                bool split_done = false;
+                for (const char *f = w + 1; *f; f++) {
+                    if (*f == 'S') {
+                        if (f[1] != '\0') {
+                            wrap = WRAP_NONE;
+                            at_cmd = false;
+                            if (command_mentions_helio_depth(f + 1, len(f + 1), depth + 1)) {
+                                result = true;
+                            }
+                            split_done = true;
+                        } else {
+                            wrap = WRAP_ENV_SPLIT;
+                        }
+                        break;
+                    }
+                    if (*f == 'u' || *f == 'C' || *f == 'a') {
+                        if (f[1] == '\0') skip_next_word = true;
+                        break;
+                    }
+                }
+                if (result) break;
+                if (split_done) continue;
+                continue;
+            }
             if (w[0] == '-' || (!quoted_before_eq && is_env_assign(w))) continue;
+            wrap = WRAP_NONE;
+        }
+        if (wrap == WRAP_EXEC) {
+            if (same(w, "--")) {
+                wrap = WRAP_NONE;
+                continue;
+            }
+            if (same(w, "-a")) {
+                skip_next_word = true;
+                continue;
+            }
+            if (w[0] == '-') continue;
+            wrap = WRAP_NONE;
+        }
+        if (wrap == WRAP_STDBUF) {
+            if (same(w, "--")) {
+                wrap = WRAP_NONE;
+                continue;
+            }
+            if (same(w, "-i") || same(w, "-o") || same(w, "-e") ||
+                same(w, "--input") || same(w, "--output") || same(w, "--error")) {
+                skip_next_word = true;
+                continue;
+            }
+            if (w[0] == '-') continue;
             wrap = WRAP_NONE;
         }
         if (wrap == WRAP_COMMAND) {
@@ -687,12 +780,14 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
 
         if (!quoted_before_eq && is_env_assign(w)) continue;
         if (!quoted_before_eq && is_shell_cmd_keyword(w)) continue;
-        if (same(w, "timeout")) { wrap = WRAP_TIMEOUT; continue; }
-        if (same(w, "env"))     { wrap = WRAP_ENV;     continue; }
-        if (same(w, "command")) { wrap = WRAP_COMMAND; continue; }
-        if (same(w, "nice"))    { wrap = WRAP_NICE;    continue; }
-        if (same(w, "time"))    { wrap = WRAP_TIME;    continue; }
-        if (same(w, "exec") || same(w, "nohup") || same(w, "builtin")) continue;
+        if (token_is_exe(w, "timeout")) { wrap = WRAP_TIMEOUT; continue; }
+        if (token_is_exe(w, "env"))     { wrap = WRAP_ENV;     continue; }
+        if (same(w, "command"))         { wrap = WRAP_COMMAND; continue; }
+        if (token_is_exe(w, "nice"))    { wrap = WRAP_NICE;    continue; }
+        if (token_is_exe(w, "time"))    { wrap = WRAP_TIME;    continue; }
+        if (same(w, "exec"))            { wrap = WRAP_EXEC;    continue; }
+        if (token_is_exe(w, "stdbuf"))  { wrap = WRAP_STDBUF;  continue; }
+        if (token_is_exe(w, "nohup") || token_is_exe(w, "setsid") || same(w, "builtin")) continue;
 
         if (token_is_helio_exe(w)) {
             helio_stage = 1;
