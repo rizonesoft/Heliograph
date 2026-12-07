@@ -1826,7 +1826,7 @@ static bool md_html_block_ends(const char *s, size_t n, int kind) {
 
 typedef struct {
     bool is_bq;      /* true = blockquote `>`, false = list item */
-    size_t col;      /* for list item: required content column */
+    size_t width;    /* for list item: required content indent relative to parent container */
     bool empty_list; /* CommonMark §5.2 Rule 3: true until a non-blank line enters this item */
 } md_cont;
 
@@ -2076,8 +2076,8 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
                 size_t ns_col = md_peek_indent(line, llen, cur_idx, cur_col, &ns);
                 if (ns >= llen) {
                     matched++;
-                } else if (ns_col >= stack[matched].col) {
-                    md_advance_to_col(line, llen, &cur_idx, &cur_col, stack[matched].col);
+                } else if (ns_col >= cur_col + stack[matched].width) {
+                    md_advance_to_col(line, llen, &cur_idx, &cur_col, cur_col + stack[matched].width);
                     stack[matched].empty_list = false;
                     matched++;
                 } else {
@@ -2229,7 +2229,7 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
                 md_consume_bq_marker(line, llen, &cur_idx, &cur_col);
                 if (depth < 32) {
                     stack[depth].is_bq = true;
-                    stack[depth].col = 0;
+                    stack[depth].width = 0;
                     stack[depth].empty_list = false;
                     depth++;
                 }
@@ -2244,7 +2244,7 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
             if (mk == 0) break;
             if (depth < 32) {
                 stack[depth].is_bq = false;
-                stack[depth].col = ccol;
+                stack[depth].width = ccol - cur_col;
                 stack[depth].empty_list = (mk == 3);
                 depth++;
             }
