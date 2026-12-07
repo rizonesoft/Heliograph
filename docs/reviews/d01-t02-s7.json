@@ -1,0 +1,89 @@
+{
+  "ref": "D01 T02 \u00a77",
+  "title": "JSON reader with its own check program",
+  "implementation_sha": "8a9653d5954328e1cf2cfdce84dfc6f37a6b100b",
+  "date": "2026-12-07",
+  "reviews": [
+    {
+      "round": 1,
+      "report": "docs/reviews/01-heliograph/D01-T02-s7.md",
+      "verdict": "fixed"
+    }
+  ],
+  "checks": [
+    "bosun run -- python3 ../SDK/tools/app_build.py . on 5ac2021 -> Ran 394 tests in 1762.523s, OK (skipped=43)",
+    "WSL JsonRead on 8a9653d -> Ran 5 tests in 0.201s, OK; native Windows JsonRead on 8a9653d -> Ran 5 tests in 1.922s, OK",
+    "Negative control: rendering JSON_NUMBER via add_number(out, 0, 0) failed JsonRead.test_numbers_round_trip_as_text (exit 1); reverted and re-verified OK"
+  ],
+  "completion": {
+    "report": "docs/reviews/01-heliograph/D01-T02-s7.md",
+    "verdict": "reconciled",
+    "candidate": "8a9653d5954328e1cf2cfdce84dfc6f37a6b100b",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "filed": []
+  },
+  "rounds_spent": 1,
+  "round_cap": 33,
+  "plan": {
+    "report": "docs/reviews/01-heliograph/D01-T02-s7.md",
+    "candidate": "db3a2ff2cd8d3746c82b78556b88e265663b0a8e",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "effort": "medium",
+    "lenses": [
+      "plan"
+    ]
+  },
+  "schedule_sha": "db3a2ff2cd8d3746c82b78556b88e265663b0a8e",
+  "schedule": {
+    "policy": "three-pass",
+    "pass_cap": 33,
+    "blocking": [
+      "P1",
+      "P2"
+    ],
+    "plan": {
+      "effort": "medium",
+      "lenses": [
+        "plan"
+      ]
+    },
+    "rounds": [
+      {
+        "effort": "medium",
+        "lenses": [
+          "adversarial",
+          "integration",
+          "source-defect",
+          "consistency",
+          "quality",
+          "optimization",
+          "design"
+        ]
+      }
+    ],
+    "completion": {
+      "effort": "low",
+      "lenses": [
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "reconciliation": {
+      "effort": "low",
+      "lenses": [
+        "adversarial",
+        "integration",
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "lenses": {
+      "thread-safety": "Which state is reached from two threads (UI, worker, callback, timer) without one lock or atomic owning it, and which lock order, wait, cancellation or teardown can deadlock or run after its owner is gone?",
+      "memory-safety": "Which pointer, reference, view, handle or iterator can outlive what it refers to, and which size, index or cast is trusted unchecked?"
+    }
+  },
+  "passes_spent": 4,
+  "pass_cap": 33
+}

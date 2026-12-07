@@ -47,7 +47,7 @@ title: "TODO-02 -- Console feeds and setup in the engine"
 | 4 | §4 | Lanes with sessions and counts | §3 | [x] |
 | 5 | §5 | Steps, seen marks and unread targets in the operator log | -- | [x] |
 | 6 | §6 | Change feed since a cursor | §5 | [x] |
-| 7 | §7 | JSON reader with its own check program | -- | [ ] |
+| 7 | §7 | JSON reader with its own check program | -- | [x] |
 | 8 | §8 | Wiring templates and point classifier | §1, §2, §7 | [ ] |
 | 9 | §9 | Setup check of a folder | §8 | [ ] |
 | 10 | §10 | Contained, conflict-safe wiring writes | §9 | [ ] |
@@ -243,9 +243,12 @@ The console polls every 2 s. A message id cannot be the cursor (steps and seen m
 - [x] Add `tests/jsonread_check.c` as a test-only program that round-trips a file. Done when: `JsonRead.test_round_trip_keeps_unknown_keys_and_order` passes on a real `.claude/settings.json` copied from `~/impossible/Calculator`. Cheaper substitute: testing through `setup --check`, which does not exist yet and never writes.
 - [x] Keep numbers as their text and refuse depth over 64 and input over 1 MiB. Done when: `JsonRead.test_numbers_round_trip_as_text` (`1.0`, `1e3`, `-0`) and `JsonRead.test_refuses_deep_and_huge` pass. Cheaper substitute: parsing numbers to integers, which changes `1.0`.
 - [x] Refuse a byte order mark, a comment or a trailing comma with `not JSON (line <n>)`. Done when: `JsonRead.test_refuses_comments_and_trailing_commas` sees the text. Cheaper substitute: guessing, which can lose a person's settings.
-- [ ] Commit: `jsonread: read and rewrite a JSON settings file`
+- [x] Commit: `jsonread: read and rewrite a JSON settings file`
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0, and `JsonRead.test_numbers_round_trip_as_text` fails when numbers are printed from integers.
+
+> **Verified:** 2026-12-07 | §7 | 8a9653d5954328e1cf2cfdce84dfc6f37a6b100b
+> **Review:** `docs/reviews/d01-t02-s7.json`
 
 ## 8. Wiring templates and point classifier
 

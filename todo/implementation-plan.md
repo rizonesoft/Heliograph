@@ -88,7 +88,7 @@ Sections: 10 | Checklist items: 54
 | [x]    | D01 T02 §4  | Lanes with sessions and counts                           | none  | 6     |
 | [x]    | D01 T02 §5  | Steps, seen marks and unread targets in the operator log | none  | 6     |
 | [x]    | D01 T02 §6  | Change feed since a cursor                               | none  | 6     |
-| [ ]    | D01 T02 §7  | JSON reader with its own check program                   | none  | 5     |
+| [x]    | D01 T02 §7  | JSON reader with its own check program                   | none  | 5     |
 | [ ]    | D01 T02 §8  | Wiring templates and point classifier                    | none  | 5     |
 | [ ]    | D01 T02 §9  | Setup check of a folder                                  | none  | 5     |
 | [ ]    | D01 T02 §14 | Unbounded zero-padded wiring token                       | none  | 3     |
@@ -171,6 +171,6 @@ Sections: 1 | Checklist items: 3
 | ------ | ----------- | ------------------------------------- | -------- | ----- |
 | [ ]    | D02 T01 §15 | Operator check of drag, snap and tray | operator | 3     |
 
-Progress: 48/102 verified sections, 3 ready to run now.
+Progress: 49/102 verified sections, 3 ready to run now.
 
-Checklist: 312/553 items completed (includes Commit items).
+Checklist: 313/553 items completed (includes Commit items).
