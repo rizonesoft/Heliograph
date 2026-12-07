@@ -2315,13 +2315,6 @@ static size_t md_skip_link_ref_defs(const char *p, size_t n, md_refset *refs, bo
     return pos;
 }
 
-static bool is_operative_edited_messages_rule(const char *content, size_t len_rem) {
-    if (len_rem < 9 || !bytes_contain(content, 9, "Messages:", 9)) return false;
-    return bytes_contain_ci(content + 9, len_rem - 9, "helio", 5);
-}
-
-/* CommonMark 0.31.2 §6.6 inline HTML comment matcher starting at s[0] == '<':
-   matches `<!-->`, `<!--->`, or `<!--` followed by text not containing `-->` closed by `-->`. */
 /* CommonMark 0.31.2 §6.5 URI and email autolink matcher starting at s[0] == '<'.
    Returns byte length including '>', or 0 if not a valid autolink. */
 static size_t md_match_autolink(const char *s, size_t n, size_t rem_last_gt) {
@@ -2630,6 +2623,156 @@ static bool md_saved_list_push(md_saved_list *list, const char *p, size_t n) {
     return true;
 }
 
+/* Check whether a list-item paragraph's leading visible text is "Messages:" (possibly wrapped in
+   matched CommonMark emphasis/strong, code span, inline HTML tags, or a link) and sets *out_after
+   to the byte offset right after ':'. */
+static bool md_has_closing_emph(const char *s, size_t n, size_t from, char ch, size_t run) {
+    size_t k = from;
+    while (k < n) {
+        if (s[k] == '\\' && k + 1 < n && md_is_ascii_punct(s[k + 1])) {
+            k += 2;
+            continue;
+        }
+        if (s[k] == ch) {
+            size_t rstart = k;
+            while (k < n && s[k] == ch) k++;
+            size_t rlen = k - rstart;
+            if (rlen >= run && rstart > from && !md_is_label_ws(s[rstart - 1])) {
+                if (ch == '*' || k == n || md_is_label_ws(s[k]) || md_is_ascii_punct(s[k])) {
+                    return true;
+                }
+            }
+            continue;
+        }
+        k++;
+    }
+    return false;
+}
+
+static bool md_has_closing_ticks(const char *s, size_t n, size_t from, size_t run) {
+    size_t k = from;
+    while (k < n) {
+        if (s[k] == '`') {
+            size_t r = 0;
+            while (k + r < n && s[k + r] == '`') r++;
+            if (r == run) return true;
+            k += r;
+        } else {
+            k++;
+        }
+    }
+    return false;
+}
+
+static bool md_match_link_opener_at(const char *s, size_t n, size_t pos, const md_refset *refs) {
+    if (pos >= n || s[pos] != '[') return false;
+    size_t k = pos + 1;
+    while (k < n) {
+        if (s[k] == '\\' && k + 1 < n && md_is_ascii_punct(s[k + 1])) {
+            k += 2;
+            continue;
+        }
+        if (s[k] == '[') return false;
+        if (s[k] == ']') {
+            if (k + 1 < n && s[k + 1] == '(') {
+                size_t rem = n - (k + 1);
+                if (md_match_inline_link_tail(s + k + 1, rem, rem, rem, rem, rem) > 0) return true;
+            }
+            if (refs && refs->count > 0) {
+                if (k + 1 < n && s[k + 1] == '[') {
+                    size_t ilen = 0;
+                    size_t tlen = md_scan_link_label(s + k + 1, n - (k + 1), n - (k + 1), &ilen);
+                    if (tlen > 0) {
+                        if (ilen == 0) {
+                            return md_is_valid_link_label_inner(s + pos + 1, k - (pos + 1)) &&
+                                   md_refset_contains(refs, s + pos + 1, k - (pos + 1));
+                        }
+                        return md_refset_contains(refs, s + k + 2, ilen);
+                    }
+                }
+                return md_is_valid_link_label_inner(s + pos + 1, k - (pos + 1)) &&
+                       md_refset_contains(refs, s + pos + 1, k - (pos + 1));
+            }
+            return false;
+        }
+        k++;
+    }
+    return false;
+}
+
+static bool is_operative_edited_messages_rule(const char *content, size_t len_rem, const md_refset *refs) {
+    size_t i = 0;
+    while (i < len_rem && (content[i] == ' ' || content[i] == '\t')) i++;
+    /* Peel valid matched inline wrappers before "Messages". */
+    for (;;) {
+        if (i >= len_rem) return false;
+        if (content[i] == '*' || content[i] == '_') {
+            char ch = content[i];
+            size_t run = 0;
+            while (i + run < len_rem && content[i + run] == ch) run++;
+            if (run <= 3 && i + run < len_rem && !md_is_label_ws(content[i + run]) &&
+                md_has_closing_emph(content, len_rem, i + run, ch, run)) {
+                i += run;
+                continue;
+            }
+            break;
+        }
+        if (content[i] == '`') {
+            size_t run = 0;
+            while (i + run < len_rem && content[i + run] == '`') run++;
+            if (md_has_closing_ticks(content, len_rem, i + run, run)) {
+                i += run;
+                continue;
+            }
+            break;
+        }
+        if (content[i] == '<' && i + 1 < len_rem &&
+            ((content[i + 1] >= 'A' && content[i + 1] <= 'Z') ||
+             (content[i + 1] >= 'a' && content[i + 1] <= 'z'))) {
+            size_t rem = len_rem - i;
+            size_t tlen = md_match_html_open_tag(content + i, rem, true, rem, rem, rem);
+            if (tlen > 0) {
+                i += tlen;
+                continue;
+            }
+            break;
+        }
+        if (content[i] == '[' && md_match_link_opener_at(content, len_rem, i, refs)) {
+            i++;
+            continue;
+        }
+        break;
+    }
+    if (len_rem - i < 8 || !bytes_contain(content + i, 8, "Messages", 8)) return false;
+    i += 8;
+    /* Peel any closing wrappers between "Messages" and ":". */
+    while (i < len_rem && content[i] != ':') {
+        if (content[i] == '*' || content[i] == '_' || content[i] == '`') {
+            i++;
+        } else if (content[i] == '<' && i + 1 < len_rem && content[i + 1] == '/') {
+            size_t ctlen = md_match_html_close_tag(content + i, len_rem - i, len_rem - i);
+            if (ctlen == 0) break;
+            i += ctlen;
+        } else if (content[i] == ']') {
+            i++;
+            if (i < len_rem && content[i] == '(') {
+                size_t rem = len_rem - i;
+                size_t tail = md_match_inline_link_tail(content + i, rem, rem, rem, rem, rem);
+                if (tail > 0) i += tail;
+            } else if (i < len_rem && content[i] == '[') {
+                size_t ilen = 0;
+                size_t tlen = md_scan_link_label(content + i, len_rem - i, len_rem - i, &ilen);
+                if (tlen > 0) i += tlen;
+            }
+        } else {
+            break;
+        }
+    }
+    if (i >= len_rem || content[i] != ':') return false;
+    i++;
+    return bytes_contain_ci(content + i, len_rem - i, "helio", 5);
+}
+
 /* CommonMark 0.31.2 §6 Phase 2 inline HTML comment stripper over one comment-bearing list paragraph.
    Respects §2.4 ASCII punctuation backslash escapes, §6.1 matched backtick code spans,
    §6.3/§6.4 inline and reference links/images (with O(1) outer-link deactivation via deactivated_below),
@@ -2681,7 +2824,7 @@ static void strip_and_check_agents_paragraph(const char *p, size_t n, const md_r
         }
     }
     if (!has_comment_close) {
-        if (is_operative_edited_messages_rule(p, n)) {
+        if (is_operative_edited_messages_rule(p, n, refs)) {
             (*edited_matches)++;
         }
         return;
@@ -2902,7 +3045,7 @@ static void strip_and_check_agents_paragraph(const char *p, size_t n, const md_r
     p_free(dyn_tick_pos);
     if (!active->failed) {
         const char *aleaf = active->data ? active->data : "";
-        if (is_operative_edited_messages_rule(aleaf, active->length)) {
+        if (is_operative_edited_messages_rule(aleaf, active->length, refs)) {
             (*edited_matches)++;
         }
     }
@@ -2939,9 +3082,9 @@ static void finish_agents_paragraph(text *para, bool para_operative, bool para_i
         if (para_in_list && lskip < n) {
             const char *rem = p + lskip;
             size_t rem_len = n - lskip;
-            if (bytes_contain(rem, rem_len, "-->", 3)) {
+            if (bytes_contain(rem, rem_len, "-->", 3) || rem[0] == '[') {
                 if (!md_saved_list_push(saved, rem, rem_len)) *oom = true;
-            } else if (is_operative_edited_messages_rule(rem, rem_len)) {
+            } else if (is_operative_edited_messages_rule(rem, rem_len, NULL)) {
                 (*edited_matches)++;
             }
         }

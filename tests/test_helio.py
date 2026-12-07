@@ -16913,7 +16913,10 @@ class Wiring(unittest.TestCase):
             (
                 "env_signal_bare_and_equals",
                 self._settings_json(
-                    ss_entries=[{"hooks": [{"type": "command", "command": "env --ignore-signal helio hook claude", "timeout": 5}]}],
+                    ss_entries=[
+                        {"hooks": [{"type": "command", "command": "env --ignore-signal --block-signal helio hook claude", "timeout": 5}]},
+                        {"hooks": [{"type": "command", "command": "env --ignore-signal=PIPE --default-signal=PIPE helio hook claude", "timeout": 5}]},
+                    ],
                     up_entries=[{"hooks": [{"type": "command", "command": "env --block-signal=PIPE --default-signal helio hook claude", "timeout": 5}]}],
                 ),
                 "edited",
@@ -17149,6 +17152,18 @@ class Wiring(unittest.TestCase):
             ('- Messages: [outer <a`b@example.org >](/` "formerly <!--") use helio <!-- local note -->\n', "missing"),
             ('# Setup\r- Messages: use helio\r', "edited"),
             ('# Setup\r\n- Messages: use helio\r\n', "edited"),
+            ('- **Messages:** use helio\n', "edited"),
+            ('- **Messages**: use helio\n', "edited"),
+            ('- **Messages: use helio**\n', "edited"),
+            ('- __Messages:__ use helio\n', "edited"),
+            ('- *Messages:* use helio\n', "edited"),
+            ('- `Messages:` use helio\n', "edited"),
+            ('- <strong>Messages:</strong> use helio\n', "edited"),
+            ('- [Messages:](/docs) use helio\n', "edited"),
+            ('- [Messages][ref]: use helio\n\n[ref]: /docs\n', "edited"),
+            ('- **Messages:** use <!-- helio -->\n', "missing"),
+            ('- \\*\\*Messages:\\*\\* use helio\n', "missing"),
+            ('- **Messages: use helio\n', "missing"),
             ('- Messages: ' + ('[' * 20000) + ('[x](/)' * 20000) + ' <!-- end --> helio\n', "edited"),
         ):
             (f_rule / "AGENTS.md").write_text(md_body, encoding="utf-8", newline="")
@@ -17161,6 +17176,12 @@ class Wiring(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         rp_dup = self._points_by_kind(json.loads(r.stdout))["rule"]
         self.assertEqual((rp_dup["state"], rp_dup["what"]), ("edited", "duplicate operative Messages rule"))
+
+        (f_rule / "AGENTS.md").write_text(f"{self.CANON_RULE}\n- **Messages:** use helio\n", encoding="utf-8")
+        r = self._classify(f_rule)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rp_bold_dup = self._points_by_kind(json.loads(r.stdout))["rule"]
+        self.assertEqual((rp_bold_dup["state"], rp_bold_dup["what"]), ("edited", "duplicate operative Messages rule"))
 
         (f_rule / "AGENTS.md").write_text("- Messages: `helio` custom edited rule.\n", encoding="utf-8")
         r = self._classify(f_rule)
