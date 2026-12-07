@@ -147,33 +147,94 @@ static bool token_is_helio_exe(const char *tok) {
     return same_ci(base, "helio") || same_ci(base, "helio.exe");
 }
 
-/* Matches a shell command that invokes `helio hook claude` (including quoted args or path-qualified helio),
-   without matching unrelated hooks like `echo helio`. */
+static bool is_env_assign(const char *w) {
+    if (!w || !*w || *w == '=') return false;
+    for (const char *p = w; *p; p++) {
+        if (*p == '=') return true;
+        unsigned char c = (unsigned char)*p;
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (p > w && c >= '0' && c <= '9');
+        if (!ok) return false;
+    }
+    return false;
+}
+
+/* Matches a shell command that invokes `helio hook claude` in command position (including quoted args,
+   path-qualified `helio`/`helio.exe`, env assignments, and `timeout`/`env`/`exec`/`nohup` wrappers),
+   without matching argument text such as `echo helio hook claude`. */
 static bool command_mentions_helio(const char *s, size_t n) {
     if (!s || n < 5) return false;
     size_t pos = 0;
-    int stage = 0; /* 0: waiting for helio exe; 1: saw helio, expect "hook"; 2: saw helio hook, expect "claude" */
+    bool at_cmd = true;
+    int skip_timeout = 0; /* 1: expecting duration or -opt before wrapped command; 2: skip next optarg */
+    bool in_env = false;
+    int stage = 0; /* 0: none; 1: saw helio at cmd pos; 2: saw helio hook */
     text tok = {0};
     for (;;) {
         int kind = next_shell_token(s, n, &pos, &tok);
         if (kind == 0 || tok.failed) break;
         if (kind == 2) {
+            at_cmd = true;
+            skip_timeout = 0;
+            in_env = false;
             stage = 0;
             continue;
         }
         const char *w = tok.data ? tok.data : "";
         if (stage == 1) {
             if (same(w, "hook")) stage = 2;
-            else stage = token_is_helio_exe(w) ? 1 : 0;
-        } else if (stage == 2) {
+            else stage = 0;
+            continue;
+        }
+        if (stage == 2) {
             if (same(w, "claude")) {
                 text_free(&tok);
                 return true;
             }
-            stage = token_is_helio_exe(w) ? 1 : 0;
-        } else {
-            if (token_is_helio_exe(w)) stage = 1;
+            stage = 0;
+            continue;
         }
+        if (!at_cmd) continue;
+        if (skip_timeout == 2) {
+            skip_timeout = 1;
+            continue;
+        }
+        if (skip_timeout == 1) {
+            if (same(w, "--")) {
+                continue;
+            }
+            if (w[0] == '-') {
+                if (same(w, "-k") || same(w, "-s") || same(w, "--kill-after") || same(w, "--signal"))
+                    skip_timeout = 2;
+                continue;
+            }
+            /* Duration token consumed; the next token is in command position. */
+            skip_timeout = 0;
+            continue;
+        }
+        if (in_env) {
+            if (same(w, "--")) {
+                in_env = false;
+                continue;
+            }
+            if (w[0] == '-' || is_env_assign(w)) continue;
+            in_env = false;
+        }
+        if (is_env_assign(w)) continue;
+        if (same(w, "timeout")) {
+            skip_timeout = 1;
+            continue;
+        }
+        if (same(w, "env")) {
+            in_env = true;
+            continue;
+        }
+        if (same(w, "exec") || same(w, "nohup")) continue;
+        if (token_is_helio_exe(w)) {
+            stage = 1;
+            at_cmd = false;
+            continue;
+        }
+        at_cmd = false;
     }
     text_free(&tok);
     return false;

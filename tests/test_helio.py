@@ -16572,6 +16572,16 @@ class Wiring(unittest.TestCase):
         else:
             r_dot = self._classify(str(root_link) + "\\.")
             self.assertEqual(r_dot.returncode, 3, (r_dot.stdout, r_dot.stderr))
+            # Ordinary parent-relative path (..\v1 from cur) resolves cleanly to sibling checkout.
+            r_rel = subprocess.run(
+                [str(RACER), "--wiring-classify", f"..\\{f_v1.name}"],
+                cwd=str(f_cur),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_rel.returncode, 0, (r_rel.stdout, r_rel.stderr))
+            pt_rel = self._points_by_kind(json.loads(r_rel.stdout))["conf"]
+            self.assertEqual((pt_rel["state"], pt_rel["version"]), ("old", 1))
             drive = self.tmp.drive
             if drive:
                 r_dr = subprocess.run(
@@ -16604,14 +16614,17 @@ class Wiring(unittest.TestCase):
         self.assertEqual((pts["hook:UserPromptSubmit"]["state"], pts["hook:UserPromptSubmit"]["version"]), ("current", 2))
         self.assertEqual((pts["rule"]["state"], pts["rule"]["version"]), ("current", 2))
 
-        # 2. Unrelated sibling hook (including `echo helio`) alongside canonical helio hook stays current,
-        #    and `echo helio` alone reports missing.
+        # 2. Unrelated sibling hook (including `echo helio` and `echo helio hook claude`) alongside canonical
+        #    helio hook stays current, and alone reports missing.
         sib = self.tmp / "sib"
         (sib / ".claude").mkdir(parents=True)
         (sib / ".claude" / "settings.json").write_text(
             self._settings_json(
-                ss_entries=[{"hooks": [{"type": "command", "command": "echo helio", "timeout": 10}]}] + self._canon_hook_entry(),
-                up_entries=[{"hooks": [{"type": "command", "command": "echo helio", "timeout": 10}]}],
+                ss_entries=[
+                    {"hooks": [{"type": "command", "command": "echo helio", "timeout": 10}]},
+                    {"hooks": [{"type": "command", "command": "echo helio hook claude", "timeout": 10}]},
+                ] + self._canon_hook_entry(),
+                up_entries=[{"hooks": [{"type": "command", "command": "echo helio hook claude", "timeout": 10}]}],
             ),
             encoding="utf-8",
         )

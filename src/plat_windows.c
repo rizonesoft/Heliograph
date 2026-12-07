@@ -1025,24 +1025,68 @@ p_result p_dir_open_root(const char *folder, p_dir **out) {
         return P_FAILED;
     }
     rlen = win_root_prefix(full.data);
-    while (full.length > rlen) {
-        char last = full.data[full.length - 1];
-        if (last == '\\' || last == '/') {
-            full.data[--full.length] = '\0';
-        } else if (full.length >= rlen + 2 && last == '.' &&
-                   (full.data[full.length - 2] == '\\' || full.data[full.length - 2] == '/')) {
-            full.length -= 2;
-            full.data[full.length] = '\0';
-        } else {
+    /* Normalize "." and ".." lexically (refusing ".." past the drive/UNC root or across a reparse point)
+       so ordinary parent-relative paths like "..\sibling" resolve cleanly to one canonical path before holding. */
+    im_text norm = {0};
+    im_add_bytes(&norm, full.data, rlen);
+    p_result nr = norm.failed ? (oom_seen = true, P_FAILED) : P_OK;
+    const char *scan = full.data + rlen;
+    while (nr == P_OK && *scan) {
+        while (*scan == '\\' || *scan == '/') scan++;
+        if (!*scan) break;
+        size_t n = 0;
+        while (scan[n] && scan[n] != '\\' && scan[n] != '/') n++;
+        if (n == 1 && scan[0] == '.') {
+            scan += n;
+            continue;
+        }
+        if (n == 2 && scan[0] == '.' && scan[1] == '.') {
+            if (norm.length <= rlen) {
+                nr = P_FAILED;
+                break;
+            }
+            /* Refuse popping across a reparse point/junction so ".." cannot escape through a link. */
+            wchar_t *wchk = wide_alloc(norm.data);
+            if (!wchk) {
+                nr = P_FAILED;
+                break;
+            }
+            DWORD attrs = GetFileAttributesW(wchk);
+            im_free(wchk);
+            if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                nr = P_FAILED;
+                break;
+            }
+            while (norm.length > rlen && norm.data[norm.length - 1] != '\\' && norm.data[norm.length - 1] != '/')
+                norm.length--;
+            if (norm.length > rlen && (norm.data[norm.length - 1] == '\\' || norm.data[norm.length - 1] == '/'))
+                norm.length--;
+            norm.data[norm.length] = '\0';
+            scan += n;
+            continue;
+        }
+        if (norm.length > 0 && norm.data[norm.length - 1] != '\\' && norm.data[norm.length - 1] != '/')
+            im_add(&norm, "\\");
+        im_add_bytes(&norm, scan, n);
+        if (norm.failed) {
+            oom_seen = true;
+            nr = P_FAILED;
             break;
         }
+        scan += n;
+    }
+    im_text_free(&full);
+    if (nr != P_OK) {
+        im_text_free(&norm);
+        p_dir_close(dir);
+        return nr;
     }
     /* Hold every ancestor component above the final folder without FILE_SHARE_DELETE so no ancestor junction
        or directory can be renamed or retargeted while child reads resolve through dir->path. */
     im_text prefix = {0};
-    im_add_bytes(&prefix, full.data, rlen);
+    im_add_bytes(&prefix, norm.data, rlen);
     p_result r = prefix.failed ? (oom_seen = true, P_FAILED) : P_OK;
-    const char *p = full.data + rlen;
+    const char *p = norm.data + rlen;
     while (r == P_OK && *p) {
         while (*p == '\\' || *p == '/') p++;
         if (!*p) break;
@@ -1050,14 +1094,6 @@ p_result p_dir_open_root(const char *folder, p_dir **out) {
         while (p[n] && p[n] != '\\' && p[n] != '/') n++;
         const char *after = p + n;
         while (*after == '\\' || *after == '/') after++;
-        if (n == 1 && p[0] == '.') {
-            p = after;
-            continue;
-        }
-        if (n == 2 && p[0] == '.' && p[1] == '.') {
-            r = P_FAILED;
-            break;
-        }
         if (prefix.length > 0 && prefix.data[prefix.length - 1] != '\\' && prefix.data[prefix.length - 1] != '/')
             im_add(&prefix, "\\");
         im_add_bytes(&prefix, p, n);
@@ -1089,7 +1125,7 @@ p_result p_dir_open_root(const char *folder, p_dir **out) {
             r = P_FAILED;
         }
     }
-    im_text_free(&full);
+    im_text_free(&norm);
     if (r != P_OK) {
         im_text_free(&prefix);
         p_dir_close(dir);
