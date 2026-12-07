@@ -1703,6 +1703,8 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
             bool extra = false;
             if (md_fence_marker(line, llen, &fch, &flen, &extra)) {
                 if (!in_fence) {
+                    size_t f_indent = md_leading_indent(line, llen, NULL);
+                    while (list_depth > 0 && f_indent < list_cols[list_depth - 1]) list_depth--;
                     in_fence = true;
                     fence_ch = fch;
                     fence_len = flen;
@@ -1766,18 +1768,23 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
         size_t parent_col = list_depth > 0 ? list_cols[list_depth - 1] : 0;
         if (indent >= parent_col + 4) continue;
 
+        size_t cur_idx = start_idx;
+        size_t cur_col = indent;
+        bool is_list = false;
         size_t content_idx = 0;
         size_t content_col = 0;
-        bool is_list = md_parse_list_item(aline, alen, start_idx, indent, &content_idx, &content_col);
-        if (is_list && list_depth < 32) {
-            list_cols[list_depth++] = content_col;
+        while (md_parse_list_item(aline, alen, cur_idx, cur_col, &content_idx, &content_col)) {
+            is_list = true;
+            if (list_depth < 32) list_cols[list_depth++] = content_col;
+            cur_idx = content_idx;
+            cur_col = content_col;
         }
 
         unsigned v = rule_matching_version(aline, alen);
         if (v > 0) {
             canon_matches++;
             if (v > best_version) best_version = v;
-        } else if (is_list && is_operative_edited_messages_rule(aline + content_idx, alen - content_idx)) {
+        } else if (is_list && is_operative_edited_messages_rule(aline + cur_idx, alen - cur_idx)) {
             edited_matches++;
         }
     }
