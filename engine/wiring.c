@@ -978,8 +978,7 @@ static bool command_mentions_helio_impl(const char *s, size_t n, unsigned depth,
                 continue;
             }
             if (same(w, "-u") || same(w, "--unset") || same(w, "-C") || same(w, "--chdir") ||
-                same(w, "-a") || same(w, "--argv0") || same(w, "--block-signal") ||
-                same(w, "--default-signal") || same(w, "--ignore-signal")) {
+                same(w, "-a") || same(w, "--argv0")) {
                 skip_next_word = true;
                 continue;
             }
@@ -1595,15 +1594,23 @@ static bool md_fence_marker(const char *line, size_t n, char *ch_out, size_t *le
 }
 
 static bool is_operative_edited_messages_rule(const char *line, size_t n) {
+    /* CommonMark: 4+ leading spaces or a leading tab is an indented code block, not an operative list item. */
     size_t i = 0;
-    while (i < n && (line[i] == ' ' || line[i] == '\t')) i++;
-    if (i + 2 > n) return false;
-    if ((line[i] == '-' || line[i] == '*' || line[i] == '+') && (line[i + 1] == ' ' || line[i + 1] == '\t')) {
+    while (i < n && line[i] == ' ') i++;
+    if (i >= 4 || i >= n || line[i] == '\t') return false;
+    if ((line[i] == '-' || line[i] == '*' || line[i] == '+') &&
+        i + 1 < n && (line[i + 1] == ' ' || line[i + 1] == '\t')) {
         i += 2;
-        while (i < n && (line[i] == ' ' || line[i] == '\t')) i++;
+    } else if (line[i] >= '0' && line[i] <= '9') {
+        size_t dstart = i;
+        while (i < n && line[i] >= '0' && line[i] <= '9' && (i - dstart) < 9) i++;
+        if (i + 1 >= n || (line[i] != '.' && line[i] != ')') || (line[i + 1] != ' ' && line[i + 1] != '\t'))
+            return false;
+        i += 2;
     } else {
         return false;
     }
+    while (i < n && (line[i] == ' ' || line[i] == '\t')) i++;
     if (i + 9 > n || !bytes_contain(line + i, 9, "Messages:", 9)) return false;
     return bytes_contain_ci(line + i + 9, n - (i + 9), "helio", 5);
 }

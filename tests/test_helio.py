@@ -16911,6 +16911,15 @@ class Wiring(unittest.TestCase):
                 "missing",
             ),
             (
+                "env_signal_bare_and_equals",
+                self._settings_json(
+                    ss_entries=[{"hooks": [{"type": "command", "command": "env --ignore-signal helio hook claude", "timeout": 5}]}],
+                    up_entries=[{"hooks": [{"type": "command", "command": "env --block-signal=PIPE --default-signal helio hook claude", "timeout": 5}]}],
+                ),
+                "edited",
+                "edited",
+            ),
+            (
                 "single_obj_wrapper",
                 self._settings_json(
                     ss_entries=[{"hooks": {"type": "command", "command": self.CANON_CMD, "timeout": 5}}],
@@ -16993,6 +17002,21 @@ class Wiring(unittest.TestCase):
         r = self._classify(f_rule)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self._points_by_kind(json.loads(r.stdout))["rule"]["state"], "missing")
+
+        (f_rule / "AGENTS.md").write_text("    - Messages: use helio\n", encoding="utf-8")
+        r = self._classify(f_rule)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self._points_by_kind(json.loads(r.stdout))["rule"]["state"], "missing")
+
+        (f_rule / "AGENTS.md").write_text(f"    - Messages: use helio\n{self.CANON_RULE}\n", encoding="utf-8")
+        r = self._classify(f_rule)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self._points_by_kind(json.loads(r.stdout))["rule"]["state"], "current")
+
+        (f_rule / "AGENTS.md").write_text("1. Messages: use helio\n", encoding="utf-8")
+        r = self._classify(f_rule)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self._points_by_kind(json.loads(r.stdout))["rule"]["state"], "edited")
 
         (f_rule / "AGENTS.md").write_text(f"{self.CANON_RULE}\n{self.CANON_RULE}\n", encoding="utf-8")
         r = self._classify(f_rule)
@@ -17141,12 +17165,11 @@ class Wiring(unittest.TestCase):
         self.assertEqual(doc_reads, [f"f{i:03d}.md" for i in range(200)])
 
         # Bounded directory traversal: wide directory (>4096 entries) still inspects up to 200 collected files
-        # while reporting partial reason "traversal limit", and >512 empty directories stop at the dir bound.
+        # while reporting partial reason "traversal limit", independent of filesystem enumeration order.
         wide_proj = self.tmp / "wide_proj"
         (wide_proj / "docs").mkdir(parents=True)
-        (wide_proj / "docs" / "e0000.txt").write_text("helio in wide dir\n", encoding="utf-8")
-        for i in range(1, 4120):
-            (wide_proj / "docs" / f"e{i:04d}.txt").write_bytes(b"")
+        for i in range(4120):
+            (wide_proj / "docs" / f"e{i:04d}.txt").write_bytes(b"helio\n")
         r_wide = self._classify(wide_proj)
         self.assertEqual(r_wide.returncode, 0, r_wide.stderr)
         wdata = json.loads(r_wide.stdout)
@@ -17154,7 +17177,7 @@ class Wiring(unittest.TestCase):
         self.assertFalse(wdata["refs_complete"])
         self.assertIn("traversal limit", wdata["refs_partial_reason"])
         self.assertEqual(wdata["files_inspected"], 200)
-        self.assertIn("docs/e0000.txt", [x["file"] for x in wdata["references"]])
+        self.assertEqual(len(wdata["references"]), 200)
 
         empty_tree = self.tmp / "empty_dirs_proj"
         (empty_tree / "docs").mkdir(parents=True)
