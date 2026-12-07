@@ -1675,9 +1675,123 @@ static bool md_is_ascii_punct(char c) {
            (u >= 0x5B && u <= 0x60) || (u >= 0x7B && u <= 0x7E);
 }
 
+static bool md_is_atx_heading(const char *s, size_t n) {
+    size_t i = 0;
+    while (i < n && i < 6 && s[i] == '#') i++;
+    if (i == 0) return false;
+    return i == n || s[i] == ' ' || s[i] == '\t';
+}
+
 static bool is_operative_edited_messages_rule(const char *content, size_t len_rem) {
     if (len_rem < 9 || !bytes_contain(content, 9, "Messages:", 9)) return false;
     return bytes_contain_ci(content + 9, len_rem - 9, "helio", 5);
+}
+
+/* CommonMark §6 single-pass O(N) inline HTML comment stripper over one completed paragraph.
+   Respects §2.4 ASCII punctuation backslash escapes and §6.1 matched backtick code spans.
+   Precomputes the last occurrence of `-->` and backtick run lengths so forward scans never backtrack. */
+static void flush_agents_paragraph(text *para, bool para_in_list, size_t para_lines,
+                                   const char *raw_line, size_t raw_len,
+                                   text *active, size_t *canon_matches,
+                                   unsigned *best_version, size_t *edited_matches) {
+    if (para->length == 0) return;
+    if (para_lines == 1 && raw_line) {
+        unsigned v = rule_matching_version(raw_line, raw_len);
+        if (v > 0) {
+            (*canon_matches)++;
+            if (v > *best_version) *best_version = v;
+            para->length = 0;
+            if (para->data) para->data[0] = '\0';
+            return;
+        }
+    }
+    if (!para_in_list) {
+        para->length = 0;
+        if (para->data) para->data[0] = '\0';
+        return;
+    }
+
+    const char *p = para->data ? para->data : "";
+    size_t n = para->length;
+    size_t last_comment_close = 0;
+    bool has_comment_close = false;
+    size_t last_tick_pos[64] = {0};
+    bool has_tick_pos[64] = {0};
+    for (size_t k = 0; k < n; ) {
+        if (p[k] == '`') {
+            size_t start = k;
+            size_t run = 0;
+            while (k < n && p[k] == '`') { k++; run++; }
+            if (run < 64) {
+                last_tick_pos[run] = start;
+                has_tick_pos[run] = true;
+            }
+        } else {
+            if (k + 2 < n && p[k] == '-' && p[k + 1] == '-' && p[k + 2] == '>') {
+                last_comment_close = k;
+                has_comment_close = true;
+            }
+            k++;
+        }
+    }
+
+    active->length = 0;
+    if (active->data) active->data[0] = '\0';
+    size_t i = 0;
+    while (i < n) {
+        if (p[i] == '\\' && i + 1 < n && md_is_ascii_punct(p[i + 1])) {
+            add_bytes(active, p + i, 2);
+            i += 2;
+        } else if (p[i] == '`') {
+            size_t run = 0;
+            while (i + run < n && p[i + run] == '`') run++;
+            bool can_close = run < 64 ? (has_tick_pos[run] && i < last_tick_pos[run]) : false;
+            if (can_close) {
+                size_t j = i + run;
+                size_t close_end = 0;
+                while (j < n) {
+                    if (p[j] == '`') {
+                        size_t crun = 0;
+                        while (j + crun < n && p[j + crun] == '`') crun++;
+                        if (crun == run) {
+                            close_end = j + crun;
+                            break;
+                        }
+                        j += crun;
+                    } else {
+                        j++;
+                    }
+                }
+                if (close_end > 0) {
+                    add_bytes(active, p + i, close_end - i);
+                    i = close_end;
+                    continue;
+                }
+            }
+            add_bytes(active, p + i, run);
+            i += run;
+        } else if (has_comment_close && i + 4 <= last_comment_close &&
+                   p[i] == '<' && p[i + 1] == '!' && p[i + 2] == '-' && p[i + 3] == '-') {
+            size_t k = i + 4;
+            while (k + 2 < n) {
+                if (p[k] == '-' && p[k + 1] == '-' && p[k + 2] == '>') {
+                    i = k + 3;
+                    break;
+                }
+                k++;
+            }
+        } else {
+            add_bytes(active, p + i++, 1);
+        }
+    }
+    if (!active->failed) {
+        const char *aleaf = active->data ? active->data : "";
+        if (is_operative_edited_messages_rule(aleaf, active->length)) {
+            (*edited_matches)++;
+        }
+    }
+    para->length = 0;
+    if (para->data) para->data[0] = '\0';
 }
 
 static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char **why) {
@@ -1725,6 +1839,12 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
     size_t list_cols[32] = {0};
     size_t list_depth = 0;
     size_t empty_pushed = 0;
+    text para = {0};
+    bool para_in_list = false;
+    size_t para_depth = 0;
+    size_t para_lines = 0;
+    const char *para_raw_line = NULL;
+    size_t para_raw_len = 0;
     text active = {0};
     size_t pos = 0;
     while (pos < length) {
@@ -1781,6 +1901,13 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
         size_t start_idx = 0;
         size_t indent = md_leading_indent(line, llen, &start_idx);
         if (start_idx >= llen) {
+            flush_agents_paragraph(&para, para_in_list, para_lines, para_raw_line, para_raw_len,
+                                   &active, &canon_matches, &best_version, &edited_matches);
+            para_in_list = false;
+            para_depth = 0;
+            para_lines = 0;
+            para_raw_line = NULL;
+            para_raw_len = 0;
             /* CommonMark §5.2 Rule 3: an empty list item cannot begin with a blank line. */
             if (empty_pushed > 0) {
                 if (empty_pushed >= list_depth) list_depth = 0;
@@ -1792,8 +1919,24 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
 
         /* CommonMark Phase 1: match open list containers, then ignore indented code blocks. */
         while (list_depth > 0 && indent < list_cols[list_depth - 1]) list_depth--;
+        if (para.length > 0 && list_depth < para_depth) {
+            flush_agents_paragraph(&para, para_in_list, para_lines, para_raw_line, para_raw_len,
+                                   &active, &canon_matches, &best_version, &edited_matches);
+            para_in_list = false;
+            para_depth = 0;
+            para_lines = 0;
+            para_raw_line = NULL;
+            para_raw_len = 0;
+        }
         size_t parent_col = list_depth > 0 ? list_cols[list_depth - 1] : 0;
         if (indent >= parent_col + 4) {
+            flush_agents_paragraph(&para, para_in_list, para_lines, para_raw_line, para_raw_len,
+                                   &active, &canon_matches, &best_version, &edited_matches);
+            para_in_list = false;
+            para_depth = 0;
+            para_lines = 0;
+            para_raw_line = NULL;
+            para_raw_len = 0;
             empty_pushed = 0;
             continue;
         }
@@ -1832,15 +1975,31 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
             }
         }
         empty_pushed = empty_marker ? pushed_here : 0;
+        if (is_list || code_after_marker || empty_marker || is_thematic) {
+            flush_agents_paragraph(&para, para_in_list, para_lines, para_raw_line, para_raw_len,
+                                   &active, &canon_matches, &best_version, &edited_matches);
+            para_in_list = false;
+            para_depth = 0;
+            para_lines = 0;
+            para_raw_line = NULL;
+            para_raw_len = 0;
+        }
         if (code_after_marker || empty_marker || is_thematic) continue;
 
-        /* CommonMark Phase 3: leaf block openers on raw container content (fenced code block, HTML comment block). */
+        /* CommonMark Phase 3: leaf block openers on raw container content (fenced code block, HTML comment block, ATX heading). */
         const char *leaf = line + cur_idx;
         size_t leaf_len = llen - cur_idx;
         char fch = 0;
         size_t flen = 0;
         bool extra = false;
         if (md_fence_marker(leaf, leaf_len, &fch, &flen, &extra)) {
+            flush_agents_paragraph(&para, para_in_list, para_lines, para_raw_line, para_raw_len,
+                                   &active, &canon_matches, &best_version, &edited_matches);
+            para_in_list = false;
+            para_depth = 0;
+            para_lines = 0;
+            para_raw_line = NULL;
+            para_raw_len = 0;
             in_fence = true;
             fence_ch = fch;
             fence_len = flen;
@@ -1848,81 +2007,48 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
             continue;
         }
         if (leaf_len >= 4 && leaf[0] == '<' && leaf[1] == '!' && leaf[2] == '-' && leaf[3] == '-') {
+            flush_agents_paragraph(&para, para_in_list, para_lines, para_raw_line, para_raw_len,
+                                   &active, &canon_matches, &best_version, &edited_matches);
+            para_in_list = false;
+            para_depth = 0;
+            para_lines = 0;
+            para_raw_line = NULL;
+            para_raw_len = 0;
             if (!bytes_contain(leaf + 4, leaf_len - 4, "-->", 3)) {
                 in_html_block = true;
                 html_depth = list_depth;
             }
             continue;
         }
-
-        /* CommonMark Phase 4: single-line inline HTML comment stripping on operative leaf content only.
-           Purely local to this line (never promotes inline prose to cross-line block state), respecting
-           CommonMark §2.4 backslash escapes and §6.1 matched backtick code spans. */
-        active.length = 0;
-        if (active.data) active.data[0] = '\0';
-        size_t i = 0;
-        bool had_inline_comment = false;
-        while (i < leaf_len) {
-            if (leaf[i] == '\\' && i + 1 < leaf_len && md_is_ascii_punct(leaf[i + 1])) {
-                add_bytes(&active, leaf + i, 2);
-                i += 2;
-            } else if (leaf[i] == '`') {
-                size_t run = 0;
-                while (i + run < leaf_len && leaf[i + run] == '`') run++;
-                size_t j = i + run;
-                size_t close_end = 0;
-                while (j < leaf_len) {
-                    if (leaf[j] == '`') {
-                        size_t crun = 0;
-                        while (j + crun < leaf_len && leaf[j + crun] == '`') crun++;
-                        if (crun == run) {
-                            close_end = j + crun;
-                            break;
-                        }
-                        j += crun;
-                    } else {
-                        j++;
-                    }
-                }
-                if (close_end > 0) {
-                    add_bytes(&active, leaf + i, close_end - i);
-                    i = close_end;
-                } else {
-                    add_bytes(&active, leaf + i, run);
-                    i += run;
-                }
-            } else if (i + 3 < leaf_len && leaf[i] == '<' && leaf[i + 1] == '!' &&
-                       leaf[i + 2] == '-' && leaf[i + 3] == '-') {
-                size_t k = i + 4;
-                bool closed = false;
-                while (k + 2 < leaf_len) {
-                    if (leaf[k] == '-' && leaf[k + 1] == '-' && leaf[k + 2] == '>') {
-                        had_inline_comment = true;
-                        i = k + 3;
-                        closed = true;
-                        break;
-                    }
-                    k++;
-                }
-                if (!closed) {
-                    add_bytes(&active, leaf + i++, 1);
-                }
-            } else {
-                add_bytes(&active, leaf + i++, 1);
-            }
+        if (md_is_atx_heading(leaf, leaf_len)) {
+            flush_agents_paragraph(&para, para_in_list, para_lines, para_raw_line, para_raw_len,
+                                   &active, &canon_matches, &best_version, &edited_matches);
+            para_in_list = false;
+            para_depth = 0;
+            para_lines = 0;
+            para_raw_line = NULL;
+            para_raw_len = 0;
+            continue;
         }
-        if (active.failed) break;
-        const char *aleaf = active.data ? active.data : "";
-        size_t alean = active.length;
 
-        unsigned v = had_inline_comment ? 0 : rule_matching_version(line, llen);
-        if (v > 0) {
-            canon_matches++;
-            if (v > best_version) best_version = v;
-        } else if ((is_list || list_depth > 0) && is_operative_edited_messages_rule(aleaf, alean)) {
-            edited_matches++;
+        /* CommonMark §4.8: accumulate operative leaf lines into the current paragraph; inline parsing runs on flush. */
+        if (para.length == 0) {
+            para_in_list = (is_list || list_depth > 0);
+            para_depth = list_depth;
+            para_lines = 1;
+            para_raw_line = line;
+            para_raw_len = llen;
+            add_bytes(&para, leaf, leaf_len);
+        } else {
+            para_lines++;
+            add_bytes(&para, "\n", 1);
+            add_bytes(&para, leaf, leaf_len);
         }
+        if (para.failed) break;
     }
+    flush_agents_paragraph(&para, para_in_list, para_lines, para_raw_line, para_raw_len,
+                           &active, &canon_matches, &best_version, &edited_matches);
+    text_free(&para);
     text_free(&active);
     p_free(data);
     if (canon_matches + edited_matches > 1) {
