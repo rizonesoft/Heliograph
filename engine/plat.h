@@ -39,7 +39,14 @@ p_result p_real_dir(const char *path);
    be renamed or removed on Windows; on Linux every name is reached through the held descriptor. The calls below
    act on a plain name inside it, never following a link in its place, and match their path counterparts. */
 typedef struct p_dir p_dir;
+typedef enum { P_ENTRY_MISSING, P_ENTRY_FILE, P_ENTRY_DIR, P_ENTRY_LINK, P_ENTRY_OTHER } p_entry_kind;
 p_result p_dir_open(const char *root, const char *rel, p_dir **out);
+/* Opens folder itself as a held root without following a symlink or reparse point on folder. */
+p_result p_dir_open_root(const char *folder, p_dir **out);
+/* Opens one plain child directory inside a held parent without following symlinks or junctions (no depth cap). */
+p_result p_dir_open_child(p_dir *parent, const char *name, p_dir **out);
+/* Inspects one plain name inside dir without following symlinks or junctions. */
+p_result p_dir_entry_kind(p_dir *dir, const char *name, p_entry_kind *out);
 void p_dir_close(p_dir *dir);
 p_result p_dir_read(p_dir *dir, const char *name, size_t most, char **data, size_t *length);
 p_result p_dir_read_head(p_dir *dir, const char *name, size_t most, char **data, size_t *length);

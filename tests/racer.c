@@ -10,6 +10,7 @@
 #include "place.h"
 #include "store.h"
 #include "watch.h"
+#include "wiring.h"
 #include "json.h"
 
 #ifdef HELIO_TEST_HOOKS
@@ -488,7 +489,7 @@ int racer(int count, char **args) {
     if (count >= 4 && same(args[1], "--log-reads")) {
         plat_read_log_path = args[2];
         plat_read_calls = 0;
-        if (same(args[3], "--now") || same(args[3], "--pause-cli")) return racer(count - 2, args + 2);
+        if (same(args[3], "--now") || same(args[3], "--pause-cli") || same(args[3], "--wiring-classify")) return racer(count - 2, args + 2);
         return helio(count - 2, args + 2);
     }
     if (count >= 4 && (same(args[1], "--fail-env") || same(args[1], "--fail-env-cli"))) {
@@ -994,6 +995,94 @@ int racer(int count, char **args) {
             if (rc != 0) return 102;
             took++;
         }
+    }
+    if (count >= 2 && same(args[1], "--wiring-templates")) {
+        text out = {0};
+        json_list root = json_object(&out);
+        json_put_number(&root, "current", (uint64_t)HELIO_WIRING);
+        json_key(&root, "versions");
+        json_list arr = json_array(&out);
+        for (unsigned v = 0; v <= (unsigned)HELIO_WIRING + 1; v++) {
+            const wiring_template *t = wiring_template_for(v);
+            json_key(&arr, NULL);
+            if (!t) {
+                add(&out, "null");
+            } else {
+                json_list obj = json_object(&out);
+                json_put_number(&obj, "version", t->version);
+                json_put_text(&obj, "conf_wiring_line", t->conf_wiring_line);
+                json_put_text(&obj, "hook_command", t->hook_command);
+                json_put_text(&obj, "hook_timeout", t->hook_timeout);
+                json_put_text(&obj, "agents_rule", t->agents_rule);
+                json_object_end(&obj);
+            }
+        }
+        json_array_end(&arr);
+        json_object_end(&root);
+        add(&out, "\n");
+        bool ok = !out.failed && p_print(out.data);
+        text_free(&out);
+        return ok ? 0 : 3;
+    }
+    if (count >= 3 && same(args[1], "--wiring-classify")) {
+        wiring_report rep = {0};
+        const char *why = NULL;
+        s_result sr = wiring_classify(args[2], &rep, &why);
+        if (sr != S_OK) {
+            text err = {0};
+            add(&err, why ? why : "wiring classify failed"), add(&err, "\n");
+            if (!err.failed) p_error(err.data);
+            text_free(&err);
+            return sr == S_REFUSED ? 2 : 3;
+        }
+        text out = {0};
+        json_list root = json_object(&out);
+        json_put_bool(&root, "has_identity", rep.has_identity);
+        json_put_text(&root, "project", rep.has_identity ? rep.project : NULL);
+        json_put_text(&root, "lane", rep.has_identity ? rep.lane : NULL);
+        json_put_text(&root, "repository", rep.has_identity && *rep.repository ? rep.repository : NULL);
+        if (rep.conf_wiring) json_put_number(&root, "conf_wiring", rep.conf_wiring);
+        else json_put_null(&root, "conf_wiring");
+        json_put_number(&root, "files_inspected", rep.files_inspected);
+        json_put_bool(&root, "ref_limit_hit", rep.ref_limit_hit);
+        json_key(&root, "points");
+        json_list pts = json_array(&out);
+        for (size_t i = 0; i < WIRING_POINT_COUNT; i++) {
+            const wiring_point *pt = &rep.points[i];
+            json_key(&pts, NULL);
+            json_list po = json_object(&out);
+            json_put_text(&po, "agent", pt->agent);
+            json_put_text(&po, "file", pt->file);
+            json_put_text(&po, "kind", pt->kind);
+            json_put_text(&po, "state", wiring_state_name(pt->state));
+            if (pt->version) json_put_number(&po, "version", pt->version);
+            else json_put_null(&po, "version");
+            json_put_bool(&po, "unversioned", pt->unversioned);
+            json_put_text(&po, "what", pt->what);
+            json_object_end(&po);
+        }
+        json_array_end(&pts);
+        json_key(&root, "references");
+        json_list refs = json_array(&out);
+        for (size_t i = 0; i < rep.ref_count; i++) {
+            json_key(&refs, NULL);
+            json_list ro = json_object(&out);
+            json_put_text(&ro, "file", rep.refs[i].file);
+            json_key(&ro, "agents");
+            json_list ag = json_array(&out);
+            if (rep.refs[i].agents & WIRING_AGENT_CLAUDE) json_key(&ag, NULL), json_text(&out, "claude");
+            if (rep.refs[i].agents & WIRING_AGENT_CODEX) json_key(&ag, NULL), json_text(&out, "codex");
+            if (rep.refs[i].agents & WIRING_AGENT_ANTIGRAVITY) json_key(&ag, NULL), json_text(&out, "antigravity");
+            json_array_end(&ag);
+            json_object_end(&ro);
+        }
+        json_array_end(&refs);
+        json_object_end(&root);
+        add(&out, "\n");
+        wiring_report_free(&rep);
+        bool ok = !out.failed && p_print(out.data);
+        text_free(&out);
+        return ok ? 0 : 3;
     }
     if (count >= 2 && same(args[1], "--place-wiring")) {
         place p = {0};

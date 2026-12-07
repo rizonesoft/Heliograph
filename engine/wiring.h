@@ -1,0 +1,67 @@
+/* Versioned wiring templates and read-only folder classifier for helio setup. */
+#pragma once
+#include "place.h"
+
+enum {
+    WIRING_POINT_COUNT = 4,
+    WIRING_REF_MAX_FILES = 200,
+    WIRING_REF_MAX_BYTES = 262144,
+    WIRING_AGENT_CLAUDE = 1u << 0,
+    WIRING_AGENT_CODEX = 1u << 1,
+    WIRING_AGENT_ANTIGRAVITY = 1u << 2
+};
+
+typedef enum {
+    WIRING_MISSING,
+    WIRING_OLD,
+    WIRING_EDITED,
+    WIRING_CURRENT
+} wiring_state;
+
+typedef struct {
+    unsigned version;
+    const char *conf_wiring_line; /* NULL for version 1 (unversioned helio.conf) */
+    const char *hook_command;
+    const char *hook_timeout;
+    const char *agents_rule;
+} wiring_template;
+
+typedef struct {
+    const char *agent;
+    const char *file;
+    const char *kind;
+    wiring_state state;
+    unsigned version;
+    bool unversioned;
+    char what[160];
+} wiring_point;
+
+typedef struct {
+    char *file;
+    uint8_t agents;
+} wiring_ref;
+
+typedef struct {
+    bool has_identity;
+    char project[36], lane[36], repository[36];
+    unsigned conf_wiring;
+    wiring_point points[WIRING_POINT_COUNT];
+    wiring_ref *refs;
+    size_t ref_count;
+    size_t ref_cap;
+    size_t files_inspected;
+    bool ref_limit_hit;
+} wiring_report;
+
+/* Returns the template for wiring version 1..HELIO_WIRING, or NULL when out of range. */
+const wiring_template *wiring_template_for(unsigned version);
+
+/* Human-readable state name: "missing", "old", "edited", "current". */
+const char *wiring_state_name(wiring_state s);
+
+/* Classifies folder's wiring points and references without writing. Returns S_OK on completed classification
+   (including syntax damage recorded on points as WIRING_EDITED), S_REFUSED when folder does not exist, or S_DAMAGED
+   on operational/containment/read/allocation failure. */
+s_result wiring_classify(const char *folder, wiring_report *out, const char **why);
+
+void wiring_report_free(wiring_report *report);

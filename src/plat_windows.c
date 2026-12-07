@@ -928,6 +928,74 @@ static char *inside(const p_dir *dir, const char *name) {
     return t.data;
 }
 
+p_result p_dir_open_root(const char *folder, p_dir **out) {
+    *out = NULL;
+    if (!folder || !*folder) return P_FAILED;
+    p_dir *dir = p_alloc(sizeof *dir);
+    if (!dir) return P_FAILED;
+    im_text path = {0};
+    im_add(&path, folder);
+    if (path.failed) {
+        oom_seen = true;
+        im_text_free(&path);
+        p_dir_close(dir);
+        return P_FAILED;
+    }
+    p_result r = hold_folder(path.data, &dir->held[0]);
+    if (r != P_OK) {
+        im_text_free(&path);
+        p_dir_close(dir);
+        return r;
+    }
+    dir->count = 1;
+    dir->path = path.data;
+    *out = dir;
+    return P_OK;
+}
+
+p_result p_dir_open_child(p_dir *parent, const char *name, p_dir **out) {
+    *out = NULL;
+    if (!parent || !name) return P_FAILED;
+    char *child_path = inside(parent, name);
+    if (!child_path) return P_FAILED;
+    p_dir *dir = p_alloc(sizeof *dir);
+    if (!dir) {
+        im_free(child_path);
+        return P_FAILED;
+    }
+    p_result r = hold_folder(child_path, &dir->held[0]);
+    if (r != P_OK) {
+        im_free(child_path);
+        p_dir_close(dir);
+        return r;
+    }
+    dir->count = 1;
+    dir->path = child_path;
+    *out = dir;
+    return P_OK;
+}
+
+p_result p_dir_entry_kind(p_dir *dir, const char *name, p_entry_kind *out) {
+    *out = P_ENTRY_MISSING;
+    if (!dir || !name) return P_FAILED;
+    char *child_path = inside(dir, name);
+    if (!child_path) return P_FAILED;
+    wchar_t *wide = wide_alloc(child_path);
+    im_free(child_path);
+    if (!wide) return P_FAILED;
+    DWORD attrs = GetFileAttributesW(wide);
+    DWORD err = attrs == INVALID_FILE_ATTRIBUTES ? GetLastError() : 0;
+    im_free(wide);
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return *out = P_ENTRY_MISSING, P_OK;
+        return P_FAILED;
+    }
+    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) *out = P_ENTRY_LINK;
+    else if (attrs & FILE_ATTRIBUTE_DIRECTORY) *out = P_ENTRY_DIR;
+    else *out = P_ENTRY_FILE;
+    return P_OK;
+}
+
 /* Opens a file inside a held folder as itself, without FILE_SHARE_DELETE so its name stays put while it is checked,
    and refuses a reparse point or a folder in its place. */
 static p_result open_inside(const char *path, DWORD access, HANDLE *out, p_wait *wait) {

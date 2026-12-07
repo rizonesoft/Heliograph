@@ -545,6 +545,51 @@ void p_dir_close(p_dir *dir) {
 
 static bool plain_name(const char *name) { return *name && !strchr(name, '/') && strcmp(name, ".") && strcmp(name, ".."); }
 
+p_result p_dir_open_root(const char *folder, p_dir **out) {
+    *out = NULL;
+    if (!folder || !*folder) return P_FAILED;
+    int fd = open(folder, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return why();
+    p_dir *dir = p_alloc(sizeof *dir);
+    if (!dir) {
+        close(fd);
+        return P_FAILED;
+    }
+    dir->fd = fd;
+    *out = dir;
+    return P_OK;
+}
+
+p_result p_dir_open_child(p_dir *parent, const char *name, p_dir **out) {
+    *out = NULL;
+    if (!parent || !name || !plain_name(name)) return P_FAILED;
+    int fd = openat(parent->fd, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return why();
+    p_dir *dir = p_alloc(sizeof *dir);
+    if (!dir) {
+        close(fd);
+        return P_FAILED;
+    }
+    dir->fd = fd;
+    *out = dir;
+    return P_OK;
+}
+
+p_result p_dir_entry_kind(p_dir *dir, const char *name, p_entry_kind *out) {
+    *out = P_ENTRY_MISSING;
+    if (!dir || !name || !plain_name(name)) return P_FAILED;
+    struct stat st;
+    if (fstatat(dir->fd, name, &st, AT_SYMLINK_NOFOLLOW) < 0) {
+        if (errno == ENOENT) return *out = P_ENTRY_MISSING, P_OK;
+        return why();
+    }
+    if (S_ISLNK(st.st_mode)) *out = P_ENTRY_LINK;
+    else if (S_ISDIR(st.st_mode)) *out = P_ENTRY_DIR;
+    else if (S_ISREG(st.st_mode)) *out = P_ENTRY_FILE;
+    else *out = P_ENTRY_OTHER;
+    return P_OK;
+}
+
 p_result p_dir_read(p_dir *dir, const char *name, size_t most, char **data, size_t *length) {
     return plain_name(name) ? read_at(dir->fd, name, most, data, length) : P_FAILED;
 }

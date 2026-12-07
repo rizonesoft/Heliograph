@@ -171,16 +171,21 @@ s_result place_open(place *p, const char **why) {
     }
     p_free(cwd);
     if (!p->file) return S_OK;
+    return place_parse_conf(p, p->file, file_len, why);
+}
+
+s_result place_parse_conf(place *p, const char *data, size_t file_len, const char **why) {
+    if (!p || !data) return *why = "helio.conf cannot be read", S_DAMAGED;
     size_t nul_line = 1;
     for (size_t i = 0; i < file_len; i++) {
-        if (p->file[i] == '\0') {
+        if (data[i] == '\0') {
             format_line_error(p->why, sizeof p->why, nul_line, "unexpected NUL byte");
             return *why = p->why, S_DAMAGED;
         }
-        if (p->file[i] == '\n') nul_line++;
+        if (data[i] == '\n') nul_line++;
     }
     size_t lineno = 1;
-    for (const char *line = p->file; *line; line = next_line(line), lineno++) {
+    for (const char *line = data; *line; line = next_line(line), lineno++) {
         const char *value = line;
         bool good = true;
         char path[512], lane[36], word[32];

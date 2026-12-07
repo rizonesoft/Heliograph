@@ -46,6 +46,8 @@ typedef struct session_info {
 } session_info;
 
 s_result place_open(place *p, const char **why); /* from this folder or one above it */
+/* Parses helio.conf bytes already read from a single folder into p (without walking parent folders). */
+s_result place_parse_conf(place *p, const char *data, size_t file_len, const char **why);
 void place_close(place *p);
 
 /* Records this repository's configured silence threshold in the store when it differs
