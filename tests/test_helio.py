@@ -16429,6 +16429,8 @@ class Wiring(unittest.TestCase):
         for root_dir, dirs, files in os.walk(self.tmp, topdown=False):
             for name in files:
                 p = Path(root_dir) / name
+                if p.is_symlink():
+                    continue
                 try:
                     os.chmod(p, 0o600)
                 except OSError:
@@ -16440,7 +16442,7 @@ class Wiring(unittest.TestCase):
                         os.rmdir(p)
                     except OSError:
                         pass
-                else:
+                elif not p.is_symlink():
                     try:
                         os.chmod(p, 0o700)
                     except OSError:
@@ -16491,13 +16493,17 @@ class Wiring(unittest.TestCase):
         self.assertIsNone(vers[0])
         self.assertEqual(vers[1]["version"], 1)
         self.assertIsNone(vers[1]["conf_wiring_line"])
+        self.assertEqual(vers[1]["hook_type"], "command")
         self.assertEqual(vers[1]["hook_command"], self.CANON_CMD)
         self.assertEqual(vers[1]["hook_timeout"], "5")
+        self.assertEqual(vers[1]["hook_events"], ["SessionStart", "UserPromptSubmit"])
         self.assertEqual(vers[1]["agents_rule"], self.CANON_RULE)
         self.assertEqual(vers[2]["version"], 2)
         self.assertEqual(vers[2]["conf_wiring_line"], "wiring: 2")
+        self.assertEqual(vers[2]["hook_type"], "command")
         self.assertEqual(vers[2]["hook_command"], self.CANON_CMD)
         self.assertEqual(vers[2]["hook_timeout"], "5")
+        self.assertEqual(vers[2]["hook_events"], ["SessionStart", "UserPromptSubmit"])
         self.assertEqual(vers[2]["agents_rule"], self.CANON_RULE)
         self.assertIsNone(vers[3])
 
@@ -16559,6 +16565,9 @@ class Wiring(unittest.TestCase):
         self._make_dir_link(root_link, f_cur)
         r_link = self._classify(root_link)
         self.assertEqual(r_link.returncode, 3, (r_link.stdout, r_link.stderr))
+        if not ON_WINDOWS:
+            r_link_slash = self._classify(str(root_link) + "/")
+            self.assertEqual(r_link_slash.returncode, 3, (r_link_slash.stdout, r_link_slash.stderr))
 
     def test_point_classes(self):
         # 1. Hand-wired folder: canonical hooks + rule read current (v2) while unstamped helio.conf reads unversioned.
@@ -16626,6 +16635,24 @@ class Wiring(unittest.TestCase):
                 ),
                 "current",
                 "edited",
+            ),
+            (
+                "quoted_claude_cmd",
+                self._settings_json(
+                    ss_entries=[{"hooks": [{"type": "command", "command": 'helio hook "claude"', "timeout": 5}]}],
+                    up_entries=self._canon_hook_entry(),
+                ),
+                "edited",
+                "current",
+            ),
+            (
+                "single_obj_wrapper",
+                self._settings_json(
+                    ss_entries=[{"hooks": {"type": "command", "command": self.CANON_CMD, "timeout": 5}}],
+                    up_entries=self._canon_hook_entry(),
+                ),
+                "edited",
+                "current",
             ),
             (
                 "non_array_event",
@@ -16773,10 +16800,34 @@ class Wiring(unittest.TestCase):
         self.assertEqual(cdata["files_inspected"], 200)
         self.assertTrue(cdata["ref_limit_hit"])
         self.assertEqual(cdata["references"], [])
-        logged = read_log.read_text(encoding="utf-8")
-        self.assertIn("f199.md", logged)
-        self.assertNotIn("f200.md", logged)
-        self.assertNotIn("z_helio.md", logged)
+        logged_lines = [ln for ln in read_log.read_text(encoding="utf-8").splitlines() if "\t" in ln]
+        doc_reads = [Path(ln.split("\t", 1)[1].replace("\\", "/")).name for ln in logged_lines]
+        self.assertEqual(len(doc_reads), 200, doc_reads[:10])
+        self.assertEqual(doc_reads, [f"f{i:03d}.md" for i in range(200)])
+
+        # Depth > 32: a reference 35 directories deep under docs/ is still found (no arbitrary depth-32 cap).
+        deep_proj = self.tmp / "deep_proj"
+        deep_dir = deep_proj / "docs"
+        for i in range(35):
+            deep_dir = deep_dir / f"d{i:02d}"
+        deep_dir.mkdir(parents=True)
+        (deep_dir / "h.md").write_text("deep helio\n", encoding="utf-8")
+        r_deep = self._classify(deep_proj)
+        self.assertEqual(r_deep.returncode, 0, r_deep.stderr)
+        want_rel = "docs/" + "/".join(f"d{i:02d}" for i in range(35)) + "/h.md"
+        self.assertEqual([x["file"] for x in json.loads(r_deep.stdout)["references"]], [want_rel])
+
+        # Windows case-insensitive exclusion: .claude/Settings.json is an owned point, not a reference.
+        if ON_WINDOWS:
+            ci_proj = self.tmp / "ci_settings_proj"
+            (ci_proj / ".claude").mkdir(parents=True)
+            (ci_proj / ".claude" / "Settings.json").write_text(
+                self._settings_json(ss_entries=self._canon_hook_entry(), up_entries=self._canon_hook_entry()),
+                encoding="utf-8",
+            )
+            r_ci = self._classify(ci_proj)
+            self.assertEqual(r_ci.returncode, 0, r_ci.stderr)
+            self.assertEqual(json.loads(r_ci.stdout)["references"], [])
 
 
 if __name__ == "__main__":

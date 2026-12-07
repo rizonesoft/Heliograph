@@ -175,7 +175,7 @@ s_result place_open(place *p, const char **why) {
 }
 
 s_result place_parse_conf(place *p, const char *data, size_t file_len, const char **why) {
-    if (!p || !data) return *why = "helio.conf cannot be read", S_DAMAGED;
+    if (!p || (!data && file_len > 0)) return *why = "helio.conf cannot be read", S_DAMAGED;
     size_t nul_line = 1;
     for (size_t i = 0; i < file_len; i++) {
         if (data[i] == '\0') {
@@ -184,8 +184,10 @@ s_result place_parse_conf(place *p, const char *data, size_t file_len, const cha
         }
         if (data[i] == '\n') nul_line++;
     }
+    char *buf = copy(data ? data : "", file_len);
+    if (!buf) return *why = "out of memory", S_DAMAGED;
     size_t lineno = 1;
-    for (const char *line = data; *line; line = next_line(line), lineno++) {
+    for (const char *line = buf; *line; line = next_line(line), lineno++) {
         const char *value = line;
         bool good = true;
         char path[512], lane[36], word[32];
@@ -196,6 +198,7 @@ s_result place_parse_conf(place *p, const char *data, size_t file_len, const cha
             value += 7;
             uint64_t mins = 0;
             if (!take_word(word, sizeof word, &value) || !parse_silent_minutes(word, &mins) || !line_end(value)) {
+                p_free(buf);
                 format_line_error(p->why, sizeof p->why, lineno, "silent must be a positive number of minutes");
                 return *why = p->why, S_DAMAGED;
             }
@@ -205,6 +208,7 @@ s_result place_parse_conf(place *p, const char *data, size_t file_len, const cha
             value += 7;
             uint64_t wiring = 0;
             if (!take_word(word, sizeof word, &value) || !parse_wiring(word, &wiring) || !line_end(value)) {
+                p_free(buf);
                 text detail = {0};
                 add(&detail, "wiring must be a whole number from 1 to "), add_number(&detail, (uint64_t)HELIO_WIRING, 0);
                 format_line_error(p->why, sizeof p->why, lineno, detail.failed ? "wiring must be a valid version" : detail.data);
@@ -216,10 +220,12 @@ s_result place_parse_conf(place *p, const char *data, size_t file_len, const cha
         else if (starts(line, "path:")) value += 5, good = take_word(path, sizeof path, &value) && take_word(lane, sizeof lane, &value) && pair_ok("x", lane) && line_end(value);
         else if (*line != '\n' && *line != '\r' && *line != '#') good = false;
         if (!good) {
+            p_free(buf);
             format_line_error(p->why, sizeof p->why, lineno, "expected project, lane, repository, silent, wiring or path");
             return *why = p->why, S_DAMAGED;
         }
     }
+    p_free(buf);
     if (!pair_ok(p->project, *p->lane ? p->lane : "x")) return *why = "helio.conf names no project, or a bad lane", S_DAMAGED;
     p->found = true;
     return S_OK;

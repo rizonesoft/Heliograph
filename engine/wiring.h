@@ -21,8 +21,11 @@ typedef enum {
 typedef struct {
     unsigned version;
     const char *conf_wiring_line; /* NULL for version 1 (unversioned helio.conf) */
+    const char *hook_type;
     const char *hook_command;
     const char *hook_timeout;
+    const char *hook_events[2];
+    size_t hook_event_count;
     const char *agents_rule;
 } wiring_template;
 

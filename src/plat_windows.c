@@ -928,6 +928,23 @@ static char *inside(const p_dir *dir, const char *name) {
     return t.data;
 }
 
+static char *final_path_from_handle(HANDLE h) {
+    DWORD need = GetFinalPathNameByHandleW(h, NULL, 0, FILE_NAME_NORMALIZED);
+    if (!need) return NULL;
+    wchar_t *wbuf = p_alloc(((size_t)need + 1) * sizeof(wchar_t));
+    if (!wbuf) return NULL;
+    DWORD got = GetFinalPathNameByHandleW(h, wbuf, need + 1, FILE_NAME_NORMALIZED);
+    if (!got || got > need) {
+        p_free(wbuf);
+        return NULL;
+    }
+    wbuf[got] = 0;
+    char *utf8 = im_utf8(wbuf);
+    p_free(wbuf);
+    if (!utf8) oom_seen = true;
+    return utf8;
+}
+
 p_result p_dir_open_root(const char *folder, p_dir **out) {
     *out = NULL;
     if (!folder || !*folder) return P_FAILED;
@@ -948,7 +965,17 @@ p_result p_dir_open_root(const char *folder, p_dir **out) {
         return r;
     }
     dir->count = 1;
-    dir->path = path.data;
+    char *resolved = final_path_from_handle(dir->held[0]);
+    if (resolved) {
+        im_text_free(&path);
+        dir->path = resolved;
+    } else if (oom_seen) {
+        im_text_free(&path);
+        p_dir_close(dir);
+        return P_FAILED;
+    } else {
+        dir->path = path.data;
+    }
     *out = dir;
     return P_OK;
 }
@@ -1011,7 +1038,9 @@ static p_result open_inside(const char *path, DWORD access, HANDLE *out, p_wait 
     }
     if (h == INVALID_HANDLE_VALUE) {
         im_free(wide);
-        return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND ? P_MISSING : P_FAILED;
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return P_MISSING;
+        if (held_refusal(err)) return holds_held++, P_HELD;
+        return P_FAILED;
     }
     DWORD attrs = GetFileAttributesW(wide);
     im_free(wide);

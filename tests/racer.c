@@ -1011,8 +1011,14 @@ int racer(int count, char **args) {
                 json_list obj = json_object(&out);
                 json_put_number(&obj, "version", t->version);
                 json_put_text(&obj, "conf_wiring_line", t->conf_wiring_line);
+                json_put_text(&obj, "hook_type", t->hook_type);
                 json_put_text(&obj, "hook_command", t->hook_command);
                 json_put_text(&obj, "hook_timeout", t->hook_timeout);
+                json_key(&obj, "hook_events");
+                json_list hev = json_array(&out);
+                for (size_t j = 0; j < t->hook_event_count; j++)
+                    json_key(&hev, NULL), json_text(&out, t->hook_events[j]);
+                json_array_end(&hev);
                 json_put_text(&obj, "agents_rule", t->agents_rule);
                 json_object_end(&obj);
             }

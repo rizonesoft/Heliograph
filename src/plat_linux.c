@@ -548,8 +548,19 @@ static bool plain_name(const char *name) { return *name && !strchr(name, '/') &&
 p_result p_dir_open_root(const char *folder, p_dir **out) {
     *out = NULL;
     if (!folder || !*folder) return P_FAILED;
-    int fd = open(folder, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) return why();
+    size_t n = strlen(folder);
+    while (n > 1 && folder[n - 1] == '/') n--;
+    char *trimmed = p_alloc(n + 1);
+    if (!trimmed) return P_FAILED;
+    memcpy(trimmed, folder, n);
+    trimmed[n] = '\0';
+    int fd = open(trimmed, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    int err = errno;
+    p_free(trimmed);
+    if (fd < 0) {
+        errno = err;
+        return why();
+    }
     p_dir *dir = p_alloc(sizeof *dir);
     if (!dir) {
         close(fd);
