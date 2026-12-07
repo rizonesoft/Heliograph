@@ -252,6 +252,8 @@ The console polls every 2 s. A message id cannot be the cursor (steps and seen m
 
 ## 8. Wiring templates and point classifier
 
+> **Started:** 2026-12-07T02:11Z
+
 Every wiring point has an exact text per wiring version; a point's version is the newest whose template it equals, and it is current, old, edited or missing. Files that mention helio and are not wiring points are references.
 
 **Phase:** 4
