@@ -16103,8 +16103,10 @@ class Feed(Base):
         t_w14 = t0 + 5_000_000
         (s14 / "working").mkdir(exist_ok=True)
         w14_path = s14 / "working" / "os+a"
-        # Truncated mid-path (no trailing newline).
-        w14_path.write_bytes(f"{t_w14}\nsrc/trun".encode("utf-8"))
+        # Save the complete declaration, truncate it mid-path (no trailing newline), then restore the exact saved bytes.
+        orig_w14 = f"{t_w14}\nsrc/full.c\n".encode("utf-8")
+        trunc_w14 = orig_w14[:-4]  # ends in b"src/fu"
+        w14_path.write_bytes(trunc_w14)
         r_f14 = run_at(s14, t0 + 10_000_000, "feed", "--since", "0", "--json")
         self.assertEqual(r_f14.returncode, 3, (r_f14.stdout, r_f14.stderr))
         v14 = json.loads(r_f14.stdout)
@@ -16115,10 +16117,10 @@ class Feed(Base):
         # A subsequent working declaration (same lane OR another lane matching the truncated prefix) must refuse and create zero false history.
         self.assertEqual(run_at(s14, t0 + 11_000_000, "working", "src/next.c", me="os/a", cwd=repo14).returncode, 3)
         self.assertEqual(list((s14 / "feed").glob("*.working")), [])
-        self.assertEqual(run_at(s14, t0 + 11_500_000, "working", "src/trun", me="os/b", cwd=repo14).returncode, 3)
+        self.assertEqual(run_at(s14, t0 + 11_500_000, "working", "src/fu", me="os/b", cwd=repo14).returncode, 3)
         self.assertEqual(list((s14 / "feed").glob("*.overlap")), [])
-        # Restore the valid working/<lane> record -> exact working identity recovers cleanly with zero false overlap rows.
-        w14_path.write_bytes(f"{t_w14}\nsrc/full.c\n".encode("utf-8"))
+        # Restore the exact saved working/<lane> bytes -> exact working identity recovers cleanly with zero false overlap rows.
+        w14_path.write_bytes(orig_w14)
         r_f14_ok = run_at(s14, t0 + 12_000_000, "feed", "--since", "0", "--json")
         self.assertEqual(r_f14_ok.returncode, 0, (r_f14_ok.stdout, r_f14_ok.stderr))
         ch14_ok = json.loads(r_f14_ok.stdout)["changes"]
