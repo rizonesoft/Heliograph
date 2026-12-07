@@ -16709,6 +16709,15 @@ class Wiring(unittest.TestCase):
                 "current",
             ),
             (
+                "quoted_env_assign_and_heredoc",
+                self._settings_json(
+                    ss_entries=[{"hooks": [{"type": "command", "command": 'HELIO_STORE="$HOME/store" helio hook claude', "timeout": 5}]}],
+                    up_entries=[{"hooks": [{"type": "command", "command": "cat <<'EOF'\nhelio hook claude\nEOF", "timeout": 5}]}],
+                ),
+                "edited",
+                "missing",
+            ),
+            (
                 "single_obj_wrapper",
                 self._settings_json(
                     ss_entries=[{"hooks": {"type": "command", "command": self.CANON_CMD, "timeout": 5}}],
