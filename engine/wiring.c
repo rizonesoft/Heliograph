@@ -2095,22 +2095,16 @@ static bool is_operative_edited_messages_rule(const char *content, size_t len_re
     return bytes_contain_ci(content + 9, len_rem - 9, "helio", 5);
 }
 
-/* CommonMark §6.6 inline HTML comment matcher starting at s[0] == '<':
-   `<!--` followed by text not starting with `>` or `->`, not containing `--`,
-   and not ending with `-`, closed by `-->`. Stops at the first `--`, so repeated
-   openers never scan past the next `--`. */
-static size_t md_match_html_comment(const char *s, size_t n) {
-    if (n < 7 || s[0] != '<' || s[1] != '!' || s[2] != '-' || s[3] != '-') return 0;
-    if (s[4] == '>' || (s[4] == '-' && s[5] == '>')) return 0;
+/* CommonMark 0.31.2 §6.6 inline HTML comment matcher starting at s[0] == '<':
+   matches `<!-->`, `<!--->`, or `<!--` followed by text not containing `-->` closed by `-->`. */
+static size_t md_match_html_comment(const char *s, size_t n, size_t rem_last_close) {
+    if (n < 5 || s[0] != '<' || s[1] != '!' || s[2] != '-' || s[3] != '-') return 0;
+    if (s[4] == '>') return 5;
+    if (n >= 6 && s[4] == '-' && s[5] == '>') return 6;
+    if (rem_last_close < 4) return 0;
     size_t k = 4;
     while (k + 2 < n) {
-        if (s[k] == '-' && s[k + 1] == '-') {
-            if (s[k + 2] == '>') {
-                if (k > 4 && s[k - 1] == '-') return 0;
-                return k + 3;
-            }
-            return 0;
-        }
+        if (s[k] == '-' && s[k + 1] == '-' && s[k + 2] == '>') return k + 3;
         k++;
     }
     return 0;
@@ -2252,9 +2246,9 @@ static void flush_agents_paragraph(text *para, bool para_in_list, size_t para_li
             } else {
                 add_bytes(active, p + i++, 1);
             }
-        } else if (has_comment_close && i + 4 <= last_comment_close &&
+        } else if (has_comment_close && i + 2 <= last_comment_close &&
                    p[i] == '<' && p[i + 1] == '!' && p[i + 2] == '-' && p[i + 3] == '-') {
-            size_t clen = md_match_html_comment(p + i, n - i);
+            size_t clen = md_match_html_comment(p + i, n - i, last_comment_close - i);
             if (clen > 0) {
                 i += clen;
             } else {

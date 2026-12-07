@@ -17120,6 +17120,8 @@ class Wiring(unittest.TestCase):
             ('- Messages: <!-- -- -->use helio<!-- local note -->\n', "edited"),
             ('- Messages: <!--foo--->use helio<!-- local note -->\n', "edited"),
             ('- Messages: <!---->use helio<!-- local note -->\n', "edited"),
+            ('- Messages: use the project inbox <!-- formerly helio --verbose -->\n', "missing"),
+            ('- Messages: use the project inbox <!-- helio --->\n', "missing"),
         ):
             (f_rule / "AGENTS.md").write_text(md_body, encoding="utf-8")
             r = self._classify(f_rule)
