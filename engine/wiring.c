@@ -1657,6 +1657,18 @@ static int md_parse_list_item(const char *line, size_t n, size_t start, size_t s
     return 1;
 }
 
+static bool md_is_thematic_break(const char *s, size_t n) {
+    if (n < 3) return false;
+    char ch = s[0];
+    if (ch != '-' && ch != '*' && ch != '_') return false;
+    size_t cnt = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] == ch) cnt++;
+        else if (s[i] != ' ' && s[i] != '\t') return false;
+    }
+    return cnt >= 3;
+}
+
 static bool is_operative_edited_messages_rule(const char *content, size_t len_rem) {
     if (len_rem < 9 || !bytes_contain(content, 9, "Messages:", 9)) return false;
     return bytes_contain_ci(content + 9, len_rem - 9, "helio", 5);
@@ -1704,7 +1716,7 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
     bool in_html_comment = false;
     size_t list_cols[32] = {0};
     size_t list_depth = 0;
-    bool last_item_empty = false;
+    size_t empty_pushed = 0;
     text active = {0};
     size_t pos = 0;
     while (pos < length) {
@@ -1726,7 +1738,7 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
                     size_t cur_parent = list_depth > 0 ? list_cols[list_depth - 1] : 0;
                     if (f_indent < cur_parent + 4) {
                         while (list_depth > 0 && f_indent < list_cols[list_depth - 1]) list_depth--;
-                        last_item_empty = false;
+                        empty_pushed = 0;
                         in_fence = true;
                         fence_ch = fch;
                         fence_len = flen;
@@ -1785,8 +1797,11 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
         size_t indent = md_leading_indent(aline, alen, &start_idx);
         if (start_idx >= alen) {
             /* CommonMark §5.2 Rule 3: an empty list item cannot begin with a blank line. */
-            if (last_item_empty && list_depth > 0) list_depth--;
-            last_item_empty = false;
+            if (empty_pushed > 0) {
+                if (empty_pushed >= list_depth) list_depth = 0;
+                else list_depth -= empty_pushed;
+            }
+            empty_pushed = 0;
             continue;
         }
 
@@ -1794,7 +1809,13 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
         while (list_depth > 0 && indent < list_cols[list_depth - 1]) list_depth--;
         size_t parent_col = list_depth > 0 ? list_cols[list_depth - 1] : 0;
         if (indent >= parent_col + 4) {
-            last_item_empty = false;
+            empty_pushed = 0;
+            continue;
+        }
+
+        /* CommonMark §4.1: thematic breaks (---, * * *, _ _ _) take precedence over list markers. */
+        if (md_is_thematic_break(aline + start_idx, alen - start_idx)) {
+            empty_pushed = 0;
             continue;
         }
 
@@ -1803,13 +1824,17 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
         bool is_list = false;
         bool code_after_marker = false;
         bool empty_marker = false;
+        size_t pushed_here = 0;
         size_t content_idx = 0;
         size_t content_col = 0;
         for (;;) {
             int mk = md_parse_list_item(aline, alen, cur_idx, cur_col, &content_idx, &content_col);
             if (mk == 0) break;
             is_list = true;
-            if (list_depth < 32) list_cols[list_depth++] = content_col;
+            if (list_depth < 32) {
+                list_cols[list_depth++] = content_col;
+                pushed_here++;
+            }
             cur_idx = content_idx;
             cur_col = content_col;
             if (mk == 2) {
@@ -1821,14 +1846,14 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
                 break;
             }
         }
-        last_item_empty = empty_marker;
+        empty_pushed = empty_marker ? pushed_here : 0;
         if (code_after_marker || empty_marker) continue;
 
         unsigned v = rule_matching_version(aline, alen);
         if (v > 0) {
             canon_matches++;
             if (v > best_version) best_version = v;
-        } else if (is_list && is_operative_edited_messages_rule(aline + cur_idx, alen - cur_idx)) {
+        } else if ((is_list || list_depth > 0) && is_operative_edited_messages_rule(aline + cur_idx, alen - cur_idx)) {
             edited_matches++;
         }
     }
