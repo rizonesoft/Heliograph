@@ -16112,15 +16112,19 @@ class Feed(Base):
         self.assertEqual(v14["next"], 0)
         self.assertIn(f"post:{p14_id}", [c["identity"] for c in v14["changes"]])
         self.assertEqual([c for c in v14["changes"] if c["kind"] == "working"], [])
-        # A subsequent working declaration must refuse to persist the truncated prefix as immutable history.
+        # A subsequent working declaration (same lane OR another lane matching the truncated prefix) must refuse and create zero false history.
         self.assertEqual(run_at(s14, t0 + 11_000_000, "working", "src/next.c", me="os/a", cwd=repo14).returncode, 3)
         self.assertEqual(list((s14 / "feed").glob("*.working")), [])
-        # Restore the valid working/<lane> record -> exact working identity recovers cleanly.
+        self.assertEqual(run_at(s14, t0 + 11_500_000, "working", "src/trun", me="os/b", cwd=repo14).returncode, 3)
+        self.assertEqual(list((s14 / "feed").glob("*.overlap")), [])
+        # Restore the valid working/<lane> record -> exact working identity recovers cleanly with zero false overlap rows.
         w14_path.write_bytes(f"{t_w14}\nsrc/full.c\n".encode("utf-8"))
         r_f14_ok = run_at(s14, t0 + 12_000_000, "feed", "--since", "0", "--json")
         self.assertEqual(r_f14_ok.returncode, 0, (r_f14_ok.stdout, r_f14_ok.stderr))
+        ch14_ok = json.loads(r_f14_ok.stdout)["changes"]
         h_full14 = hashlib.sha256(b"src/full.c").hexdigest()[:8]
-        self.assertIn(f"working:os/a:{t_w14}:{h_full14}", [c["identity"] for c in json.loads(r_f14_ok.stdout)["changes"]])
+        self.assertIn(f"working:os/a:{t_w14}:{h_full14}", [c["identity"] for c in ch14_ok])
+        self.assertEqual([c for c in ch14_ok if c["kind"] == "overlap"], [])
 
         # 15. Chain 3 Comp Gap 2: repeated writes of the same overlap event at the same timestamp produce one deterministic .overlap file and one replayed identity.
         s15 = self.neutral / "store_c3_comp_ov"

@@ -380,7 +380,16 @@ static bool other_lane(void *user, const char *name) {
         uint64_t when = 0;
         const char *at = data;
         for (; *at >= '0' && *at <= '9'; at++) when = when * 10 + (uint64_t)(*at - '0');
-        if (*at == '\n' && when + 4ull * 3600 * 1000000 > l->now && overlap(l->paths, at + 1, &which)) {
+        bool valid_w = len(data) == length && at > data && *at == '\n';
+        if (valid_w) {
+            const char *end = at + 1;
+            while (*end && *end != '\n') end++;
+            if (*end != '\n' || end[1] != '\0') valid_w = false;
+        }
+        if (!valid_w) {
+            l->s->why = "what another lane is working on is damaged";
+            l->result = S_DAMAGED;
+        } else if (when + 4ull * 3600 * 1000000 > l->now && overlap(l->paths, at + 1, &which)) {
             if (l->said) add(l->said, them.data), add(l->said, " is also working on "), add(l->said, which.data ? which.data : "?"), add(l->said, "\n");
             if (l->out) overlap_entries(l->paths, at + 1, them.data, &l->out->overlaps);
             add(&key, "overlap "), add_number(&key, l->now / 86400000000ull, 0), add(&key, " ");
