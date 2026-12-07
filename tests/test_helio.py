@@ -17145,10 +17145,13 @@ class Wiring(unittest.TestCase):
             ('- Messages: [outer [inbox][a\u00a0b]](/docs "formerly <!-- helio -->")\n\n[a b]: /inbox\n', "missing"),
             ('- Messages: [outer <https://example.org/[x](/)>](/docs "formerly <!--") use helio <!-- local note -->\n', "edited"),
             ('- Messages: [outer <https://example.org/ [x](/)>](/docs "formerly <!--") use helio <!-- local note -->\n', "missing"),
-            ('- Messages: [outer <a`b@example.org>](/docs "formerly <!--") use helio <!-- local note -->\n', "edited"),
+            ('- Messages: [outer <a`b@example.org>](/` "formerly <!--") use helio <!-- local note -->\n', "edited"),
+            ('- Messages: [outer <a`b@example.org >](/` "formerly <!--") use helio <!-- local note -->\n', "missing"),
+            ('# Setup\r- Messages: use helio\r', "edited"),
+            ('# Setup\r\n- Messages: use helio\r\n', "edited"),
             ('- Messages: ' + ('[' * 20000) + ('[x](/)' * 20000) + ' <!-- end --> helio\n', "edited"),
         ):
-            (f_rule / "AGENTS.md").write_text(md_body, encoding="utf-8")
+            (f_rule / "AGENTS.md").write_text(md_body, encoding="utf-8", newline="")
             r = self._classify(f_rule)
             self.assertEqual(r.returncode, 0, (md_body, r.stderr))
             self.assertEqual(self._points_by_kind(json.loads(r.stdout))["rule"]["state"], want_state, md_body)

@@ -3010,10 +3010,12 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
     size_t pos = 0;
     while (pos < length) {
         size_t start = pos;
-        while (pos < length && data[pos] != '\n') pos++;
+        while (pos < length && data[pos] != '\n' && data[pos] != '\r') pos++;
         size_t end = pos;
-        if (pos < length && data[pos] == '\n') pos++;
-        if (end > start && data[end - 1] == '\r') end--;
+        if (pos < length) {
+            if (data[pos] == '\r' && pos + 1 < length && data[pos + 1] == '\n') pos += 2;
+            else pos++;
+        }
         const char *line = data + start;
         size_t llen = end - start;
 
