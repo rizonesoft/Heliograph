@@ -2115,16 +2115,17 @@ static void flush_agents_paragraph(text *para, bool para_in_list, size_t para_li
     n -= lskip;
     size_t last_comment_close = 0;
     bool has_comment_close = false;
-    size_t last_tick_pos[64] = {0};
-    bool has_tick_pos[64] = {0};
+    size_t stack_tick_pos[64] = {0};
+    size_t max_tick_run = 0;
     for (size_t k = 0; k < n; ) {
         if (p[k] == '`') {
             size_t start = k;
             size_t run = 0;
             while (k < n && p[k] == '`') { k++; run++; }
             if (run < 64) {
-                last_tick_pos[run] = start;
-                has_tick_pos[run] = true;
+                stack_tick_pos[run] = start;
+            } else if (run <= n / 2 && run > max_tick_run) {
+                max_tick_run = run;
             }
         } else {
             if (k + 2 < n && p[k] == '-' && p[k + 1] == '-' && p[k + 2] == '>') {
@@ -2132,6 +2133,27 @@ static void flush_agents_paragraph(text *para, bool para_in_list, size_t para_li
                 has_comment_close = true;
             }
             k++;
+        }
+    }
+    size_t *dyn_tick_pos = NULL;
+    if (has_comment_close && max_tick_run >= 64) {
+        dyn_tick_pos = p_alloc((max_tick_run + 1) * sizeof(*dyn_tick_pos));
+        if (!dyn_tick_pos) {
+            active->failed = true;
+            para->length = 0;
+            if (para->data) para->data[0] = '\0';
+            return;
+        }
+        for (size_t z = 0; z <= max_tick_run; z++) dyn_tick_pos[z] = 0;
+        for (size_t k = 0; k < n; ) {
+            if (p[k] == '`') {
+                size_t start = k;
+                size_t run = 0;
+                while (k < n && p[k] == '`') { k++; run++; }
+                if (run <= max_tick_run) dyn_tick_pos[run] = start;
+            } else {
+                k++;
+            }
         }
     }
 
@@ -2145,7 +2167,12 @@ static void flush_agents_paragraph(text *para, bool para_in_list, size_t para_li
         } else if (p[i] == '`') {
             size_t run = 0;
             while (i + run < n && p[i + run] == '`') run++;
-            bool can_close = run < 64 ? (has_tick_pos[run] && i < last_tick_pos[run]) : false;
+            bool can_close = false;
+            if (run < 64) {
+                can_close = (i < stack_tick_pos[run]);
+            } else if (dyn_tick_pos && run <= max_tick_run) {
+                can_close = (i < dyn_tick_pos[run]);
+            }
             if (can_close) {
                 size_t j = i + run;
                 size_t close_end = 0;
@@ -2184,6 +2211,7 @@ static void flush_agents_paragraph(text *para, bool para_in_list, size_t para_li
             add_bytes(active, p + i++, 1);
         }
     }
+    p_free(dyn_tick_pos);
     if (!active->failed) {
         const char *aleaf = active->data ? active->data : "";
         if (is_operative_edited_messages_rule(aleaf, active->length)) {
@@ -2260,25 +2288,31 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
         size_t llen = end - start;
 
         /* CommonMark 0.31.2 Appendix A Step 1: match open containers (blockquotes and list items).
-           Whenever the remaining line is blank (at column 0 or after matching any number of `>`),
-           jump directly in O(1) to the next blockquote index (or depth if none). */
+           Cache the indentation run end/column across consecutive list matches so aligned nonblank
+           continuations run in O(llen), and jump in O(1) on any blank remainder. */
         size_t cur_idx = 0;
         size_t cur_col = 0;
         size_t matched = 0;
         size_t bq_pos = 0;
+        bool have_ns = false;
+        size_t cached_ns = 0;
+        size_t cached_ns_col = 0;
         while (matched < depth) {
             if (stack[matched].is_bq) {
                 if (!md_consume_bq_marker(line, llen, &cur_idx, &cur_col)) break;
+                have_ns = false;
                 matched++;
                 bq_pos++;
             } else {
-                size_t ns = 0;
-                size_t ns_col = md_peek_indent(line, llen, cur_idx, cur_col, &ns);
-                if (ns >= llen) {
+                if (!have_ns) {
+                    cached_ns_col = md_peek_indent(line, llen, cur_idx, cur_col, &cached_ns);
+                    have_ns = true;
+                }
+                if (cached_ns >= llen) {
                     matched = (bq_pos < bq_count) ? bq_indices[bq_pos] : depth;
                     cur_idx = llen;
                     break;
-                } else if (ns_col >= cur_col + stack[matched].width) {
+                } else if (cached_ns_col >= cur_col + stack[matched].width) {
                     md_advance_to_col(line, llen, &cur_idx, &cur_col, cur_col + stack[matched].width);
                     stack[matched].empty_list = false;
                     matched++;
