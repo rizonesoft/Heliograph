@@ -16274,14 +16274,15 @@ class JsonRead(unittest.TestCase):
         r = self._run_check_bytes(src.encode("utf-8"), "nums.json")
         self.assertEqual(r.returncode, 0, r.stderr.decode("utf-8", "replace"))
         out = r.stdout.decode("utf-8")
-        parsed = json.loads(out, parse_int=str, parse_float=str)
+        tag_num = lambda s: ("num", s)
+        parsed = json.loads(out, parse_int=tag_num, parse_float=tag_num)
         self.assertEqual(parsed, {
-            "a": "1.0",
-            "b": "1e3",
-            "c": "-0",
-            "d": "0.00050",
-            "e": "-1.25E+10",
-            "f": "999999999999999999999999999999",
+            "a": ("num", "1.0"),
+            "b": ("num", "1e3"),
+            "c": ("num", "-0"),
+            "d": ("num", "0.00050"),
+            "e": ("num", "-1.25E+10"),
+            "f": ("num", "999999999999999999999999999999"),
         })
 
     def test_refuses_deep_and_huge(self):
