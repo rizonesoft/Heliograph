@@ -1593,18 +1593,6 @@ static bool md_fence_marker(const char *line, size_t n, char *ch_out, size_t *le
     return true;
 }
 
-static size_t md_leading_indent(const char *line, size_t n, size_t *idx_out) {
-    size_t col = 0;
-    size_t i = 0;
-    while (i < n && (line[i] == ' ' || line[i] == '\t')) {
-        if (line[i] == ' ') col++;
-        else col += 4 - (col % 4);
-        i++;
-    }
-    if (idx_out) *idx_out = i;
-    return col;
-}
-
 /* CommonMark 0.31.2 §5.2 list item marker parser.
    Returns:
      0 = not a list item marker
@@ -1836,65 +1824,71 @@ static bool md_html_block_ends(const char *s, size_t n, int kind) {
     return false; /* Type 6 ends on a blank line. */
 }
 
-static bool md_bq_opens_para(const char *leaf, size_t leaf_len, bool prev_bq_para) {
-    size_t i = 0;
-    size_t col = 0;
-    while (i < leaf_len) {
-        size_t s = i;
-        size_t c = col;
-        while (s < leaf_len && (leaf[s] == ' ' || leaf[s] == '\t') && (c - col) < 4) {
-            if (leaf[s] == ' ') c++;
-            else c += 4 - (c % 4);
-            s++;
-        }
-        if (s >= leaf_len || leaf[s] != '>' || (c - col) >= 4) break;
-        i = s + 1;
-        col = c + 1;
-        if (i < leaf_len && leaf[i] == ' ') {
-            i++;
-            col++;
-        } else if (i < leaf_len && leaf[i] == '\t') {
-            /* Optional space consumed from tab stop; leave remainder as indent if tab > 1 col. */
-            size_t step = 4 - (col % 4);
-            if (step == 1) {
-                i++;
-                col++;
-            } else {
-                col++;
-            }
-        }
-    }
-    size_t after_bq_col = col;
-    while (i < leaf_len && (leaf[i] == ' ' || leaf[i] == '\t')) {
-        if (leaf[i] == ' ') col++;
-        else col += 4 - (col % 4);
+typedef struct {
+    bool is_bq;      /* true = blockquote `>`, false = list item */
+    size_t col;      /* for list item: required content column */
+    bool empty_list; /* CommonMark §5.2 Rule 3: true until a non-blank line enters this item */
+} md_cont;
+
+typedef enum {
+    MD_LEAF_NONE = 0,
+    MD_LEAF_PARA = 1,
+    MD_LEAF_FENCE = 2,
+    MD_LEAF_HTML = 3
+} md_leaf_kind;
+
+static size_t md_peek_indent(const char *line, size_t n, size_t cur_idx, size_t cur_col, size_t *ns_idx_out) {
+    size_t i = cur_idx;
+    size_t c = cur_col;
+    while (i < n && (line[i] == ' ' || line[i] == '\t')) {
+        if (line[i] == ' ') c++;
+        else c += 4 - (c % 4);
         i++;
     }
-    if (i >= leaf_len) return false;
-    if (col - after_bq_col >= 4) return prev_bq_para;
+    if (ns_idx_out) *ns_idx_out = i;
+    return c;
+}
 
-    /* Peel any nested list markers inside the blockquote. */
-    size_t cur_idx = i;
-    size_t cur_col = col;
-    bool in_bq_list = false;
-    for (;;) {
-        if (md_is_thematic_break(leaf + cur_idx, leaf_len - cur_idx)) return false;
-        size_t cidx = 0, ccol = 0;
-        int mk = md_parse_list_item(leaf, leaf_len, cur_idx, cur_col, &cidx, &ccol, NULL);
-        if (mk == 0) break;
-        in_bq_list = true;
-        if (mk == 2 || mk == 3) return false;
-        cur_idx = cidx;
-        cur_col = ccol;
+static void md_advance_to_col(const char *line, size_t n, size_t *idx, size_t *col, size_t target_col) {
+    while (*idx < n && *col < target_col) {
+        if (line[*idx] == ' ') {
+            (*idx)++;
+            (*col)++;
+        } else if (line[*idx] == '\t') {
+            size_t next = *col + (4 - (*col % 4));
+            if (next <= target_col) {
+                (*idx)++;
+                *col = next;
+            } else {
+                *col = target_col;
+                break;
+            }
+        } else {
+            break;
+        }
     }
-    const char *btext = leaf + cur_idx;
-    size_t blen = leaf_len - cur_idx;
-    if (blen == 0) return false;
-    if (md_is_thematic_break(btext, blen)) return false;
-    if (md_fence_marker(btext, blen, NULL, NULL, NULL)) return false;
-    if (md_is_atx_heading(btext, blen)) return false;
-    if (md_html_block_start(btext, blen, in_bq_list || !prev_bq_para) != 0) return false;
-    if (prev_bq_para && !in_bq_list && md_is_setext_underline(btext, blen)) return false;
+}
+
+static bool md_consume_bq_marker(const char *line, size_t n, size_t *idx, size_t *col) {
+    size_t ns = 0;
+    size_t ns_col = md_peek_indent(line, n, *idx, *col, &ns);
+    if (ns >= n || line[ns] != '>' || ns_col - *col >= 4) return false;
+    size_t i = ns + 1;
+    size_t c = ns_col + 1;
+    if (i < n && line[i] == ' ') {
+        i++;
+        c++;
+    } else if (i < n && line[i] == '\t') {
+        size_t step = 4 - (c % 4);
+        if (step == 1) {
+            i++;
+            c++;
+        } else {
+            c++;
+        }
+    }
+    *idx = i;
+    *col = c;
     return true;
 }
 
@@ -2046,17 +2040,14 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
     unsigned best_version = 0;
     size_t canon_matches = 0;
     size_t edited_matches = 0;
-    bool in_fence = false;
+    md_cont stack[32] = {0};
+    size_t depth = 0;
+    md_leaf_kind leaf_kind = MD_LEAF_NONE;
     char fence_ch = 0;
     size_t fence_len = 0;
-    size_t fence_depth = 0;
-    int html_block_kind = 0;
-    size_t html_depth = 0;
-    bool in_blockquote = false;
-    size_t list_cols[32] = {0};
-    size_t list_depth = 0;
-    size_t empty_pushed = 0;
+    int html_kind = 0;
     text para = {0};
+    bool para_operative = false;
     bool para_in_list = false;
     size_t para_lines = 0;
     const char *para_raw_line = NULL;
@@ -2072,172 +2063,193 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
         const char *line = data + start;
         size_t llen = end - start;
 
-        /* CommonMark §4.5/§5.2: fenced code blocks live inside their enclosing list container depth. */
-        if (in_fence) {
-            size_t f_start = 0;
-            size_t f_indent = md_leading_indent(line, llen, &f_start);
-            if (f_start >= llen) continue;
-            if (fence_depth > 0 && f_indent < list_cols[fence_depth - 1]) {
-                /* Dedent closed the enclosing list container, which closes the fence inside it. */
-                in_fence = false;
-                fence_depth = 0;
+        /* CommonMark 0.31.2 Appendix A Step 1: match open containers (blockquotes and list items). */
+        size_t cur_idx = 0;
+        size_t cur_col = 0;
+        size_t matched = 0;
+        while (matched < depth) {
+            if (stack[matched].is_bq) {
+                if (!md_consume_bq_marker(line, llen, &cur_idx, &cur_col)) break;
+                matched++;
             } else {
-                size_t fence_parent = fence_depth > 0 ? list_cols[fence_depth - 1] : 0;
-                char fch = 0;
-                size_t flen = 0;
-                bool extra = false;
-                if (f_indent < fence_parent + 4 &&
-                    md_fence_marker(line + f_start, llen - f_start, &fch, &flen, &extra) &&
-                    fch == fence_ch && flen >= fence_len && !extra) {
-                    in_fence = false;
-                    fence_depth = 0;
+                size_t ns = 0;
+                size_t ns_col = md_peek_indent(line, llen, cur_idx, cur_col, &ns);
+                if (ns >= llen) {
+                    matched++;
+                } else if (ns_col >= stack[matched].col) {
+                    md_advance_to_col(line, llen, &cur_idx, &cur_col, stack[matched].col);
+                    stack[matched].empty_list = false;
+                    matched++;
+                } else {
+                    break;
                 }
-                continue;
             }
         }
 
-        /* CommonMark §4.6 Types 1-7 / §5.2: HTML blocks live inside their enclosing container depth.
-           Types 1-5 end on the first line matching their closing delimiter; Types 6-7 end on a blank line. */
-        if (html_block_kind > 0) {
-            size_t h_start = 0;
-            size_t h_indent = md_leading_indent(line, llen, &h_start);
-            if (h_start >= llen) {
-                if (html_block_kind == 6 || html_block_kind == 7) {
-                    html_block_kind = 0;
-                    html_depth = 0;
+        /* CommonMark Appendix A Step 2: handle open fenced code or HTML block leaf. */
+        if (leaf_kind == MD_LEAF_FENCE || leaf_kind == MD_LEAF_HTML) {
+            if (matched == depth) {
+                size_t ns = 0;
+                size_t ns_col = md_peek_indent(line, llen, cur_idx, cur_col, &ns);
+                if (leaf_kind == MD_LEAF_FENCE) {
+                    if (ns < llen && ns_col - cur_col < 4) {
+                        char fch = 0;
+                        size_t flen = 0;
+                        bool extra = false;
+                        if (md_fence_marker(line + ns, llen - ns, &fch, &flen, &extra) &&
+                            fch == fence_ch && flen >= fence_len && !extra) {
+                            leaf_kind = MD_LEAF_NONE;
+                        }
+                    }
+                    continue;
+                } else {
+                    if (ns >= llen) {
+                        if (html_kind == 6 || html_kind == 7) {
+                            leaf_kind = MD_LEAF_NONE;
+                            while (depth > 0 && !stack[depth - 1].is_bq && stack[depth - 1].empty_list) depth--;
+                        }
+                        continue;
+                    }
+                    if (md_html_block_ends(line + cur_idx, llen - cur_idx, html_kind)) {
+                        leaf_kind = MD_LEAF_NONE;
+                    }
+                    continue;
                 }
-                continue;
             }
-            if (html_depth > 0 && h_indent < list_cols[html_depth - 1]) {
-                html_block_kind = 0;
-                html_depth = 0;
-            } else {
-                if (md_html_block_ends(line, llen, html_block_kind)) {
-                    html_block_kind = 0;
-                    html_depth = 0;
-                }
-                continue;
-            }
+            /* Enclosing container closed: close the open fence or HTML block and parse this line at matched depth. */
+            leaf_kind = MD_LEAF_NONE;
+            depth = matched;
         }
 
-        /* CommonMark §3: parse container and leaf block structure on the raw line BEFORE inline parsing. */
-        size_t start_idx = 0;
-        size_t indent = md_leading_indent(line, llen, &start_idx);
-        if (start_idx >= llen) {
-            flush_agents_paragraph(&para, para_in_list, para_lines, para_raw_line, para_raw_len,
-                                   &active, &canon_matches, &best_version, &edited_matches);
-            para_in_list = false;
-            para_lines = 0;
-            para_raw_line = NULL;
-            para_raw_len = 0;
-            in_blockquote = false;
+        /* CommonMark Appendix A Step 3: blank line, lazy paragraph continuation, or new containers/leaves. */
+        size_t ns_idx = 0;
+        size_t ns_col = md_peek_indent(line, llen, cur_idx, cur_col, &ns_idx);
+        if (ns_idx >= llen) {
+            if (leaf_kind == MD_LEAF_PARA) {
+                if (para_operative) {
+                    flush_agents_paragraph(&para, para_in_list, para_lines, para_raw_line, para_raw_len,
+                                           &active, &canon_matches, &best_version, &edited_matches);
+                }
+                leaf_kind = MD_LEAF_NONE;
+                para_operative = false;
+                para_in_list = false;
+                para_lines = 0;
+                para_raw_line = NULL;
+                para_raw_len = 0;
+            }
+            depth = matched;
             /* CommonMark §5.2 Rule 3: an empty list item cannot begin with a blank line. */
-            if (empty_pushed > 0) {
-                if (empty_pushed >= list_depth) list_depth = 0;
-                else list_depth -= empty_pushed;
-            }
-            empty_pushed = 0;
+            while (depth > 0 && !stack[depth - 1].is_bq && stack[depth - 1].empty_list) depth--;
             if (active.failed) break;
             continue;
         }
 
-        /* Compute candidate container depth if this line starts a new block (without committing yet,
-           so lazy paragraph continuations per CommonMark §4.8 keep the open paragraph's container). */
-        size_t cand_depth = list_depth;
-        while (cand_depth > 0 && indent < list_cols[cand_depth - 1]) cand_depth--;
-        size_t cand_parent = cand_depth > 0 ? list_cols[cand_depth - 1] : 0;
-
-        /* CommonMark §4.4: an indented code block cannot interrupt an open paragraph (or blockquote). */
-        if (indent >= cand_parent + 4) {
-            if (para.length > 0) {
-                para_lines++;
-                add_bytes(&para, "\n", 1);
-                add_bytes(&para, line + start_idx, llen - start_idx);
-                if (para.failed) break;
+        /* CommonMark §4.4: an indented code block cannot interrupt an open paragraph. */
+        if (ns_col - cur_col >= 4) {
+            if (leaf_kind == MD_LEAF_PARA) {
+                if (para_operative) {
+                    para_lines++;
+                    add_bytes(&para, "\n", 1);
+                    add_bytes(&para, line + ns_idx, llen - ns_idx);
+                    if (para.failed) break;
+                }
                 continue;
             }
-            if (in_blockquote) continue;
-            list_depth = cand_depth;
-            empty_pushed = 0;
+            depth = matched;
             continue;
         }
 
-        /* Check whether this line starts a paragraph-interrupting block at cand_depth:
-           thematic break, list item (per §5.2 interruption rule + sibling-list continuation when para is open),
-           fenced code, HTML block Types 1-6 (or Type 7 when no paragraph is open), ATX heading, blockquote,
-           or setext underline. */
-        const char *raw_leaf = line + start_idx;
-        size_t raw_leaf_len = llen - start_idx;
-        bool starts_thematic = md_is_thematic_break(raw_leaf, raw_leaf_len);
+        const char *raw_leaf = line + ns_idx;
+        size_t raw_leaf_len = llen - ns_idx;
+        bool starts_bq = (raw_leaf_len > 0 && raw_leaf[0] == '>');
+        bool starts_thematic = !starts_bq && md_is_thematic_break(raw_leaf, raw_leaf_len);
         size_t probe_idx = 0, probe_col = 0;
         bool probe_can_interrupt = false;
-        int probe_list = starts_thematic ? 0 : md_parse_list_item(line, llen, start_idx, indent, &probe_idx, &probe_col, &probe_can_interrupt);
-        bool list_interrupts = (probe_list != 0) && (para.length == 0 || probe_can_interrupt || cand_depth < list_depth);
+        int probe_list = (!starts_bq && !starts_thematic)
+            ? md_parse_list_item(line, llen, ns_idx, ns_col, &probe_idx, &probe_col, &probe_can_interrupt)
+            : 0;
+        bool list_interrupts = (probe_list != 0) && (leaf_kind != MD_LEAF_PARA || probe_can_interrupt || matched < depth);
         char fch = 0;
         size_t flen = 0;
         bool extra = false;
-        bool starts_fence = (!starts_thematic && !list_interrupts) && md_fence_marker(raw_leaf, raw_leaf_len, &fch, &flen, &extra);
-        int starts_html = (!starts_thematic && !list_interrupts) ? md_html_block_start(raw_leaf, raw_leaf_len, para.length == 0 && !in_blockquote) : 0;
-        bool starts_atx = (!starts_thematic && !list_interrupts) && md_is_atx_heading(raw_leaf, raw_leaf_len);
-        bool starts_bq = (!starts_thematic && !list_interrupts) && raw_leaf_len > 0 && raw_leaf[0] == '>';
-        bool starts_setext = (!starts_thematic && !list_interrupts && para.length > 0) && md_is_setext_underline(raw_leaf, raw_leaf_len);
+        bool starts_fence = (!starts_bq && !starts_thematic && !list_interrupts) &&
+                            md_fence_marker(raw_leaf, raw_leaf_len, &fch, &flen, &extra);
+        int starts_html = (!starts_bq && !starts_thematic && !list_interrupts)
+            ? md_html_block_start(raw_leaf, raw_leaf_len, leaf_kind != MD_LEAF_PARA)
+            : 0;
+        bool starts_atx = (!starts_bq && !starts_thematic && !list_interrupts) &&
+                          md_is_atx_heading(raw_leaf, raw_leaf_len);
+        bool starts_setext = (!starts_bq && !starts_thematic && !list_interrupts &&
+                              leaf_kind == MD_LEAF_PARA && matched == depth) &&
+                             md_is_setext_underline(raw_leaf, raw_leaf_len);
 
-        /* CommonMark §4.8 / §5.1 lazy continuation: a plain line (or non-interrupting ordered/empty marker)
-           continues an open paragraph or blockquote. */
-        if (!starts_thematic && !list_interrupts && !starts_fence && starts_html == 0 &&
-            !starts_atx && !starts_bq && !starts_setext) {
-            if (para.length > 0) {
+        /* CommonMark §4.8 / §5.1 lazy continuation: a plain line (or non-interrupting marker)
+           continues an open paragraph regardless of whether it is in a list or a blockquote. */
+        if (!starts_bq && !starts_thematic && !list_interrupts && !starts_fence &&
+            starts_html == 0 && !starts_atx && !starts_setext && leaf_kind == MD_LEAF_PARA) {
+            if (para_operative) {
                 para_lines++;
                 add_bytes(&para, "\n", 1);
                 add_bytes(&para, raw_leaf, raw_leaf_len);
                 if (para.failed) break;
-                continue;
             }
-            if (in_blockquote) continue;
+            continue;
         }
 
-        /* Paragraph-interrupting block or fresh block when no paragraph is open: commit container dedent & flush. */
-        list_depth = cand_depth;
-        if (para.length > 0) {
-            flush_agents_paragraph(&para, para_in_list, para_lines, para_raw_line, para_raw_len,
-                                   &active, &canon_matches, &best_version, &edited_matches);
+        /* Commit unmatched container close and flush any open paragraph. */
+        depth = matched;
+        if (leaf_kind == MD_LEAF_PARA) {
+            if (para_operative) {
+                flush_agents_paragraph(&para, para_in_list, para_lines, para_raw_line, para_raw_len,
+                                       &active, &canon_matches, &best_version, &edited_matches);
+            }
+            leaf_kind = MD_LEAF_NONE;
+            para_operative = false;
             para_in_list = false;
             para_lines = 0;
             para_raw_line = NULL;
             para_raw_len = 0;
             if (active.failed) break;
         }
-        bool prev_bq = in_blockquote;
-        in_blockquote = false;
-        if (starts_setext) {
-            empty_pushed = 0;
-            continue;
-        }
+        if (starts_setext) continue;
 
-        /* CommonMark Phase 2: peel nested list markers, respecting §4.1 thematic breaks at each level. */
-        size_t cur_idx = start_idx;
-        size_t cur_col = indent;
-        bool is_list = false;
+        /* Unified container-opening loop: peel nested blockquotes (`>`) and list markers at any depth. */
+        size_t depth_before_open = depth;
         bool code_after_marker = false;
         bool empty_marker = false;
         bool is_thematic = false;
-        size_t pushed_here = 0;
-        size_t content_idx = 0;
-        size_t content_col = 0;
         for (;;) {
-            if (md_is_thematic_break(line + cur_idx, llen - cur_idx)) {
+            ns_col = md_peek_indent(line, llen, cur_idx, cur_col, &ns_idx);
+            if (ns_idx >= llen) break;
+            if (ns_col - cur_col >= 4) {
+                code_after_marker = true;
+                break;
+            }
+            if (line[ns_idx] == '>') {
+                md_consume_bq_marker(line, llen, &cur_idx, &cur_col);
+                if (depth < 32) {
+                    stack[depth].is_bq = true;
+                    stack[depth].col = 0;
+                    stack[depth].empty_list = false;
+                    depth++;
+                }
+                continue;
+            }
+            if (md_is_thematic_break(line + ns_idx, llen - ns_idx)) {
                 is_thematic = true;
                 break;
             }
-            int mk = md_parse_list_item(line, llen, cur_idx, cur_col, &content_idx, &content_col, NULL);
+            size_t cidx = 0, ccol = 0;
+            int mk = md_parse_list_item(line, llen, ns_idx, ns_col, &cidx, &ccol, NULL);
             if (mk == 0) break;
-            is_list = true;
-            if (list_depth < 32) {
-                list_cols[list_depth++] = content_col;
-                pushed_here++;
+            if (depth < 32) {
+                stack[depth].is_bq = false;
+                stack[depth].col = ccol;
+                stack[depth].empty_list = (mk == 3);
+                depth++;
             }
-            cur_idx = content_idx;
-            cur_col = content_col;
+            cur_idx = cidx;
+            cur_col = ccol;
             if (mk == 2) {
                 code_after_marker = true;
                 break;
@@ -2247,42 +2259,53 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
                 break;
             }
         }
-        empty_pushed = empty_marker ? pushed_here : 0;
+        if (empty_marker) {
+            for (size_t k = depth_before_open; k < depth; k++) {
+                if (!stack[k].is_bq) stack[k].empty_list = true;
+            }
+        }
         if (code_after_marker || empty_marker || is_thematic) continue;
 
-        /* CommonMark Phase 3: leaf block openers on raw container content (fenced code, HTML blocks 1-7, ATX heading, blockquote). */
-        const char *leaf = line + cur_idx;
-        size_t leaf_len = llen - cur_idx;
+        /* Leaf block openers on remaining container content. */
+        ns_col = md_peek_indent(line, llen, cur_idx, cur_col, &ns_idx);
+        if (ns_idx >= llen) continue;
+        const char *leaf = line + ns_idx;
+        size_t leaf_len = llen - ns_idx;
         if (md_fence_marker(leaf, leaf_len, &fch, &flen, &extra)) {
-            in_fence = true;
+            leaf_kind = MD_LEAF_FENCE;
             fence_ch = fch;
             fence_len = flen;
-            fence_depth = list_depth;
             continue;
         }
         int hk = md_html_block_start(leaf, leaf_len, true);
         if (hk > 0) {
             if (hk == 6 || hk == 7 || !md_html_block_ends(leaf, leaf_len, hk)) {
-                html_block_kind = hk;
-                html_depth = list_depth;
+                leaf_kind = MD_LEAF_HTML;
+                html_kind = hk;
             }
             continue;
         }
         if (md_is_atx_heading(leaf, leaf_len)) continue;
-        if (leaf_len > 0 && leaf[0] == '>') {
-            in_blockquote = md_bq_opens_para(leaf, leaf_len, prev_bq && !is_list);
-            continue;
-        }
 
-        /* CommonMark §4.8: start a new paragraph; inline parsing runs on flush. */
-        para_in_list = (is_list || list_depth > 0);
-        para_lines = 1;
-        para_raw_line = line;
-        para_raw_len = llen;
-        add_bytes(&para, leaf, leaf_len);
-        if (para.failed) break;
+        /* Start a new paragraph leaf; only paragraphs outside blockquotes are operative. */
+        bool has_bq = false;
+        bool has_list = false;
+        for (size_t k = 0; k < depth; k++) {
+            if (stack[k].is_bq) has_bq = true;
+            else has_list = true;
+        }
+        leaf_kind = MD_LEAF_PARA;
+        para_operative = !has_bq;
+        para_in_list = !has_bq && has_list;
+        if (para_operative) {
+            para_lines = 1;
+            para_raw_line = line;
+            para_raw_len = llen;
+            add_bytes(&para, leaf, leaf_len);
+            if (para.failed) break;
+        }
     }
-    if (!para.failed && !active.failed) {
+    if (!para.failed && !active.failed && leaf_kind == MD_LEAF_PARA && para_operative) {
         flush_agents_paragraph(&para, para_in_list, para_lines, para_raw_line, para_raw_len,
                                &active, &canon_matches, &best_version, &edited_matches);
     }
