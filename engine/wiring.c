@@ -1703,7 +1703,7 @@ static bool md_tag_eq_ci(const char *s, size_t n, const char *lit) {
 /* CommonMark 0.31.2 §6.6 open tag matcher starting at s[0] == '<'.
    Returns the byte length of the matched open tag (including '>'), or 0 if not a valid open tag.
    Uses precomputed last_gt/last_dq/last_sq positions in the enclosing paragraph (relative to s)
-   so unclosed tags or quotes fail in O(1) without quadratic rescanning. */
+   to reject candidates past the last closing delimiter without scanning to the end of the paragraph. */
 static size_t md_match_html_open_tag(const char *s, size_t n, bool allow_nl,
                                      size_t rem_last_gt, size_t rem_last_dq, size_t rem_last_sq) {
     if (n < 3 || s[0] != '<' || rem_last_gt == 0) return 0;
@@ -2095,6 +2095,27 @@ static bool is_operative_edited_messages_rule(const char *content, size_t len_re
     return bytes_contain_ci(content + 9, len_rem - 9, "helio", 5);
 }
 
+/* CommonMark §6.6 inline HTML comment matcher starting at s[0] == '<':
+   `<!--` followed by text not starting with `>` or `->`, not containing `--`,
+   and not ending with `-`, closed by `-->`. Stops at the first `--`, so repeated
+   openers never scan past the next `--`. */
+static size_t md_match_html_comment(const char *s, size_t n) {
+    if (n < 7 || s[0] != '<' || s[1] != '!' || s[2] != '-' || s[3] != '-') return 0;
+    if (s[4] == '>' || (s[4] == '-' && s[5] == '>')) return 0;
+    size_t k = 4;
+    while (k + 2 < n) {
+        if (s[k] == '-' && s[k + 1] == '-') {
+            if (s[k + 2] == '>') {
+                if (k > 4 && s[k - 1] == '-') return 0;
+                return k + 3;
+            }
+            return 0;
+        }
+        k++;
+    }
+    return 0;
+}
+
 /* CommonMark §6 single-pass O(N) inline HTML comment stripper over one completed paragraph.
    Respects §2.4 ASCII punctuation backslash escapes and §6.1 matched backtick code spans.
    Precomputes the last occurrence of `-->` and backtick run lengths so forward scans never backtrack. */
@@ -2233,13 +2254,11 @@ static void flush_agents_paragraph(text *para, bool para_in_list, size_t para_li
             }
         } else if (has_comment_close && i + 4 <= last_comment_close &&
                    p[i] == '<' && p[i + 1] == '!' && p[i + 2] == '-' && p[i + 3] == '-') {
-            size_t k = i + 4;
-            while (k + 2 < n) {
-                if (p[k] == '-' && p[k + 1] == '-' && p[k + 2] == '>') {
-                    i = k + 3;
-                    break;
-                }
-                k++;
+            size_t clen = md_match_html_comment(p + i, n - i);
+            if (clen > 0) {
+                i += clen;
+            } else {
+                add_bytes(active, p + i++, 1);
             }
         } else {
             add_bytes(active, p + i++, 1);

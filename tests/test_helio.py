@@ -17115,6 +17115,11 @@ class Wiring(unittest.TestCase):
             ("- Messages: " + ("`" * 64) + " <!-- helio --> " + ("`" * 64) + "\n", "edited"),
             ('- Messages: <span title="<!--">use helio</span><!-- local note -->\n', "edited"),
             ('- Messages: ' + ('<a title="' * 10000) + '<!-- --> helio\n', "edited"),
+            ('- Messages: <!-->use helio<!-- local note -->\n', "edited"),
+            ('- Messages: <!--->use helio<!-- local note -->\n', "edited"),
+            ('- Messages: <!-- -- -->use helio<!-- local note -->\n', "edited"),
+            ('- Messages: <!--foo--->use helio<!-- local note -->\n', "edited"),
+            ('- Messages: <!---->use helio<!-- local note -->\n', "edited"),
         ):
             (f_rule / "AGENTS.md").write_text(md_body, encoding="utf-8")
             r = self._classify(f_rule)
