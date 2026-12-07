@@ -17134,6 +17134,13 @@ class Wiring(unittest.TestCase):
             ('- Messages: [a [b](/x)](/docs "formerly <!--") use helio <!-- local note -->\n', "missing"),
             ('- Messages: [inbox]( "formerly <!--") use helio <!-- local note -->\n', "missing"),
             ('- Messages: ' + ('[a](' * 10000) + ' X <!-- --> helio\n', "edited"),
+            ('- Messages: [outer [inbox][ref]](/docs "formerly <!-- helio -->")\n\n[ref]: /inbox\n', "missing"),
+            ('- Messages: [outer [inbox][ref]](/docs "formerly <!-- helio -->")\n', "edited"),
+            ('- Messages: [outer [ref][]](/docs "formerly <!-- helio -->")\n\n[ref]: /inbox\n', "missing"),
+            ('- Messages: [outer [ref]](/docs "formerly <!-- helio -->")\n\n[ref]: /inbox\n', "missing"),
+            ('- Messages: ![outer [inbox][ref]](/docs "formerly <!-- helio -->")\n\n[ref]: /inbox\n', "edited"),
+            ('- Messages: [outer [inbox][ref]](/docs "formerly <!-- helio -->")\n\n> [ref]: /inbox\n', "missing"),
+            ('- Messages: ' + ('[' * 20000) + ('[x](/)' * 20000) + ' <!-- end --> helio\n', "edited"),
         ):
             (f_rule / "AGENTS.md").write_text(md_body, encoding="utf-8")
             r = self._classify(f_rule)

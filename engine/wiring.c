@@ -1951,9 +1951,139 @@ static bool md_push_cont(md_cont **stack, size_t *depth, size_t *cap, bool is_bq
     return true;
 }
 
-/* CommonMark 0.31.2 §4.7: skip one or more link reference definitions at the start of a paragraph.
+typedef struct {
+    char *norm;
+    size_t len;
+    uint64_t hash;
+} md_ref_entry;
+
+typedef struct {
+    md_ref_entry *slots;
+    size_t cap;
+    size_t count;
+} md_refset;
+
+static void md_refset_free(md_refset *set) {
+    if (set->slots) {
+        for (size_t i = 0; i < set->cap; i++) {
+            p_free(set->slots[i].norm);
+        }
+        p_free(set->slots);
+    }
+    set->slots = NULL;
+    set->cap = 0;
+    set->count = 0;
+}
+
+static bool md_is_label_ws(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+}
+
+/* Normalize a CommonMark §4.7 link label into out[0..cap): strip leading/trailing whitespace,
+   collapse internal whitespace runs to a single space, and fold ASCII uppercase to lowercase.
+   Returns normalized length, or 0 if empty or exceeding cap. */
+static size_t md_normalize_label(const char *s, size_t n, char *out, size_t cap, uint64_t *out_hash) {
+    size_t start = 0;
+    while (start < n && md_is_label_ws(s[start])) start++;
+    size_t end = n;
+    while (end > start && md_is_label_ws(s[end - 1])) end--;
+    if (start >= end) return 0;
+    size_t olen = 0;
+    uint64_t h = 14695981039346656037ULL;
+    bool in_ws = false;
+    for (size_t i = start; i < end; i++) {
+        char c = s[i];
+        if (md_is_label_ws(c)) {
+            if (!in_ws) {
+                if (olen >= cap) return 0;
+                out[olen++] = ' ';
+                h ^= (unsigned char)' ';
+                h *= 1099511628211ULL;
+                in_ws = true;
+            }
+        } else {
+            in_ws = false;
+            if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+            if (olen >= cap) return 0;
+            out[olen++] = c;
+            h ^= (unsigned char)c;
+            h *= 1099511628211ULL;
+        }
+    }
+    if (out_hash) *out_hash = h;
+    return olen;
+}
+
+static bool md_refset_grow(md_refset *set) {
+    size_t next_cap = (set->cap == 0) ? 16 : (set->cap * 2);
+    md_ref_entry *next = p_alloc(next_cap * sizeof(*next));
+    if (!next) return false;
+    for (size_t i = 0; i < next_cap; i++) {
+        next[i].norm = NULL;
+        next[i].len = 0;
+        next[i].hash = 0;
+    }
+    size_t mask = next_cap - 1;
+    for (size_t i = 0; i < set->cap; i++) {
+        if (!set->slots[i].norm) continue;
+        size_t idx = (size_t)(set->slots[i].hash & mask);
+        while (next[idx].norm) idx = (idx + 1) & mask;
+        next[idx] = set->slots[i];
+    }
+    p_free(set->slots);
+    set->slots = next;
+    set->cap = next_cap;
+    return true;
+}
+
+static bool md_refset_add(md_refset *set, const char *raw, size_t raw_len) {
+    char buf[4096];
+    uint64_t h = 0;
+    size_t nlen = md_normalize_label(raw, raw_len, buf, sizeof(buf), &h);
+    if (nlen == 0) return true;
+    if ((set->count + 1) * 2 > set->cap) {
+        if (!md_refset_grow(set)) return false;
+    }
+    size_t mask = set->cap - 1;
+    size_t idx = (size_t)(h & mask);
+    while (set->slots[idx].norm) {
+        if (set->slots[idx].hash == h && set->slots[idx].len == nlen &&
+            bytes_contain(set->slots[idx].norm, nlen, buf, nlen)) {
+            return true;
+        }
+        idx = (idx + 1) & mask;
+    }
+    char *copy = p_alloc(nlen);
+    if (!copy) return false;
+    for (size_t i = 0; i < nlen; i++) copy[i] = buf[i];
+    set->slots[idx].norm = copy;
+    set->slots[idx].len = nlen;
+    set->slots[idx].hash = h;
+    set->count++;
+    return true;
+}
+
+static bool md_refset_contains(const md_refset *set, const char *raw, size_t raw_len) {
+    if (!set || set->count == 0) return false;
+    char buf[4096];
+    uint64_t h = 0;
+    size_t nlen = md_normalize_label(raw, raw_len, buf, sizeof(buf), &h);
+    if (nlen == 0) return false;
+    size_t mask = set->cap - 1;
+    size_t idx = (size_t)(h & mask);
+    while (set->slots[idx].norm) {
+        if (set->slots[idx].hash == h && set->slots[idx].len == nlen &&
+            bytes_contain(set->slots[idx].norm, nlen, buf, nlen)) {
+            return true;
+        }
+        idx = (idx + 1) & mask;
+    }
+    return false;
+}
+
+/* CommonMark 0.31.2 §4.7: skip and collect one or more link reference definitions at the start of a paragraph.
    Returns the byte offset in p[0..n) where the remaining operative paragraph content begins. */
-static size_t md_skip_link_ref_defs(const char *p, size_t n) {
+static size_t md_skip_link_ref_defs(const char *p, size_t n, md_refset *refs, bool *oom) {
     size_t pos = 0;
     while (pos < n) {
         size_t i = pos;
@@ -1961,6 +2091,8 @@ static size_t md_skip_link_ref_defs(const char *p, size_t n) {
         if (i >= n || p[i] != '[') break;
         i++;
         /* Link label: 1..999 Unicode characters, at least one non-whitespace, no unescaped '[' or ']'. */
+        size_t label_start = i;
+        size_t label_end = i;
         size_t lchars = 0;
         bool has_nonspace = false;
         bool closed = false;
@@ -1973,6 +2105,7 @@ static size_t md_skip_link_ref_defs(const char *p, size_t n) {
             }
             if (p[i] == '[') break;
             if (p[i] == ']') {
+                label_end = i;
                 closed = true;
                 i++;
                 break;
@@ -2079,8 +2212,16 @@ static size_t md_skip_link_ref_defs(const char *p, size_t n) {
             }
         }
         if (matched_title) {
+            if (refs && !md_refset_add(refs, p + label_start, label_end - label_start)) {
+                if (oom) *oom = true;
+                return pos;
+            }
             pos = title_next;
         } else if (dest_at_eol) {
+            if (refs && !md_refset_add(refs, p + label_start, label_end - label_start)) {
+                if (oom) *oom = true;
+                return pos;
+            }
             pos = dest_next;
         } else {
             break;
@@ -2195,10 +2336,15 @@ static size_t md_match_inline_link_tail(const char *s, size_t n,
 
 typedef struct {
     bool is_image;
-    bool active;
+    bool has_inner_bracket;
+    size_t text_start;
 } md_bracket;
 
-static bool md_push_bracket(md_bracket **stack, size_t *depth, size_t *cap, bool is_image) {
+static bool md_push_bracket(md_bracket **stack, size_t *depth, size_t *cap,
+                            bool is_image, size_t text_start) {
+    if (*depth > 0) {
+        (*stack)[*depth - 1].has_inner_bracket = true;
+    }
     if (*depth >= *cap) {
         size_t next_cap = (*cap == 0) ? 16 : (*cap * 2);
         md_bracket *next = p_alloc(next_cap * sizeof(*next));
@@ -2209,46 +2355,122 @@ static bool md_push_bracket(md_bracket **stack, size_t *depth, size_t *cap, bool
         *cap = next_cap;
     }
     (*stack)[*depth].is_image = is_image;
-    (*stack)[*depth].active = true;
+    (*stack)[*depth].has_inner_bracket = false;
+    (*stack)[*depth].text_start = text_start;
     (*depth)++;
     return true;
 }
 
-/* CommonMark 0.31.2 §6 single-pass inline HTML comment stripper over one completed paragraph.
-   Respects §2.4 ASCII punctuation backslash escapes, §6.1 matched backtick code spans,
-   §6.3/§6.4 inline links and images (destinations and titles), and §6.6 raw HTML forms
-   (open tags, processing instructions, declarations, CDATA sections, and comments). */
-static void flush_agents_paragraph(text *para, bool para_in_list, size_t para_lines,
-                                   const char *raw_line, size_t raw_len,
-                                   text *active, size_t *canon_matches,
-                                   unsigned *best_version, size_t *edited_matches) {
-    if (para->length == 0) return;
-    if (para_lines == 1 && raw_line) {
-        unsigned v = rule_matching_version(raw_line, raw_len);
-        if (v > 0) {
-            (*canon_matches)++;
-            if (v > *best_version) *best_version = v;
-            para->length = 0;
-            if (para->data) para->data[0] = '\0';
-            return;
+/* Scan a CommonMark §4.7/§6.3 link label starting at s[0] == '['.
+   Returns total byte length including '[' and ']', setting *out_inner_len (0 for collapsed "[]").
+   Returns 0 if not a valid link label (or empty when not "[]"). */
+static size_t md_scan_link_label(const char *s, size_t n, size_t rem_last_rbracket, size_t *out_inner_len) {
+    if (n < 2 || s[0] != '[' || rem_last_rbracket == 0) return 0;
+    if (s[1] == ']') {
+        *out_inner_len = 0;
+        return 2;
+    }
+    size_t k = 1;
+    size_t chars = 0;
+    bool has_nonspace = false;
+    while (k < n) {
+        if (s[k] == '\\' && k + 1 < n && md_is_ascii_punct(s[k + 1])) {
+            has_nonspace = true;
+            chars += 2;
+            if (chars > 999) return 0;
+            k += 2;
+            continue;
         }
+        if (s[k] == '[') return 0;
+        if (s[k] == ']') {
+            if (!has_nonspace || chars > 999) return 0;
+            *out_inner_len = k - 1;
+            return k + 1;
+        }
+        if (!md_is_label_ws(s[k])) has_nonspace = true;
+        if (((unsigned char)s[k] & 0xC0) != 0x80) {
+            chars++;
+            if (chars > 999) return 0;
+        }
+        k++;
     }
-    if (!para_in_list) {
-        para->length = 0;
-        if (para->data) para->data[0] = '\0';
-        return;
-    }
+    return 0;
+}
 
-    const char *p = para->data ? para->data : "";
-    size_t n = para->length;
-    size_t lskip = md_skip_link_ref_defs(p, n);
-    if (lskip >= n) {
-        para->length = 0;
-        if (para->data) para->data[0] = '\0';
-        return;
+/* Validate inner text of a collapsed or shortcut reference link label (no unescaped '[' or ']',
+   1..999 Unicode characters, at least one non-whitespace). */
+static bool md_is_valid_link_label_inner(const char *s, size_t n) {
+    if (n == 0) return false;
+    size_t k = 0;
+    size_t chars = 0;
+    bool has_nonspace = false;
+    while (k < n) {
+        if (s[k] == '\\' && k + 1 < n && md_is_ascii_punct(s[k + 1])) {
+            has_nonspace = true;
+            chars += 2;
+            if (chars > 999) return false;
+            k += 2;
+            continue;
+        }
+        if (s[k] == '[' || s[k] == ']') return false;
+        if (!md_is_label_ws(s[k])) has_nonspace = true;
+        if (((unsigned char)s[k] & 0xC0) != 0x80) {
+            chars++;
+            if (chars > 999) return false;
+        }
+        k++;
     }
-    p += lskip;
-    n -= lskip;
+    return has_nonspace && chars <= 999;
+}
+
+typedef struct {
+    char *data;
+    size_t len;
+} md_saved_para;
+
+typedef struct {
+    md_saved_para *items;
+    size_t count;
+    size_t cap;
+} md_saved_list;
+
+static void md_saved_list_free(md_saved_list *list) {
+    if (list->items) {
+        for (size_t i = 0; i < list->count; i++) {
+            p_free(list->items[i].data);
+        }
+        p_free(list->items);
+    }
+    list->items = NULL;
+    list->count = 0;
+    list->cap = 0;
+}
+
+static bool md_saved_list_push(md_saved_list *list, const char *p, size_t n) {
+    if (list->count >= list->cap) {
+        size_t next_cap = (list->cap == 0) ? 8 : (list->cap * 2);
+        md_saved_para *next = p_alloc(next_cap * sizeof(*next));
+        if (!next) return false;
+        for (size_t i = 0; i < list->count; i++) next[i] = list->items[i];
+        p_free(list->items);
+        list->items = next;
+        list->cap = next_cap;
+    }
+    char *copy = p_alloc(n);
+    if (!copy) return false;
+    for (size_t i = 0; i < n; i++) copy[i] = p[i];
+    list->items[list->count].data = copy;
+    list->items[list->count].len = n;
+    list->count++;
+    return true;
+}
+
+/* CommonMark 0.31.2 §6 Phase 2 inline HTML comment stripper over one comment-bearing list paragraph.
+   Respects §2.4 ASCII punctuation backslash escapes, §6.1 matched backtick code spans,
+   §6.3/§6.4 inline and reference links/images (with O(1) outer-link deactivation via deactivated_below),
+   and §6.6 raw HTML forms (open tags, processing instructions, declarations, CDATA sections, and comments). */
+static void strip_and_check_agents_paragraph(const char *p, size_t n, const md_refset *refs,
+                                             text *active, size_t *edited_matches) {
     size_t last_comment_close = 0;
     bool has_comment_close = false;
     size_t last_pi_close = 0;
@@ -2259,6 +2481,7 @@ static void flush_agents_paragraph(text *para, bool para_in_list, size_t para_li
     size_t last_dq = 0;
     size_t last_sq = 0;
     size_t last_rparen = 0;
+    size_t last_rbracket = 0;
     size_t stack_tick_pos[64] = {0};
     size_t max_tick_run = 0;
     for (size_t k = 0; k < n; ) {
@@ -2276,6 +2499,7 @@ static void flush_agents_paragraph(text *para, bool para_in_list, size_t para_li
             else if (p[k] == '"') last_dq = k;
             else if (p[k] == '\'') last_sq = k;
             else if (p[k] == ')') last_rparen = k;
+            else if (p[k] == ']') last_rbracket = k;
             if (k + 1 < n && p[k] == '?' && p[k + 1] == '>') {
                 last_pi_close = k;
                 has_pi_close = true;
@@ -2295,8 +2519,6 @@ static void flush_agents_paragraph(text *para, bool para_in_list, size_t para_li
         if (is_operative_edited_messages_rule(p, n)) {
             (*edited_matches)++;
         }
-        para->length = 0;
-        if (para->data) para->data[0] = '\0';
         return;
     }
     size_t *dyn_tick_pos = NULL;
@@ -2304,8 +2526,6 @@ static void flush_agents_paragraph(text *para, bool para_in_list, size_t para_li
         dyn_tick_pos = p_alloc((max_tick_run + 1) * sizeof(*dyn_tick_pos));
         if (!dyn_tick_pos) {
             active->failed = true;
-            para->length = 0;
-            if (para->data) para->data[0] = '\0';
             return;
         }
         for (size_t z = 0; z <= max_tick_run; z++) dyn_tick_pos[z] = 0;
@@ -2324,6 +2544,7 @@ static void flush_agents_paragraph(text *para, bool para_in_list, size_t para_li
     md_bracket *bstack = NULL;
     size_t bdepth = 0;
     size_t bcap = 0;
+    size_t deactivated_below = 0;
     active->length = 0;
     if (active->data) active->data[0] = '\0';
     size_t i = 0;
@@ -2416,38 +2637,79 @@ static void flush_agents_paragraph(text *para, bool para_in_list, size_t para_li
             }
             add_bytes(active, p + i++, 1);
         } else if (p[i] == '!' && i + 1 < n && p[i + 1] == '[') {
-            if (!md_push_bracket(&bstack, &bdepth, &bcap, true)) {
+            if (!md_push_bracket(&bstack, &bdepth, &bcap, true, i + 2)) {
                 active->failed = true;
                 break;
             }
             add_bytes(active, p + i, 2);
             i += 2;
         } else if (p[i] == '[') {
-            if (!md_push_bracket(&bstack, &bdepth, &bcap, false)) {
+            if (!md_push_bracket(&bstack, &bdepth, &bcap, false, i + 1)) {
                 active->failed = true;
                 break;
             }
             add_bytes(active, p + i++, 1);
         } else if (p[i] == ']') {
             if (bdepth > 0) {
-                md_bracket op = bstack[--bdepth];
-                if (op.active && i + 1 < n && p[i + 1] == '(' && i + 1 < last_rparen) {
-                    size_t tail_off = i + 1;
-                    size_t tail = md_match_inline_link_tail(
-                        p + tail_off, n - tail_off,
-                        last_rparen - tail_off,
-                        (last_gt > tail_off) ? (last_gt - tail_off) : 0,
-                        (last_dq > tail_off) ? (last_dq - tail_off) : 0,
-                        (last_sq > tail_off) ? (last_sq - tail_off) : 0);
-                    if (tail > 0) {
-                        if (!op.is_image) {
-                            for (size_t b = 0; b < bdepth; b++) {
-                                if (!bstack[b].is_image) bstack[b].active = false;
-                            }
+                size_t idx = --bdepth;
+                md_bracket op = bstack[idx];
+                bool op_active = op.is_image || (idx >= deactivated_below);
+                if (bdepth < deactivated_below) deactivated_below = bdepth;
+                if (bdepth > 0) bstack[bdepth - 1].has_inner_bracket = true;
+                if (op_active) {
+                    /* Case 1: Inline link/image ](dest [title]) */
+                    if (i + 1 < n && p[i + 1] == '(' && i + 1 < last_rparen) {
+                        size_t tail_off = i + 1;
+                        size_t tail = md_match_inline_link_tail(
+                            p + tail_off, n - tail_off,
+                            last_rparen - tail_off,
+                            (last_gt > tail_off) ? (last_gt - tail_off) : 0,
+                            (last_dq > tail_off) ? (last_dq - tail_off) : 0,
+                            (last_sq > tail_off) ? (last_sq - tail_off) : 0);
+                        if (tail > 0) {
+                            if (!op.is_image) deactivated_below = bdepth;
+                            add_bytes(active, p + i, 1 + tail);
+                            i += 1 + tail;
+                            continue;
                         }
-                        add_bytes(active, p + i, 1 + tail);
-                        i += 1 + tail;
-                        continue;
+                    }
+                    /* Case 2 & 3: Full ][label], collapsed ][], or shortcut [label] reference link/image */
+                    if (refs && refs->count > 0) {
+                        size_t rlab_inner = 0;
+                        size_t rlab_total = 0;
+                        if (i + 1 < n && p[i + 1] == '[' && i + 1 < last_rbracket) {
+                            rlab_total = md_scan_link_label(
+                                p + i + 1, n - (i + 1), last_rbracket - (i + 1), &rlab_inner);
+                        }
+                        if (rlab_total > 0) {
+                            bool matched_ref = false;
+                            if (rlab_inner == 0) {
+                                /* Collapsed reference: [label][] */
+                                if (!op.has_inner_bracket &&
+                                    md_is_valid_link_label_inner(p + op.text_start, i - op.text_start) &&
+                                    md_refset_contains(refs, p + op.text_start, i - op.text_start)) {
+                                    matched_ref = true;
+                                }
+                            } else {
+                                /* Full reference: [text][label] */
+                                if (md_refset_contains(refs, p + i + 2, rlab_inner)) {
+                                    matched_ref = true;
+                                }
+                            }
+                            if (matched_ref) {
+                                if (!op.is_image) deactivated_below = bdepth;
+                                add_bytes(active, p + i, 1 + rlab_total);
+                                i += 1 + rlab_total;
+                                continue;
+                            }
+                        } else if (!op.has_inner_bracket &&
+                                   md_is_valid_link_label_inner(p + op.text_start, i - op.text_start) &&
+                                   md_refset_contains(refs, p + op.text_start, i - op.text_start)) {
+                            /* Shortcut reference: [label] (not followed by a link label or []) */
+                            if (!op.is_image) deactivated_below = bdepth;
+                            add_bytes(active, p + i++, 1);
+                            continue;
+                        }
                     }
                 }
             }
@@ -2462,6 +2724,46 @@ static void flush_agents_paragraph(text *para, bool para_in_list, size_t para_li
         const char *aleaf = active->data ? active->data : "";
         if (is_operative_edited_messages_rule(aleaf, active->length)) {
             (*edited_matches)++;
+        }
+    }
+}
+
+/* Phase 1 paragraph completion: collect all §4.7 link reference definitions across the document,
+   count canonical rules and comment-free list rules immediately, and defer comment-bearing list
+   paragraphs to Phase 2 so forward-declared link reference definitions are resolved first. */
+static void finish_agents_paragraph(text *para, bool para_operative, bool para_in_list,
+                                    size_t para_lines, const char *raw_line, size_t raw_len,
+                                    md_refset *refs, md_saved_list *saved, bool *oom,
+                                    size_t *canon_matches, unsigned *best_version,
+                                    size_t *edited_matches) {
+    if (para->length == 0) return;
+    const char *p = para->data ? para->data : "";
+    size_t n = para->length;
+    size_t lskip = md_skip_link_ref_defs(p, n, refs, oom);
+    if (*oom) {
+        para->length = 0;
+        if (para->data) para->data[0] = '\0';
+        return;
+    }
+    if (para_operative) {
+        if (para_lines == 1 && raw_line) {
+            unsigned v = rule_matching_version(raw_line, raw_len);
+            if (v > 0) {
+                (*canon_matches)++;
+                if (v > *best_version) *best_version = v;
+                para->length = 0;
+                if (para->data) para->data[0] = '\0';
+                return;
+            }
+        }
+        if (para_in_list && lskip < n) {
+            const char *rem = p + lskip;
+            size_t rem_len = n - lskip;
+            if (bytes_contain(rem, rem_len, "-->", 3)) {
+                if (!md_saved_list_push(saved, rem, rem_len)) *oom = true;
+            } else if (is_operative_edited_messages_rule(rem, rem_len)) {
+                (*edited_matches)++;
+            }
         }
     }
     para->length = 0;
@@ -2523,6 +2825,8 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
     const char *para_raw_line = NULL;
     size_t para_raw_len = 0;
     text active = {0};
+    md_refset refs = {0};
+    md_saved_list saved = {0};
     size_t pos = 0;
     while (pos < length) {
         size_t start = pos;
@@ -2612,10 +2916,9 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
         size_t ns_col = md_peek_indent(line, llen, cur_idx, cur_col, &ns_idx);
         if (ns_idx >= llen) {
             if (leaf_kind == MD_LEAF_PARA) {
-                if (para_operative) {
-                    flush_agents_paragraph(&para, para_in_list, para_lines, para_raw_line, para_raw_len,
-                                           &active, &canon_matches, &best_version, &edited_matches);
-                }
+                finish_agents_paragraph(&para, para_operative, para_in_list, para_lines,
+                                        para_raw_line, para_raw_len, &refs, &saved, &stack_oom,
+                                        &canon_matches, &best_version, &edited_matches);
                 leaf_kind = MD_LEAF_NONE;
                 para_operative = false;
                 para_in_list = false;
@@ -2628,19 +2931,17 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
             while (depth > 0 && !stack[depth - 1].is_bq && stack[depth - 1].empty_list) depth--;
             while (bq_count > 0 && bq_indices[bq_count - 1] >= depth) bq_count--;
             if (depth <= first_list) first_list = SIZE_MAX;
-            if (active.failed) break;
+            if (stack_oom) break;
             continue;
         }
 
         /* CommonMark §4.4: an indented code block cannot interrupt an open paragraph. */
         if (ns_col - cur_col >= 4) {
             if (leaf_kind == MD_LEAF_PARA) {
-                if (para_operative) {
-                    para_lines++;
-                    add_bytes(&para, "\n", 1);
-                    add_bytes(&para, line + ns_idx, llen - ns_idx);
-                    if (para.failed) break;
-                }
+                para_lines++;
+                add_bytes(&para, "\n", 1);
+                add_bytes(&para, line + ns_idx, llen - ns_idx);
+                if (para.failed) break;
                 continue;
             }
             depth = matched;
@@ -2678,12 +2979,10 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
            continues an open paragraph regardless of whether it is in a list or a blockquote. */
         if (!starts_bq && !starts_thematic && !list_interrupts && !starts_fence &&
             starts_html == 0 && !starts_atx && !starts_setext && leaf_kind == MD_LEAF_PARA) {
-            if (para_operative) {
-                para_lines++;
-                add_bytes(&para, "\n", 1);
-                add_bytes(&para, raw_leaf, raw_leaf_len);
-                if (para.failed) break;
-            }
+            para_lines++;
+            add_bytes(&para, "\n", 1);
+            add_bytes(&para, raw_leaf, raw_leaf_len);
+            if (para.failed) break;
             continue;
         }
 
@@ -2692,17 +2991,16 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
         while (bq_count > 0 && bq_indices[bq_count - 1] >= depth) bq_count--;
         if (depth <= first_list) first_list = SIZE_MAX;
         if (leaf_kind == MD_LEAF_PARA) {
-            if (para_operative) {
-                flush_agents_paragraph(&para, para_in_list, para_lines, para_raw_line, para_raw_len,
-                                       &active, &canon_matches, &best_version, &edited_matches);
-            }
+            finish_agents_paragraph(&para, para_operative, para_in_list, para_lines,
+                                    para_raw_line, para_raw_len, &refs, &saved, &stack_oom,
+                                    &canon_matches, &best_version, &edited_matches);
             leaf_kind = MD_LEAF_NONE;
             para_operative = false;
             para_in_list = false;
             para_lines = 0;
             para_raw_line = NULL;
             para_raw_len = 0;
-            if (active.failed) break;
+            if (stack_oom) break;
         }
         if (starts_setext) continue;
 
@@ -2779,25 +3077,33 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
         }
         if (md_is_atx_heading(leaf, leaf_len)) continue;
 
-        /* Start a new paragraph leaf; only paragraphs outside blockquotes are operative. */
+        /* Start a new paragraph leaf; only paragraphs outside blockquotes are operative,
+           but all paragraphs are collected so §4.7 link reference definitions anywhere apply. */
         bool has_bq = (bq_count > 0);
         bool has_list = (first_list < depth);
         leaf_kind = MD_LEAF_PARA;
         para_operative = !has_bq;
         para_in_list = !has_bq && has_list;
-        if (para_operative) {
-            para_lines = 1;
-            para_raw_line = line;
-            para_raw_len = llen;
-            add_bytes(&para, leaf, leaf_len);
-            if (para.failed) break;
+        para_lines = 1;
+        para_raw_line = line;
+        para_raw_len = llen;
+        add_bytes(&para, leaf, leaf_len);
+        if (para.failed) break;
+    }
+    if (!stack_oom && !para.failed && leaf_kind == MD_LEAF_PARA) {
+        finish_agents_paragraph(&para, para_operative, para_in_list, para_lines,
+                                para_raw_line, para_raw_len, &refs, &saved, &stack_oom,
+                                &canon_matches, &best_version, &edited_matches);
+    }
+    if (!stack_oom && !para.failed) {
+        for (size_t s = 0; s < saved.count && !active.failed; s++) {
+            strip_and_check_agents_paragraph(saved.items[s].data, saved.items[s].len,
+                                             &refs, &active, &edited_matches);
         }
     }
-    if (!stack_oom && !para.failed && !active.failed && leaf_kind == MD_LEAF_PARA && para_operative) {
-        flush_agents_paragraph(&para, para_in_list, para_lines, para_raw_line, para_raw_len,
-                               &active, &canon_matches, &best_version, &edited_matches);
-    }
     bool oom = stack_oom || para.failed || active.failed;
+    md_saved_list_free(&saved);
+    md_refset_free(&refs);
     p_free(bq_indices);
     p_free(stack);
     text_free(&para);
