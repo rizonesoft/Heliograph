@@ -390,6 +390,7 @@ static bool skip_heredoc_body(const char *s, size_t n, size_t *pos, const char *
     size_t dlen = len(delim);
     size_t body_start = *pos;
     size_t body_end = n;
+    bool prev_continued = false;
     while (*pos < n) {
         size_t start = *pos;
         while (*pos < n && s[*pos] != '\n') (*pos)++;
@@ -400,7 +401,7 @@ static bool skip_heredoc_body(const char *s, size_t n, size_t *pos, const char *
         if (strip_tabs) {
             while (cmp_start < end && s[cmp_start] == '\t') cmp_start++;
         }
-        if (end - cmp_start == dlen) {
+        if (!prev_continued && end - cmp_start == dlen) {
             bool eq = true;
             for (size_t i = 0; i < dlen; i++) {
                 if (s[cmp_start + i] != delim[i]) {
@@ -412,6 +413,11 @@ static bool skip_heredoc_body(const char *s, size_t n, size_t *pos, const char *
                 body_end = start;
                 break;
             }
+        }
+        if (expand) {
+            size_t bs = 0;
+            for (size_t k = end; k > start && s[k - 1] == '\\'; k--) bs++;
+            prev_continued = (bs & 1u) != 0;
         }
     }
     if (expand && body_end > body_start) {
@@ -594,18 +600,15 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
                 continue;
             }
             if ((w[0] == '-' || w[0] == '+') && w[1] != '\0') {
-                if (same(w, "-o") || same(w, "+o")) {
-                    skip_next_word = true;
-                    continue;
-                }
-                if (w[0] == '-') {
-                    for (const char *f = w + 1; *f; f++) {
-                        if (*f == 'c') {
-                            wrap = WRAP_SH_SCRIPT;
-                            break;
-                        }
+                bool saw_optarg = false;
+                for (const char *f = w + 1; *f; f++) {
+                    if (*f == 'o' || *f == 'O') {
+                        saw_optarg = true;
+                    } else if (w[0] == '-' && *f == 'c') {
+                        wrap = WRAP_SH_SCRIPT;
                     }
                 }
+                if (saw_optarg) skip_next_word = true;
                 continue;
             }
             wrap = WRAP_NONE;
