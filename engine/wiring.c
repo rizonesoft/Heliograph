@@ -1892,6 +1892,160 @@ static bool md_consume_bq_marker(const char *line, size_t n, size_t *idx, size_t
     return true;
 }
 
+static bool md_push_cont(md_cont **stack, size_t *depth, size_t *cap, bool is_bq, size_t width, bool empty_list) {
+    if (*depth == *cap) {
+        size_t next = *cap ? (*cap * 2) : 32;
+        md_cont *grown = p_alloc(next * sizeof(*grown));
+        if (!grown) return false;
+        if (*depth > 0) memcpy(grown, *stack, *depth * sizeof(*grown));
+        p_free(*stack);
+        *stack = grown;
+        *cap = next;
+    }
+    (*stack)[*depth].is_bq = is_bq;
+    (*stack)[*depth].width = width;
+    (*stack)[*depth].empty_list = empty_list;
+    (*depth)++;
+    return true;
+}
+
+/* CommonMark 0.31.2 §4.7: skip one or more link reference definitions at the start of a paragraph.
+   Returns the byte offset in p[0..n) where the remaining operative paragraph content begins. */
+static size_t md_skip_link_ref_defs(const char *p, size_t n) {
+    size_t pos = 0;
+    while (pos < n) {
+        size_t i = pos;
+        while (i < n && (p[i] == ' ' || p[i] == '\t')) i++;
+        if (i >= n || p[i] != '[') break;
+        i++;
+        /* Link label: 1..999 chars, at least one non-whitespace, no unescaped '[' or ']'. */
+        size_t lstart = i;
+        bool has_nonspace = false;
+        bool closed = false;
+        while (i < n && (i - lstart) <= 999) {
+            if (p[i] == '\\' && i + 1 < n && md_is_ascii_punct(p[i + 1])) {
+                has_nonspace = true;
+                i += 2;
+                continue;
+            }
+            if (p[i] == '[') break;
+            if (p[i] == ']') {
+                closed = true;
+                i++;
+                break;
+            }
+            if (p[i] != ' ' && p[i] != '\t' && p[i] != '\n') has_nonspace = true;
+            i++;
+        }
+        if (!closed || !has_nonspace || i >= n || p[i] != ':') break;
+        i++;
+        /* Optional spaces/tabs and at most one line ending before destination. */
+        while (i < n && (p[i] == ' ' || p[i] == '\t')) i++;
+        if (i < n && p[i] == '\n') {
+            i++;
+            while (i < n && (p[i] == ' ' || p[i] == '\t')) i++;
+        }
+        if (i >= n) break;
+        /* Link destination: <...> or non-whitespace with balanced parentheses. */
+        if (p[i] == '<') {
+            i++;
+            bool dclosed = false;
+            while (i < n) {
+                if (p[i] == '\\' && i + 1 < n && md_is_ascii_punct(p[i + 1])) {
+                    i += 2;
+                    continue;
+                }
+                if (p[i] == '\n' || p[i] == '<') break;
+                if (p[i] == '>') {
+                    dclosed = true;
+                    i++;
+                    break;
+                }
+                i++;
+            }
+            if (!dclosed) break;
+        } else {
+            size_t dstart = i;
+            int parens = 0;
+            bool bad = false;
+            while (i < n) {
+                unsigned char c = (unsigned char)p[i];
+                if (c <= 0x20 || c == 0x7F) break;
+                if (p[i] == '\\' && i + 1 < n && md_is_ascii_punct(p[i + 1])) {
+                    i += 2;
+                    continue;
+                }
+                if (p[i] == '(') {
+                    parens++;
+                    if (parens > 32) { bad = true; break; }
+                } else if (p[i] == ')') {
+                    if (parens == 0) { bad = true; break; }
+                    parens--;
+                }
+                i++;
+            }
+            if (bad || parens != 0 || i == dstart) break;
+        }
+        /* Save end-of-destination candidate (valid if followed only by spaces/tabs to EOL/EOF). */
+        size_t after_dest = i;
+        while (after_dest < n && (p[after_dest] == ' ' || p[after_dest] == '\t')) after_dest++;
+        bool dest_at_eol = (after_dest == n || p[after_dest] == '\n');
+        size_t dest_next = (after_dest < n && p[after_dest] == '\n') ? (after_dest + 1) : after_dest;
+
+        /* Optional link title after whitespace (or one newline). */
+        size_t t = i;
+        bool saw_ws = false;
+        while (t < n && (p[t] == ' ' || p[t] == '\t')) { t++; saw_ws = true; }
+        if (t < n && p[t] == '\n') {
+            t++;
+            saw_ws = true;
+            while (t < n && (p[t] == ' ' || p[t] == '\t')) t++;
+        }
+        bool matched_title = false;
+        size_t title_next = 0;
+        if (saw_ws && t < n && (p[t] == '"' || p[t] == '\'' || p[t] == '(')) {
+            char close_ch = (p[t] == '(') ? ')' : p[t];
+            t++;
+            bool tclosed = false;
+            bool blank_line = false;
+            while (t < n) {
+                if (p[t] == '\\' && t + 1 < n && md_is_ascii_punct(p[t + 1])) {
+                    t += 2;
+                    continue;
+                }
+                if (p[t] == '\n') {
+                    size_t peek = t + 1;
+                    while (peek < n && (p[peek] == ' ' || p[peek] == '\t')) peek++;
+                    if (peek < n && p[peek] == '\n') { blank_line = true; break; }
+                }
+                if (close_ch == ')' && p[t] == '(') break;
+                if (p[t] == close_ch) {
+                    tclosed = true;
+                    t++;
+                    break;
+                }
+                t++;
+            }
+            if (tclosed && !blank_line) {
+                while (t < n && (p[t] == ' ' || p[t] == '\t')) t++;
+                if (t == n || p[t] == '\n') {
+                    matched_title = true;
+                    title_next = (t < n && p[t] == '\n') ? (t + 1) : t;
+                }
+            }
+        }
+        if (matched_title) {
+            pos = title_next;
+        } else if (dest_at_eol) {
+            pos = dest_next;
+        } else {
+            break;
+        }
+    }
+    while (pos < n && (p[pos] == ' ' || p[pos] == '\t')) pos++;
+    return pos;
+}
+
 static bool is_operative_edited_messages_rule(const char *content, size_t len_rem) {
     if (len_rem < 9 || !bytes_contain(content, 9, "Messages:", 9)) return false;
     return bytes_contain_ci(content + 9, len_rem - 9, "helio", 5);
@@ -1923,6 +2077,14 @@ static void flush_agents_paragraph(text *para, bool para_in_list, size_t para_li
 
     const char *p = para->data ? para->data : "";
     size_t n = para->length;
+    size_t lskip = md_skip_link_ref_defs(p, n);
+    if (lskip >= n) {
+        para->length = 0;
+        if (para->data) para->data[0] = '\0';
+        return;
+    }
+    p += lskip;
+    n -= lskip;
     size_t last_comment_close = 0;
     bool has_comment_close = false;
     size_t last_tick_pos[64] = {0};
@@ -2040,8 +2202,10 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
     unsigned best_version = 0;
     size_t canon_matches = 0;
     size_t edited_matches = 0;
-    md_cont stack[32] = {0};
+    md_cont *stack = NULL;
     size_t depth = 0;
+    size_t stack_cap = 0;
+    bool stack_oom = false;
     md_leaf_kind leaf_kind = MD_LEAF_NONE;
     char fence_ch = 0;
     size_t fence_len = 0;
@@ -2227,11 +2391,9 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
             }
             if (line[ns_idx] == '>') {
                 md_consume_bq_marker(line, llen, &cur_idx, &cur_col);
-                if (depth < 32) {
-                    stack[depth].is_bq = true;
-                    stack[depth].width = 0;
-                    stack[depth].empty_list = false;
-                    depth++;
+                if (!md_push_cont(&stack, &depth, &stack_cap, true, 0, false)) {
+                    stack_oom = true;
+                    break;
                 }
                 continue;
             }
@@ -2242,11 +2404,9 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
             size_t cidx = 0, ccol = 0;
             int mk = md_parse_list_item(line, llen, ns_idx, ns_col, &cidx, &ccol, NULL);
             if (mk == 0) break;
-            if (depth < 32) {
-                stack[depth].is_bq = false;
-                stack[depth].width = ccol - cur_col;
-                stack[depth].empty_list = (mk == 3);
-                depth++;
+            if (!md_push_cont(&stack, &depth, &stack_cap, false, ccol - cur_col, mk == 3)) {
+                stack_oom = true;
+                break;
             }
             cur_idx = cidx;
             cur_col = ccol;
@@ -2259,6 +2419,7 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
                 break;
             }
         }
+        if (stack_oom) break;
         if (empty_marker) {
             for (size_t k = depth_before_open; k < depth; k++) {
                 if (!stack[k].is_bq) stack[k].empty_list = true;
@@ -2305,11 +2466,12 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
             if (para.failed) break;
         }
     }
-    if (!para.failed && !active.failed && leaf_kind == MD_LEAF_PARA && para_operative) {
+    if (!stack_oom && !para.failed && !active.failed && leaf_kind == MD_LEAF_PARA && para_operative) {
         flush_agents_paragraph(&para, para_in_list, para_lines, para_raw_line, para_raw_len,
                                &active, &canon_matches, &best_version, &edited_matches);
     }
-    bool oom = para.failed || active.failed;
+    bool oom = stack_oom || para.failed || active.failed;
+    p_free(stack);
     text_free(&para);
     text_free(&active);
     p_free(data);
