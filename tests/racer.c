@@ -1051,6 +1051,10 @@ int racer(int count, char **args) {
         else json_put_null(&root, "conf_wiring");
         json_put_number(&root, "files_inspected", rep.files_inspected);
         json_put_bool(&root, "ref_limit_hit", rep.ref_limit_hit);
+        json_put_number(&root, "refs_oversized", rep.refs_oversized);
+        json_put_bool(&root, "refs_traversal_limit_hit", rep.refs_traversal_limit_hit);
+        json_put_bool(&root, "refs_complete", rep.refs_complete);
+        json_put_text(&root, "refs_partial_reason", rep.refs_complete ? NULL : rep.refs_partial_reason);
         json_key(&root, "points");
         json_list pts = json_array(&out);
         for (size_t i = 0; i < WIRING_POINT_COUNT; i++) {

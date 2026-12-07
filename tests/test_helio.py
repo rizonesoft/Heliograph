@@ -16547,7 +16547,7 @@ class Wiring(unittest.TestCase):
         pt = self._points_by_kind(json.loads(r.stdout))["conf"]
         self.assertEqual((pt["state"], pt["version"], pt["unversioned"]), ("old", 1, False))
 
-        # 5. Syntax-damaged helio.conf -> edited (exit 0).
+        # 5. Syntax-damaged helio.conf and conflicting wiring: lines (both orders) -> edited (exit 0).
         f_dmg = self.tmp / "dmg"
         f_dmg.mkdir()
         (f_dmg / "helio.conf").write_text("project: os\nlane: apps\nwiring: 99\n", encoding="utf-8")
@@ -16555,6 +16555,18 @@ class Wiring(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         pt = self._points_by_kind(json.loads(r.stdout))["conf"]
         self.assertEqual((pt["state"], pt["version"]), ("edited", None))
+
+        for cname, body in (
+            ("conflict_1_2", "project: os\nlane: apps\nwiring: 1\nwiring: 2\n"),
+            ("conflict_2_1", "project: os\nlane: apps\nwiring: 2\nwiring: 1\n"),
+        ):
+            fc = self.tmp / cname
+            fc.mkdir()
+            (fc / "helio.conf").write_text(body, encoding="utf-8")
+            rc = self._classify(fc)
+            self.assertEqual(rc.returncode, 0, (cname, rc.stderr))
+            ptc = self._points_by_kind(json.loads(rc.stdout))["conf"]
+            self.assertEqual((ptc["state"], ptc["version"], ptc["what"]), ("edited", None, "conflicting wiring lines"), cname)
 
         # 6. Missing folder -> exit 2; symlink/junction root -> exit 3.
         r_miss = self._classify(self.tmp / "does-not-exist")
@@ -16849,12 +16861,33 @@ class Wiring(unittest.TestCase):
                 "export_env_split_and_invalid_escape",
                 self._settings_json(
                     ss_entries=[
-                        {"hooks": [{"type": "command", "command": "export HELIOSHELL=false; HELIOSHELL=bash; /usr/bin/env -S '${HELIOSHELL} -c' 'helio hook claude'", "timeout": 5}]},
+                        {"hooks": [{"type": "command", "command": "export HELIOSHELL=bash; (HELIOSHELL=false); /usr/bin/env -S '${HELIOSHELL} -c' 'helio hook claude'", "timeout": 5}]},
                     ],
                     up_entries=[{"hooks": [{"type": "command", "command": "/usr/bin/env -S 'bash -c \"helio hook claude #\\q\"'", "timeout": 5}]}],
                 ),
                 "edited",
                 "missing",
+            ),
+            (
+                "wrapper_options_setsid_and_bash_noexec",
+                self._settings_json(
+                    ss_entries=[{"hooks": [{"type": "command", "command": "setsid --wait helio hook claude", "timeout": 5}]}],
+                    up_entries=[
+                        {"hooks": [{"type": "command", "command": "bash -n -c 'helio hook claude'", "timeout": 5}]},
+                        {"hooks": [{"type": "command", "command": "bash -o noexec -c 'helio hook claude'", "timeout": 5}]},
+                    ],
+                ),
+                "edited",
+                "missing",
+            ),
+            (
+                "conservative_dynamic_eval_and_var_cmd",
+                self._settings_json(
+                    ss_entries=[{"hooks": [{"type": "command", "command": "eval 'helio hook claude'", "timeout": 5}]}],
+                    up_entries=[{"hooks": [{"type": "command", "command": "$HELIO hook claude", "timeout": 5}]}],
+                ),
+                "edited",
+                "edited",
             ),
             (
                 "single_obj_wrapper",
@@ -16897,12 +16930,41 @@ class Wiring(unittest.TestCase):
             self.assertEqual(pts["hook:SessionStart"]["state"], want_ss, (label, pts))
             self.assertEqual(pts["hook:UserPromptSubmit"]["state"], want_up, (label, pts))
 
-        # 4. AGENTS.md rule: missing, edited alone, and canonical + edited together (edited takes precedence).
+        # Verify conservative dynamic ownership reports its diagnostic reason.
+        dyn_fd = self.tmp / "hook_conservative_dynamic_eval_and_var_cmd"
+        r_dyn = self._classify(dyn_fd)
+        self.assertEqual(r_dyn.returncode, 0, r_dyn.stderr)
+        dyn_pts = self._points_by_kind(json.loads(r_dyn.stdout))
+        self.assertEqual(dyn_pts["hook:SessionStart"]["what"], "dynamic command mentions helio hook claude")
+        self.assertEqual(dyn_pts["hook:UserPromptSubmit"]["what"], "dynamic command mentions helio hook claude")
+
+        # 4. AGENTS.md rule: missing, fenced/HTML-comment non-operative, ordinary list, duplicate operative, edited.
         f_rule = self.tmp / "rule_cases"
         f_rule.mkdir()
         r = self._classify(f_rule)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self._points_by_kind(json.loads(r.stdout))["rule"]["state"], "missing")
+
+        (f_rule / "AGENTS.md").write_text(f"```markdown\n{self.CANON_RULE}\n```\n", encoding="utf-8")
+        r = self._classify(f_rule)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self._points_by_kind(json.loads(r.stdout))["rule"]["state"], "missing")
+
+        (f_rule / "AGENTS.md").write_text(f"<!--\n{self.CANON_RULE}\n-->\n", encoding="utf-8")
+        r = self._classify(f_rule)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self._points_by_kind(json.loads(r.stdout))["rule"]["state"], "missing")
+
+        (f_rule / "AGENTS.md").write_text(f"## Rules\n{self.CANON_RULE}\n", encoding="utf-8")
+        r = self._classify(f_rule)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self._points_by_kind(json.loads(r.stdout))["rule"]["state"], "current")
+
+        (f_rule / "AGENTS.md").write_text(f"{self.CANON_RULE}\n{self.CANON_RULE}\n", encoding="utf-8")
+        r = self._classify(f_rule)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rp_dup = self._points_by_kind(json.loads(r.stdout))["rule"]
+        self.assertEqual((rp_dup["state"], rp_dup["what"]), ("edited", "duplicate operative Messages rule"))
 
         (f_rule / "AGENTS.md").write_text("- Messages: `helio` custom edited rule.\n", encoding="utf-8")
         r = self._classify(f_rule)
@@ -16997,6 +17059,32 @@ class Wiring(unittest.TestCase):
                 "docs/exact_256k.md": ["claude", "codex", "antigravity"],
             },
         )
+        # Oversized file (>256 KiB) marks scan partial with reason "oversized file".
+        self.assertEqual(data["refs_oversized"], 1)
+        self.assertFalse(data["refs_complete"])
+        self.assertEqual(data["refs_partial_reason"], "oversized file")
+
+        # Exactly 200 eligible files -> complete (ref_limit_hit is False); adding a 201st -> partial ("file limit").
+        exact_proj = self.tmp / "exact_200_proj"
+        (exact_proj / "docs").mkdir(parents=True)
+        for i in range(200):
+            (exact_proj / "docs" / f"f{i:03d}.md").write_text("plain text\n", encoding="utf-8")
+        r_200 = self._classify(exact_proj)
+        self.assertEqual(r_200.returncode, 0, r_200.stderr)
+        d200 = json.loads(r_200.stdout)
+        self.assertEqual(d200["files_inspected"], 200)
+        self.assertFalse(d200["ref_limit_hit"])
+        self.assertTrue(d200["refs_complete"])
+        self.assertIsNone(d200["refs_partial_reason"])
+
+        (exact_proj / "docs" / "f200.md").write_text("helio 201st\n", encoding="utf-8")
+        r_201 = self._classify(exact_proj)
+        self.assertEqual(r_201.returncode, 0, r_201.stderr)
+        d201 = json.loads(r_201.stdout)
+        self.assertEqual(d201["files_inspected"], 200)
+        self.assertTrue(d201["ref_limit_hit"])
+        self.assertFalse(d201["refs_complete"])
+        self.assertEqual(d201["refs_partial_reason"], "file limit")
 
         # 200-file inspection budget: 205 non-matching files + z_helio.md -> stops at 200 and never reads file 201.
         cap_proj = self.tmp / "cap_proj"
@@ -17010,11 +17098,36 @@ class Wiring(unittest.TestCase):
         cdata = json.loads(r_cap.stdout)
         self.assertEqual(cdata["files_inspected"], 200)
         self.assertTrue(cdata["ref_limit_hit"])
+        self.assertFalse(cdata["refs_complete"])
         self.assertEqual(cdata["references"], [])
         logged_lines = [ln for ln in read_log.read_text(encoding="utf-8").splitlines() if "\t" in ln]
         doc_reads = [Path(ln.split("\t", 1)[1].replace("\\", "/")).name for ln in logged_lines]
         self.assertEqual(len(doc_reads), 200, doc_reads[:10])
         self.assertEqual(doc_reads, [f"f{i:03d}.md" for i in range(200)])
+
+        # Bounded directory traversal: wide directory (>4096 entries) and tree of >512 empty directories both
+        # stop at the traversal bound and report partial reason "traversal limit".
+        wide_proj = self.tmp / "wide_proj"
+        (wide_proj / "docs").mkdir(parents=True)
+        for i in range(4120):
+            (wide_proj / "docs" / f"e{i:04d}.txt").write_bytes(b"")
+        r_wide = self._classify(wide_proj)
+        self.assertEqual(r_wide.returncode, 0, r_wide.stderr)
+        wdata = json.loads(r_wide.stdout)
+        self.assertTrue(wdata["refs_traversal_limit_hit"])
+        self.assertFalse(wdata["refs_complete"])
+        self.assertIn("traversal limit", wdata["refs_partial_reason"])
+
+        empty_tree = self.tmp / "empty_dirs_proj"
+        (empty_tree / "docs").mkdir(parents=True)
+        for i in range(520):
+            (empty_tree / "docs" / f"d{i:03d}").mkdir()
+        r_empty = self._classify(empty_tree)
+        self.assertEqual(r_empty.returncode, 0, r_empty.stderr)
+        edata = json.loads(r_empty.stdout)
+        self.assertTrue(edata["refs_traversal_limit_hit"])
+        self.assertFalse(edata["refs_complete"])
+        self.assertEqual(edata["refs_partial_reason"], "traversal limit")
 
         # Depth > 32: a reference 35 directories deep under docs/ is still found (no arbitrary depth-32 cap).
         deep_proj = self.tmp / "deep_proj"

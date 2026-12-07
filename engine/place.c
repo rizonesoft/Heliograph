@@ -215,6 +215,7 @@ s_result place_parse_conf(place *p, const char *data, size_t file_len, const cha
                 text_free(&detail);
                 return *why = p->why, S_DAMAGED;
             }
+            if (p->wiring != 0 && p->wiring != wiring) p->wiring_conflict = true;
             p->wiring = wiring;
         }
         else if (starts(line, "path:")) value += 5, good = take_word(path, sizeof path, &value) && take_word(lane, sizeof lane, &value) && pair_ok("x", lane) && line_end(value);

@@ -6,6 +6,8 @@ enum {
     WIRING_POINT_COUNT = 4,
     WIRING_REF_MAX_FILES = 200,
     WIRING_REF_MAX_BYTES = 262144,
+    WIRING_REF_MAX_ENTRIES = 4096,
+    WIRING_REF_MAX_DIRS = 512,
     WIRING_AGENT_CLAUDE = 1u << 0,
     WIRING_AGENT_CODEX = 1u << 1,
     WIRING_AGENT_ANTIGRAVITY = 1u << 2
@@ -53,7 +55,13 @@ typedef struct {
     size_t ref_count;
     size_t ref_cap;
     size_t files_inspected;
+    size_t refs_oversized;
+    size_t refs_entries_seen;
+    size_t refs_dirs_visited;
     bool ref_limit_hit;
+    bool refs_traversal_limit_hit;
+    bool refs_complete;
+    char refs_partial_reason[96];
 } wiring_report;
 
 /* Returns the template for wiring version 1..HELIO_WIRING, or NULL when out of range. */

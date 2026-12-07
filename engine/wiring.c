@@ -99,6 +99,23 @@ static bool bytes_contain(const char *hay, size_t hay_len, const char *needle, s
     return false;
 }
 
+static bool bytes_contain_ci(const char *hay, size_t hay_len, const char *needle, size_t needle_len) {
+    if (!needle_len) return true;
+    if (!hay || hay_len < needle_len) return false;
+    size_t limit = hay_len - needle_len;
+    for (size_t i = 0; i <= limit; i++) {
+        bool ok = true;
+        for (size_t j = 0; j < needle_len; j++) {
+            if (ascii_lower(hay[i + j]) != ascii_lower(needle[j])) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) return true;
+    }
+    return false;
+}
+
 static bool is_shell_hspace(char c) {
     return c == ' ' || c == '\t';
 }
@@ -226,13 +243,14 @@ static bool text_has_helio_subst(const char *s, size_t n, bool in_dquote, unsign
    Unquoted '#' at the start of a word skips the rest of the line up to '\n' (preserving '\n' as a separator). */
 static int next_shell_token(const char *s, size_t n, size_t *pos, text *out,
                             bool *quoted_before_eq_out, bool *any_quote_out,
-                            bool *was_newline_out, bool *subst_hit_out, unsigned depth) {
+                            bool *was_newline_out, bool *subst_hit_out, bool *has_var_out, unsigned depth) {
     out->length = 0;
     if (out->data) out->data[0] = '\0';
     if (quoted_before_eq_out) *quoted_before_eq_out = false;
     if (any_quote_out) *any_quote_out = false;
     if (was_newline_out) *was_newline_out = false;
     if (subst_hit_out) *subst_hit_out = false;
+    if (has_var_out) *has_var_out = false;
     for (;;) {
         while (*pos < n && is_shell_hspace(s[*pos])) (*pos)++;
         if (*pos >= n) return 0;
@@ -344,6 +362,7 @@ static int next_shell_token(const char *s, size_t n, size_t *pos, text *out,
                     if (*pos < n) (*pos)++;
                     add_bytes(out, s + before, *pos - before);
                 } else {
+                    if (s[*pos] == '$' && has_var_out) *has_var_out = true;
                     add_bytes(out, s + (*pos)++, 1);
                 }
             }
@@ -380,6 +399,7 @@ static int next_shell_token(const char *s, size_t n, size_t *pos, text *out,
             *pos = next;
         } else {
             if (c == '=') seen_eq = true;
+            if (c == '$' && has_var_out) *has_var_out = true;
             add_bytes(out, s + (*pos)++, 1);
         }
     }
@@ -565,140 +585,13 @@ static bool env_s_escape_char(char nx, char *out) {
     }
 }
 
-typedef struct {
-    char *name;
-    char *val;
-    bool exported;
-} env_binding;
-
-typedef struct {
-    env_binding *items;
-    size_t count;
-    size_t cap;
-} env_table;
-
-static void env_table_clear(env_table *t) {
-    if (!t) return;
-    for (size_t i = 0; i < t->count; i++) {
-        p_free(t->items[i].name);
-        p_free(t->items[i].val);
-    }
-    t->count = 0;
-}
-
-static void env_table_free(env_table *t) {
-    if (!t) return;
-    env_table_clear(t);
-    p_free(t->items);
-    t->items = NULL;
-    t->cap = 0;
-}
-
-static void env_table_set_ex(env_table *t, const char *name, size_t nlen, const char *val,
-                             bool mark_exported, bool clear_exported) {
-    if (!t || !name || !nlen) return;
-    size_t vlen = val ? len(val) : 0;
-    for (size_t i = 0; i < t->count; i++) {
-        if (len(t->items[i].name) == nlen && bytes_contain(t->items[i].name, nlen, name, nlen)) {
-            if (val != NULL) {
-                char *nv = copy(val, vlen);
-                if (nv) {
-                    p_free(t->items[i].val);
-                    t->items[i].val = nv;
-                }
-            }
-            if (mark_exported) t->items[i].exported = true;
-            if (clear_exported) t->items[i].exported = false;
-            return;
-        }
-    }
-    if (t->count == t->cap) {
-        size_t ncap = t->cap ? t->cap * 2 : 8;
-        env_binding *ni = (env_binding *)p_alloc(ncap * sizeof(env_binding));
-        if (!ni) return;
-        if (t->count > 0) memcpy(ni, t->items, t->count * sizeof(env_binding));
-        p_free(t->items);
-        t->items = ni;
-        t->cap = ncap;
-    }
-    char *kn = copy(name, nlen);
-    char *kv = copy(val ? val : "", vlen);
-    if (!kn || !kv) {
-        p_free(kn);
-        p_free(kv);
-        return;
-    }
-    t->items[t->count].name = kn;
-    t->items[t->count].val = kv;
-    t->items[t->count].exported = mark_exported && !clear_exported;
-    t->count++;
-}
-
-static void env_table_set(env_table *t, const char *assign) {
-    if (!t || !assign) return;
-    const char *eq = NULL;
-    for (const char *p = assign; *p; p++) {
-        if (*p == '=') {
-            eq = p;
-            break;
-        }
-    }
-    if (!eq || eq == assign) return;
-    env_table_set_ex(t, assign, (size_t)(eq - assign), eq + 1, false, false);
-}
-
-static void env_table_export_assign(env_table *t, const char *assign) {
-    if (!t || !assign) return;
-    const char *eq = NULL;
-    for (const char *p = assign; *p; p++) {
-        if (*p == '=') {
-            eq = p;
-            break;
-        }
-    }
-    if (!eq || eq == assign) return;
-    env_table_set_ex(t, assign, (size_t)(eq - assign), eq + 1, true, false);
-}
-
-static const char *env_table_get(const env_table *t, const char *name, size_t nlen, bool exported_only) {
-    if (!t || !name || !nlen) return NULL;
-    for (size_t i = 0; i < t->count; i++) {
-        if (len(t->items[i].name) == nlen && bytes_contain(t->items[i].name, nlen, name, nlen)) {
-            if (exported_only && !t->items[i].exported) return NULL;
-            return t->items[i].val;
-        }
-    }
-    return NULL;
-}
-
-static void env_table_unset(env_table *t, const char *name) {
-    if (!t || !name || !*name) return;
-    size_t nlen = len(name);
-    for (size_t i = 0; i < t->count; i++) {
-        if (len(t->items[i].name) == nlen && bytes_contain(t->items[i].name, nlen, name, nlen)) {
-            p_free(t->items[i].name);
-            p_free(t->items[i].val);
-            for (size_t j = i + 1; j < t->count; j++) t->items[j - 1] = t->items[j];
-            t->count--;
-            return;
-        }
-    }
-}
-
-static void env_table_merge_preserve_export(env_table *dst, const env_table *src) {
-    if (!dst || !src) return;
-    for (size_t i = 0; i < src->count; i++)
-        env_table_set_ex(dst, src->items[i].name, len(src->items[i].name), src->items[i].val, false, false);
-}
-
-static bool env_s_expand_var(const char *s, size_t n, size_t *i, text *cur,
-                             const env_table *cmd_env, const env_table *shell_vars) {
+static bool env_s_validate_var(const char *s, size_t n, size_t *i) {
     /* GNU env -S expands ${VARNAME} outside single quotes; invalid ${...} is a syntax error. */
     size_t j = *i + 2;
     if (j >= n) return false;
     unsigned char first = (unsigned char)s[j];
     if (!((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_')) return false;
-    size_t start = j++;
+    j++;
     while (j < n && s[j] != '}') {
         unsigned char c = (unsigned char)s[j];
         if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'))
@@ -706,26 +599,24 @@ static bool env_s_expand_var(const char *s, size_t n, size_t *i, text *cur,
         j++;
     }
     if (j >= n || s[j] != '}') return false;
-    const char *val = env_table_get(cmd_env, s + start, j - start, false);
-    if (!val) val = env_table_get(shell_vars, s + start, j - start, true);
-    if (val && *val) add_bytes(cur, val, len(val));
     *i = j + 1;
     return true;
 }
 
 /* GNU env -S argv-splitter: splits into plain argv words (whitespace, quotes, GNU env -S escapes
-   including unquoted \_ word boundary, double-quoted \_ space, \c stop, ${VAR} expansion, and # comment)
+   including unquoted \_ word boundary, double-quoted \_ space, \c stop, and # comment)
    with NO shell command separators (; | & etc.), splicing tokens into env's own argument stream.
+   Validates ${VAR} syntax and flags *saw_dynamic_out instead of emulating runtime shell state.
    Returns false on GNU env -S syntax errors (invalid \x sequence, \c inside double quotes, unclosed quotes),
    matching GNU env refusing to launch. */
-static bool env_split_string(const char *s, word_queue *q,
-                             const env_table *cmd_env, const env_table *exported_env) {
+static bool env_split_string(const char *s, word_queue *q, bool *saw_dynamic_out) {
     if (!s) return true;
     size_t saved_count = q->count;
     size_t i = 0;
     size_t n = len(s);
     text cur = {0};
     bool ok = true;
+    bool local_dynamic = false;
     while (i < n) {
         while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
         if (i >= n || s[i] == '#') break;
@@ -764,10 +655,13 @@ static bool env_split_string(const char *s, word_queue *q,
                         add_bytes(&cur, &ch, 1);
                         i += 2;
                     } else if (s[i] == '$' && i + 1 < n && s[i + 1] == '{') {
-                        if (!env_s_expand_var(s, n, &i, &cur, cmd_env, exported_env)) {
+                        size_t vstart = i;
+                        if (!env_s_validate_var(s, n, &i)) {
                             ok = false;
                             break;
                         }
+                        local_dynamic = true;
+                        add_bytes(&cur, s + vstart, i - vstart);
                     } else {
                         add_bytes(&cur, s + i++, 1);
                     }
@@ -798,10 +692,13 @@ static bool env_split_string(const char *s, word_queue *q,
                 add_bytes(&cur, &ch, 1);
                 i += 2;
             } else if (c == '$' && i + 1 < n && s[i + 1] == '{') {
-                if (!env_s_expand_var(s, n, &i, &cur, cmd_env, exported_env)) {
+                size_t vstart = i;
+                if (!env_s_validate_var(s, n, &i)) {
                     ok = false;
                     break;
                 }
+                local_dynamic = true;
+                add_bytes(&cur, s + vstart, i - vstart);
             } else {
                 if (c == '=') seen_eq = true;
                 add_bytes(&cur, s + i++, 1);
@@ -823,16 +720,21 @@ static bool env_split_string(const char *s, word_queue *q,
     if (!ok) {
         for (size_t k = saved_count; k < q->count; k++) p_free(q->items[k]);
         q->count = saved_count;
+    } else if (local_dynamic && saw_dynamic_out) {
+        *saw_dynamic_out = true;
     }
     return ok;
 }
 
 /* POSIX simple-command parser for hook ownership:
-   Returns true iff the command invokes `helio` (or path-qualified `helio`/`helio.exe`) in executable command
-   position (including inside $(...) / `...` substitutions and unquoted heredocs) with subcommand `hook` and
-   argument `claude`, while ignoring comments, quoted heredoc bodies, query builtins (`command -v helio`),
-   other helio subcommands (`helio ask hook claude`), and non-helio argument text. */
-static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth) {
+   Returns true iff the command statically invokes `helio` (or path-qualified `helio`/`helio.exe`) in
+   executable command position (including inside $(...) / `...` substitutions, unquoted heredocs,
+   standard wrappers, and POSIX shell -c scripts) with subcommand `hook` and argument `claude`, while
+   ignoring comments, quoted heredoc bodies, query builtins (`command -v helio`), syntax-check mode
+   (`bash -n -c`), other helio subcommands, and non-helio argument text. Sets *saw_dynamic_out when an
+   unresolved dynamic command construct (variable expansion in command position or env -S, eval, source, .)
+   is encountered so callers can preserve ownership conservatively without executing user shell code. */
+static bool command_mentions_helio_impl(const char *s, size_t n, unsigned depth, bool *saw_dynamic_out) {
     if (!s || n < 5 || depth >= 16) return false;
     size_t pos = 0;
     bool at_cmd = true;
@@ -842,16 +744,14 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
     size_t hd_count = 0;
     size_t hd_cap = 0;
     word_queue queued = {0};
-    env_table cmd_env = {0};
-    env_table shell_vars = {0};
-    bool cmd_has_word = false;
     enum {
         WRAP_NONE, WRAP_TIMEOUT, WRAP_ENV, WRAP_ENV_SPLIT, WRAP_COMMAND,
-        WRAP_NICE, WRAP_TIME, WRAP_EXEC, WRAP_STDBUF, WRAP_EXPORT, WRAP_UNSET,
+        WRAP_NICE, WRAP_TIME, WRAP_EXEC, WRAP_STDBUF, WRAP_SETSID,
         WRAP_SH_OPTS, WRAP_SH_SCRIPT
     } wrap = WRAP_NONE;
-    bool export_remove = false;
     bool sh_saw_c = false;
+    bool sh_noexec = false;
+    int sh_o_mode = 0; /* 1: expecting -o arg, -1: expecting +o arg */
     int helio_stage = 0; /* 0: not helio; 1: expecting subcommand; 2: saw "hook", expecting "claude" */
     text tok = {0};
     bool result = false;
@@ -860,6 +760,7 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
         bool any_quote = false;
         bool was_nl = false;
         bool subst_hit = false;
+        bool has_var = false;
         int kind = 0;
         const char *w = "";
         if (queued.head < queued.count) {
@@ -870,7 +771,7 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
         } else {
             /* POSIX 2.7.4: heredoc delimiter words undergo quote removal only, never expansion. */
             kind = next_shell_token(s, n, &pos, &tok, &quoted_before_eq, &any_quote, &was_nl,
-                                    want_heredoc ? NULL : &subst_hit, depth);
+                                    want_heredoc ? NULL : &subst_hit, want_heredoc ? NULL : &has_var, depth);
             if (subst_hit) {
                 result = true;
                 break;
@@ -889,19 +790,14 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
                 hd_count = 0;
                 if (result) break;
             }
-            if (!cmd_has_word && cmd_env.count > 0) {
-                /* Bare shell assignments update shell_vars while preserving any existing export flag. */
-                env_table_merge_preserve_export(&shell_vars, &cmd_env);
-            }
             at_cmd = true;
-            cmd_has_word = false;
             skip_next_word = false;
             want_heredoc = 0;
             wrap = WRAP_NONE;
-            export_remove = false;
             sh_saw_c = false;
+            sh_noexec = false;
+            sh_o_mode = 0;
             helio_stage = 0;
-            env_table_clear(&cmd_env);
             continue;
         }
         if (kind == 3) continue;
@@ -940,6 +836,11 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
             skip_next_word = false;
             continue;
         }
+        if (sh_o_mode != 0) {
+            if (same(w, "noexec")) sh_noexec = (sh_o_mode > 0);
+            sh_o_mode = 0;
+            continue;
+        }
         if (helio_stage == 1) {
             /* Skip global helio flags before the subcommand; first positional word MUST be "hook". */
             if (w[0] == '-') {
@@ -964,9 +865,11 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
         }
         if (wrap == WRAP_SH_SCRIPT) {
             wrap = WRAP_NONE;
+            bool run_script = !sh_noexec;
             sh_saw_c = false;
+            sh_noexec = false;
             at_cmd = false;
-            if (command_mentions_helio_depth(w, len(w), depth + 1)) {
+            if (run_script && command_mentions_helio_impl(w, len(w), depth + 1, saw_dynamic_out)) {
                 result = true;
                 break;
             }
@@ -974,37 +877,45 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
         }
         if (wrap == WRAP_SH_OPTS) {
             if (same(w, "--") || same(w, "-")) {
-                wrap = sh_saw_c ? WRAP_SH_SCRIPT : WRAP_NONE;
-                if (!sh_saw_c) at_cmd = false;
+                wrap = (sh_saw_c && !sh_noexec) ? WRAP_SH_SCRIPT : WRAP_NONE;
+                if (wrap == WRAP_NONE) at_cmd = false;
                 continue;
             }
             if (w[0] == '-' && w[1] == '-') {
-                /* Long shell options (e.g. --norc, --noprofile, --rcfile <file>): never match short -c. */
-                if (same(w, "--rcfile") || same(w, "--init-file")) skip_next_word = true;
+                if (same(w, "--noexec")) {
+                    sh_noexec = true;
+                } else if (same(w, "--rcfile") || same(w, "--init-file")) {
+                    skip_next_word = true;
+                }
                 continue;
             }
             if ((w[0] == '-' || w[0] == '+') && w[1] != '\0') {
                 bool saw_optarg = false;
                 for (const char *f = w + 1; *f; f++) {
-                    if (*f == 'o' || *f == 'O') {
+                    if (*f == 'o') {
+                        sh_o_mode = (w[0] == '-') ? 1 : -1;
+                    } else if (*f == 'O') {
                         saw_optarg = true;
                     } else if (w[0] == '-' && *f == 'c') {
-                        /* -c is a boolean flag: the script is the first non-option operand (after any flags/--). */
                         sh_saw_c = true;
+                    } else if (*f == 'n') {
+                        sh_noexec = (w[0] == '-');
                     }
                 }
-                if (saw_optarg) skip_next_word = true;
+                if (saw_optarg && sh_o_mode == 0) skip_next_word = true;
                 continue;
             }
             wrap = WRAP_NONE;
             at_cmd = false;
-            if (sh_saw_c) {
+            if (sh_saw_c && !sh_noexec) {
                 sh_saw_c = false;
-                if (command_mentions_helio_depth(w, len(w), depth + 1)) {
+                if (command_mentions_helio_impl(w, len(w), depth + 1, saw_dynamic_out)) {
                     result = true;
                     break;
                 }
             }
+            sh_saw_c = false;
+            sh_noexec = false;
             continue;
         }
         if (!at_cmd) continue;
@@ -1019,29 +930,8 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
             wrap = WRAP_NONE;
             continue;
         }
-        if (wrap == WRAP_EXPORT) {
-            if (same(w, "--")) continue;
-            if (w[0] == '-') {
-                for (const char *f = w + 1; *f; f++)
-                    if (*f == 'n') export_remove = true;
-                continue;
-            }
-            if (export_remove) {
-                env_table_set_ex(&shell_vars, w, len(w), NULL, false, true);
-            } else if (is_env_assign(w)) {
-                env_table_export_assign(&shell_vars, w);
-            } else {
-                env_table_set_ex(&shell_vars, w, len(w), NULL, true, false);
-            }
-            continue;
-        }
-        if (wrap == WRAP_UNSET) {
-            if (same(w, "--") || w[0] == '-') continue;
-            env_table_unset(&shell_vars, w);
-            continue;
-        }
         if (wrap == WRAP_ENV_SPLIT) {
-            if (env_split_string(w, &queued, &cmd_env, &shell_vars)) {
+            if (env_split_string(w, &queued, saw_dynamic_out)) {
                 wrap = WRAP_ENV;
             } else {
                 wrap = WRAP_NONE;
@@ -1065,7 +955,7 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
                 continue;
             }
             if (len(w) > 15 && bytes_contain(w, 15, "--split-string=", 15)) {
-                if (!env_split_string(w + 15, &queued, &cmd_env, &shell_vars)) {
+                if (!env_split_string(w + 15, &queued, saw_dynamic_out)) {
                     wrap = WRAP_NONE;
                     at_cmd = false;
                 }
@@ -1075,7 +965,7 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
                 for (const char *f = w + 1; *f; f++) {
                     if (*f == 'S') {
                         if (f[1] != '\0') {
-                            if (!env_split_string(f + 1, &queued, &cmd_env, &shell_vars)) {
+                            if (!env_split_string(f + 1, &queued, saw_dynamic_out)) {
                                 wrap = WRAP_NONE;
                                 at_cmd = false;
                             }
@@ -1091,11 +981,7 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
                 }
                 continue;
             }
-            if (!quoted_before_eq && is_env_assign(w)) {
-                env_table_set(&cmd_env, w);
-                continue;
-            }
-            if (w[0] == '-') continue;
+            if (w[0] == '-' || (!quoted_before_eq && is_env_assign(w))) continue;
             wrap = WRAP_NONE;
         }
         if (wrap == WRAP_EXEC) {
@@ -1118,6 +1004,14 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
             if (same(w, "-i") || same(w, "-o") || same(w, "-e") ||
                 same(w, "--input") || same(w, "--output") || same(w, "--error")) {
                 skip_next_word = true;
+                continue;
+            }
+            if (w[0] == '-') continue;
+            wrap = WRAP_NONE;
+        }
+        if (wrap == WRAP_SETSID) {
+            if (same(w, "--")) {
+                wrap = WRAP_NONE;
                 continue;
             }
             if (w[0] == '-') continue;
@@ -1161,14 +1055,8 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
             wrap = WRAP_NONE;
         }
 
-        if (!quoted_before_eq && is_env_assign(w)) {
-            env_table_set(&cmd_env, w);
-            continue;
-        }
-        cmd_has_word = true;
+        if (!quoted_before_eq && is_env_assign(w)) continue;
         if (!quoted_before_eq && is_shell_cmd_keyword(w)) continue;
-        if (same(w, "export"))          { wrap = WRAP_EXPORT; export_remove = false; continue; }
-        if (same(w, "unset"))           { wrap = WRAP_UNSET;  continue; }
         if (token_is_exe(w, "timeout")) { wrap = WRAP_TIMEOUT; continue; }
         if (token_is_exe(w, "env"))     { wrap = WRAP_ENV;     continue; }
         if (same(w, "command"))         { wrap = WRAP_COMMAND; continue; }
@@ -1176,7 +1064,14 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
         if (token_is_exe(w, "time"))    { wrap = WRAP_TIME;    continue; }
         if (same(w, "exec"))            { wrap = WRAP_EXEC;    continue; }
         if (token_is_exe(w, "stdbuf"))  { wrap = WRAP_STDBUF;  continue; }
-        if (token_is_exe(w, "nohup") || token_is_exe(w, "setsid") || same(w, "builtin")) continue;
+        if (token_is_exe(w, "setsid"))  { wrap = WRAP_SETSID;  continue; }
+        if (token_is_exe(w, "nohup") || same(w, "builtin")) continue;
+
+        if (same(w, "eval") || same(w, "source") || same(w, ".") || has_var) {
+            if (saw_dynamic_out) *saw_dynamic_out = true;
+            at_cmd = false;
+            continue;
+        }
 
         if (token_is_helio_exe(w)) {
             helio_stage = 1;
@@ -1186,6 +1081,8 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
         if (token_is_posix_shell(w)) {
             wrap = WRAP_SH_OPTS;
             sh_saw_c = false;
+            sh_noexec = false;
+            sh_o_mode = 0;
             at_cmd = false;
             continue;
         }
@@ -1194,14 +1091,26 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
     for (size_t i = 0; i < hd_count; i++) p_free(hds[i].delim);
     p_free(hds);
     word_queue_free(&queued);
-    env_table_free(&cmd_env);
-    env_table_free(&shell_vars);
     text_free(&tok);
     return result;
 }
 
-static bool command_mentions_helio(const char *s, size_t n) {
-    return command_mentions_helio_depth(s, n, 0);
+static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth) {
+    return command_mentions_helio_impl(s, n, depth, NULL);
+}
+
+/* Returns 0 (not helio hook), 1 (statically verified helio hook claude), or
+   2 (unresolved dynamic command construct mentioning helio, hook, and claude; preserve as edited). */
+static int command_ownership_kind(const char *s, size_t n) {
+    bool saw_dynamic = false;
+    if (command_mentions_helio_impl(s, n, 0, &saw_dynamic)) return 1;
+    if (saw_dynamic &&
+        bytes_contain_ci(s, n, "helio", 5) &&
+        bytes_contain_ci(s, n, "hook", 4) &&
+        bytes_contain_ci(s, n, "claude", 6)) {
+        return 2;
+    }
+    return 0;
 }
 
 static bool node_str_eq(const json_node *n, const char *s) {
@@ -1245,16 +1154,18 @@ static const json_node *obj_find(const json_node *obj, const char *key, size_t *
     return found;
 }
 
-static bool hook_is_helio_candidate(const json_node *obj) {
-    if (!obj || obj->kind != JSON_OBJECT) return false;
+static int hook_ownership_kind(const json_node *obj) {
+    if (!obj || obj->kind != JSON_OBJECT) return 0;
+    int best = 0;
     for (size_t i = 0; i < obj->count; i++) {
         if (member_key_eq(&obj->members[i], "command") && obj->members[i].value &&
-            obj->members[i].value->kind == JSON_STRING &&
-            command_mentions_helio(obj->members[i].value->text, obj->members[i].value->text_len)) {
-            return true;
+            obj->members[i].value->kind == JSON_STRING) {
+            int k = command_ownership_kind(obj->members[i].value->text, obj->members[i].value->text_len);
+            if (k == 1) return 1;
+            if (k == 2) best = 2;
         }
     }
-    return false;
+    return best;
 }
 
 static unsigned hook_matching_version(const json_node *obj) {
@@ -1308,13 +1219,16 @@ static void classify_hook_event(const json_node *hooks_obj, const char *event_na
     size_t candidates = 0;
     unsigned matched_version = 0;
     bool any_noncanonical = false;
+    bool any_dynamic = false;
     for (size_t i = 0; i < ev->count; i++) {
         const json_node *entry = ev->items[i];
         if (!entry || entry->kind != JSON_OBJECT) continue;
         /* Direct (unwrapped) hook object in event array. */
-        if (hook_is_helio_candidate(entry)) {
+        int dk = hook_ownership_kind(entry);
+        if (dk > 0) {
             candidates++;
             any_noncanonical = true;
+            if (dk == 2) any_dynamic = true;
         }
         /* Inspect every "hooks" member in entry, including malformed single-object or duplicate "hooks". */
         bool wrap_ok = wrapper_is_canonical(entry);
@@ -1325,15 +1239,25 @@ static void classify_hook_event(const json_node *hooks_obj, const char *event_na
             if (inner->kind == JSON_ARRAY) {
                 for (size_t j = 0; j < inner->count; j++) {
                     const json_node *h = inner->items[j];
-                    if (!hook_is_helio_candidate(h)) continue;
+                    int hk = hook_ownership_kind(h);
+                    if (hk == 0) continue;
                     candidates++;
-                    unsigned v = wrap_ok ? hook_matching_version(h) : 0;
-                    if (v == 0) any_noncanonical = true;
-                    else matched_version = v;
+                    if (hk == 2) {
+                        any_noncanonical = true;
+                        any_dynamic = true;
+                    } else {
+                        unsigned v = wrap_ok ? hook_matching_version(h) : 0;
+                        if (v == 0) any_noncanonical = true;
+                        else matched_version = v;
+                    }
                 }
-            } else if (inner->kind == JSON_OBJECT && hook_is_helio_candidate(inner)) {
-                candidates++;
-                any_noncanonical = true;
+            } else if (inner->kind == JSON_OBJECT) {
+                int hk = hook_ownership_kind(inner);
+                if (hk > 0) {
+                    candidates++;
+                    any_noncanonical = true;
+                    if (hk == 2) any_dynamic = true;
+                }
             }
         }
     }
@@ -1344,7 +1268,9 @@ static void classify_hook_event(const json_node *hooks_obj, const char *event_na
     } else if (candidates > 1 || any_noncanonical || matched_version == 0) {
         pt->state = WIRING_EDITED;
         pt->version = 0;
-        copy_str(pt->what, sizeof pt->what, candidates > 1 ? "multiple helio hooks" : "edited hook");
+        if (candidates > 1) copy_str(pt->what, sizeof pt->what, "multiple helio hooks");
+        else if (any_dynamic) copy_str(pt->what, sizeof pt->what, "dynamic command mentions helio hook claude");
+        else copy_str(pt->what, sizeof pt->what, "edited hook");
     } else if (matched_version == (unsigned)HELIO_WIRING) {
         pt->state = WIRING_CURRENT;
         pt->version = matched_version;
@@ -1406,6 +1332,14 @@ static s_result classify_conf(p_dir *root, wiring_report *out, const char **why)
     copy_str(out->project, sizeof out->project, pl.project);
     copy_str(out->lane, sizeof out->lane, pl.lane);
     copy_str(out->repository, sizeof out->repository, pl.repository);
+    if (pl.wiring_conflict) {
+        out->conf_wiring = 0;
+        pt->state = WIRING_EDITED;
+        pt->version = 0;
+        pt->unversioned = false;
+        copy_str(pt->what, sizeof pt->what, "conflicting wiring lines");
+        return S_OK;
+    }
     out->conf_wiring = (unsigned)pl.wiring;
     if (pl.wiring == (uint64_t)HELIO_WIRING) {
         pt->state = WIRING_CURRENT;
@@ -1566,6 +1500,28 @@ static unsigned rule_matching_version(const char *line, size_t n) {
     return 0;
 }
 
+static bool md_fence_marker(const char *line, size_t n, char *ch_out, size_t *len_out, bool *trailing_nonspace) {
+    size_t i = 0;
+    while (i < n && i < 3 && line[i] == ' ') i++;
+    if (i >= n || (line[i] != '`' && line[i] != '~')) return false;
+    char ch = line[i];
+    size_t cnt = 0;
+    while (i < n && line[i] == ch) { i++; cnt++; }
+    if (cnt < 3) return false;
+    bool extra = false;
+    while (i < n) {
+        if (line[i] != ' ' && line[i] != '\t') {
+            if (ch == '`' && line[i] == '`') return false; /* Backtick info string cannot contain backticks. */
+            extra = true;
+        }
+        i++;
+    }
+    if (ch_out) *ch_out = ch;
+    if (len_out) *len_out = cnt;
+    if (trailing_nonspace) *trailing_nonspace = extra;
+    return true;
+}
+
 static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char **why) {
     wiring_point *pt = &out->points[3];
     p_entry_kind kind = P_ENTRY_MISSING;
@@ -1600,7 +1556,13 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
         return S_DAMAGED;
     }
     unsigned best_version = 0;
+    size_t canon_matches = 0;
     bool saw_edited = false;
+    bool in_fence = false;
+    char fence_ch = 0;
+    size_t fence_len = 0;
+    bool in_html_comment = false;
+    text active = {0};
     size_t pos = 0;
     while (pos < length) {
         size_t start = pos;
@@ -1608,17 +1570,70 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
         size_t end = pos;
         if (pos < length && data[pos] == '\n') pos++;
         if (end > start && data[end - 1] == '\r') end--;
+        const char *line = data + start;
         size_t llen = end - start;
-        unsigned v = rule_matching_version(data + start, llen);
+
+        if (!in_html_comment) {
+            char fch = 0;
+            size_t flen = 0;
+            bool extra = false;
+            if (md_fence_marker(line, llen, &fch, &flen, &extra)) {
+                if (!in_fence) {
+                    in_fence = true;
+                    fence_ch = fch;
+                    fence_len = flen;
+                    continue;
+                }
+                if (fch == fence_ch && flen >= fence_len && !extra) {
+                    in_fence = false;
+                    continue;
+                }
+            }
+        }
+        if (in_fence) continue;
+
+        /* Strip HTML comments (<!-- ... -->) across single or multiple lines. */
+        active.length = 0;
+        if (active.data) active.data[0] = '\0';
+        size_t i = 0;
+        while (i < llen) {
+            if (in_html_comment) {
+                if (i + 2 < llen && line[i] == '-' && line[i + 1] == '-' && line[i + 2] == '>') {
+                    in_html_comment = false;
+                    i += 3;
+                } else {
+                    i++;
+                }
+            } else {
+                if (i + 3 < llen && line[i] == '<' && line[i + 1] == '!' && line[i + 2] == '-' && line[i + 3] == '-') {
+                    in_html_comment = true;
+                    i += 4;
+                } else {
+                    add_bytes(&active, line + i++, 1);
+                }
+            }
+        }
+        if (active.failed) break;
+        const char *aline = active.data ? active.data : "";
+        size_t alen = active.length;
+        if (alen == 0) continue;
+
+        unsigned v = rule_matching_version(aline, alen);
         if (v > 0) {
+            canon_matches++;
             if (v > best_version) best_version = v;
-        } else if (bytes_contain(data + start, llen, "Messages:", 9) &&
-                   bytes_contain(data + start, llen, "helio", 5)) {
+        } else if (bytes_contain(aline, alen, "Messages:", 9) &&
+                   bytes_contain(aline, alen, "helio", 5)) {
             saw_edited = true;
         }
     }
+    text_free(&active);
     p_free(data);
-    if (saw_edited) {
+    if (canon_matches > 1) {
+        pt->state = WIRING_EDITED;
+        pt->version = 0;
+        copy_str(pt->what, sizeof pt->what, "duplicate operative Messages rule");
+    } else if (saw_edited) {
         pt->state = WIRING_EDITED;
         pt->version = 0;
         copy_str(pt->what, sizeof pt->what, "edited rule");
@@ -1642,12 +1657,18 @@ typedef struct {
     char **items;
     size_t count;
     size_t cap;
+    wiring_report *out;
     bool failed;
 } name_list;
 
 static bool collect_name(void *user, const char *name) {
     name_list *nl = (name_list *)user;
     if (nl->failed) return false;
+    if (nl->out->refs_entries_seen >= WIRING_REF_MAX_ENTRIES) {
+        nl->out->refs_traversal_limit_hit = true;
+        return false;
+    }
+    nl->out->refs_entries_seen++;
     if (nl->count == nl->cap) {
         size_t next = nl->cap ? nl->cap * 2 : 16;
         char **grown = p_alloc(next * sizeof(*grown));
@@ -1733,7 +1754,11 @@ static s_result scan_ref_file(p_dir *dir, const char *name, const char *rel_path
     char *data = NULL;
     size_t length = 0;
     p_result r = p_dir_read(dir, name, WIRING_REF_MAX_BYTES, &data, &length);
-    if (r == P_TOO_LARGE || r == P_MISSING) return S_OK;
+    if (r == P_TOO_LARGE) {
+        out->refs_oversized++;
+        return S_OK;
+    }
+    if (r == P_MISSING) return S_OK;
     if (r != P_OK) {
         p_entry_kind k = P_ENTRY_MISSING;
         if (p_dir_entry_kind(dir, name, &k) == P_OK && (k == P_ENTRY_LINK || k == P_ENTRY_MISSING)) return S_OK;
@@ -1762,7 +1787,13 @@ typedef struct {
 } dir_frame;
 
 static bool push_frame(dir_frame **stack, size_t *depth, size_t *cap, p_dir *dir, bool owns_dir,
-                       const char *rel_prefix, const char **why) {
+                       const char *rel_prefix, wiring_report *out, const char **why) {
+    if (out->refs_dirs_visited >= WIRING_REF_MAX_DIRS) {
+        out->refs_traversal_limit_hit = true;
+        if (owns_dir) p_dir_close(dir);
+        return true;
+    }
+    out->refs_dirs_visited++;
     if (*depth == *cap) {
         size_t next = *cap ? *cap * 2 : 16;
         dir_frame *grown = p_alloc(next * sizeof(*grown));
@@ -1781,6 +1812,7 @@ static bool push_frame(dir_frame **stack, size_t *depth, size_t *cap, p_dir *dir
         return false;
     }
     name_list nl = {0};
+    nl.out = out;
     p_result lr = p_dir_list(dir, collect_name, &nl);
     if (nl.failed) {
         free_name_list(&nl);
@@ -1806,22 +1838,16 @@ static bool push_frame(dir_frame **stack, size_t *depth, size_t *cap, p_dir *dir
 
 static s_result scan_ref_dir(p_dir *start_dir, const char *start_prefix, uint8_t agents,
                              wiring_report *out, const char **why) {
-    if (out->files_inspected >= WIRING_REF_MAX_FILES) {
-        out->ref_limit_hit = true;
-        return S_OK;
-    }
+    if (out->ref_limit_hit || out->refs_traversal_limit_hit) return S_OK;
     dir_frame *stack = NULL;
     size_t depth = 0, cap = 0;
-    if (!push_frame(&stack, &depth, &cap, start_dir, false, start_prefix, why)) {
+    if (!push_frame(&stack, &depth, &cap, start_dir, false, start_prefix, out, why)) {
         p_free(stack);
         return S_DAMAGED;
     }
     s_result res = S_OK;
     while (depth > 0 && res == S_OK) {
-        if (out->files_inspected >= WIRING_REF_MAX_FILES) {
-            out->ref_limit_hit = true;
-            break;
-        }
+        if (out->ref_limit_hit || out->refs_traversal_limit_hit) break;
         dir_frame *top = &stack[depth - 1];
         if (top->idx >= top->nl.count) {
             free_name_list(&top->nl);
@@ -1854,7 +1880,7 @@ static s_result scan_ref_dir(p_dir *start_dir, const char *start_prefix, uint8_t
                 p_dir *sub = NULL;
                 p_result sr = p_dir_open_child(top->dir, name, &sub);
                 if (sr == P_OK) {
-                    if (!push_frame(&stack, &depth, &cap, sub, true, rel.data, why)) {
+                    if (!push_frame(&stack, &depth, &cap, sub, true, rel.data, out, why)) {
                         p_dir_close(sub);
                         res = S_DAMAGED;
                     }
@@ -1883,6 +1909,24 @@ static s_result scan_ref_dir(p_dir *start_dir, const char *start_prefix, uint8_t
     return res;
 }
 
+static void finalize_ref_completeness(wiring_report *out) {
+    out->refs_complete = !out->ref_limit_hit && !out->refs_traversal_limit_hit && out->refs_oversized == 0;
+    out->refs_partial_reason[0] = '\0';
+    if (out->refs_complete) return;
+    text reason = {0};
+    if (out->ref_limit_hit) add(&reason, "file limit");
+    if (out->refs_traversal_limit_hit) {
+        if (reason.length > 0) add(&reason, ", ");
+        add(&reason, "traversal limit");
+    }
+    if (out->refs_oversized > 0) {
+        if (reason.length > 0) add(&reason, ", ");
+        add(&reason, "oversized file");
+    }
+    copy_str(out->refs_partial_reason, sizeof out->refs_partial_reason, reason.data ? reason.data : "partial scan");
+    text_free(&reason);
+}
+
 static s_result scan_references(p_dir *root, wiring_report *out, const char **why) {
     static const struct { const char *name; uint8_t agents; } ROOT_FILES[] = {
         { "CLAUDE.md", WIRING_AGENT_CLAUDE },
@@ -1890,10 +1934,7 @@ static s_result scan_references(p_dir *root, wiring_report *out, const char **wh
         { "GEMINI.md", WIRING_AGENT_ANTIGRAVITY },
     };
     for (size_t i = 0; i < sizeof(ROOT_FILES) / sizeof(ROOT_FILES[0]); i++) {
-        if (out->files_inspected >= WIRING_REF_MAX_FILES) {
-            out->ref_limit_hit = true;
-            return S_OK;
-        }
+        if (out->ref_limit_hit || out->refs_traversal_limit_hit) break;
         p_entry_kind kind = P_ENTRY_MISSING;
         if (p_dir_entry_kind(root, ROOT_FILES[i].name, &kind) != P_OK) {
             *why = "cannot inspect root reference file";
@@ -1912,10 +1953,7 @@ static s_result scan_references(p_dir *root, wiring_report *out, const char **wh
         { "docs",      WIRING_AGENT_CLAUDE | WIRING_AGENT_CODEX | WIRING_AGENT_ANTIGRAVITY },
     };
     for (size_t i = 0; i < sizeof(ROOT_DIRS) / sizeof(ROOT_DIRS[0]); i++) {
-        if (out->files_inspected >= WIRING_REF_MAX_FILES) {
-            out->ref_limit_hit = true;
-            return S_OK;
-        }
+        if (out->ref_limit_hit || out->refs_traversal_limit_hit) break;
         p_entry_kind kind = P_ENTRY_MISSING;
         if (p_dir_entry_kind(root, ROOT_DIRS[i].name, &kind) != P_OK) {
             *why = "cannot inspect reference folder";
@@ -1933,6 +1971,7 @@ static s_result scan_references(p_dir *root, wiring_report *out, const char **wh
         p_dir_close(sub);
         if (r != S_OK) return r;
     }
+    finalize_ref_completeness(out);
     return S_OK;
 }
 

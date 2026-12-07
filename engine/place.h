@@ -18,6 +18,7 @@ typedef struct place {
     char project[36], lane[36], repository[36];
     uint64_t silent_minutes;
     uint64_t wiring;
+    bool wiring_conflict;
     char why[128];
 } place;
 
