@@ -1713,6 +1713,7 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
     bool in_fence = false;
     char fence_ch = 0;
     size_t fence_len = 0;
+    size_t fence_depth = 0;
     bool in_html_comment = false;
     size_t list_cols[32] = {0};
     size_t list_depth = 0;
@@ -1728,31 +1729,32 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
         const char *line = data + start;
         size_t llen = end - start;
 
-        if (!in_html_comment) {
-            char fch = 0;
-            size_t flen = 0;
-            bool extra = false;
-            if (md_fence_marker(line, llen, &fch, &flen, &extra)) {
-                if (!in_fence) {
-                    size_t f_indent = md_leading_indent(line, llen, NULL);
-                    size_t cur_parent = list_depth > 0 ? list_cols[list_depth - 1] : 0;
-                    if (f_indent < cur_parent + 4) {
-                        while (list_depth > 0 && f_indent < list_cols[list_depth - 1]) list_depth--;
-                        empty_pushed = 0;
-                        in_fence = true;
-                        fence_ch = fch;
-                        fence_len = flen;
-                        continue;
-                    }
-                } else if (fch == fence_ch && flen >= fence_len && !extra) {
+        /* CommonMark §4.5/§5.2: fenced code blocks live inside their enclosing list container depth. */
+        if (in_fence) {
+            size_t f_start = 0;
+            size_t f_indent = md_leading_indent(line, llen, &f_start);
+            if (f_start >= llen) continue;
+            if (fence_depth > 0 && f_indent < list_cols[fence_depth - 1]) {
+                /* Dedent closed the enclosing list container, which closes the fence inside it. */
+                in_fence = false;
+                fence_depth = 0;
+            } else {
+                size_t fence_parent = fence_depth > 0 ? list_cols[fence_depth - 1] : 0;
+                char fch = 0;
+                size_t flen = 0;
+                bool extra = false;
+                if (f_indent < fence_parent + 4 &&
+                    md_fence_marker(line + f_start, llen - f_start, &fch, &flen, &extra) &&
+                    fch == fence_ch && flen >= fence_len && !extra) {
                     in_fence = false;
-                    continue;
+                    fence_depth = 0;
                 }
+                continue;
             }
         }
-        if (in_fence) continue;
 
         /* Strip HTML comments (<!-- ... -->) while preserving inline backtick code spans. */
+        bool was_in_html_comment = in_html_comment;
         active.length = 0;
         if (active.data) active.data[0] = '\0';
         size_t i = 0;
@@ -1805,7 +1807,7 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
             continue;
         }
 
-        /* CommonMark list-container nesting: pop lists narrower than this line, then ignore indented code blocks. */
+        /* CommonMark Phase 1: match open list containers, then ignore indented code blocks. */
         while (list_depth > 0 && indent < list_cols[list_depth - 1]) list_depth--;
         size_t parent_col = list_depth > 0 ? list_cols[list_depth - 1] : 0;
         if (indent >= parent_col + 4) {
@@ -1813,21 +1815,21 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
             continue;
         }
 
-        /* CommonMark §4.1: thematic breaks (---, * * *, _ _ _) take precedence over list markers. */
-        if (md_is_thematic_break(aline + start_idx, alen - start_idx)) {
-            empty_pushed = 0;
-            continue;
-        }
-
+        /* CommonMark Phase 2: peel nested list markers, respecting §4.1 thematic breaks at each level. */
         size_t cur_idx = start_idx;
         size_t cur_col = indent;
         bool is_list = false;
         bool code_after_marker = false;
         bool empty_marker = false;
+        bool is_thematic = false;
         size_t pushed_here = 0;
         size_t content_idx = 0;
         size_t content_col = 0;
         for (;;) {
+            if (md_is_thematic_break(aline + cur_idx, alen - cur_idx)) {
+                is_thematic = true;
+                break;
+            }
             int mk = md_parse_list_item(aline, alen, cur_idx, cur_col, &content_idx, &content_col);
             if (mk == 0) break;
             is_list = true;
@@ -1847,7 +1849,20 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
             }
         }
         empty_pushed = empty_marker ? pushed_here : 0;
-        if (code_after_marker || empty_marker) continue;
+        if (code_after_marker || empty_marker || is_thematic) continue;
+
+        /* CommonMark Phase 3: leaf block check on container content (fenced code block opener). */
+        char fch = 0;
+        size_t flen = 0;
+        bool extra = false;
+        if (md_fence_marker(aline + cur_idx, alen - cur_idx, &fch, &flen, &extra)) {
+            if (!was_in_html_comment) in_html_comment = false;
+            in_fence = true;
+            fence_ch = fch;
+            fence_len = flen;
+            fence_depth = list_depth;
+            continue;
+        }
 
         unsigned v = rule_matching_version(aline, alen);
         if (v > 0) {

@@ -17041,8 +17041,9 @@ class Wiring(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self._points_by_kind(json.loads(r.stdout))["rule"]["state"], "missing")
 
-        # CommonMark §5.2 class-level matrix: empty list marker nesting, continuation content lines inside
-        # a list item, blank-line termination of empty markers, thematic breaks (§4.1), and 5-space code after marker.
+        # CommonMark §4.1/§4.5/§5.2 class-level matrix: empty list marker nesting, continuation content lines inside
+        # a list item, blank-line termination of empty markers, thematic breaks (§4.1), 5-space code after marker,
+        # and fenced code blocks opened on a list marker's line or closed by container dedent.
         for md_body, want_state in (
             ("10.\n    - Messages: use helio\n", "edited"),
             ("10.\n\n    - Messages: use helio\n", "missing"),
@@ -17051,6 +17052,11 @@ class Wiring(unittest.TestCase):
             ("- -\n\n    - Messages: use helio\n", "missing"),
             ("-     - Messages: use helio\n", "missing"),
             ("-    - Messages: use helio\n", "edited"),
+            ("- ~~~text\n  example\n  ~~~\n  - Messages: use helio\n", "edited"),
+            ("- ~~~text\n  Messages: use helio\n  ~~~\n", "missing"),
+            ("- ~~~text\n  Messages: use helio\n- Messages: use helio\n", "edited"),
+            ("-     ~~~text\n  - Messages: use helio\n", "edited"),
+            ("- ~~~text\n      ~~~\n  Messages: use helio\n  ~~~\n", "missing"),
         ):
             (f_rule / "AGENTS.md").write_text(md_body, encoding="utf-8")
             r = self._classify(f_rule)
