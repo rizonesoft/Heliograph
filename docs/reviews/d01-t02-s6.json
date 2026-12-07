@@ -1,0 +1,91 @@
+{
+  "ref": "D01 T02 \u00a76",
+  "title": "Change feed since a cursor",
+  "implementation_sha": "024b8b4cf9ccc5cf7d6b69220cfadd80b50f8ba1",
+  "date": "2026-12-07",
+  "reviews": [
+    {
+      "round": 1,
+      "report": "docs/reviews/01-heliograph/D01-T02-s6.md",
+      "verdict": "fixed"
+    }
+  ],
+  "checks": [
+    "bosun run -- python3 ../SDK/tools/app_build.py . -> Ran 389 tests in 1502.164s, OK (skipped=43)",
+    "bosun run -- python3 ../SDK/tools/prove.py . -> Ran 389 tests in 1515.754s, OK (skipped=51), proved on Windows: Heliograph 10f6fcd",
+    "WSL Feed+Watching+DocsMatchProgram on 024b8b4 -> 42/42 OK; native Windows Feed -> 9/9 OK; Case 14 on f795e45 -> WSL+Win OK"
+  ],
+  "completion": {
+    "report": "docs/reviews/01-heliograph/D01-T02-s6.md",
+    "verdict": "filed",
+    "candidate": "024b8b4cf9ccc5cf7d6b69220cfadd80b50f8ba1",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "filed": [
+      "D01 T02 \u00a713"
+    ]
+  },
+  "rounds_spent": 1,
+  "round_cap": 33,
+  "plan": {
+    "report": "docs/reviews/01-heliograph/D01-T02-s6.md",
+    "candidate": "4732a1fa8ebdc8e842e26ecdc4ebdcf7c6d3beca",
+    "reviewer": "astra",
+    "model": "gpt-6.2-astra",
+    "effort": "medium",
+    "lenses": [
+      "plan"
+    ]
+  },
+  "schedule_sha": "4732a1fa8ebdc8e842e26ecdc4ebdcf7c6d3beca",
+  "schedule": {
+    "policy": "three-pass",
+    "pass_cap": 33,
+    "blocking": [
+      "P1",
+      "P2"
+    ],
+    "plan": {
+      "effort": "medium",
+      "lenses": [
+        "plan"
+      ]
+    },
+    "rounds": [
+      {
+        "effort": "medium",
+        "lenses": [
+          "adversarial",
+          "integration",
+          "source-defect",
+          "consistency",
+          "quality",
+          "optimization",
+          "design"
+        ]
+      }
+    ],
+    "completion": {
+      "effort": "low",
+      "lenses": [
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "reconciliation": {
+      "effort": "low",
+      "lenses": [
+        "adversarial",
+        "integration",
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "lenses": {
+      "thread-safety": "Which state is reached from two threads (UI, worker, callback, timer) without one lock or atomic owning it, and which lock order, wait, cancellation or teardown can deadlock or run after its owner is gone?",
+      "memory-safety": "Which pointer, reference, view, handle or iterator can outlive what it refers to, and which size, index or cast is trusted unchecked?"
+    }
+  },
+  "passes_spent": 5,
+  "pass_cap": 33
+}
