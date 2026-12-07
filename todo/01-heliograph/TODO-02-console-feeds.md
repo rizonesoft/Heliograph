@@ -226,6 +226,8 @@ The console polls every 2 s. A message id cannot be the cursor (steps and seen m
 
 ## 7. JSON reader with its own check program
 
+> **Started:** 2026-12-07T01:23Z
+
 `helio setup` merges two hooks into a `.claude/settings.json` that may hold anything else, so the engine must read JSON, keep what it does not know, and write it back; it is proven directly, before any command uses it.
 
 **Phase:** 4
