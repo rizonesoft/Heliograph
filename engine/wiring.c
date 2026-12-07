@@ -111,9 +111,82 @@ static bool is_shell_redir(char c) {
     return c == '<' || c == '>';
 }
 
+static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth);
+
+/* Scans unquoted/double-quoted text s[0..n) for executable command substitutions $(...) or `...`
+   and checks whether any nested command invokes `helio hook claude`. */
+static bool text_has_helio_subst(const char *s, size_t n, bool in_dquote, unsigned depth) {
+    if (depth >= 16) return false;
+    for (size_t i = 0; i < n;) {
+        if (s[i] == '\\' && i + 1 < n) {
+            i += 2;
+            continue;
+        }
+        if (!in_dquote && s[i] == '\'') {
+            i++;
+            while (i < n && s[i] != '\'') i++;
+            if (i < n) i++;
+            continue;
+        }
+        if (s[i] == '$' && i + 1 < n && s[i + 1] == '(') {
+            size_t start = i + 2;
+            size_t j = start;
+            int paren = 1;
+            while (j < n && paren > 0) {
+                if (s[j] == '\\' && j + 1 < n) {
+                    j += 2;
+                } else if (s[j] == '\'') {
+                    j++;
+                    while (j < n && s[j] != '\'') j++;
+                    if (j < n) j++;
+                } else if (s[j] == '"') {
+                    j++;
+                    while (j < n && s[j] != '"') {
+                        if (s[j] == '\\' && j + 1 < n) j += 2;
+                        else j++;
+                    }
+                    if (j < n) j++;
+                } else if (s[j] == '(') {
+                    paren++;
+                    j++;
+                } else if (s[j] == ')') {
+                    paren--;
+                    j++;
+                } else {
+                    j++;
+                }
+            }
+            size_t end = paren == 0 ? j - 1 : j;
+            if (command_mentions_helio_depth(s + start, end - start, depth + 1)) return true;
+            i = j;
+            continue;
+        }
+        if (s[i] == '`') {
+            size_t start = i + 1;
+            size_t j = start;
+            text inner = {0};
+            while (j < n && s[j] != '`') {
+                if (s[j] == '\\' && j + 1 < n && (s[j + 1] == '$' || s[j + 1] == '`' || s[j + 1] == '\\')) j++;
+                add_bytes(&inner, s + j++, 1);
+            }
+            if (!inner.failed && inner.length > 0 &&
+                command_mentions_helio_depth(inner.data, inner.length, depth + 1)) {
+                text_free(&inner);
+                return true;
+            }
+            text_free(&inner);
+            i = (j < n) ? j + 1 : j;
+            continue;
+        }
+        i++;
+    }
+    return false;
+}
+
 /* POSIX-aware shell lexer for hook commands:
    0 = end of input
-   1 = word (unquoted into out; *quoted_before_eq_out is true if a quote/escape appeared before the first '=')
+   1 = word (unquoted into out; *quoted_before_eq_out if quote/escape before '='; *any_quote_out if any quote/escape;
+       *subst_hit_out set true if an executable $(...) or `...` inside the word invokes `helio hook claude`)
    2 = command separator (;, &, &&, |, ||, (, ), \n; *was_newline_out is true for '\n')
    3 = self-contained redirection (e.g. 2>&1, >/dev/null)
    4 = redirection operator whose target is the next token (e.g. > file)
@@ -121,11 +194,14 @@ static bool is_shell_redir(char c) {
    6 = heredoc operator <<- (next token is delimiter, strip leading tabs)
    Unquoted '#' at the start of a word skips the rest of the line up to '\n' (preserving '\n' as a separator). */
 static int next_shell_token(const char *s, size_t n, size_t *pos, text *out,
-                            bool *quoted_before_eq_out, bool *was_newline_out) {
+                            bool *quoted_before_eq_out, bool *any_quote_out,
+                            bool *was_newline_out, bool *subst_hit_out, unsigned depth) {
     out->length = 0;
     if (out->data) out->data[0] = '\0';
     if (quoted_before_eq_out) *quoted_before_eq_out = false;
+    if (any_quote_out) *any_quote_out = false;
     if (was_newline_out) *was_newline_out = false;
+    if (subst_hit_out) *subst_hit_out = false;
     for (;;) {
         while (*pos < n && is_shell_hspace(s[*pos])) (*pos)++;
         if (*pos >= n) return 0;
@@ -152,10 +228,9 @@ static int next_shell_token(const char *s, size_t n, size_t *pos, text *out,
         if (op == '<' && scan < n && s[scan] == '<') {
             scan++;
             if (scan < n && s[scan] == '<') {
-                /* Here-string <<<: treat like ordinary redirection. */
                 scan++;
                 *pos = scan;
-                return (*pos < n && !is_shell_hspace(s[*pos]) && !is_shell_op(s[*pos])) ? 4 : 4;
+                return 4;
             }
             bool strip_tabs = false;
             if (scan < n && s[scan] == '-') {
@@ -173,6 +248,7 @@ static int next_shell_token(const char *s, size_t n, size_t *pos, text *out,
         }
         *pos = scan;
         if (*pos < n && !is_shell_hspace(s[*pos]) && !is_shell_op(s[*pos]) && !is_shell_redir(s[*pos])) {
+            size_t rstart = *pos;
             while (*pos < n && !is_shell_hspace(s[*pos]) && !is_shell_op(s[*pos]) && !is_shell_redir(s[*pos])) {
                 char c = s[*pos];
                 if (c == '\'' || c == '"') {
@@ -189,6 +265,7 @@ static int next_shell_token(const char *s, size_t n, size_t *pos, text *out,
                     (*pos)++;
                 }
             }
+            if (subst_hit_out && text_has_helio_subst(s + rstart, *pos - rstart, false, depth)) *subst_hit_out = true;
             return 3;
         }
         return 4;
@@ -196,19 +273,70 @@ static int next_shell_token(const char *s, size_t n, size_t *pos, text *out,
     bool seen_eq = false;
     while (*pos < n && !is_shell_hspace(s[*pos]) && !is_shell_op(s[*pos]) && !is_shell_redir(s[*pos])) {
         char c = s[*pos];
-        if (c == '\'' || c == '"') {
+        if (c == '\'') {
             if (!seen_eq && quoted_before_eq_out) *quoted_before_eq_out = true;
-            char q = c;
+            if (any_quote_out) *any_quote_out = true;
             (*pos)++;
-            while (*pos < n && s[*pos] != q) {
-                if (q == '"' && s[*pos] == '\\' && *pos + 1 < n) (*pos)++;
+            while (*pos < n && s[*pos] != '\'') add_bytes(out, s + (*pos)++, 1);
+            if (*pos < n && s[*pos] == '\'') (*pos)++;
+        } else if (c == '"') {
+            if (!seen_eq && quoted_before_eq_out) *quoted_before_eq_out = true;
+            if (any_quote_out) *any_quote_out = true;
+            (*pos)++;
+            size_t qstart = *pos;
+            while (*pos < n && s[*pos] != '"') {
+                if (s[*pos] == '\\' && *pos + 1 < n) (*pos)++;
                 add_bytes(out, s + (*pos)++, 1);
             }
-            if (*pos < n && s[*pos] == q) (*pos)++;
+            size_t qend = *pos;
+            if (*pos < n && s[*pos] == '"') (*pos)++;
+            if (subst_hit_out && text_has_helio_subst(s + qstart, qend - qstart, true, depth)) *subst_hit_out = true;
         } else if (c == '\\' && *pos + 1 < n) {
             if (!seen_eq && quoted_before_eq_out) *quoted_before_eq_out = true;
+            if (any_quote_out) *any_quote_out = true;
             (*pos)++;
             add_bytes(out, s + (*pos)++, 1);
+        } else if (c == '$' && *pos + 1 < n && s[*pos + 1] == '(') {
+            size_t start = *pos + 2;
+            size_t j = start;
+            int paren = 1;
+            while (j < n && paren > 0) {
+                if (s[j] == '\\' && j + 1 < n) j += 2;
+                else if (s[j] == '\'') {
+                    j++;
+                    while (j < n && s[j] != '\'') j++;
+                    if (j < n) j++;
+                } else if (s[j] == '"') {
+                    j++;
+                    while (j < n && s[j] != '"') {
+                        if (s[j] == '\\' && j + 1 < n) j += 2;
+                        else j++;
+                    }
+                    if (j < n) j++;
+                } else if (s[j] == '(') paren++, j++;
+                else if (s[j] == ')') paren--, j++;
+                else j++;
+            }
+            size_t end = paren == 0 ? j - 1 : j;
+            if (subst_hit_out && command_mentions_helio_depth(s + start, end - start, depth + 1)) *subst_hit_out = true;
+            add_bytes(out, s + *pos, j - *pos);
+            *pos = j;
+        } else if (c == '`') {
+            size_t start = *pos + 1;
+            size_t j = start;
+            text inner = {0};
+            while (j < n && s[j] != '`') {
+                if (s[j] == '\\' && j + 1 < n && (s[j + 1] == '$' || s[j + 1] == '`' || s[j + 1] == '\\')) j++;
+                add_bytes(&inner, s + j++, 1);
+            }
+            if (subst_hit_out && !inner.failed && inner.length > 0 &&
+                command_mentions_helio_depth(inner.data, inner.length, depth + 1)) {
+                *subst_hit_out = true;
+            }
+            text_free(&inner);
+            size_t next = (j < n) ? j + 1 : j;
+            add_bytes(out, s + *pos, next - *pos);
+            *pos = next;
         } else {
             if (c == '=') seen_eq = true;
             add_bytes(out, s + (*pos)++, 1);
@@ -217,28 +345,39 @@ static int next_shell_token(const char *s, size_t n, size_t *pos, text *out,
     return 1;
 }
 
-static void skip_heredoc_body(const char *s, size_t n, size_t *pos, const char *delim, bool strip_tabs) {
+static bool skip_heredoc_body(const char *s, size_t n, size_t *pos, const char *delim,
+                              bool strip_tabs, bool expand, unsigned depth) {
     size_t dlen = len(delim);
+    size_t body_start = *pos;
+    size_t body_end = n;
     while (*pos < n) {
         size_t start = *pos;
         while (*pos < n && s[*pos] != '\n') (*pos)++;
         size_t end = *pos;
         if (*pos < n && s[*pos] == '\n') (*pos)++;
         if (end > start && s[end - 1] == '\r') end--;
+        size_t cmp_start = start;
         if (strip_tabs) {
-            while (start < end && s[start] == '\t') start++;
+            while (cmp_start < end && s[cmp_start] == '\t') cmp_start++;
         }
-        if (end - start == dlen) {
+        if (end - cmp_start == dlen) {
             bool eq = true;
             for (size_t i = 0; i < dlen; i++) {
-                if (s[start + i] != delim[i]) {
+                if (s[cmp_start + i] != delim[i]) {
                     eq = false;
                     break;
                 }
             }
-            if (eq) return;
+            if (eq) {
+                body_end = start;
+                break;
+            }
         }
     }
+    if (expand && body_end > body_start) {
+        return text_has_helio_subst(s + body_start, body_end - body_start, true, depth);
+    }
+    return false;
 }
 
 static bool token_is_helio_exe(const char *tok) {
@@ -247,6 +386,11 @@ static bool token_is_helio_exe(const char *tok) {
     for (const char *p = tok; *p; p++)
         if (*p == '/' || *p == '\\') base = p + 1;
     return same_ci(base, "helio") || same_ci(base, "helio.exe");
+}
+
+static bool helio_opt_takes_value(const char *w) {
+    return same(w, "--store") || same(w, "--as") || same(w, "--session") || same(w, "--repository") ||
+           same(w, "--lane") || same(w, "--agent") || same(w, "--cwd");
 }
 
 static bool is_env_assign(const char *w) {
@@ -267,36 +411,44 @@ static bool is_shell_cmd_keyword(const char *w) {
 
 /* POSIX simple-command parser for hook ownership:
    Returns true iff the command invokes `helio` (or path-qualified `helio`/`helio.exe`) in executable command
-   position with `hook` and `claude` arguments, handling comments (`# ... \n`), heredocs (`<<`/`<<-`),
-   redirections, shell keywords, env assignments (including quoted values like `HELIO_STORE="$HOME/store"`),
-   and command-running wrappers (`command`, `timeout`, `env`, `exec`, `nohup`, `nice`, `time`), while rejecting
-   comments, heredoc bodies, query builtins (`command -v helio`), and non-helio argument text. */
-static bool command_mentions_helio(const char *s, size_t n) {
-    if (!s || n < 5) return false;
+   position (including inside $(...) / `...` substitutions and unquoted heredocs) with subcommand `hook` and
+   argument `claude`, while ignoring comments, quoted heredoc bodies, query builtins (`command -v helio`),
+   other helio subcommands (`helio ask hook claude`), and non-helio argument text. */
+static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth) {
+    if (!s || n < 5 || depth >= 16) return false;
     size_t pos = 0;
     bool at_cmd = true;
     bool skip_next_word = false;
     int want_heredoc = 0; /* 1: <<, 2: <<- */
     char *hd_delims[8] = {0};
     bool hd_strip[8] = {0};
+    bool hd_expand[8] = {0};
     size_t hd_count = 0;
     enum { WRAP_NONE, WRAP_TIMEOUT, WRAP_ENV, WRAP_COMMAND, WRAP_NICE, WRAP_TIME } wrap = WRAP_NONE;
-    int helio_stage = 0; /* 0: not in helio cmd; 1: in helio cmd; 2: saw "hook" arg */
+    int helio_stage = 0; /* 0: not helio; 1: expecting subcommand; 2: saw "hook", expecting "claude" */
     text tok = {0};
     bool result = false;
     for (;;) {
         bool quoted_before_eq = false;
+        bool any_quote = false;
         bool was_nl = false;
-        int kind = next_shell_token(s, n, &pos, &tok, &quoted_before_eq, &was_nl);
+        bool subst_hit = false;
+        int kind = next_shell_token(s, n, &pos, &tok, &quoted_before_eq, &any_quote, &was_nl, &subst_hit, depth);
+        if (subst_hit) {
+            result = true;
+            break;
+        }
         if (kind == 0 || tok.failed) break;
         if (kind == 2) {
             if (was_nl && hd_count > 0) {
                 for (size_t i = 0; i < hd_count; i++) {
-                    skip_heredoc_body(s, n, &pos, hd_delims[i], hd_strip[i]);
+                    if (!result && skip_heredoc_body(s, n, &pos, hd_delims[i], hd_strip[i], hd_expand[i], depth))
+                        result = true;
                     p_free(hd_delims[i]);
                     hd_delims[i] = NULL;
                 }
                 hd_count = 0;
+                if (result) break;
             }
             at_cmd = true;
             skip_next_word = false;
@@ -321,6 +473,7 @@ static bool command_mentions_helio(const char *s, size_t n) {
                 if (d) {
                     hd_delims[hd_count] = d;
                     hd_strip[hd_count] = (want_heredoc == 2);
+                    hd_expand[hd_count] = !any_quote;
                     hd_count++;
                 }
             }
@@ -332,15 +485,25 @@ static bool command_mentions_helio(const char *s, size_t n) {
             continue;
         }
         if (helio_stage == 1) {
+            /* Skip global helio flags before the subcommand; first positional word MUST be "hook". */
+            if (w[0] == '-') {
+                if (helio_opt_takes_value(w)) skip_next_word = true;
+                continue;
+            }
             if (same(w, "hook")) helio_stage = 2;
+            else helio_stage = 0; /* Another subcommand such as `helio ask hook claude`. */
             continue;
         }
         if (helio_stage == 2) {
+            if (w[0] == '-') {
+                if (helio_opt_takes_value(w)) skip_next_word = true;
+                continue;
+            }
             if (same(w, "claude")) {
                 result = true;
                 break;
             }
-            helio_stage = same(w, "hook") ? 2 : 1;
+            helio_stage = 0;
             continue;
         }
         if (!at_cmd) continue;
@@ -424,6 +587,10 @@ static bool command_mentions_helio(const char *s, size_t n) {
     for (size_t i = 0; i < hd_count; i++) p_free(hd_delims[i]);
     text_free(&tok);
     return result;
+}
+
+static bool command_mentions_helio(const char *s, size_t n) {
+    return command_mentions_helio_depth(s, n, 0);
 }
 
 static bool node_str_eq(const json_node *n, const char *s) {

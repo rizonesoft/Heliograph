@@ -16712,7 +16712,25 @@ class Wiring(unittest.TestCase):
                 "quoted_env_assign_and_heredoc",
                 self._settings_json(
                     ss_entries=[{"hooks": [{"type": "command", "command": 'HELIO_STORE="$HOME/store" helio hook claude', "timeout": 5}]}],
-                    up_entries=[{"hooks": [{"type": "command", "command": "cat <<'EOF'\nhelio hook claude\nEOF", "timeout": 5}]}],
+                    up_entries=[{"hooks": [{"type": "command", "command": "cat <<'EOF'\n$(helio hook claude)\nEOF", "timeout": 5}]}],
+                ),
+                "edited",
+                "missing",
+            ),
+            (
+                "cmd_subst_and_other_subcmd",
+                self._settings_json(
+                    ss_entries=[{"hooks": [{"type": "command", "command": "printf '%s\\n' \"$(helio hook claude)\"", "timeout": 5}]}],
+                    up_entries=[{"hooks": [{"type": "command", "command": "helio ask hook claude </dev/null", "timeout": 5}]}],
+                ),
+                "edited",
+                "missing",
+            ),
+            (
+                "unquoted_heredoc_subst",
+                self._settings_json(
+                    ss_entries=[{"hooks": [{"type": "command", "command": "cat <<EOF\n$(helio hook claude)\nEOF", "timeout": 5}]}],
+                    up_entries=[{"hooks": [{"type": "command", "command": "printf '%s\\n' '$(helio hook claude)'", "timeout": 5}]}],
                 ),
                 "edited",
                 "missing",
