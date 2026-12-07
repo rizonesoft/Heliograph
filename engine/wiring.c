@@ -568,6 +568,7 @@ static bool env_s_escape_char(char nx, char *out) {
 typedef struct {
     char *name;
     char *val;
+    bool exported;
 } env_binding;
 
 typedef struct {
@@ -593,83 +594,21 @@ static void env_table_free(env_table *t) {
     t->cap = 0;
 }
 
-static void env_table_set(env_table *t, const char *assign) {
-    if (!t || !assign) return;
-    const char *eq = NULL;
-    for (const char *p = assign; *p; p++) {
-        if (*p == '=') {
-            eq = p;
-            break;
-        }
-    }
-    if (!eq || eq == assign) return;
-    size_t nlen = (size_t)(eq - assign);
-    const char *v = eq + 1;
-    size_t vlen = len(v);
-    for (size_t i = 0; i < t->count; i++) {
-        if (len(t->items[i].name) == nlen && bytes_contain(t->items[i].name, nlen, assign, nlen)) {
-            char *nv = copy(v, vlen);
-            if (nv) {
-                p_free(t->items[i].val);
-                t->items[i].val = nv;
-            }
-            return;
-        }
-    }
-    if (t->count == t->cap) {
-        size_t ncap = t->cap ? t->cap * 2 : 8;
-        env_binding *ni = (env_binding *)p_alloc(ncap * sizeof(env_binding));
-        if (!ni) return;
-        if (t->count > 0) memcpy(ni, t->items, t->count * sizeof(env_binding));
-        p_free(t->items);
-        t->items = ni;
-        t->cap = ncap;
-    }
-    char *kn = copy(assign, nlen);
-    char *kv = copy(v, vlen);
-    if (!kn || !kv) {
-        p_free(kn);
-        p_free(kv);
-        return;
-    }
-    t->items[t->count].name = kn;
-    t->items[t->count].val = kv;
-    t->count++;
-}
-
-static const char *env_table_get(const env_table *t, const char *name, size_t nlen) {
-    if (!t || !name || !nlen) return NULL;
-    for (size_t i = 0; i < t->count; i++) {
-        if (len(t->items[i].name) == nlen && bytes_contain(t->items[i].name, nlen, name, nlen))
-            return t->items[i].val;
-    }
-    return NULL;
-}
-
-static void env_table_unset(env_table *t, const char *name) {
-    if (!t || !name || !*name) return;
-    size_t nlen = len(name);
-    for (size_t i = 0; i < t->count; i++) {
-        if (len(t->items[i].name) == nlen && bytes_contain(t->items[i].name, nlen, name, nlen)) {
-            p_free(t->items[i].name);
-            p_free(t->items[i].val);
-            for (size_t j = i + 1; j < t->count; j++) t->items[j - 1] = t->items[j];
-            t->count--;
-            return;
-        }
-    }
-}
-
-static void env_table_set_kv(env_table *t, const char *name, size_t nlen, const char *val) {
+static void env_table_set_ex(env_table *t, const char *name, size_t nlen, const char *val,
+                             bool mark_exported, bool clear_exported) {
     if (!t || !name || !nlen) return;
     size_t vlen = val ? len(val) : 0;
     for (size_t i = 0; i < t->count; i++) {
         if (len(t->items[i].name) == nlen && bytes_contain(t->items[i].name, nlen, name, nlen)) {
-            char *nv = copy(val ? val : "", vlen);
-            if (nv) {
-                p_free(t->items[i].val);
-                t->items[i].val = nv;
+            if (val != NULL) {
+                char *nv = copy(val, vlen);
+                if (nv) {
+                    p_free(t->items[i].val);
+                    t->items[i].val = nv;
+                }
             }
+            if (mark_exported) t->items[i].exported = true;
+            if (clear_exported) t->items[i].exported = false;
             return;
         }
     }
@@ -691,17 +630,69 @@ static void env_table_set_kv(env_table *t, const char *name, size_t nlen, const 
     }
     t->items[t->count].name = kn;
     t->items[t->count].val = kv;
+    t->items[t->count].exported = mark_exported && !clear_exported;
     t->count++;
 }
 
-static void env_table_merge(env_table *dst, const env_table *src) {
+static void env_table_set(env_table *t, const char *assign) {
+    if (!t || !assign) return;
+    const char *eq = NULL;
+    for (const char *p = assign; *p; p++) {
+        if (*p == '=') {
+            eq = p;
+            break;
+        }
+    }
+    if (!eq || eq == assign) return;
+    env_table_set_ex(t, assign, (size_t)(eq - assign), eq + 1, false, false);
+}
+
+static void env_table_export_assign(env_table *t, const char *assign) {
+    if (!t || !assign) return;
+    const char *eq = NULL;
+    for (const char *p = assign; *p; p++) {
+        if (*p == '=') {
+            eq = p;
+            break;
+        }
+    }
+    if (!eq || eq == assign) return;
+    env_table_set_ex(t, assign, (size_t)(eq - assign), eq + 1, true, false);
+}
+
+static const char *env_table_get(const env_table *t, const char *name, size_t nlen, bool exported_only) {
+    if (!t || !name || !nlen) return NULL;
+    for (size_t i = 0; i < t->count; i++) {
+        if (len(t->items[i].name) == nlen && bytes_contain(t->items[i].name, nlen, name, nlen)) {
+            if (exported_only && !t->items[i].exported) return NULL;
+            return t->items[i].val;
+        }
+    }
+    return NULL;
+}
+
+static void env_table_unset(env_table *t, const char *name) {
+    if (!t || !name || !*name) return;
+    size_t nlen = len(name);
+    for (size_t i = 0; i < t->count; i++) {
+        if (len(t->items[i].name) == nlen && bytes_contain(t->items[i].name, nlen, name, nlen)) {
+            p_free(t->items[i].name);
+            p_free(t->items[i].val);
+            for (size_t j = i + 1; j < t->count; j++) t->items[j - 1] = t->items[j];
+            t->count--;
+            return;
+        }
+    }
+}
+
+static void env_table_merge_preserve_export(env_table *dst, const env_table *src) {
     if (!dst || !src) return;
     for (size_t i = 0; i < src->count; i++)
-        env_table_set_kv(dst, src->items[i].name, len(src->items[i].name), src->items[i].val);
+        env_table_set_ex(dst, src->items[i].name, len(src->items[i].name), src->items[i].val, false, false);
 }
 
 static bool env_s_expand_var(const char *s, size_t n, size_t *i, text *cur,
-                             const env_table *cmd_env, const env_table *exported_env) {
+                             const env_table *cmd_env, const env_table *shell_vars) {
     /* GNU env -S expands ${VARNAME} outside single quotes; invalid ${...} is a syntax error. */
     size_t j = *i + 2;
     if (j >= n) return false;
@@ -715,8 +706,8 @@ static bool env_s_expand_var(const char *s, size_t n, size_t *i, text *cur,
         j++;
     }
     if (j >= n || s[j] != '}') return false;
-    const char *val = env_table_get(cmd_env, s + start, j - start);
-    if (!val) val = env_table_get(exported_env, s + start, j - start);
+    const char *val = env_table_get(cmd_env, s + start, j - start, false);
+    if (!val) val = env_table_get(shell_vars, s + start, j - start, true);
     if (val && *val) add_bytes(cur, val, len(val));
     *i = j + 1;
     return true;
@@ -853,7 +844,6 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
     word_queue queued = {0};
     env_table cmd_env = {0};
     env_table shell_vars = {0};
-    env_table exported_env = {0};
     bool cmd_has_word = false;
     enum {
         WRAP_NONE, WRAP_TIMEOUT, WRAP_ENV, WRAP_ENV_SPLIT, WRAP_COMMAND,
@@ -900,8 +890,8 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
                 if (result) break;
             }
             if (!cmd_has_word && cmd_env.count > 0) {
-                /* Bare shell variable assignments (e.g. `HELIOSHELL=bash; export HELIOSHELL`). */
-                env_table_merge(&shell_vars, &cmd_env);
+                /* Bare shell assignments update shell_vars while preserving any existing export flag. */
+                env_table_merge_preserve_export(&shell_vars, &cmd_env);
             }
             at_cmd = true;
             cmd_has_word = false;
@@ -1037,24 +1027,21 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
                 continue;
             }
             if (export_remove) {
-                env_table_unset(&exported_env, w);
+                env_table_set_ex(&shell_vars, w, len(w), NULL, false, true);
             } else if (is_env_assign(w)) {
-                env_table_set(&exported_env, w);
-                env_table_set(&shell_vars, w);
+                env_table_export_assign(&shell_vars, w);
             } else {
-                const char *v = env_table_get(&shell_vars, w, len(w));
-                if (v) env_table_set_kv(&exported_env, w, len(w), v);
+                env_table_set_ex(&shell_vars, w, len(w), NULL, true, false);
             }
             continue;
         }
         if (wrap == WRAP_UNSET) {
             if (same(w, "--") || w[0] == '-') continue;
-            env_table_unset(&exported_env, w);
             env_table_unset(&shell_vars, w);
             continue;
         }
         if (wrap == WRAP_ENV_SPLIT) {
-            if (env_split_string(w, &queued, &cmd_env, &exported_env)) {
+            if (env_split_string(w, &queued, &cmd_env, &shell_vars)) {
                 wrap = WRAP_ENV;
             } else {
                 wrap = WRAP_NONE;
@@ -1078,7 +1065,7 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
                 continue;
             }
             if (len(w) > 15 && bytes_contain(w, 15, "--split-string=", 15)) {
-                if (!env_split_string(w + 15, &queued, &cmd_env, &exported_env)) {
+                if (!env_split_string(w + 15, &queued, &cmd_env, &shell_vars)) {
                     wrap = WRAP_NONE;
                     at_cmd = false;
                 }
@@ -1088,7 +1075,7 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
                 for (const char *f = w + 1; *f; f++) {
                     if (*f == 'S') {
                         if (f[1] != '\0') {
-                            if (!env_split_string(f + 1, &queued, &cmd_env, &exported_env)) {
+                            if (!env_split_string(f + 1, &queued, &cmd_env, &shell_vars)) {
                                 wrap = WRAP_NONE;
                                 at_cmd = false;
                             }
@@ -1209,7 +1196,6 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
     word_queue_free(&queued);
     env_table_free(&cmd_env);
     env_table_free(&shell_vars);
-    env_table_free(&exported_env);
     text_free(&tok);
     return result;
 }

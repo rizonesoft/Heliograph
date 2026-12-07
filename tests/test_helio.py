@@ -16848,7 +16848,9 @@ class Wiring(unittest.TestCase):
             (
                 "export_env_split_and_invalid_escape",
                 self._settings_json(
-                    ss_entries=[{"hooks": [{"type": "command", "command": "export HELIOSHELL=bash; /usr/bin/env -S '${HELIOSHELL} -c' 'helio hook claude'", "timeout": 5}]}],
+                    ss_entries=[
+                        {"hooks": [{"type": "command", "command": "export HELIOSHELL=false; HELIOSHELL=bash; /usr/bin/env -S '${HELIOSHELL} -c' 'helio hook claude'", "timeout": 5}]},
+                    ],
                     up_entries=[{"hooks": [{"type": "command", "command": "/usr/bin/env -S 'bash -c \"helio hook claude #\\q\"'", "timeout": 5}]}],
                 ),
                 "edited",
