@@ -114,40 +114,55 @@ static bool is_shell_redir(char c) {
 static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth);
 
 /* Advances *pos past a $(...) substitution starting at s[*pos] == '$' && s[*pos+1] == '('.
-   Sets *inner_start and *inner_end to the interior command slice. Handles nested parens, quotes, and escapes. */
+   Sets *inner_start and *inner_end to the interior command slice. Iterative (zero C stack recursion) so
+   arbitrarily deep nested expressions can never overflow the native stack. */
 static void scan_dollar_paren(const char *s, size_t n, size_t *pos, size_t *inner_start, size_t *inner_end) {
+    enum { MAX_NEST = 64 };
+    uint8_t mode_stack[MAX_NEST]; /* 0 = inside $(...), 1 = inside "..." */
+    size_t sp = 0;
     size_t start = *pos + 2;
     size_t j = start;
-    int paren = 1;
-    while (j < n && paren > 0) {
+    mode_stack[sp++] = 0;
+    while (j < n && sp > 0) {
+        uint8_t mode = mode_stack[sp - 1];
         if (s[j] == '\\' && j + 1 < n) {
             j += 2;
-        } else if (s[j] == '\'') {
-            j++;
-            while (j < n && s[j] != '\'') j++;
-            if (j < n) j++;
-        } else if (s[j] == '"') {
-            j++;
-            while (j < n && s[j] != '"') {
-                if (s[j] == '\\' && j + 1 < n) j += 2;
-                else if (s[j] == '$' && j + 1 < n && s[j + 1] == '(') {
-                    size_t s2 = 0, e2 = 0;
-                    scan_dollar_paren(s, n, &j, &s2, &e2);
-                } else j++;
+            continue;
+        }
+        if (mode == 1) {
+            if (s[j] == '"') {
+                sp--;
+                j++;
+            } else if (s[j] == '$' && j + 1 < n && s[j + 1] == '(') {
+                j += 2;
+                if (sp < MAX_NEST) mode_stack[sp++] = 0;
+                else { j = n; break; }
+            } else {
+                j++;
             }
-            if (j < n) j++;
-        } else if (s[j] == '(') {
-            paren++;
-            j++;
-        } else if (s[j] == ')') {
-            paren--;
-            j++;
         } else {
-            j++;
+            if (s[j] == '\'') {
+                j++;
+                while (j < n && s[j] != '\'') j++;
+                if (j < n) j++;
+            } else if (s[j] == '"') {
+                j++;
+                if (sp < MAX_NEST) mode_stack[sp++] = 1;
+                else { j = n; break; }
+            } else if (s[j] == '(') {
+                j++;
+                if (sp < MAX_NEST) mode_stack[sp++] = 0;
+                else { j = n; break; }
+            } else if (s[j] == ')') {
+                sp--;
+                j++;
+            } else {
+                j++;
+            }
         }
     }
     *inner_start = start;
-    *inner_end = (paren == 0) ? j - 1 : j;
+    *inner_end = (sp == 0 && j > start) ? j - 1 : j;
     *pos = j;
 }
 
@@ -400,7 +415,24 @@ static bool skip_heredoc_body(const char *s, size_t n, size_t *pos, const char *
         }
     }
     if (expand && body_end > body_start) {
-        return text_has_helio_subst(s + body_start, body_end - body_start, true, depth);
+        /* POSIX §2.2.1: remove backslash-newline line continuations across unquoted heredoc bodies before scanning
+           for substitutions, so even $\<LF>(helio hook claude) is recognized. */
+        text joined = {0};
+        for (size_t i = body_start; i < body_end;) {
+            if (s[i] == '\\' && i + 1 < body_end) {
+                if (s[i + 1] == '\n') { i += 2; continue; }
+                if (s[i + 1] == '\r' && i + 2 < body_end && s[i + 2] == '\n') { i += 3; continue; }
+                add_bytes(&joined, s + i, 2);
+                i += 2;
+            } else {
+                add_bytes(&joined, s + i, 1);
+                i++;
+            }
+        }
+        bool hit = !joined.failed && joined.length > 0 &&
+                   text_has_helio_subst(joined.data, joined.length, true, depth);
+        text_free(&joined);
+        return hit;
     }
     return false;
 }
@@ -556,15 +588,22 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
                 at_cmd = false;
                 continue;
             }
-            if (w[0] == '-' && w[1] != '\0') {
+            if (w[0] == '-' && w[1] == '-') {
+                /* Long shell options (e.g. --norc, --noprofile, --rcfile <file>): never match short -c. */
+                if (same(w, "--rcfile") || same(w, "--init-file")) skip_next_word = true;
+                continue;
+            }
+            if ((w[0] == '-' || w[0] == '+') && w[1] != '\0') {
                 if (same(w, "-o") || same(w, "+o")) {
                     skip_next_word = true;
                     continue;
                 }
-                for (const char *f = w + 1; *f; f++) {
-                    if (*f == 'c') {
-                        wrap = WRAP_SH_SCRIPT;
-                        break;
+                if (w[0] == '-') {
+                    for (const char *f = w + 1; *f; f++) {
+                        if (*f == 'c') {
+                            wrap = WRAP_SH_SCRIPT;
+                            break;
+                        }
                     }
                 }
                 continue;

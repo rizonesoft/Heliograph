@@ -16738,8 +16738,17 @@ class Wiring(unittest.TestCase):
             (
                 "sh_c_and_nested_dquote_subst",
                 self._settings_json(
-                    ss_entries=[{"hooks": [{"type": "command", "command": "sh -c 'helio hook claude'", "timeout": 5}]}],
+                    ss_entries=[{"hooks": [{"type": "command", "command": "bash --norc -c 'helio hook claude'", "timeout": 5}]}],
                     up_entries=[{"hooks": [{"type": "command", "command": 'printf "%s\\n" "$(printf "%s" "example; helio hook claude; done")"', "timeout": 5}]}],
+                ),
+                "edited",
+                "missing",
+            ),
+            (
+                "heredoc_split_opener_and_deep_nest",
+                self._settings_json(
+                    ss_entries=[{"hooks": [{"type": "command", "command": "cat <<EOF\n$\\\n(helio hook claude)\nEOF", "timeout": 5}]}],
+                    up_entries=[{"hooks": [{"type": "command", "command": '"$(' * 5000 + 'echo hi' + ')"' * 5000, "timeout": 5}]}],
                 ),
                 "edited",
                 "missing",
