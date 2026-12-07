@@ -17107,6 +17107,8 @@ class Wiring(unittest.TestCase):
             ("- [inbox]: /docs/inbox\n  Messages: use helio\n", "edited"),
             ("- [helio]: /docs/helio\n  Messages: use inbox\n", "missing"),
             ("- [Messages]: /helio\n", "missing"),
+            ("- [" + ("\u754c" * 334) + "]: /docs\n  Messages: use helio\n", "edited"),
+            (("- " * 20000) + "item\n" + ("\n" * 50000), "missing"),
         ):
             (f_rule / "AGENTS.md").write_text(md_body, encoding="utf-8")
             r = self._classify(f_rule)

@@ -1918,13 +1918,14 @@ static size_t md_skip_link_ref_defs(const char *p, size_t n) {
         while (i < n && (p[i] == ' ' || p[i] == '\t')) i++;
         if (i >= n || p[i] != '[') break;
         i++;
-        /* Link label: 1..999 chars, at least one non-whitespace, no unescaped '[' or ']'. */
-        size_t lstart = i;
+        /* Link label: 1..999 Unicode characters, at least one non-whitespace, no unescaped '[' or ']'. */
+        size_t lchars = 0;
         bool has_nonspace = false;
         bool closed = false;
-        while (i < n && (i - lstart) <= 999) {
+        while (i < n && lchars <= 999) {
             if (p[i] == '\\' && i + 1 < n && md_is_ascii_punct(p[i + 1])) {
                 has_nonspace = true;
+                lchars += 2;
                 i += 2;
                 continue;
             }
@@ -1935,9 +1936,10 @@ static size_t md_skip_link_ref_defs(const char *p, size_t n) {
                 break;
             }
             if (p[i] != ' ' && p[i] != '\t' && p[i] != '\n') has_nonspace = true;
+            if (((unsigned char)p[i] & 0xC0) != 0x80) lchars++;
             i++;
         }
-        if (!closed || !has_nonspace || i >= n || p[i] != ':') break;
+        if (!closed || lchars > 999 || !has_nonspace || i >= n || p[i] != ':') break;
         i++;
         /* Optional spaces/tabs and at most one line ending before destination. */
         while (i < n && (p[i] == ' ' || p[i] == '\t')) i++;
@@ -2205,6 +2207,8 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
     md_cont *stack = NULL;
     size_t depth = 0;
     size_t stack_cap = 0;
+    size_t first_bq = SIZE_MAX;
+    size_t first_list = SIZE_MAX;
     bool stack_oom = false;
     md_leaf_kind leaf_kind = MD_LEAF_NONE;
     char fence_ch = 0;
@@ -2227,25 +2231,33 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
         const char *line = data + start;
         size_t llen = end - start;
 
-        /* CommonMark 0.31.2 Appendix A Step 1: match open containers (blockquotes and list items). */
+        /* CommonMark 0.31.2 Appendix A Step 1: match open containers (blockquotes and list items).
+           Fast O(1) path for blank lines: a blank line matches every open list item up to the first blockquote. */
         size_t cur_idx = 0;
         size_t cur_col = 0;
         size_t matched = 0;
-        while (matched < depth) {
-            if (stack[matched].is_bq) {
-                if (!md_consume_bq_marker(line, llen, &cur_idx, &cur_col)) break;
-                matched++;
-            } else {
-                size_t ns = 0;
-                size_t ns_col = md_peek_indent(line, llen, cur_idx, cur_col, &ns);
-                if (ns >= llen) {
-                    matched++;
-                } else if (ns_col >= cur_col + stack[matched].width) {
-                    md_advance_to_col(line, llen, &cur_idx, &cur_col, cur_col + stack[matched].width);
-                    stack[matched].empty_list = false;
+        size_t line_ns = 0;
+        md_peek_indent(line, llen, 0, 0, &line_ns);
+        if (line_ns >= llen) {
+            matched = (first_bq < depth) ? first_bq : depth;
+            cur_idx = llen;
+        } else {
+            while (matched < depth) {
+                if (stack[matched].is_bq) {
+                    if (!md_consume_bq_marker(line, llen, &cur_idx, &cur_col)) break;
                     matched++;
                 } else {
-                    break;
+                    size_t ns = 0;
+                    size_t ns_col = md_peek_indent(line, llen, cur_idx, cur_col, &ns);
+                    if (ns >= llen) {
+                        matched++;
+                    } else if (ns_col >= cur_col + stack[matched].width) {
+                        md_advance_to_col(line, llen, &cur_idx, &cur_col, cur_col + stack[matched].width);
+                        stack[matched].empty_list = false;
+                        matched++;
+                    } else {
+                        break;
+                    }
                 }
             }
         }
@@ -2271,6 +2283,8 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
                         if (html_kind == 6 || html_kind == 7) {
                             leaf_kind = MD_LEAF_NONE;
                             while (depth > 0 && !stack[depth - 1].is_bq && stack[depth - 1].empty_list) depth--;
+                            if (depth <= first_bq) first_bq = SIZE_MAX;
+                            if (depth <= first_list) first_list = SIZE_MAX;
                         }
                         continue;
                     }
@@ -2283,6 +2297,8 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
             /* Enclosing container closed: close the open fence or HTML block and parse this line at matched depth. */
             leaf_kind = MD_LEAF_NONE;
             depth = matched;
+            if (depth <= first_bq) first_bq = SIZE_MAX;
+            if (depth <= first_list) first_list = SIZE_MAX;
         }
 
         /* CommonMark Appendix A Step 3: blank line, lazy paragraph continuation, or new containers/leaves. */
@@ -2304,6 +2320,8 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
             depth = matched;
             /* CommonMark §5.2 Rule 3: an empty list item cannot begin with a blank line. */
             while (depth > 0 && !stack[depth - 1].is_bq && stack[depth - 1].empty_list) depth--;
+            if (depth <= first_bq) first_bq = SIZE_MAX;
+            if (depth <= first_list) first_list = SIZE_MAX;
             if (active.failed) break;
             continue;
         }
@@ -2320,6 +2338,8 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
                 continue;
             }
             depth = matched;
+            if (depth <= first_bq) first_bq = SIZE_MAX;
+            if (depth <= first_list) first_list = SIZE_MAX;
             continue;
         }
 
@@ -2362,6 +2382,8 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
 
         /* Commit unmatched container close and flush any open paragraph. */
         depth = matched;
+        if (depth <= first_bq) first_bq = SIZE_MAX;
+        if (depth <= first_list) first_list = SIZE_MAX;
         if (leaf_kind == MD_LEAF_PARA) {
             if (para_operative) {
                 flush_agents_paragraph(&para, para_in_list, para_lines, para_raw_line, para_raw_len,
@@ -2395,6 +2417,7 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
                     stack_oom = true;
                     break;
                 }
+                if (first_bq == SIZE_MAX) first_bq = depth - 1;
                 continue;
             }
             if (md_is_thematic_break(line + ns_idx, llen - ns_idx)) {
@@ -2408,6 +2431,7 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
                 stack_oom = true;
                 break;
             }
+            if (first_list == SIZE_MAX) first_list = depth - 1;
             cur_idx = cidx;
             cur_col = ccol;
             if (mk == 2) {
@@ -2449,12 +2473,8 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
         if (md_is_atx_heading(leaf, leaf_len)) continue;
 
         /* Start a new paragraph leaf; only paragraphs outside blockquotes are operative. */
-        bool has_bq = false;
-        bool has_list = false;
-        for (size_t k = 0; k < depth; k++) {
-            if (stack[k].is_bq) has_bq = true;
-            else has_list = true;
-        }
+        bool has_bq = (first_bq < depth);
+        bool has_list = (first_list < depth);
         leaf_kind = MD_LEAF_PARA;
         para_operative = !has_bq;
         para_in_list = !has_bq && has_list;
