@@ -1836,6 +1836,68 @@ static bool md_html_block_ends(const char *s, size_t n, int kind) {
     return false; /* Type 6 ends on a blank line. */
 }
 
+static bool md_bq_opens_para(const char *leaf, size_t leaf_len, bool prev_bq_para) {
+    size_t i = 0;
+    size_t col = 0;
+    while (i < leaf_len) {
+        size_t s = i;
+        size_t c = col;
+        while (s < leaf_len && (leaf[s] == ' ' || leaf[s] == '\t') && (c - col) < 4) {
+            if (leaf[s] == ' ') c++;
+            else c += 4 - (c % 4);
+            s++;
+        }
+        if (s >= leaf_len || leaf[s] != '>' || (c - col) >= 4) break;
+        i = s + 1;
+        col = c + 1;
+        if (i < leaf_len && leaf[i] == ' ') {
+            i++;
+            col++;
+        } else if (i < leaf_len && leaf[i] == '\t') {
+            /* Optional space consumed from tab stop; leave remainder as indent if tab > 1 col. */
+            size_t step = 4 - (col % 4);
+            if (step == 1) {
+                i++;
+                col++;
+            } else {
+                col++;
+            }
+        }
+    }
+    size_t after_bq_col = col;
+    while (i < leaf_len && (leaf[i] == ' ' || leaf[i] == '\t')) {
+        if (leaf[i] == ' ') col++;
+        else col += 4 - (col % 4);
+        i++;
+    }
+    if (i >= leaf_len) return false;
+    if (col - after_bq_col >= 4) return prev_bq_para;
+
+    /* Peel any nested list markers inside the blockquote. */
+    size_t cur_idx = i;
+    size_t cur_col = col;
+    bool in_bq_list = false;
+    for (;;) {
+        if (md_is_thematic_break(leaf + cur_idx, leaf_len - cur_idx)) return false;
+        size_t cidx = 0, ccol = 0;
+        int mk = md_parse_list_item(leaf, leaf_len, cur_idx, cur_col, &cidx, &ccol, NULL);
+        if (mk == 0) break;
+        in_bq_list = true;
+        if (mk == 2 || mk == 3) return false;
+        cur_idx = cidx;
+        cur_col = ccol;
+    }
+    const char *btext = leaf + cur_idx;
+    size_t blen = leaf_len - cur_idx;
+    if (blen == 0) return false;
+    if (md_is_thematic_break(btext, blen)) return false;
+    if (md_fence_marker(btext, blen, NULL, NULL, NULL)) return false;
+    if (md_is_atx_heading(btext, blen)) return false;
+    if (md_html_block_start(btext, blen, in_bq_list || !prev_bq_para) != 0) return false;
+    if (prev_bq_para && !in_bq_list && md_is_setext_underline(btext, blen)) return false;
+    return true;
+}
+
 static bool is_operative_edited_messages_rule(const char *content, size_t len_rem) {
     if (len_rem < 9 || !bytes_contain(content, 9, "Messages:", 9)) return false;
     return bytes_contain_ci(content + 9, len_rem - 9, "helio", 5);
@@ -2145,6 +2207,7 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
             para_raw_len = 0;
             if (active.failed) break;
         }
+        bool prev_bq = in_blockquote;
         in_blockquote = false;
         if (starts_setext) {
             empty_pushed = 0;
@@ -2207,17 +2270,7 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
         }
         if (md_is_atx_heading(leaf, leaf_len)) continue;
         if (leaf_len > 0 && leaf[0] == '>') {
-            size_t b = 0;
-            while (b < leaf_len && leaf[b] == '>') {
-                b++;
-                if (b < leaf_len && (leaf[b] == ' ' || leaf[b] == '\t')) b++;
-            }
-            while (b < leaf_len && (leaf[b] == ' ' || leaf[b] == '\t')) b++;
-            const char *btext = leaf + b;
-            size_t blen = leaf_len - b;
-            in_blockquote = (blen > 0 && !md_is_atx_heading(btext, blen) &&
-                             !md_is_thematic_break(btext, blen) &&
-                             !md_fence_marker(btext, blen, NULL, NULL, NULL));
+            in_blockquote = md_bq_opens_para(leaf, leaf_len, prev_bq && !is_list);
             continue;
         }
 
