@@ -1700,67 +1700,83 @@ static bool md_tag_eq_ci(const char *s, size_t n, const char *lit) {
     return i == n;
 }
 
-/* CommonMark 0.31.2 §4.6 HTML block Type 7: complete open or closing tag followed only by optional spaces/tabs.
-   Cannot interrupt an open paragraph. */
-static bool md_is_html_type7_line(const char *s, size_t n) {
-    if (n < 3 || s[0] != '<') return false;
+/* CommonMark 0.31.2 §6.6 open tag matcher starting at s[0] == '<'.
+   Returns the byte length of the matched open tag (including '>'), or 0 if not a valid open tag.
+   Uses precomputed last_gt/last_dq/last_sq positions in the enclosing paragraph (relative to s)
+   so unclosed tags or quotes fail in O(1) without quadratic rescanning. */
+static size_t md_match_html_open_tag(const char *s, size_t n, bool allow_nl,
+                                     size_t rem_last_gt, size_t rem_last_dq, size_t rem_last_sq) {
+    if (n < 3 || s[0] != '<' || rem_last_gt == 0) return 0;
     size_t i = 1;
-    bool closing = false;
-    if (s[i] == '/') {
-        closing = true;
-        i++;
-    }
-    if (i >= n || !((s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z'))) return false;
+    if (!((s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z'))) return 0;
     i++;
     while (i < n && ((s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z') ||
                      (s[i] >= '0' && s[i] <= '9') || s[i] == '-')) {
         i++;
     }
-    if (closing) {
+    while (i < n) {
+        size_t ws = i;
+        while (i < n && (s[i] == ' ' || s[i] == '\t' || (allow_nl && s[i] == '\n'))) i++;
+        if (i < n && s[i] == '>') return i + 1;
+        if (i + 1 < n && s[i] == '/' && s[i + 1] == '>') return i + 2;
+        if (i == ws || i >= n || i > rem_last_gt) return 0;
+        char c = s[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == ':')) return 0;
+        i++;
+        while (i < n && ((s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z') ||
+                         (s[i] >= '0' && s[i] <= '9') || s[i] == '_' || s[i] == '.' ||
+                         s[i] == ':' || s[i] == '-')) {
+            i++;
+        }
+        size_t saved = i;
+        while (i < n && (s[i] == ' ' || s[i] == '\t' || (allow_nl && s[i] == '\n'))) i++;
+        if (i < n && s[i] == '=') {
+            i++;
+            while (i < n && (s[i] == ' ' || s[i] == '\t' || (allow_nl && s[i] == '\n'))) i++;
+            if (i >= n) return 0;
+            if (s[i] == '"' || s[i] == '\'') {
+                char q = s[i];
+                size_t qlim = (q == '"') ? rem_last_dq : rem_last_sq;
+                if (i >= qlim) return 0;
+                i++;
+                while (i < n && s[i] != q) i++;
+                if (i >= n) return 0;
+                i++;
+            } else {
+                size_t vstart = i;
+                while (i < n && s[i] != ' ' && s[i] != '\t' && s[i] != '\n' &&
+                       s[i] != '"' && s[i] != '\'' && s[i] != '=' &&
+                       s[i] != '<' && s[i] != '>' && s[i] != '`') {
+                    i++;
+                }
+                if (i == vstart) return 0;
+            }
+        } else {
+            i = saved;
+        }
+    }
+    return 0;
+}
+
+/* CommonMark 0.31.2 §4.6 HTML block Type 7: complete open or closing tag followed only by optional spaces/tabs.
+   Cannot interrupt an open paragraph. */
+static bool md_is_html_type7_line(const char *s, size_t n) {
+    if (n < 3 || s[0] != '<') return false;
+    size_t i = 0;
+    if (s[1] == '/') {
+        i = 2;
+        if (i >= n || !((s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z'))) return false;
+        i++;
+        while (i < n && ((s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z') ||
+                         (s[i] >= '0' && s[i] <= '9') || s[i] == '-')) {
+            i++;
+        }
         while (i < n && (s[i] == ' ' || s[i] == '\t')) i++;
         if (i >= n || s[i] != '>') return false;
         i++;
     } else {
-        /* Optional attributes per CommonMark §6.6 open tag. */
-        while (i < n) {
-            size_t ws = i;
-            while (i < n && (s[i] == ' ' || s[i] == '\t')) i++;
-            if (i < n && s[i] == '>') { i++; break; }
-            if (i + 1 < n && s[i] == '/' && s[i + 1] == '>') { i += 2; break; }
-            if (i == ws || i >= n) return false;
-            /* Attribute name: [A-Za-z_:][A-Za-z0-9_.:-]* */
-            char c = s[i];
-            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == ':')) return false;
-            i++;
-            while (i < n && ((s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z') ||
-                             (s[i] >= '0' && s[i] <= '9') || s[i] == '_' || s[i] == '.' ||
-                             s[i] == ':' || s[i] == '-')) {
-                i++;
-            }
-            size_t saved = i;
-            while (i < n && (s[i] == ' ' || s[i] == '\t')) i++;
-            if (i < n && s[i] == '=') {
-                i++;
-                while (i < n && (s[i] == ' ' || s[i] == '\t')) i++;
-                if (i >= n) return false;
-                if (s[i] == '\'' || s[i] == '"') {
-                    char q = s[i++];
-                    while (i < n && s[i] != q) i++;
-                    if (i >= n) return false;
-                    i++;
-                } else {
-                    size_t vstart = i;
-                    while (i < n && s[i] != ' ' && s[i] != '\t' && s[i] != '"' && s[i] != '\'' &&
-                           s[i] != '=' && s[i] != '<' && s[i] != '>' && s[i] != '`') {
-                        i++;
-                    }
-                    if (i == vstart) return false;
-                }
-            } else {
-                i = saved;
-            }
-        }
-        if (i == 0 || s[i - 1] != '>') return false;
+        i = md_match_html_open_tag(s, n, false, n, n, n);
+        if (i == 0) return false;
     }
     while (i < n && (s[i] == ' ' || s[i] == '\t')) i++;
     return i == n;
@@ -1906,8 +1922,8 @@ static bool md_push_bq_idx(size_t **arr, size_t *count, size_t *cap, size_t val)
     return true;
 }
 
-/* Precompute the earliest index in line[0..n) from which a suffix could be a CommonMark §4.1 thematic break.
-   Returns n if no suffix can be a thematic break, so repeated checks in the container loop are O(1). */
+/* Precompute a lower bound in line[0..n) for any suffix that could be a CommonMark §4.1 thematic break,
+   bounding thematic-break recognition to linear aggregate work per line. */
 static size_t md_thematic_break_min_idx(const char *line, size_t n) {
     size_t i = n;
     while (i > 0 && (line[i - 1] == ' ' || line[i - 1] == '\t')) i--;
@@ -2115,6 +2131,9 @@ static void flush_agents_paragraph(text *para, bool para_in_list, size_t para_li
     n -= lskip;
     size_t last_comment_close = 0;
     bool has_comment_close = false;
+    size_t last_gt = 0;
+    size_t last_dq = 0;
+    size_t last_sq = 0;
     size_t stack_tick_pos[64] = {0};
     size_t max_tick_run = 0;
     for (size_t k = 0; k < n; ) {
@@ -2128,6 +2147,9 @@ static void flush_agents_paragraph(text *para, bool para_in_list, size_t para_li
                 max_tick_run = run;
             }
         } else {
+            if (p[k] == '>') last_gt = k;
+            else if (p[k] == '"') last_dq = k;
+            else if (p[k] == '\'') last_sq = k;
             if (k + 2 < n && p[k] == '-' && p[k + 1] == '-' && p[k + 2] == '>') {
                 last_comment_close = k;
                 has_comment_close = true;
@@ -2197,6 +2219,18 @@ static void flush_agents_paragraph(text *para, bool para_in_list, size_t para_li
             }
             add_bytes(active, p + i, run);
             i += run;
+        } else if (has_comment_close && p[i] == '<' && i < last_gt &&
+                   i + 1 < n && ((p[i + 1] >= 'A' && p[i + 1] <= 'Z') || (p[i + 1] >= 'a' && p[i + 1] <= 'z'))) {
+            size_t rem_gt = last_gt - i;
+            size_t rem_dq = (last_dq > i) ? (last_dq - i) : 0;
+            size_t rem_sq = (last_sq > i) ? (last_sq - i) : 0;
+            size_t tlen = md_match_html_open_tag(p + i, n - i, true, rem_gt, rem_dq, rem_sq);
+            if (tlen > 0) {
+                add_bytes(active, p + i, tlen);
+                i += tlen;
+            } else {
+                add_bytes(active, p + i++, 1);
+            }
         } else if (has_comment_close && i + 4 <= last_comment_close &&
                    p[i] == '<' && p[i + 1] == '!' && p[i + 2] == '-' && p[i + 3] == '-') {
             size_t k = i + 4;
