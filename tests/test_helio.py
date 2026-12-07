@@ -17070,6 +17070,12 @@ class Wiring(unittest.TestCase):
             ("- Messages: use the project inbox <!-- helio was retired\n  -->\n", "missing"),
             ("- Messages: " + ("<!--" * 20000) + "\n", "missing"),
             ("- Messages: " + ("`" * 1 + " ") * 20000 + "helio\n", "edited"),
+            ("- Instructions\n  - Messages: use\n  helio\n", "edited"),
+            ("- Messages: use the project inbox <!-- helio was retired\n-->\n", "missing"),
+            ("- Messages: use the project inbox\n  > Previously we used helio.\n", "missing"),
+            ("- Messages: use the project inbox\n  > quote\n  Messages: use helio\n", "missing"),
+            ("- Messages: use\n      helio\n", "edited"),
+            ("- Messages: use\n\n      helio\n", "missing"),
         ):
             (f_rule / "AGENTS.md").write_text(md_body, encoding="utf-8")
             r = self._classify(f_rule)

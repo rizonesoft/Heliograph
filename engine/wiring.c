@@ -1682,6 +1682,15 @@ static bool md_is_atx_heading(const char *s, size_t n) {
     return i == n || s[i] == ' ' || s[i] == '\t';
 }
 
+static bool md_is_setext_underline(const char *s, size_t n) {
+    if (n == 0 || (s[0] != '=' && s[0] != '-')) return false;
+    char ch = s[0];
+    size_t i = 0;
+    while (i < n && s[i] == ch) i++;
+    while (i < n && (s[i] == ' ' || s[i] == '\t')) i++;
+    return i == n;
+}
+
 static bool is_operative_edited_messages_rule(const char *content, size_t len_rem) {
     if (len_rem < 9 || !bytes_contain(content, 9, "Messages:", 9)) return false;
     return bytes_contain_ci(content + 9, len_rem - 9, "helio", 5);
@@ -1836,12 +1845,12 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
     size_t fence_depth = 0;
     bool in_html_block = false;
     size_t html_depth = 0;
+    bool in_blockquote = false;
     size_t list_cols[32] = {0};
     size_t list_depth = 0;
     size_t empty_pushed = 0;
     text para = {0};
     bool para_in_list = false;
-    size_t para_depth = 0;
     size_t para_lines = 0;
     const char *para_raw_line = NULL;
     size_t para_raw_len = 0;
@@ -1904,10 +1913,10 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
             flush_agents_paragraph(&para, para_in_list, para_lines, para_raw_line, para_raw_len,
                                    &active, &canon_matches, &best_version, &edited_matches);
             para_in_list = false;
-            para_depth = 0;
             para_lines = 0;
             para_raw_line = NULL;
             para_raw_len = 0;
+            in_blockquote = false;
             /* CommonMark §5.2 Rule 3: an empty list item cannot begin with a blank line. */
             if (empty_pushed > 0) {
                 if (empty_pushed >= list_depth) list_depth = 0;
@@ -1917,26 +1926,70 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
             continue;
         }
 
-        /* CommonMark Phase 1: match open list containers, then ignore indented code blocks. */
-        while (list_depth > 0 && indent < list_cols[list_depth - 1]) list_depth--;
-        if (para.length > 0 && list_depth < para_depth) {
+        /* Compute candidate container depth if this line starts a new block (without committing yet,
+           so lazy paragraph continuations per CommonMark §4.8 keep the open paragraph's container). */
+        size_t cand_depth = list_depth;
+        while (cand_depth > 0 && indent < list_cols[cand_depth - 1]) cand_depth--;
+        size_t cand_parent = cand_depth > 0 ? list_cols[cand_depth - 1] : 0;
+
+        /* CommonMark §4.4: an indented code block cannot interrupt an open paragraph (or blockquote). */
+        if (indent >= cand_parent + 4) {
+            if (para.length > 0) {
+                para_lines++;
+                add_bytes(&para, "\n", 1);
+                add_bytes(&para, line + start_idx, llen - start_idx);
+                if (para.failed) break;
+                continue;
+            }
+            if (in_blockquote) continue;
+            list_depth = cand_depth;
+            empty_pushed = 0;
+            continue;
+        }
+
+        /* Check whether this line starts a paragraph-interrupting block at cand_depth:
+           thematic break, list item, fenced code, HTML comment block, ATX heading, blockquote, or setext underline. */
+        const char *raw_leaf = line + start_idx;
+        size_t raw_leaf_len = llen - start_idx;
+        bool starts_thematic = md_is_thematic_break(raw_leaf, raw_leaf_len);
+        size_t probe_idx = 0, probe_col = 0;
+        int probe_list = starts_thematic ? 0 : md_parse_list_item(line, llen, start_idx, indent, &probe_idx, &probe_col);
+        char fch = 0;
+        size_t flen = 0;
+        bool extra = false;
+        bool starts_fence = (!starts_thematic && probe_list == 0) && md_fence_marker(raw_leaf, raw_leaf_len, &fch, &flen, &extra);
+        bool starts_html = (!starts_thematic && probe_list == 0) &&
+                           raw_leaf_len >= 4 && raw_leaf[0] == '<' && raw_leaf[1] == '!' &&
+                           raw_leaf[2] == '-' && raw_leaf[3] == '-';
+        bool starts_atx = (!starts_thematic && probe_list == 0) && md_is_atx_heading(raw_leaf, raw_leaf_len);
+        bool starts_bq = (!starts_thematic && probe_list == 0) && raw_leaf_len > 0 && raw_leaf[0] == '>';
+        bool starts_setext = (!starts_thematic && probe_list == 0 && para.length > 0) && md_is_setext_underline(raw_leaf, raw_leaf_len);
+
+        /* CommonMark §4.8 / §5.1 lazy continuation: a plain line continues an open paragraph or blockquote. */
+        if (!starts_thematic && probe_list == 0 && !starts_fence && !starts_html &&
+            !starts_atx && !starts_bq && !starts_setext) {
+            if (para.length > 0) {
+                para_lines++;
+                add_bytes(&para, "\n", 1);
+                add_bytes(&para, raw_leaf, raw_leaf_len);
+                if (para.failed) break;
+                continue;
+            }
+            if (in_blockquote) continue;
+        }
+
+        /* Paragraph-interrupting block or fresh block when no paragraph is open: commit container dedent & flush. */
+        list_depth = cand_depth;
+        if (para.length > 0) {
             flush_agents_paragraph(&para, para_in_list, para_lines, para_raw_line, para_raw_len,
                                    &active, &canon_matches, &best_version, &edited_matches);
             para_in_list = false;
-            para_depth = 0;
             para_lines = 0;
             para_raw_line = NULL;
             para_raw_len = 0;
         }
-        size_t parent_col = list_depth > 0 ? list_cols[list_depth - 1] : 0;
-        if (indent >= parent_col + 4) {
-            flush_agents_paragraph(&para, para_in_list, para_lines, para_raw_line, para_raw_len,
-                                   &active, &canon_matches, &best_version, &edited_matches);
-            para_in_list = false;
-            para_depth = 0;
-            para_lines = 0;
-            para_raw_line = NULL;
-            para_raw_len = 0;
+        in_blockquote = false;
+        if (starts_setext) {
             empty_pushed = 0;
             continue;
         }
@@ -1975,31 +2028,12 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
             }
         }
         empty_pushed = empty_marker ? pushed_here : 0;
-        if (is_list || code_after_marker || empty_marker || is_thematic) {
-            flush_agents_paragraph(&para, para_in_list, para_lines, para_raw_line, para_raw_len,
-                                   &active, &canon_matches, &best_version, &edited_matches);
-            para_in_list = false;
-            para_depth = 0;
-            para_lines = 0;
-            para_raw_line = NULL;
-            para_raw_len = 0;
-        }
         if (code_after_marker || empty_marker || is_thematic) continue;
 
-        /* CommonMark Phase 3: leaf block openers on raw container content (fenced code block, HTML comment block, ATX heading). */
+        /* CommonMark Phase 3: leaf block openers on raw container content (fenced code, HTML comment, ATX heading, blockquote). */
         const char *leaf = line + cur_idx;
         size_t leaf_len = llen - cur_idx;
-        char fch = 0;
-        size_t flen = 0;
-        bool extra = false;
         if (md_fence_marker(leaf, leaf_len, &fch, &flen, &extra)) {
-            flush_agents_paragraph(&para, para_in_list, para_lines, para_raw_line, para_raw_len,
-                                   &active, &canon_matches, &best_version, &edited_matches);
-            para_in_list = false;
-            para_depth = 0;
-            para_lines = 0;
-            para_raw_line = NULL;
-            para_raw_len = 0;
             in_fence = true;
             fence_ch = fch;
             fence_len = flen;
@@ -2007,43 +2041,24 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
             continue;
         }
         if (leaf_len >= 4 && leaf[0] == '<' && leaf[1] == '!' && leaf[2] == '-' && leaf[3] == '-') {
-            flush_agents_paragraph(&para, para_in_list, para_lines, para_raw_line, para_raw_len,
-                                   &active, &canon_matches, &best_version, &edited_matches);
-            para_in_list = false;
-            para_depth = 0;
-            para_lines = 0;
-            para_raw_line = NULL;
-            para_raw_len = 0;
             if (!bytes_contain(leaf + 4, leaf_len - 4, "-->", 3)) {
                 in_html_block = true;
                 html_depth = list_depth;
             }
             continue;
         }
-        if (md_is_atx_heading(leaf, leaf_len)) {
-            flush_agents_paragraph(&para, para_in_list, para_lines, para_raw_line, para_raw_len,
-                                   &active, &canon_matches, &best_version, &edited_matches);
-            para_in_list = false;
-            para_depth = 0;
-            para_lines = 0;
-            para_raw_line = NULL;
-            para_raw_len = 0;
+        if (md_is_atx_heading(leaf, leaf_len)) continue;
+        if (leaf_len > 0 && leaf[0] == '>') {
+            in_blockquote = true;
             continue;
         }
 
-        /* CommonMark §4.8: accumulate operative leaf lines into the current paragraph; inline parsing runs on flush. */
-        if (para.length == 0) {
-            para_in_list = (is_list || list_depth > 0);
-            para_depth = list_depth;
-            para_lines = 1;
-            para_raw_line = line;
-            para_raw_len = llen;
-            add_bytes(&para, leaf, leaf_len);
-        } else {
-            para_lines++;
-            add_bytes(&para, "\n", 1);
-            add_bytes(&para, leaf, leaf_len);
-        }
+        /* CommonMark §4.8: start a new paragraph; inline parsing runs on flush. */
+        para_in_list = (is_list || list_depth > 0);
+        para_lines = 1;
+        para_raw_line = line;
+        para_raw_len = llen;
+        add_bytes(&para, leaf, leaf_len);
         if (para.failed) break;
     }
     flush_agents_paragraph(&para, para_in_list, para_lines, para_raw_line, para_raw_len,
