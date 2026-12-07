@@ -1892,6 +1892,32 @@ static bool md_consume_bq_marker(const char *line, size_t n, size_t *idx, size_t
     return true;
 }
 
+static bool md_push_bq_idx(size_t **arr, size_t *count, size_t *cap, size_t val) {
+    if (*count == *cap) {
+        size_t next = *cap ? (*cap * 2) : 16;
+        size_t *grown = p_alloc(next * sizeof(*grown));
+        if (!grown) return false;
+        if (*count > 0) memcpy(grown, *arr, *count * sizeof(*grown));
+        p_free(*arr);
+        *arr = grown;
+        *cap = next;
+    }
+    (*arr)[(*count)++] = val;
+    return true;
+}
+
+/* Precompute the earliest index in line[0..n) from which a suffix could be a CommonMark §4.1 thematic break.
+   Returns n if no suffix can be a thematic break, so repeated checks in the container loop are O(1). */
+static size_t md_thematic_break_min_idx(const char *line, size_t n) {
+    size_t i = n;
+    while (i > 0 && (line[i - 1] == ' ' || line[i - 1] == '\t')) i--;
+    if (i == 0) return n;
+    char ch = line[i - 1];
+    if (ch != '-' && ch != '*' && ch != '_') return n;
+    while (i > 0 && (line[i - 1] == ch || line[i - 1] == ' ' || line[i - 1] == '\t')) i--;
+    return i;
+}
+
 static bool md_push_cont(md_cont **stack, size_t *depth, size_t *cap, bool is_bq, size_t width, bool empty_list) {
     if (*depth == *cap) {
         size_t next = *cap ? (*cap * 2) : 32;
@@ -2207,7 +2233,9 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
     md_cont *stack = NULL;
     size_t depth = 0;
     size_t stack_cap = 0;
-    size_t first_bq = SIZE_MAX;
+    size_t *bq_indices = NULL;
+    size_t bq_count = 0;
+    size_t bq_cap = 0;
     size_t first_list = SIZE_MAX;
     bool stack_oom = false;
     md_leaf_kind leaf_kind = MD_LEAF_NONE;
@@ -2232,32 +2260,30 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
         size_t llen = end - start;
 
         /* CommonMark 0.31.2 Appendix A Step 1: match open containers (blockquotes and list items).
-           Fast O(1) path for blank lines: a blank line matches every open list item up to the first blockquote. */
+           Whenever the remaining line is blank (at column 0 or after matching any number of `>`),
+           jump directly in O(1) to the next blockquote index (or depth if none). */
         size_t cur_idx = 0;
         size_t cur_col = 0;
         size_t matched = 0;
-        size_t line_ns = 0;
-        md_peek_indent(line, llen, 0, 0, &line_ns);
-        if (line_ns >= llen) {
-            matched = (first_bq < depth) ? first_bq : depth;
-            cur_idx = llen;
-        } else {
-            while (matched < depth) {
-                if (stack[matched].is_bq) {
-                    if (!md_consume_bq_marker(line, llen, &cur_idx, &cur_col)) break;
+        size_t bq_pos = 0;
+        while (matched < depth) {
+            if (stack[matched].is_bq) {
+                if (!md_consume_bq_marker(line, llen, &cur_idx, &cur_col)) break;
+                matched++;
+                bq_pos++;
+            } else {
+                size_t ns = 0;
+                size_t ns_col = md_peek_indent(line, llen, cur_idx, cur_col, &ns);
+                if (ns >= llen) {
+                    matched = (bq_pos < bq_count) ? bq_indices[bq_pos] : depth;
+                    cur_idx = llen;
+                    break;
+                } else if (ns_col >= cur_col + stack[matched].width) {
+                    md_advance_to_col(line, llen, &cur_idx, &cur_col, cur_col + stack[matched].width);
+                    stack[matched].empty_list = false;
                     matched++;
                 } else {
-                    size_t ns = 0;
-                    size_t ns_col = md_peek_indent(line, llen, cur_idx, cur_col, &ns);
-                    if (ns >= llen) {
-                        matched++;
-                    } else if (ns_col >= cur_col + stack[matched].width) {
-                        md_advance_to_col(line, llen, &cur_idx, &cur_col, cur_col + stack[matched].width);
-                        stack[matched].empty_list = false;
-                        matched++;
-                    } else {
-                        break;
-                    }
+                    break;
                 }
             }
         }
@@ -2283,7 +2309,7 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
                         if (html_kind == 6 || html_kind == 7) {
                             leaf_kind = MD_LEAF_NONE;
                             while (depth > 0 && !stack[depth - 1].is_bq && stack[depth - 1].empty_list) depth--;
-                            if (depth <= first_bq) first_bq = SIZE_MAX;
+                            while (bq_count > 0 && bq_indices[bq_count - 1] >= depth) bq_count--;
                             if (depth <= first_list) first_list = SIZE_MAX;
                         }
                         continue;
@@ -2297,7 +2323,7 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
             /* Enclosing container closed: close the open fence or HTML block and parse this line at matched depth. */
             leaf_kind = MD_LEAF_NONE;
             depth = matched;
-            if (depth <= first_bq) first_bq = SIZE_MAX;
+            while (bq_count > 0 && bq_indices[bq_count - 1] >= depth) bq_count--;
             if (depth <= first_list) first_list = SIZE_MAX;
         }
 
@@ -2320,7 +2346,7 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
             depth = matched;
             /* CommonMark §5.2 Rule 3: an empty list item cannot begin with a blank line. */
             while (depth > 0 && !stack[depth - 1].is_bq && stack[depth - 1].empty_list) depth--;
-            if (depth <= first_bq) first_bq = SIZE_MAX;
+            while (bq_count > 0 && bq_indices[bq_count - 1] >= depth) bq_count--;
             if (depth <= first_list) first_list = SIZE_MAX;
             if (active.failed) break;
             continue;
@@ -2338,15 +2364,16 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
                 continue;
             }
             depth = matched;
-            if (depth <= first_bq) first_bq = SIZE_MAX;
+            while (bq_count > 0 && bq_indices[bq_count - 1] >= depth) bq_count--;
             if (depth <= first_list) first_list = SIZE_MAX;
             continue;
         }
 
         const char *raw_leaf = line + ns_idx;
         size_t raw_leaf_len = llen - ns_idx;
+        size_t tb_min_idx = md_thematic_break_min_idx(line, llen);
         bool starts_bq = (raw_leaf_len > 0 && raw_leaf[0] == '>');
-        bool starts_thematic = !starts_bq && md_is_thematic_break(raw_leaf, raw_leaf_len);
+        bool starts_thematic = !starts_bq && (ns_idx >= tb_min_idx) && md_is_thematic_break(raw_leaf, raw_leaf_len);
         size_t probe_idx = 0, probe_col = 0;
         bool probe_can_interrupt = false;
         int probe_list = (!starts_bq && !starts_thematic)
@@ -2382,7 +2409,7 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
 
         /* Commit unmatched container close and flush any open paragraph. */
         depth = matched;
-        if (depth <= first_bq) first_bq = SIZE_MAX;
+        while (bq_count > 0 && bq_indices[bq_count - 1] >= depth) bq_count--;
         if (depth <= first_list) first_list = SIZE_MAX;
         if (leaf_kind == MD_LEAF_PARA) {
             if (para_operative) {
@@ -2399,7 +2426,7 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
         }
         if (starts_setext) continue;
 
-        /* Unified container-opening loop: peel nested blockquotes (`>`) and list markers at any depth. */
+        /* Unified container-opening loop: peel nested blockquotes (`>`) and list markers in O(llen). */
         size_t depth_before_open = depth;
         bool code_after_marker = false;
         bool empty_marker = false;
@@ -2413,14 +2440,14 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
             }
             if (line[ns_idx] == '>') {
                 md_consume_bq_marker(line, llen, &cur_idx, &cur_col);
-                if (!md_push_cont(&stack, &depth, &stack_cap, true, 0, false)) {
+                if (!md_push_cont(&stack, &depth, &stack_cap, true, 0, false) ||
+                    !md_push_bq_idx(&bq_indices, &bq_count, &bq_cap, depth - 1)) {
                     stack_oom = true;
                     break;
                 }
-                if (first_bq == SIZE_MAX) first_bq = depth - 1;
                 continue;
             }
-            if (md_is_thematic_break(line + ns_idx, llen - ns_idx)) {
+            if (ns_idx >= tb_min_idx && md_is_thematic_break(line + ns_idx, llen - ns_idx)) {
                 is_thematic = true;
                 break;
             }
@@ -2473,7 +2500,7 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
         if (md_is_atx_heading(leaf, leaf_len)) continue;
 
         /* Start a new paragraph leaf; only paragraphs outside blockquotes are operative. */
-        bool has_bq = (first_bq < depth);
+        bool has_bq = (bq_count > 0);
         bool has_list = (first_list < depth);
         leaf_kind = MD_LEAF_PARA;
         para_operative = !has_bq;
@@ -2491,6 +2518,7 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
                                &active, &canon_matches, &best_version, &edited_matches);
     }
     bool oom = stack_oom || para.failed || active.failed;
+    p_free(bq_indices);
     p_free(stack);
     text_free(&para);
     text_free(&active);
