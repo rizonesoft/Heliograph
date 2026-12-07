@@ -16799,6 +16799,22 @@ class Wiring(unittest.TestCase):
                 "missing",
             ),
             (
+                "env_split_argv_and_many_heredocs",
+                self._settings_json(
+                    ss_entries=[{"hooks": [{"type": "command", "command": "/usr/bin/env -S 'bash -c' 'helio hook claude'", "timeout": 5}]}],
+                    up_entries=[
+                        {"hooks": [{"type": "command", "command": "/usr/bin/env -S 'printf literal; helio hook claude'", "timeout": 5}]},
+                        {"hooks": [{"type": "command", "command": (
+                            "cat " + " ".join(f"<<D{i}" for i in range(9)) + "\n"
+                            + "".join(f"D{i}\n" for i in range(8))
+                            + "helio hook claude\nD8"
+                        ), "timeout": 5}]},
+                    ],
+                ),
+                "edited",
+                "missing",
+            ),
+            (
                 "single_obj_wrapper",
                 self._settings_json(
                     ss_entries=[{"hooks": {"type": "command", "command": self.CANON_CMD, "timeout": 5}}],

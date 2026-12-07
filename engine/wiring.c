@@ -493,6 +493,117 @@ static bool is_shell_cmd_keyword(const char *w) {
            same(w, "do") || same(w, "while") || same(w, "until") || same(w, "!") || same(w, "{");
 }
 
+typedef struct {
+    char *delim;
+    bool strip;
+    bool expand;
+} hd_entry;
+
+typedef struct {
+    char **items;
+    bool *quoted_before_eq;
+    size_t head;
+    size_t count;
+    size_t cap;
+} word_queue;
+
+static void word_queue_free(word_queue *q) {
+    if (!q) return;
+    for (size_t i = 0; i < q->count; i++) p_free(q->items[i]);
+    p_free(q->items);
+    p_free(q->quoted_before_eq);
+    q->items = NULL;
+    q->quoted_before_eq = NULL;
+    q->head = 0;
+    q->count = 0;
+    q->cap = 0;
+}
+
+static bool word_queue_push(word_queue *q, const char *s, size_t n, bool quoted_before_eq) {
+    if (q->count == q->cap) {
+        size_t ncap = q->cap ? q->cap * 2 : 8;
+        char **ni = (char **)p_alloc(ncap * sizeof(char *));
+        bool *nq = (bool *)p_alloc(ncap * sizeof(bool));
+        if (!ni || !nq) {
+            p_free(ni);
+            p_free(nq);
+            return false;
+        }
+        if (q->count > 0) {
+            memcpy(ni, q->items, q->count * sizeof(char *));
+            memcpy(nq, q->quoted_before_eq, q->count * sizeof(bool));
+        }
+        p_free(q->items);
+        p_free(q->quoted_before_eq);
+        q->items = ni;
+        q->quoted_before_eq = nq;
+        q->cap = ncap;
+    }
+    char *dup = copy(s ? s : "", n);
+    if (!dup) return false;
+    q->items[q->count] = dup;
+    q->quoted_before_eq[q->count] = quoted_before_eq;
+    q->count++;
+    return true;
+}
+
+/* GNU env -S argv-splitter: splits into plain argv words (whitespace, quotes, escapes)
+   with NO shell command separators (; | & etc.), splicing tokens into env's own argument stream. */
+static void env_split_string(const char *s, word_queue *q) {
+    if (!s) return;
+    size_t i = 0;
+    size_t n = len(s);
+    text cur = {0};
+    while (i < n) {
+        while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
+        if (i >= n || s[i] == '#') break;
+        cur.length = 0;
+        if (cur.data) cur.data[0] = '\0';
+        bool seen_eq = false;
+        bool q_before_eq = false;
+        bool stop = false;
+        while (i < n && s[i] != ' ' && s[i] != '\t' && s[i] != '\r' && s[i] != '\n') {
+            char c = s[i];
+            if (c == '\'') {
+                if (!seen_eq) q_before_eq = true;
+                i++;
+                while (i < n && s[i] != '\'') add_bytes(&cur, s + i++, 1);
+                if (i < n && s[i] == '\'') i++;
+            } else if (c == '"') {
+                if (!seen_eq) q_before_eq = true;
+                i++;
+                while (i < n && s[i] != '"') {
+                    if (s[i] == '\\' && i + 1 < n) {
+                        i++;
+                        add_bytes(&cur, s + i++, 1);
+                    } else {
+                        add_bytes(&cur, s + i++, 1);
+                    }
+                }
+                if (i < n && s[i] == '"') i++;
+            } else if (c == '\\' && i + 1 < n) {
+                char nx = s[i + 1];
+                if (nx == 'c') {
+                    stop = true;
+                    break;
+                }
+                if (!seen_eq) q_before_eq = true;
+                i++;
+                add_bytes(&cur, s + i++, 1);
+            } else {
+                if (c == '=') seen_eq = true;
+                add_bytes(&cur, s + i++, 1);
+            }
+        }
+        if (cur.failed) break;
+        if (cur.length > 0 || q_before_eq) {
+            if (!word_queue_push(q, cur.data ? cur.data : "", cur.length, q_before_eq)) break;
+        }
+        if (stop) break;
+    }
+    text_free(&cur);
+}
+
 /* POSIX simple-command parser for hook ownership:
    Returns true iff the command invokes `helio` (or path-qualified `helio`/`helio.exe`) in executable command
    position (including inside $(...) / `...` substitutions and unquoted heredocs) with subcommand `hook` and
@@ -504,10 +615,10 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
     bool at_cmd = true;
     bool skip_next_word = false;
     int want_heredoc = 0; /* 1: <<, 2: <<- */
-    char *hd_delims[8] = {0};
-    bool hd_strip[8] = {0};
-    bool hd_expand[8] = {0};
+    hd_entry *hds = NULL;
     size_t hd_count = 0;
+    size_t hd_cap = 0;
+    word_queue queued = {0};
     enum {
         WRAP_NONE, WRAP_TIMEOUT, WRAP_ENV, WRAP_ENV_SPLIT, WRAP_COMMAND,
         WRAP_NICE, WRAP_TIME, WRAP_EXEC, WRAP_STDBUF, WRAP_SH_OPTS, WRAP_SH_SCRIPT
@@ -521,21 +632,31 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
         bool any_quote = false;
         bool was_nl = false;
         bool subst_hit = false;
-        /* POSIX 2.7.4: heredoc delimiter words undergo quote removal only, never expansion. */
-        int kind = next_shell_token(s, n, &pos, &tok, &quoted_before_eq, &any_quote, &was_nl,
+        int kind = 0;
+        const char *w = "";
+        if (queued.head < queued.count) {
+            w = queued.items[queued.head];
+            quoted_before_eq = queued.quoted_before_eq[queued.head];
+            queued.head++;
+            kind = 1;
+        } else {
+            /* POSIX 2.7.4: heredoc delimiter words undergo quote removal only, never expansion. */
+            kind = next_shell_token(s, n, &pos, &tok, &quoted_before_eq, &any_quote, &was_nl,
                                     want_heredoc ? NULL : &subst_hit, depth);
-        if (subst_hit) {
-            result = true;
-            break;
+            if (subst_hit) {
+                result = true;
+                break;
+            }
+            if (kind == 0 || tok.failed) break;
+            w = tok.data ? tok.data : "";
         }
-        if (kind == 0 || tok.failed) break;
         if (kind == 2) {
             if (was_nl && hd_count > 0) {
                 for (size_t i = 0; i < hd_count; i++) {
-                    if (!result && skip_heredoc_body(s, n, &pos, hd_delims[i], hd_strip[i], hd_expand[i], depth))
+                    if (!result && skip_heredoc_body(s, n, &pos, hds[i].delim, hds[i].strip, hds[i].expand, depth))
                         result = true;
-                    p_free(hd_delims[i]);
-                    hd_delims[i] = NULL;
+                    p_free(hds[i].delim);
+                    hds[i].delim = NULL;
                 }
                 hd_count = 0;
                 if (result) break;
@@ -557,14 +678,23 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
             want_heredoc = (kind == 6) ? 2 : 1;
             continue;
         }
-        const char *w = tok.data ? tok.data : "";
         if (want_heredoc) {
-            if (hd_count < 8) {
+            if (hd_count == hd_cap) {
+                size_t ncap = hd_cap ? hd_cap * 2 : 8;
+                hd_entry *nh = (hd_entry *)p_alloc(ncap * sizeof(hd_entry));
+                if (nh) {
+                    if (hd_count > 0) memcpy(nh, hds, hd_count * sizeof(hd_entry));
+                    p_free(hds);
+                    hds = nh;
+                    hd_cap = ncap;
+                }
+            }
+            if (hd_count < hd_cap) {
                 char *d = copy(w, len(w));
                 if (d) {
-                    hd_delims[hd_count] = d;
-                    hd_strip[hd_count] = (want_heredoc == 2);
-                    hd_expand[hd_count] = !any_quote;
+                    hds[hd_count].delim = d;
+                    hds[hd_count].strip = (want_heredoc == 2);
+                    hds[hd_count].expand = !any_quote;
                     hd_count++;
                 }
             }
@@ -655,12 +785,8 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
             continue;
         }
         if (wrap == WRAP_ENV_SPLIT) {
-            wrap = WRAP_NONE;
-            at_cmd = false;
-            if (command_mentions_helio_depth(w, len(w), depth + 1)) {
-                result = true;
-                break;
-            }
+            wrap = WRAP_ENV;
+            env_split_string(w, &queued);
             continue;
         }
         if (wrap == WRAP_ENV) {
@@ -679,25 +805,14 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
                 continue;
             }
             if (len(w) > 15 && bytes_contain(w, 15, "--split-string=", 15)) {
-                wrap = WRAP_NONE;
-                at_cmd = false;
-                if (command_mentions_helio_depth(w + 15, len(w) - 15, depth + 1)) {
-                    result = true;
-                    break;
-                }
+                env_split_string(w + 15, &queued);
                 continue;
             }
             if (w[0] == '-' && w[1] != '-' && w[1] != '\0') {
-                bool split_done = false;
                 for (const char *f = w + 1; *f; f++) {
                     if (*f == 'S') {
                         if (f[1] != '\0') {
-                            wrap = WRAP_NONE;
-                            at_cmd = false;
-                            if (command_mentions_helio_depth(f + 1, len(f + 1), depth + 1)) {
-                                result = true;
-                            }
-                            split_done = true;
+                            env_split_string(f + 1, &queued);
                         } else {
                             wrap = WRAP_ENV_SPLIT;
                         }
@@ -708,8 +823,6 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
                         break;
                     }
                 }
-                if (result) break;
-                if (split_done) continue;
                 continue;
             }
             if (w[0] == '-' || (!quoted_before_eq && is_env_assign(w))) continue;
@@ -802,7 +915,9 @@ static bool command_mentions_helio_depth(const char *s, size_t n, unsigned depth
         }
         at_cmd = false;
     }
-    for (size_t i = 0; i < hd_count; i++) p_free(hd_delims[i]);
+    for (size_t i = 0; i < hd_count; i++) p_free(hds[i].delim);
+    p_free(hds);
+    word_queue_free(&queued);
     text_free(&tok);
     return result;
 }
