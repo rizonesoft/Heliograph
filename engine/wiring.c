@@ -1,5 +1,6 @@
 #include "wiring.h"
 #include "jsonread.h"
+#include "unicode_casefold.h"
 
 #ifndef HELIO_WIRING
 #define HELIO_WIRING 2
@@ -1979,36 +1980,119 @@ static bool md_is_label_ws(char c) {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
 }
 
-/* Normalize a CommonMark §4.7 link label into out[0..cap): strip leading/trailing whitespace,
-   collapse internal whitespace runs to a single space, and fold ASCII uppercase to lowercase.
+static bool md_is_unicode_ws(uint32_t cp) {
+    if (cp == 0x09 || cp == 0x0A || cp == 0x0B || cp == 0x0C || cp == 0x0D || cp == 0x20) return true;
+    if (cp == 0x00A0 || cp == 0x1680 || cp == 0x202F || cp == 0x205F || cp == 0x3000) return true;
+    if (cp >= 0x2000 && cp <= 0x200A) return true;
+    return false;
+}
+
+/* Decode one UTF-8 scalar value from s[0..n). Advances *len by 1..4 bytes.
+   On invalid UTF-8, consumes 1 byte and sets *out_cp = 0xFFFFFFFFu so raw byte is preserved. */
+static void md_decode_utf8(const char *s, size_t n, uint32_t *out_cp, size_t *out_len) {
+    unsigned char b0 = (unsigned char)s[0];
+    if (b0 < 0x80) {
+        *out_cp = b0;
+        *out_len = 1;
+        return;
+    }
+    if ((b0 & 0xE0) == 0xC0 && n >= 2) {
+        unsigned char b1 = (unsigned char)s[1];
+        if ((b1 & 0xC0) == 0x80) {
+            uint32_t cp = ((uint32_t)(b0 & 0x1F) << 6) | (uint32_t)(b1 & 0x3F);
+            if (cp >= 0x80) {
+                *out_cp = cp;
+                *out_len = 2;
+                return;
+            }
+        }
+    } else if ((b0 & 0xF0) == 0xE0 && n >= 3) {
+        unsigned char b1 = (unsigned char)s[1];
+        unsigned char b2 = (unsigned char)s[2];
+        if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80) {
+            uint32_t cp = ((uint32_t)(b0 & 0x0F) << 12) | ((uint32_t)(b1 & 0x3F) << 6) | (uint32_t)(b2 & 0x3F);
+            if (cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF)) {
+                *out_cp = cp;
+                *out_len = 3;
+                return;
+            }
+        }
+    } else if ((b0 & 0xF8) == 0xF0 && n >= 4) {
+        unsigned char b1 = (unsigned char)s[1];
+        unsigned char b2 = (unsigned char)s[2];
+        unsigned char b3 = (unsigned char)s[3];
+        if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80) {
+            uint32_t cp = ((uint32_t)(b0 & 0x07) << 18) | ((uint32_t)(b1 & 0x3F) << 12) |
+                          ((uint32_t)(b2 & 0x3F) << 6) | (uint32_t)(b3 & 0x3F);
+            if (cp >= 0x10000 && cp <= 0x10FFFF) {
+                *out_cp = cp;
+                *out_len = 4;
+                return;
+            }
+        }
+    }
+    *out_cp = 0xFFFFFFFFu;
+    *out_len = 1;
+}
+
+static const helio_casefold_entry *md_casefold_lookup(uint32_t cp) {
+    size_t lo = 0;
+    size_t hi = sizeof(HELIO_CASEFOLD_TABLE) / sizeof(HELIO_CASEFOLD_TABLE[0]);
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        uint32_t mcp = HELIO_CASEFOLD_TABLE[mid].cp;
+        if (mcp == cp) return &HELIO_CASEFOLD_TABLE[mid];
+        if (mcp < cp) lo = mid + 1;
+        else hi = mid;
+    }
+    return NULL;
+}
+
+/* Normalize a CommonMark 0.31.2 §4.7 link label into out[0..cap): strip leading/trailing Unicode
+   whitespace, collapse internal whitespace runs to a single space, and apply Unicode full case folding.
    Returns normalized length, or 0 if empty or exceeding cap. */
 static size_t md_normalize_label(const char *s, size_t n, char *out, size_t cap, uint64_t *out_hash) {
-    size_t start = 0;
-    while (start < n && md_is_label_ws(s[start])) start++;
-    size_t end = n;
-    while (end > start && md_is_label_ws(s[end - 1])) end--;
-    if (start >= end) return 0;
     size_t olen = 0;
-    uint64_t h = 14695981039346656037ULL;
-    bool in_ws = false;
-    for (size_t i = start; i < end; i++) {
-        char c = s[i];
-        if (md_is_label_ws(c)) {
-            if (!in_ws) {
-                if (olen >= cap) return 0;
-                out[olen++] = ' ';
-                h ^= (unsigned char)' ';
-                h *= 1099511628211ULL;
-                in_ws = true;
+    bool started = false;
+    bool pending_ws = false;
+    for (size_t i = 0; i < n; ) {
+        uint32_t cp = 0;
+        size_t clen = 0;
+        md_decode_utf8(s + i, n - i, &cp, &clen);
+        if (cp != 0xFFFFFFFFu && md_is_unicode_ws(cp)) {
+            if (started) pending_ws = true;
+            i += clen;
+            continue;
+        }
+        if (pending_ws) {
+            if (olen >= cap) return 0;
+            out[olen++] = ' ';
+            pending_ws = false;
+        }
+        started = true;
+        if (cp >= 'A' && cp <= 'Z') {
+            if (olen >= cap) return 0;
+            out[olen++] = (char)(cp - 'A' + 'a');
+        } else if (cp >= 0x80 && cp != 0xFFFFFFFFu) {
+            const helio_casefold_entry *fe = md_casefold_lookup(cp);
+            if (fe) {
+                if (olen + fe->len > cap) return 0;
+                for (size_t k = 0; k < fe->len; k++) out[olen++] = (char)fe->utf8[k];
+            } else {
+                if (olen + clen > cap) return 0;
+                for (size_t k = 0; k < clen; k++) out[olen++] = s[i + k];
             }
         } else {
-            in_ws = false;
-            if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-            if (olen >= cap) return 0;
-            out[olen++] = c;
-            h ^= (unsigned char)c;
-            h *= 1099511628211ULL;
+            if (olen + clen > cap) return 0;
+            for (size_t k = 0; k < clen; k++) out[olen++] = s[i + k];
         }
+        i += clen;
+    }
+    if (olen == 0) return 0;
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t k = 0; k < olen; k++) {
+        h ^= (unsigned char)out[k];
+        h *= 1099511628211ULL;
     }
     if (out_hash) *out_hash = h;
     return olen;
@@ -2037,7 +2121,7 @@ static bool md_refset_grow(md_refset *set) {
 }
 
 static bool md_refset_add(md_refset *set, const char *raw, size_t raw_len) {
-    char buf[4096];
+    char buf[8192];
     uint64_t h = 0;
     size_t nlen = md_normalize_label(raw, raw_len, buf, sizeof(buf), &h);
     if (nlen == 0) return true;
@@ -2065,7 +2149,7 @@ static bool md_refset_add(md_refset *set, const char *raw, size_t raw_len) {
 
 static bool md_refset_contains(const md_refset *set, const char *raw, size_t raw_len) {
     if (!set || set->count == 0) return false;
-    char buf[4096];
+    char buf[8192];
     uint64_t h = 0;
     size_t nlen = md_normalize_label(raw, raw_len, buf, sizeof(buf), &h);
     if (nlen == 0) return false;
