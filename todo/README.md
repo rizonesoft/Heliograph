@@ -45,7 +45,7 @@ superseded_by: other-todo-id       # required with status: superseded
 ---
 ```
 
-`id` rules: lowercase `a-z0-9-`, 2 to 60 chars, starts with a letter, no trailing dash. It must not change once other files point at it. Only `active` files produce ready sections. `done` is true exactly when every section is stamped (the last stamp sets it). A `superseded` file must name where its work went.
+`id` rules: lowercase `a-z0-9-`, 2 to 60 chars, starts with a letter, no trailing dash. It must not change once other files point at it. Only `active` files produce ready sections. `done` is true exactly when every section is stamped or withdrawn (the last stamp or withdrawal sets it). A `superseded` file must name where its work went.
 
 ## File anatomy
 
@@ -53,7 +53,7 @@ In order: frontmatter, `# TODO-NN -- Title`, `> **Goal:**`, `> **Current state:*
 
 ### The Implementation Order table is the dependency graph
 
-Every `## N.` body section has exactly one row (`Order`, `§N`, `Deliverable`, `Depends On`, `[ ]`), and every row has exactly one body section. Keep every section heading (`## N. <Title>`) and its `Deliverable` cell (plus `Scope` cells in index tables) to a concise noun phrase of at most 88 characters (`deliverable_len`) so raw Markdown table rows stay under 140 characters (with description cells within the Deliverable cap) and never wrap in raw `.md` view; put file paths, symbol lists, and flags in the section body and checklist. The validator enforces both directions, refuses `Deliverable` or section titles over 88 characters (`deliverable_len`), refuses cycles, refuses a prerequisite in a later phase than its consumer, and refuses a ticked row without its stamp. A file holds at most 55 sections (`sections_per_file`): past that, the next work opens a new file in the same domain, split by subject. Section numbers are permanent addresses and are never renumbered.
+Every `## N.` body section has exactly one row (`Order`, `§N`, `Deliverable`, `Depends On`, `[ ]`, or `[x]` stamped, `[-]` withdrawn), and every row has exactly one body section. Keep every section heading (`## N. <Title>`) and its `Deliverable` cell (plus `Scope` cells in index tables) to a concise noun phrase of at most 88 characters (`deliverable_len`) so raw Markdown table rows stay within the `table_row` cap (120 characters unless the project sets its own) (with description cells within the Deliverable cap) and never wrap in raw `.md` view; put file paths, symbol lists, and flags in the section body and checklist. The validator enforces both directions, refuses `Deliverable` or section titles over 88 characters (`deliverable_len`), refuses cycles, refuses a prerequisite in a later phase than its consumer, and refuses a ticked row without its stamp. A file holds at most 55 sections (`sections_per_file`): past that, the next work opens a new file in the same domain, split by subject. Section numbers are permanent addresses and are never renumbered.
 
 The caps named in parentheses are defaults. A project sets its own in `todo/plan.json` as `caps`, an object with any of `sections_per_file` (1 to 200), `items_per_section` (2 to 200, since a section holds a work item and its Commit), `deliverable_len` (20 to 200) and `table_row` (60 to 400), each a whole number; a cap left out keeps its default. `table_row` is the widest row of the generated plan's tables, which pad every row to the widest Deliverable, so a longer `deliverable_len` needs a longer `table_row`. The review caps belong to the reviewer pin (`.conclave/reviewers.toml`), not `plan.json`. The generated plan is `todo/implementation-plan.md` unless `layout.plan` names another: a `.md` file under the same naming rules, never `todo/plan.json`, `todo/README.md`, a file in a `todo/NN-domain/` folder or in the receipts folder, and never an existing file without the plan's generated notice line, so `plan --sync` cannot overwrite a document the plan does not own. `python scripts/todo-graph.py plan-path` prints it, and the pre-commit hook (`scripts/hooks/pre-commit`) watches it: git runs the hook once `core.hooksPath` is `scripts/hooks`, which the kit's install sets where nothing else owns the repository's hooks, which the kit's doctor reports as `pre-commit-hook`, and which a fresh clone sets with `git config core.hooksPath scripts/hooks`. Receipts, findings files and `legacy-receipts.json` live in one folder, `docs/reviews` by default; a project that keeps them elsewhere names it in `todo/plan.json` as `layout`, an object whose `receipts` is the folder: folder names of letters, digits, `_`, `.` and `-` (a leading dot too, as in `.claude/overnight/reviews`, but never `.` or `..`) separated by `/`, inside the repository and reached through no link, since a findings file is never read through one. The pre-commit hook watches the folder the staged `todo/plan.json` names as well as the working one, so an unstaged layout change cannot move it off the folder being committed. The root index (`todo/TODO-00-INDEX.md`) lists every TODO file unless `layout.root_index` says `domains`, when it lists each domain's `INDEX.md` instead and only the domain index lists the files; `files` is the default. The graph, the stamp, the pre-commit hook (through `python scripts/todo-graph.py receipts`), `review-dispatch.py` and `review-prompt.py` all read it, and the skills write it as `<receipts>`.
 
@@ -114,6 +114,15 @@ python scripts/todo-graph.py stamp 'D01 T01 §1' --sha <full 40-char tip commit>
 
 A stamp writes the receipt, then the TODO file, then the plan. If it was cut short between those writes (the process was killed), run the same `stamp` command again: it replaces the leftover receipt, stamps the TODO file and regenerates a stale plan. A request that differs (another commit, review, plan review or completion review) is refused, naming what differs, and writes nothing.
 
+### Withdrawing a section
+
+Work the operator cancels (the client already knew, the questions went stale) cannot honestly pass `stamp`, so it is withdrawn instead: `python scripts/todo-graph.py withdraw 'D01 T01 §1' --reason '<the operator's words, quoted>'` appends one line to the section, `> **Withdrawn:** YYYY-MM-DD | <reason>`, and turns its Implementation Order row to `[-]`, in one atomic write that also syncs the plan.
+The validator requires the line and the `[-]` to agree, a valid date, a non-empty reason, one marker only and no Verified stamp beside it, and `withdraw` refuses a stamped section (reopen it with `unstamp` first) and one already withdrawn.
+A withdrawn section counts as closed for dependency resolution: the operator dropped that work, so a dependent of it is not blocked (and the withdrawn section's own prerequisites no longer matter to the dependent), it is never in `query ready` and never taken by a runner, it shows `[-]` in the generated plan, and `query stats` counts it as `withdrawn`, apart from `verified`.
+A deferral (`> **Deferred:**`) whose owner is withdrawn is refused as an abandonment: give the work a live owner.
+A file whose sections are all stamped or withdrawn is `done`.
+`python scripts/todo-graph.py unwithdraw 'D01 T01 §1'` puts a withdrawn section back to open work and reopens its file when the withdrawal had closed it.
+
 Under a rotation pin (no `policy` key) the completion review comes before the rounds, there is one `--review` per round, and the completion verdicts are `complete`, `completed` and `filed`. `review-todo-section` has the whole flow for both.
 
 ## Commands
@@ -130,9 +139,11 @@ python scripts/todo-graph.py query frozen        # each frozen file's Freeze-che
 python scripts/todo-graph.py query sequence      # the longest open chain, and the sections each stamped one filed
 python scripts/todo-graph.py detect               # the Needs this session meets (probes and CONCLAVE_HAVE)
 python scripts/todo-graph.py query ready --have auto  # only the rows whose Needs this session meets (resolve takes it too)
-python scripts/todo-graph.py resolve 'D01 T01 §1'  # 0 ready, 1 no such section, 2 no reference, 3 verified, 4 waiting
+python scripts/todo-graph.py resolve 'D01 T01 §1'  # 0 ready, 1 no such section, 2 no reference, 3 verified or withdrawn, 4 waiting
 python scripts/todo-graph.py classify 'D01 T01 §1' 'D02 T01 §1'   # dispositions as JSON
 python scripts/todo-graph.py stamp 'D01 T01 §1' --sha <commit> --plan <report> --completion '<report>:complete' --review '1:<report>:clean' --check '<cmd> -> <result>'
+python scripts/todo-graph.py withdraw 'D01 T01 §1' --reason '<the operator's words>'   # cancelled work: [-], closed, never verified
+python scripts/todo-graph.py unwithdraw 'D01 T01 §1'   # back to open work
 python -m unittest tests.scripts.test_todo_graph   # the tooling's own tests
 ```
 

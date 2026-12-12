@@ -14,8 +14,9 @@ This skill does not ship a section and does not write a stamp. It audits, then c
 One continuous loop. You do not stop between sections or phases:
 
 1. Audit (below), start the run guard (below), then start `process-phase` on the first phase with a ready row, in this same turn.
-2. After that phase's closeout or park, re-run `python scripts/todo-graph.py query ready --have auto` and start the next phase with a ready row: with `--have auto` it lists only the rows whose Needs this session meets (the kit's host probes, the project's `probes` in `todo/plan.json`, and what `CONCLAVE_HAVE` declares, such as `attended`), so a row it leaves out for a host is a leftover here.
-3. Stop only when no phase has a ready row: every remaining `[ ]` row is blocked or waiting in this context, or the plan is done. That, and an operator stop, are the only halts.
+2. At every section boundary (after pushing a stamp, or after holding or skipping a section, before claiming the next row) while running under `scope=plan`, re-run `python scripts/todo-graph.py query ready --have auto` (and `helio inbox` when `helio` is on `PATH`). If any runnable row sits in an earlier phase than the run guard's current phase (in graph phase order, where manual phase 99 sorts last), re-point the guard in place to that earlier phase (Phase change below; never call `end`) and take that row next before claiming another row in the later phase.
+3. After that phase's closeout or park, re-run `python scripts/todo-graph.py query ready --have auto` and start the next phase with a ready row: with `--have auto` it lists only the rows whose Needs this session meets (the kit's host probes, the project's `probes` in `todo/plan.json`, and what `CONCLAVE_HAVE` declares, such as `attended`), so a row it leaves out for a host is a leftover here.
+4. Stop only when no phase has a ready row: every remaining `[ ]` row is blocked or waiting in this context, or the plan is done. That, and an operator stop, are the only halts.
 
 A report to the operator is not a stop. An audit-only reply while a ready phase exists is a process defect: starting the phase is the next action, in the same turn. The self-correcting parts stay in the loop: drifted plan claims are corrected before building (inside `process-todo-section`), every gap and review leftover files through `add-todo`, and red gates are fixed, never bypassed (no `--no-verify`, no amend of a reviewed candidate, no force-push).
 
@@ -92,7 +93,7 @@ python scripts/campaign_guard.py whoami --session "$CODEX_THREAD_ID" --generatio
 
 #### Phase change
 
-At each phase change (section 2), write the new phase's run file, then re-point the guard to it with a fresh generation, for the same session, and read it back:
+At each phase change (section 2), write the new phase's run file, then re-point the guard in place with a fresh generation for the same session using `acquire`, and read it back. Never call `campaign_guard.py end` at a phase change: `end` writes `build/claude-campaign-ended.json` and signals the unattended runner to shut down the session.
 
 ```sh
 python scripts/campaign_guard.py mint-generation
@@ -102,7 +103,7 @@ python scripts/campaign_guard.py whoami --session "$CODEX_THREAD_ID" --generatio
 
 #### End
 
-Every way a run ends goes through `end`, never a direct delete. The reason needs its marker in the run file first: `closeout` a `## Closeout run=<run id>` heading, `park` a column-0 `PARKED <UTC> run=<run id> <reason>` line, `escalation` a `PARKED ... escalation: <cause>` line; `plan-done` needs every row stamped, `stall` two trips, and `operator-stop` nothing. Then confirm the (empty) job cancellation and that the guard is gone:
+Every way a run ends goes through `end`, never a direct delete. The reason needs its marker in the run file first: `closeout` a `## Closeout run=<run id>` heading, `park` a column-0 `PARKED <UTC> run=<run id> <reason>` line, `escalation` a `PARKED ... escalation: <cause>` line; `plan-done` needs every row stamped or withdrawn, `stall` two trips, and `operator-stop` nothing. Then confirm the (empty) job cancellation and that the guard is gone:
 
 ```sh
 python scripts/campaign_guard.py end --session "$CODEX_THREAD_ID" --reason <reason>
@@ -114,9 +115,9 @@ The last command prints `NO GUARD` once the run is released.
 
 ## 2. After a phase closeout or park
 
-`process-phase` ends in exactly one of three ways: the phase table is all `[x]` with a written closeout; every leftover is blocked here and it parked (a `PARKED` line and park record in its run file); or the operator paused it. A parked phase is not complete and not a stall. Do not call it either.
+`process-phase` ends in exactly one of three ways: the phase table is all `[x]` or `[-]` (withdrawn) with a written closeout; every leftover is blocked here and it parked (a `PARKED` line and park record in its run file); or the operator paused it. A parked phase is not complete and not a stall. Do not call it either.
 
-Re-run `python scripts/todo-graph.py query ready --have auto`. Before advancing to another phase or declaring `plan-done`, run `python3 tools/install.py --pending-phases`: if any closed phase is pending, recover it using the exact Step 1 `(a)/(b)/(c)` procedure above (commit and push a verified uncommitted `Installed commit:` receipt; push an already-committed unpushed receipt; or synchronize `HEAD` with `git pull --rebase origin main && git push origin main`, re-run `python3 tools/install.py --pending-phases`, and if still pending run `python3 tools/install.py --phase <n>`, commit `Installed commit: <sha>`, and push). If another phase has a ready row this session can run (Needs within reach, as in the loop above), re-point the guard to it first (Run guard, Phase change), then start `process-phase` on it in the same turn, same session, same rules. If none does, end the run (Run guard, End): `plan-done` only when `query stats` shows `verified` equal to `total` and `--pending-phases` is empty; otherwise write a column-0 `PARKED <UTC> run=<run id> <one-line reason>` line and the park record (each leftover and what blocks it) in the current run file, commit it, then end with `park`. Then report which: plan done, or the leftovers and their blockers, with the run files named.
+Re-run `python scripts/todo-graph.py query ready --have auto`. Before advancing to another phase or declaring `plan-done`, run `python3 tools/install.py --pending-phases`: if any closed phase is pending, recover it using the exact Step 1 `(a)/(b)/(c)` procedure above (commit and push a verified uncommitted `Installed commit:` receipt; push an already-committed unpushed receipt; or synchronize `HEAD` with `git pull --rebase origin main && git push origin main`, re-run `python3 tools/install.py --pending-phases`, and if still pending run `python3 tools/install.py --phase <n>`, commit `Installed commit: <sha>`, and push). If another phase has a ready row this session can run (Needs within reach, as in the loop above), re-point the guard to it first (Run guard, Phase change), then start `process-phase` on it in the same turn, same session, same rules. If none does, end the run (Run guard, End): `plan-done` only when `query stats` shows `verified` plus `withdrawn` equal to `total` and `--pending-phases` is empty; otherwise write a column-0 `PARKED <UTC> run=<run id> <one-line reason>` line and the park record (each leftover and what blocks it) in the current run file, commit it, then end with `park`. Then report which: plan done, or the leftovers and their blockers, with the run files named.
 
 ## Deny
 

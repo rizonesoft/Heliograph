@@ -10,7 +10,7 @@
     python scripts/todo-graph.py plan --sync | --check
     python scripts/todo-graph.py query ready | blocked | stats | deferred | adjacency | plan | rounds
     python scripts/todo-graph.py resolve 'D02 T01 §1'        # exit 0 ready, 1 no such section,
-                                                             # 2 no reference in input, 3 verified,
+                                                             # 2 no reference in input, 3 verified or withdrawn,
                                                              # 4 waiting; a pasted plan row works too
     python scripts/todo-graph.py classify 'D02 T01 §1' ...   # dispositions as JSON
     python scripts/todo-graph.py stamp 'D02 T01 §1' --sha <40-char commit> \
@@ -19,21 +19,26 @@
         --review '<round>:<report path>:<clean|fixed|stopped-at-33|stopped-low-severity>' --check '<command> -> <result>' \
         [--cap-outcome '<what was done when the review cap was reached>']   # required with a stopped verdict
     python scripts/todo-graph.py unstamp 'D02 T01 §1' --reason '<what regressed, and the repair section>'
+    python scripts/todo-graph.py withdraw 'D02 T01 §1' --reason '<the operator's words>'   # cancelled work: [-]
+    python scripts/todo-graph.py unwithdraw 'D02 T01 §1'     # put a withdrawn section back to open work
+    python scripts/todo-graph.py audit-sample [--seed N] [--rate R]
 
 Format and rules: todo/README.md. Stdlib only.
 """
 import argparse
 from datetime import date, datetime, timezone
 import json
+import math
 from pathlib import Path
 import re
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
-from todo_graph import (ROOT, Refused, adjacency_report, adopt_stamps, atomic, deferrals, disposition,  # noqa: E402
-                        extract_ref, filing_couplings, frozen_files, graph, longest_chain, missing_needs, ordered,
-                        plan_config, plan_file, plan_status, projections, receipts_folder, replan, require,
-                        review_rounds, session_needs, settled, stamp, suspects, unstamp)
+from todo_graph import (ROOT, Refused, adjacency_report, adopt_stamps, atomic, audit_sample, deferrals,  # noqa: E402
+                        disposition, extract_ref, filing_couplings, freeze_legacy, frozen_files, graph, longest_chain,
+                        missing_needs, ordered, plan_config, plan_file, plan_status, projections, receipts_folder,
+                        replan, require, review_rounds, session_needs, settled, stamp, suspects, unstamp, unwithdraw,
+                        withdraw)
 
 
 def review_round(value):
@@ -51,6 +56,8 @@ def completion_review(value):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--root", default=None,
+                   help="Repository root to inspect (defaults to this script's repository)")
     sub = p.add_subparsers(dest="command", required=True)
     for name in ("build", "render"):
         sub.add_parser(name)
@@ -90,12 +97,15 @@ def main():
                         "filed: gaps filed as new sections, each on a '- Filed:' line (under three-pass only when "
                         "the last pass's worst finding is below the pin's blocking levels). capped (three-pass pins, "
                         "unless at_cap is \"hold\"): a cap was reached with gaps open, and each is on an "
-                        "'- Implemented:' or '- Filed:' line. completed (rotation pins "
-                        "only): every gap was fixed in the section")
+                        "'- Implemented:' or '- Filed:' line. completed: every gap was fixed in the section (three-pass "
+                        "pins: after a last pass below the blocking levels, stamped on the newest fix)")
     ad = sub.add_parser("adopt-stamps", help="freeze, once, the stamps this project made before it took the kit "
                                              "(the adopted and adoption keys of the receipts folder's legacy file)")
     ad.add_argument("--phase-map", help="a JSON file from a section reference or TODO file path to its phase, for "
                                         "stamped sections with no Phase field (a section's key wins over its file's)")
+    fl = sub.add_parser("freeze-legacy", help="snapshot pre-adoption receipts from an immutable git commit into "
+                                              "legacy-receipts.json under before_writer_model")
+    fl.add_argument("--rev", required=True, help="immutable pre-adoption git commit or ref")
     rp = sub.add_parser("replan", help="a review chain that cannot settle: keep it as -chain<k>.md and start again")
     rp.add_argument("ref")
     rp.add_argument("--date", default=date.today().isoformat())
@@ -103,12 +113,36 @@ def main():
     u.add_argument("ref")
     u.add_argument("--reason", required=True)
     u.add_argument("--date", default=date.today().isoformat())
+    wd = sub.add_parser("withdraw", help="the operator cancelled a section: mark it withdrawn (closed, never verified)")
+    wd.add_argument("ref")
+    wd.add_argument("--reason", required=True, help="one line, the operator's reason quoted")
+    wd.add_argument("--date", default=date.today().isoformat())
+    uw = sub.add_parser("unwithdraw", help="put a withdrawn section back to open work")
+    uw.add_argument("ref")
+    au = sub.add_parser("audit-sample", help="draw stamped sections per writer for independent audit")
+    au.add_argument("--seed", default="0", help="deterministic seed (for example phase-0)")
+    au.add_argument("--rate", default=None, help="override [schedule].audit_rate (0..1)")
+    au.add_argument("--no-save", action="store_true", help="do not persist the boundary draw in build/audit-samples.json")
     args = p.parse_args()
+    target_root = Path(args.root).resolve() if args.root else ROOT
+    if args.command == "audit-sample":
+        rate_val = None
+        if args.rate is not None:
+            raw_rate = args.rate.strip()
+            try:
+                rate_val = float(raw_rate)
+            except ValueError:
+                raise Refused(f"invalid --rate {args.rate!r}: expected a finite number between 0 and 1") from None
+            require(math.isfinite(rate_val) and 0.0 <= rate_val <= 1.0,
+                    f"invalid --rate {args.rate!r}: expected a finite number between 0 and 1")
+        result = audit_sample(target_root, seed=args.seed, rate=rate_val, persist=not args.no_save)
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0
     if args.command == "receipts":  # read by scripts/hooks/pre-commit; the configuration alone, not the graph
-        print(receipts_folder(text=sys.stdin.read() if args.config == "-" else None))
+        print(receipts_folder(target_root, text=sys.stdin.read() if args.config == "-" else None))
         return 0
     if args.command == "plan-path":  # read by scripts/hooks/pre-commit, like receipts
-        print(plan_file(text=sys.stdin.read() if args.config == "-" else None))
+        print(plan_file(target_root, text=sys.stdin.read() if args.config == "-" else None))
         return 0
     if args.command == "adopt-stamps":
         phase_map = None
@@ -117,40 +151,52 @@ def main():
                 phase_map = json.loads(Path(args.phase_map).read_text(encoding="utf-8"))
             except ValueError as exc:
                 raise Refused(f"the phase map {args.phase_map} is not JSON: {exc}") from None
-        adopted = adopt_stamps(ROOT, phase_map)
+        adopted = adopt_stamps(target_root, phase_map)
         for ref, commit in adopted:
             print(f"adopted {ref} at {commit}")
         print(f"adopted {len(adopted)} stamps")
         return 0
+    if args.command == "freeze-legacy":
+        res = freeze_legacy(target_root, args.rev)
+        print(f"froze {res['added']} receipts into {res['path']} ({res['key']}: {res['total']} total) from {res['rev'][:12]}")
+        return 0
     if args.command == "replan":
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
-        done = replan(ROOT, args.ref, args.date, now)
+        done = replan(target_root, args.ref, args.date, now)
         print(f"replan {args.ref}: review chain kept as {done['kept']}; {done['started']}"
               + (" (already re-planned)" if done["done"] == "already" else ""))
         print("next: correct the item with a dated Corrected note, commit the section, then run its plan review "
               "(review-dispatch.py --kind plan) into a new findings file")
         return 0
     if args.command == "unstamp":
-        revoked = unstamp(ROOT, args.ref, args.reason, args.date)
+        revoked = unstamp(target_root, args.ref, args.reason, args.date)
         left = []
-        graph(ROOT, left)
+        graph(target_root, left)
         if left:  # a section reopened from adoption, in the project's own format: the plan syncs once it is repaired
             print(f"unstamped {args.ref}; receipt kept as {revoked}; plan not synchronized: repair first:")
             for where, message in left:
                 print(f"  {where}: {message}")
         else:
             print(f"unstamped {args.ref}; receipt kept as {revoked}; plan synchronized")
-        for ref in suspects(ROOT, args.ref):
+        for ref in suspects(target_root, args.ref):
             print(f"suspect until {args.ref} re-stamps: {ref}")
         return 0
+    if args.command == "withdraw":
+        withdraw(target_root, args.ref, args.reason, args.date)
+        print(f"withdrawn {args.ref}; plan synchronized")
+        return 0
+    if args.command == "unwithdraw":
+        unwithdraw(target_root, args.ref)
+        print(f"restored {args.ref}; plan synchronized")
+        return 0
     if args.command == "stamp":
-        receipt = stamp(ROOT, args.ref, args.sha, args.review, args.checks, args.date, sync_plan=True,
+        receipt = stamp(target_root, args.ref, args.sha, args.review, args.checks, args.date, sync_plan=True,
                         cap_outcome=args.cap_outcome, completion=args.completion, plan=args.plan)
         print(f"stamped {args.ref}; receipt {receipt}; plan synchronized")
         return 0
     if args.command == "validate" and args.all:
         faults = []
-        rows = graph(ROOT, faults=faults)
+        rows = graph(target_root, faults=faults)
         for where, message in faults:
             print(f"{where}: {message}")
         if faults:
@@ -161,9 +207,9 @@ def main():
         print(",".join(sorted(session_needs())))
         return 0
     if args.command == "query" and args.kind == "frozen":  # the tree alone, so a tree with faults is reported too
-        print(json.dumps(frozen_files(), indent=2, ensure_ascii=False))
+        print(json.dumps(frozen_files(target_root), indent=2, ensure_ascii=False))
         return 0
-    rows = graph()
+    rows = graph(target_root)
     have = None if getattr(args, "have", None) is None else (
         session_needs() if args.have == "auto" else {v.strip() for v in args.have.split(",") if v.strip()})
 
@@ -171,7 +217,7 @@ def main():
         code = disposition(row, rows)
         return 4 if code == 0 and missing_needs(row, have) else code
     if args.command == "plan":
-        projections(sync=args.sync)
+        projections(target_root, sync=args.sync)
         print("plan synchronized" if args.sync else "plan current")
     elif args.command == "resolve":
         ref, code = extract_ref(args.ref, rows)
@@ -197,21 +243,22 @@ def main():
     elif args.command == "query":
         if args.kind == "stats":
             result = {"total": len(rows), "verified": sum(r.done for r in rows.values()),
+                      "withdrawn": sum(r.withdrawn for r in rows.values()),
                       "ready": sum(state(r) == 0 for r in rows.values()),
                       "blocked": sum(state(r) == 4 for r in rows.values())}
         elif args.kind == "deferred":
-            result = deferrals()
+            result = deferrals(target_root)
         elif args.kind == "adjacency":
-            result = adjacency_report()
+            result = adjacency_report(target_root)
         elif args.kind == "rounds":
-            result = review_rounds()
+            result = review_rounds(target_root)
         elif args.kind == "sequence":
-            result = {"chain": longest_chain(rows), "couplings": filing_couplings(ROOT, rows)}
+            result = {"chain": longest_chain(rows), "couplings": filing_couplings(target_root, rows)}
         elif args.kind == "plan":
             # The plan's names come from plan_config and every section from the graph, so a reader such as the
             # program showing the plan never parses todo/ itself. graph() has already loaded todo/plan.json
             # strictly, so an unreadable one refused before this point.
-            config = plan_config()
+            config = plan_config(target_root)
             result = {"title": config["title"], "acceptance": config["acceptance"],
                       "phases": {str(n): name for n, name in sorted(config["phases"].items())},
                       "sections": [{"ref": r.ref, "path": r.path, "title": r.title, "phase": r.phase,
@@ -221,7 +268,7 @@ def main():
             result = [r.public() for r in ordered(rows) if state(r) == code]
         print(json.dumps(result, indent=2, ensure_ascii=False))
     elif args.command == "build":
-        atomic(ROOT / "build/todo-cache.json",
+        atomic(target_root / "build/todo-cache.json",
                json.dumps([r.public() for r in ordered(rows)], indent=2, ensure_ascii=False) + "\n")
         print(f"built {len(rows)} sections")
     elif args.command == "render":

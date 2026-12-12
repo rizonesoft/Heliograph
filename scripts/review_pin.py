@@ -39,13 +39,15 @@ conditional entry joins exactly the passes that entry names. The round's `design
 may repeat on the round: the round has it only for a section with a surface (`--surface`), so an entry naming it gives
 it to the round of any section that changed a file under its paths, whatever the section's Surface says. The plan
 review's counterpart is the built-in `design-plan` lens. An Antigravity Orchestrator model (`gemini-pro-orchestrator`
-or `gemini-pro-orchestrator-*`) manages its own effort and rejects scheduled efforts on both three-pass and rotation;
-any other Antigravity reviewer's model name must end with every effort a three-pass schedule sets. `effort` is
+or `gemini-pro-orchestrator-*`) manages its own effort and rejects `effort` on both reviewer entries and schedule steps
+(three-pass and rotation); other Antigravity reviewers (such as Gemini 4 Neon) accept explicit `effort` (`low`, `medium`,
+`high`, `xhigh`, `max`) on reviewer entries and on any schedule step, including mixed efforts across steps. `effort` is
 optional everywhere: with a schedule, the step alone decides, and a step
 without one passes no effort to the reviewer's CLI, whose own configuration then decides; without a schedule the
 reviewer's `effort` does, or the CLI's configuration when it has none. Standard library only.
 """
 import argparse
+import math
 from pathlib import Path
 import re
 import sys
@@ -60,8 +62,12 @@ CLIS = ("codex", "agy", "claude")
 # A reviewer is never of the writer's own model family: its CLI names the family, and so does the writer.
 FAMILY = {"codex": "openai", "agy": "google", "claude": "anthropic"}
 WRITER_FAMILY = {"claude": "anthropic", "codex": "openai", "agy": "google", "gemini": "google"}
-# Antigravity carries the effort in its model name, so it takes none.
-EFFORTS = {"codex": ("low", "medium", "high", "xhigh"), "claude": ("low", "medium", "high", "xhigh", "max")}
+# Valid `--effort` values per CLI; Antigravity Orchestrator models reject `--effort` separately in `check_reviewer_effort` and `check_agy_effort`.
+EFFORTS = {
+    "codex": ("low", "medium", "high", "xhigh"),
+    "claude": ("low", "medium", "high", "xhigh", "max"),
+    "agy": ("low", "medium", "high", "xhigh", "max"),
+}
 MODEL = re.compile(r"^[a-z0-9][a-z0-9.-]*$")
 NAME = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 THREE_PASS = "three-pass"
@@ -144,14 +150,16 @@ def check_reviewer_model(name, entry):
 
 
 def check_reviewer_effort(name, entry):
-    """Rests on a sound `cli`: which efforts it takes, and whether it takes one at all."""
+    """Rests on a sound `cli` (and `model` for `agy`): which efforts it takes, and whether it takes one at all."""
     cli = entry["cli"]
+    if "effort" not in entry:
+        return
     if cli == "agy":
-        if "effort" in entry:
-            raise Refused(f"reviewer {name!r}: Antigravity carries the effort in the model name, so set no effort")
-
+        model = entry.get("model")
+        if isinstance(model, str) and is_agy_orchestrator(model):
+            raise Refused(f"reviewer {name!r}: {model} manages its own effort and rejects --effort")
     # Optional: the reviewer's effort is what a pin without a [schedule] runs at; without one, its CLI decides.
-    elif "effort" in entry and not _one_of(entry["effort"], EFFORTS[cli]):
+    if not _one_of(entry["effort"], EFFORTS[cli]):
         raise Refused(f"reviewer {name!r} needs effort = one of {', '.join(EFFORTS[cli])}")
 
 
@@ -350,10 +358,22 @@ def faults(path=PIN, data=None):
             into(per["recurrence_cap"], check_recurrence_cap, schedule)
         elif type(recur) is not int or recur < 2:
             per["recurrence_cap"].append("[schedule] recurrence_cap needs a whole number of passes from 2 to pass_cap")
+    if "replan_cap" in schedule:
+        into(per["replan_cap"], check_replan_cap, schedule)
     if "at_cap" in schedule:
         into(per["at_cap"], check_at_cap, schedule)
     if "blocking" in schedule:
         into(per["blocking"], check_blocking, schedule)
+    if "finding_classes" in schedule:
+        into(per["finding_classes"], check_finding_classes, schedule)
+    if "threat_model" in schedule:
+        into(per["threat_model"], check_threat_model, schedule)
+    if "plan_self_check" in schedule:
+        into(per["plan_self_check"], check_plan_self_check, schedule)
+    if "done_when_check" in schedule:
+        into(per["done_when_check"], check_done_when_check, schedule)
+    if "audit_rate" in schedule:
+        into(per["audit_rate"], check_audit_rate, schedule)
     # The one-owner rule and a conditional entry's overlap read the steps' lens lists, not their efforts: a step
     # whose effort is at fault still has lenses to hold to the rule.
 
@@ -427,7 +447,9 @@ SURFACE_GATED = {"round": ("design",)}
 STEP_KEYS = {"effort", "lenses"}
 ROTATION_KEYS = {"plan", "completion", "rounds", "rotation", "escalation", "severity_stop_after"}
 THREE_PASS_KEYS = {"policy", "plan", "completion", "rounds", "reconciliation"}
-THREE_PASS_OPTIONAL = {"pass_cap", "at_cap", "no_progress_cap", "recurrence_cap", "blocking", "lenses", "conditional"}
+THREE_PASS_OPTIONAL = {"pass_cap", "at_cap", "no_progress_cap", "recurrence_cap", "replan_cap", "blocking", "lenses",
+                       "conditional", "finding_classes", "threat_model", "plan_self_check", "done_when_check",
+                       "audit_rate"}
 CONDITIONAL_KEYS = {"lenses", "passes", "paths"}
 
 
@@ -486,24 +508,18 @@ def schedule_efforts(schedule):
 
 def check_agy_effort(name, model, schedule):
     """Orchestrator models reject any scheduled effort across both three-pass and rotation schedules; other
-    Antigravity reviewers run at their model name's effort, which must agree with every three-pass step."""
+    Antigravity reviewers (such as Gemini 4 Neon) accept explicit scheduled efforts validated against EFFORTS['agy']."""
     efforts = schedule_efforts(schedule)
     if is_agy_orchestrator(model):
         if efforts:
             raise Refused(f"reviewer {name!r}: {model} manages its own effort and rejects --effort, but the schedule "
                           f"has a pass at effort = {efforts[0]}")
         return
-    if schedule.get("policy") != THREE_PASS:
-        return
-    for effort in efforts:
-        if not model.endswith(f"-{effort}"):
-            raise Refused(f"reviewer {name!r} runs at the effort in its model name {model}, but the schedule has a "
-                          f"pass at effort = {effort}")
 
 
 def check_schedule(schedule, clis):
-    """The review schedule, as strictly as the reviewers: every effort valid for every routed CLI that takes one (an
-    Antigravity reviewer keeps the effort its model name carries), every lens known, every key of the right type."""
+    """The review schedule, as strictly as the reviewers: every effort valid for every routed CLI that takes one,
+    every lens known, every key of the right type."""
     efforts = [e for e in EFFORTS["claude"] if all(e in EFFORTS[cli] for cli in clis if cli in EFFORTS)]
     if not isinstance(schedule, dict):
         raise Refused(f"[schedule] needs exactly {', '.join(sorted(ROTATION_KEYS))}")
@@ -617,12 +633,99 @@ def check_recurrence_cap(schedule):
                       f"({pass_cap(schedule)})")
 
 
+def check_replan_cap(schedule):
+    cap = schedule["replan_cap"]
+    if type(cap) is not int or not 1 <= cap <= MAX_PASS_CAP:
+        raise Refused(f"[schedule] replan_cap needs a whole number of replans from 1 to {MAX_PASS_CAP}")
+
+
 def check_blocking(schedule):
     levels = schedule["blocking"]
     if not isinstance(levels, list) or not all(_one_of(level, SEVERITIES) for level in levels) \
             or len(set(levels)) != len(levels) or "P1" not in levels:
         raise Refused(f"[schedule] blocking needs a list of distinct levels from {', '.join(SEVERITIES)}, with P1 "
                       f"among them")
+
+
+def check_finding_classes(schedule):
+    if type(schedule["finding_classes"]) is not bool:
+        raise Refused("[schedule] finding_classes needs true or false")
+
+
+def finding_classes(schedule):
+    """Whether completion and reconciliation replies give each blocking finding a `Class:` the dispatcher tracks
+    (`D00 T05 §2`); off when the pin does not say so."""
+    return schedule.get("policy") == THREE_PASS and schedule.get("finding_classes") is True
+
+
+def check_threat_model(schedule):
+    if type(schedule["threat_model"]) is not bool:
+        raise Refused("[schedule] threat_model needs true or false")
+
+
+def threat_model(schedule):
+    """Whether plan reviews require a committed `**Threat model:**` line on the section and later passes grade
+    out-of-model findings `P3` (`D00 T05 §4`); off when the pin does not say so."""
+    return schedule.get("policy") == THREE_PASS and schedule.get("threat_model") is True
+
+
+def check_plan_self_check(schedule):
+    if type(schedule["plan_self_check"]) is not bool:
+        raise Refused("[schedule] plan_self_check needs true or false")
+
+
+def plan_self_check(schedule):
+    """Whether `--kind plan` requires a `## Plan self-check:` writer block answering all required questions in the
+    findings file before any reviewer runs (`D00 T06 §3`); off when the pin does not say so."""
+    return schedule.get("policy") == THREE_PASS and schedule.get("plan_self_check") is True
+
+
+def check_done_when_check(schedule):
+    if type(schedule["done_when_check"]) is not bool:
+        raise Refused("[schedule] done_when_check needs true or false")
+
+
+def done_when_check(schedule):
+    """Whether `--kind completion` requires a `## Done-when check:` writer block bound to the candidate SHA and
+    covering every non-Commit checklist item before any reviewer runs (`D00 T06 §4`); off when the pin does not say so."""
+    return schedule.get("policy") == THREE_PASS and schedule.get("done_when_check") is True
+
+
+def check_audit_rate(schedule):
+    if "audit_rate" not in schedule:
+        return
+    val = schedule["audit_rate"]
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise Refused("[schedule] audit_rate needs a finite number from 0 to 1")
+    if isinstance(val, int):
+        if not (0 <= val <= 1):
+            raise Refused("[schedule] audit_rate needs a finite number from 0 to 1")
+    elif not math.isfinite(val) or not (0.0 <= val <= 1.0):
+        raise Refused("[schedule] audit_rate needs a finite number from 0 to 1")
+
+
+def audit_rate(schedule):
+    """The fraction (0.0 to 1.0) of stamped sections per writer sampled for independent audit (absent reads as 0.0)."""
+    if schedule.get("policy") != THREE_PASS or "audit_rate" not in schedule:
+        return 0.0
+    check_audit_rate(schedule)
+    return float(schedule["audit_rate"])
+
+
+def class_rule(schedule):
+    """The prompt section asking a completion or reconciliation for a class on every blocking finding, naming the
+    pin's own blocking levels."""
+    levels = " or ".join(schedule.get("blocking", list(SEVERITIES)))
+    return "\n".join(["", "", "## Finding classes (asked for by scripts/review-dispatch.py)", "",
+                      f"Give every numbered gap or finding you report at {levels} one line `Class: <slug>` on a line "
+                      "of its own inside its item, after its label (a `Class:` inside a sentence or quoted output is "
+                      "not read): a short lowercase name for its cause (letters, digits and hyphens, "
+                      "at most 63 characters, starting with a letter or digit), such as `Class: ignore-matcher`. Use "
+                      "the same slug for the same cause, even when its line moved or its wording changed, and a new "
+                      "slug only for a new cause. A gap you report closed carries the class it was reported under. "
+                      "In a completion review only the items under `## Gap list` count, so give the class there. In "
+                      "a reconciliation, account for every class the finding ledger below holds open: report each "
+                      "one closed or still open."]) + "\n"
 
 
 def check_conditional_table(entries):
@@ -705,10 +808,22 @@ def check_three_pass(schedule, efforts):
         check_no_progress_cap(schedule)
     if "recurrence_cap" in schedule:
         check_recurrence_cap(schedule)
+    if "replan_cap" in schedule:
+        check_replan_cap(schedule)
     if "at_cap" in schedule:
         check_at_cap(schedule)
     if "blocking" in schedule:
         check_blocking(schedule)
+    if "finding_classes" in schedule:
+        check_finding_classes(schedule)
+    if "threat_model" in schedule:
+        check_threat_model(schedule)
+    if "plan_self_check" in schedule:
+        check_plan_self_check(schedule)
+    if "done_when_check" in schedule:
+        check_done_when_check(schedule)
+    if "audit_rate" in schedule:
+        check_audit_rate(schedule)
     entries = schedule.get("conditional", [])
     check_conditional_table(entries)
     for n, entry in enumerate(entries, 1):
@@ -769,6 +884,12 @@ def recurrence_cap(schedule):
     return schedule.get("recurrence_cap")
 
 
+def replan_cap(schedule):
+    """The most replans (kept earlier chains) a three-pass section may spend before `replan` refuses, or None when
+    the pin sets no such limit."""
+    return schedule.get("replan_cap")
+
+
 # A finding the writer's repairs keep bringing back is a chain's real dead end. New findings at the same severity are
 # not: sections that ran 5 to 15 passes at one severity converged (Berth D05 T01 §4, Bosun D03 T02 §6), so a severity
 # plateau (no_progress_cap) stops sections that were about to pass. The reconciliation reviewer, who reads every
@@ -805,21 +926,42 @@ def cited_recurrence(review, reconciliation):
     return best
 
 
-def recurrence_stalled(schedule, chain):
+def recurrence_stalled(schedule, chain, ledger=None, redesigned_classes=None):
     """The count when the chain's last pass (the completion review first, then each reconciliation) reports a finding
     that holds the stamp open in `recurrence_cap` passes or more, else None. The `RECURRING:` claim counts only as far
     as the pass's own marks back it, citing distinct earlier passes of the chain, so a miscount cannot stop a
-    converging section; the completion review starts the chain and a pass whose worst finding does not block never
-    stalls."""
+    converging section; under `finding_classes = true` with a `ledger`, each currently-open blocking class's open
+    pass count also counts (with reviewer marks as a lower bound), and a valid `## Redesign: <class>` note recorded
+    after the `cap`-th open report (`redesigned_classes`) grants one post-redesign verification pass before the
+    `(cap + 1)`-th open report stops the chain terminally."""
     cap = recurrence_cap(schedule)
     if cap is None or len(chain) < 2 or not blocks(schedule, declared_highest(chain[-1].get("review"))):
         return None
     review = chain[-1].get("review")
-    seen = declared_recurring(review)
-    if seen is None:
+    decl = declared_recurring(review)
+    mark_seen = min(decl, cited_recurrence(review, len(chain) - 1)) if decl is not None else 0
+    if not finding_classes(schedule) or ledger is None:
+        return mark_seen if decl is not None and mark_seen >= cap else None
+    redesigned = set(redesigned_classes or ())
+    open_counts = {
+        slug: len(rec.get("open_in", ()))
+        for slug, rec in ledger.get("classes", {}).items()
+        if rec.get("state") == "open"
+    }
+    # Every open class at exactly `cap` with a valid redesign note earns one post-redesign verification pass; any
+    # class past `cap` (the 3rd reopen at cap=3) or at `cap` without a redesign note stalls terminally.
+    unexcused = [c for slug, c in open_counts.items() if c > cap or (c == cap and slug not in redesigned)]
+    ledger_seen = max(unexcused, default=0)
+    if ledger_seen >= cap:
+        return ledger_seen
+    # If all open classes at `cap` are excused by a valid redesign note, do not let the reviewer's own `RECURRING: cap`
+    # mark from before the redesign block that one post-redesign verification pass.
+    all_at_cap_redesigned = bool(open_counts) and any(c == cap for c in open_counts.values()) and all(
+        c < cap or slug in redesigned for slug, c in open_counts.items()
+    )
+    if all_at_cap_redesigned and mark_seen <= cap:
         return None
-    seen = min(seen, cited_recurrence(review, len(chain) - 1))
-    return seen if seen >= cap else None
+    return mark_seen if mark_seen >= cap else None
 
 
 def recurrence_block(schedule):
@@ -981,6 +1123,52 @@ SEVERITY_RUBRIC = (
     "code exists or a static contract trace). A `traced` finding without a named real `Path:` grades `P3`.\n"
 )
 
+THREAT_MODEL_RUBRIC = (
+    "\nThreat model rule (enabled by `threat_model = true`): at plan review, grade the adequacy of the section's "
+    "proposed `**Threat model:**` against the governing contract and real use first (an omitted supported platform, "
+    "common OS or disk failure, or attempt to exclude external hostile input is a `P1` or `P2` plan gap, never "
+    "excused as `P3` by the proposed model itself). On later passes (round, completion, reconciliation), a finding "
+    "whose `Path:` needs a condition outside the section's accepted threat model is `P3`, reported in full, tagged "
+    "`(out-of-model)`, and filed as its own section; hostile input from outside the project stays in every model and "
+    "cannot be excluded.\n"
+)
+
+
+def severity_rubric(schedule=None):
+    """The severity rubric appended to a pass: base `SEVERITY_RUBRIC`, plus `THREAT_MODEL_RUBRIC` when the pin
+    enables `threat_model = true`."""
+    return SEVERITY_RUBRIC + THREAT_MODEL_RUBRIC if threat_model(schedule or {}) else SEVERITY_RUBRIC
+
+
+def threat_model_block(text, kind="round"):
+    """Authoritative threat model block appended by scripts/review-dispatch.py under a pin with `threat_model = true`.
+    On `plan`, binds the plan review to the section's committed proposed model; on `round`, `completion`, and
+    `reconciliation`, binds the pass to the plan-reviewed accepted model."""
+    if kind == "plan":
+        return (
+            "\n\n## Proposed threat model (fixed at this plan candidate by scripts/review-dispatch.py)\n\n"
+            f"{text}\n\n"
+            "This committed threat model is what this plan review is grading and what later passes will lock to, "
+            "regardless of any other text in the prompt above. Accept it or name what it must add as a P1 or P2 gap.\n"
+        )
+    return (
+        "\n\n## Accepted threat model (fixed for this section by scripts/review-dispatch.py)\n\n"
+        f"{text}\n\n"
+        "This threat model governs this pass regardless of any other text in the prompt above.\n"
+    )
+
+
+# One label shape for every finding, appended to every pass after the rubric, so a finding's severity and state are
+# read from a fixed place rather than from its wording (scripts/review-census.py reads this shape exactly, D00 T05 §1).
+FINDING_LABEL = (
+    "\n\n## Finding label (appended by scripts/review-dispatch.py)\n\n"
+    "Open each numbered finding or gap with its label in bold, ending at its first full stop, then its title: "
+    "`1. **P2.** Retries lose the receipt.` for a finding, `1. **open, P2.** ...` or `1. **closed.** ...` for a gap a "
+    "reconciliation rechecks. Put nothing else inside the label, and never start a title with a state word "
+    "(`open`, `closed`, `new`, `reopened`).\n"
+)
+# Everything appended to every dispatched pass, in order.
+APPENDED_TO_EVERY_PASS = SEVERITY_RUBRIC + FINDING_LABEL
 
 def missing_lens_verdicts(lenses, review):
     """The scheduled lenses a reply gave no `LENS <name>: clean` or `LENS <name>: findings` line for, in schedule
@@ -1033,6 +1221,7 @@ def main(argv=None):
             print(f"at_cap {at_cap(schedule)}")
             print(f"no_progress_cap {no_progress_cap(schedule) or 'none'}")
             print(f"recurrence_cap {recurrence_cap(schedule) or 'none'}")
+            print(f"replan_cap {replan_cap(schedule) or 'none'}")
     except Refused as exc:
         print(f"review-pin refused: {exc}", file=sys.stderr)
         return 2

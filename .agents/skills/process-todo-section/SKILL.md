@@ -7,7 +7,7 @@ description: Process exactly one TODO section end to end in Antigravity. Resolve
 
 The section is the contract, and a contract is checked before it is signed.
 
-Processing a section is two jobs, in order. Under Orchestrator (Carbon), Carbon performs Steps 1 to 3 in Plan Mode (reading the TODO file, dependencies, and the repository's design contract, validating the 7 questions against the codebase, and writing exact design token names, shared `Chrome:` controls, UI states, and verification commands into the handoff plan) before calling `exit_plan_mode` for that one section, and sets `Re-plan if:` so Hydrogen hands back to Carbon (1) after `stamp`, push (when applicable), `merge_prs.py`, and `ci_status.py` before resolving the next ready row whether `Surface` is `yes` or `no`, (2) when a needed design token or shared `Chrome:` control does not exist, (3) when the pinned reviewer returns `COMPLETION: gaps` or a `P1` or `P2` architectural or design-contract finding, or (4) when Hydrogen fails twice on the same fix. First establish that the plan is sound: internally consistent, still true of the code and of its governing documents, buildable as written, and verifiable when built. Then implement it. Do not improvise around the plan, and do not implement a plan you have found to be wrong. Correct it in the file, visibly, then build the corrected version.
+Processing a section is two jobs, in order. First establish that the plan is sound: internally consistent, still true of the code and of its governing documents, buildable as written, and verifiable when built. Then implement it. Do not improvise around the plan, and do not implement a plan you have found to be wrong. Correct it in the file, visibly, then build the corrected version.
 
 ## Use this skill when
 
@@ -30,7 +30,7 @@ It prints the path, title, phase, needs, dependencies (met and unmet) and the se
 | 0 | Open, dependencies met, no waiting Need | Proceed to step 1. |
 | 1 | No such section | Stop; report the reference as unresolvable. |
 | 2 | No section reference in the input | Stop and ask which section. |
-| 3 | The section is already `[x]` | Hand to `review-todo-section` in audit stance. |
+| 3 | Closed: stamped `[x]` or withdrawn `[-]` | `[x]`: `review-todo-section`, audit stance. `[-]`: report it, stop. |
 | 4 | Waiting on deps, file status, or person Need | Stop at the gate and name what it waits on. |
 
 Use the printed `skill_arg` (`DNN TNN §N`) as the canonical form for the rest of the run, including the commit message and the review call.
@@ -75,6 +75,36 @@ Ground each answer: `python scripts/todo-graph.py validate`, searches over `src/
 
 A section that writes, moves or deletes files outside the repository (links, icons, caches, a user's data) is not sufficient until it states, before its plan review, the lock that keeps a second run out, the durable record of a change in progress, the ownership check before a file is replaced or deleted, and when that record may be removed, and how a failure and a stop are recovered from that record. Planned after the build, each of these comes back one review pass at a time (`D07 T01 §7` spent 19 passes on them).
 
+Every section also states its `**Threat model:**` line before its plan review, covering four parts: platforms and interpreter versions, concurrent writers, hostile or special filesystem objects, and input origin. The plan review accepts or widens that threat model (grading its adequacy against the governing contract and real use first); later passes treat a finding whose `Path:` requires a condition outside the accepted model as `P3` (reported in full and filed as its own section), while hostile input from outside the project stays in every model.
+
+#### Plan self-check (before `--kind plan`)
+
+Before running `--kind plan`, answer all 13 questions below in a top-level `## Plan self-check:` writer block in the section's findings file (`<receipts>/<NN-domain>/D<NN>-T<NN>-s<N>.md`). Under a pin with `[schedule] plan_self_check = true`, `review-dispatch.py` refuses `--kind plan` before starting any reviewer until all 13 numbered items carry non-empty plain-text answers (and writers may record this block on any section):
+
+1. **Unfalsifiable or weak checkpoint (116 plan P1s):** Can each `Done when:` and `**Test checkpoint:**` fail on a broken or hard-coded implementation rather than passing vacuously?
+2. **Missing refusal or error recovery (74 plan P1s):** Does the plan specify exact refusal diagnostics, exit codes, cleanup, and rollback for locked files, full disks, timeouts, and partial writes?
+3. **Other plan P1 defects (35 plan P1s):** Are there any remaining internal contradictions, silent data losses, or unowned side effects in the section contract?
+4. **Unverified external or CLI contract (35 plan P1s):** Are every CLI flag, exit code, JSON/text schema, prompt rule, and downstream parser contract grounded against the current code?
+5. **Contract or path drift (19 plan P1s):** Do every named file path, line number, symbol, dependency, and `Current state` claim match today's repository?
+6. **Missing backward compatibility or migration (19 plan P1s):** Does the plan protect existing installations, legacy receipts, older pins, and historical/shallow checkouts?
+7. **Missing validation or edge case (14 plan P1s):** Are malformed inputs, duplicates, missing IDs, invalid UTF-8, fenced/commented Markdown, and boundary values explicitly refused?
+8. **Missing lock or concurrency guard (11 plan P1s):** Where two writers or runs can race on a file or record, does the plan name the lock, atomic write, and contention test?
+9. **Cross-platform or OS edge (7 plan P1s):** Does the plan handle Windows and Linux/WSL differences (paths, CRLF, Unicode, process-tree teardown, permissions)?
+10. **Missing threat-model or link safety (7 plan P1s):** Are symlinks, Windows junctions, out-of-repo paths, and read-only guarantees checked before opening or creating files?
+11. **Five-part item rule:** Does every checklist item state one action, a backticked path/symbol, a falsifiable `Done when:`, a `Cheaper substitute:` on UI/write items, and its source citation?
+12. **Refusal and recovery paths:** Does every write, external call, and gate check name its refusal behavior, recovery path, and retry test?
+13. **Threat model (`D00 T05 §4`):** Does the section's `**Threat model:**` line cover platforms/interpreters, concurrent writers, hostile/special filesystem objects, and input origin?
+
+Record the answers in the findings file before `--kind plan` as:
+
+```markdown
+## Plan self-check:
+
+1. <concrete check and evidence for question 1>
+...
+13. <concrete check and evidence for question 13>
+```
+
 Anything unclear becomes a question answered from the source. Where the source is silent, take the industry-standard option, record that it is a default with the cost of changing it, and carry on.
 
 ### 3. Correct the section when validation fails
@@ -89,16 +119,16 @@ Once the section is corrected, commit it (with `plan --sync`) so the reviewer re
 
 ```powershell
 python scripts/review-prompt.py --kind plan --candidate <full SHA of that commit> --ref "D<NN> T<NN> §<N>" --fidelity <design source> --governing <the spec or plan> --out <scratch-plan-prompt.md>
-python scripts/review-dispatch.py --kind plan --candidate <full SHA of that commit> --writer agy --prompt <scratch-plan-prompt.md> [--paths <file the section will change> ...] --record <receipts>/<NN-domain>/D<NN>-T<NN>-s<N>.md
+python scripts/review-dispatch.py --kind plan --candidate <full SHA of that commit> --writer agy --writer-model <exact model id> --prompt <scratch-plan-prompt.md> [--paths <file the section will change> ...] --record <receipts>/<NN-domain>/D<NN>-T<NN>-s<N>.md
 ```
 
 Name your own agent as the writer (`claude`, `codex` or `agy`). `--fidelity` is the design source the section's `**Fidelity:**` field names; on a `Surface: no` section leave it out. Left out with `--ref`, `review-prompt.py` reads it from the section itself and refuses a `Surface: yes` section that names none. When the pin has `[[schedule.conditional]]` entries that name `plan` (the `design-plan` lens on a project's UI paths, for one), pass the files the section will change with `--paths <file> ...` so their lenses join the plan review: `python scripts/review_pin.py --lenses plan --paths <file> ...` shows which.
 
-The findings file is `<receipts>/<NN-domain>/D<NN>-T<NN>-s<N>.md`, `<receipts>` being `layout.receipts` in `todo/plan.json`, `docs/reviews` by default. The dispatcher sets the effort and the `plan` lens from the pin's `[schedule] plan` step and appends a `## Plan review` section; it is not a round, it does not move the round schedule, and a findings file takes one returned plan review. Under three-pass the reply must also carry its `LENS plan: clean` or `LENS plan: findings` line and a `HIGHEST:` line, or it is recorded as no review. Fix every `P1` and `P2` gap in the section the same way as step 3 (corrected in place, dated), and file a `P3` you do not take through `add-todo`. Under the plan review in the findings file, add one line per gap: `- Planned: <gap> in <commit>` or `- Filed: DNN TNN §N (<gap>)`. When the dispatcher exits 1, no review happened: run the pass again before building. `stamp` requires this review as `--plan '<findings file>'`, naming the section's own findings file (the `--record` path above; another section's file refuses), refuses one whose candidate is later than the commit that records `Started:`, and refuses one run at another effort or lenses than the schedule's `plan` step; a section stamped before plan reviews existed has none and stays valid only as frozen under `before_plan` in `<receipts>/legacy-receipts.json`.
+The findings file is `<receipts>/<NN-domain>/D<NN>-T<NN>-s<N>.md`, `<receipts>` being `layout.receipts` in `todo/plan.json`, `docs/reviews` by default. The dispatcher sets the effort and the `plan` lens from the pin's `[schedule] plan` step and appends a `## Plan review` section; it is not a round, it does not move the round schedule, and a findings file takes one returned plan review. Under three-pass the reply must also carry its `LENS plan: clean` or `LENS plan: findings` line and a `HIGHEST:` line, or it is recorded as no review. Fix every `P1` and `P2` gap in the section the same way as step 3 (corrected in place, dated), and file a `P3` you do not take through `add-todo`. Under a pin with `threat_model = true`, if a plan-review gap requires widening or changing the section's `**Threat model:**` line, run `python scripts/todo-graph.py replan '<ref>'`, update `**Threat model:**` in the section, commit, and run a fresh plan review so the widened model is locked at the new plan candidate before the round. Under the plan review in the findings file, add one line per gap: `- Planned: <gap> in <commit>` or `- Filed: DNN TNN §N (<gap>)`. When the dispatcher exits 1, no review happened: run the pass again before building. `stamp` requires this review as `--plan '<findings file>'`, naming the section's own findings file (the `--record` path above; another section's file refuses), refuses one whose candidate is later than the commit that records `Started:`, and refuses one run at another effort or lenses than the schedule's `plan` step; a section stamped before plan reviews existed has none and stays valid only as frozen under `before_plan` in `<receipts>/legacy-receipts.json`.
 
 ### 4. Build the corrected contract
 
-Work the Build order and micro-step checklist top to bottom. Tick each micro-step item as its `Done when:` becomes true, in the file, as you go; never tick a partially finished item (`partial-flip-shipped` is fatal). If every micro-step in the section was already 100% implemented in the codebase, do not churn working code just to manufacture a diff: verify every `Done when:` and `Cheaper substitute:`, write any missing falsifiable test, run the checkpoint in Step 6, commit the ticked checklist and verification evidence in Step 7, and hand to `review-todo-section`. Write the failing test first where the section names one. Build the cheaper substitute's failure into the checkpoint so the wrong thing cannot pass. UI sections consume the shared controls and slots named in `**Chrome:**` (one shell page or layout, named slots, the project's shared control library); a second toolbar, panel or dialog shape is a defect.
+Work the Build order and micro-step checklist top to bottom. Tick each micro-step item as its `Done when:` becomes true, in the file, as you go; never tick a partially finished item (`partial-flip-shipped` is fatal), and leave the final `Commit:` item `[ ]` until `todo-graph.py stamp` ticks it with the Implementation Order row. If every micro-step in the section was already 100% implemented in the codebase, do not churn working code just to manufacture a diff: verify every `Done when:` and `Cheaper substitute:`, write any missing falsifiable test, run the checkpoint in Step 6, commit the ticked checklist and verification evidence in Step 7, and hand to `review-todo-section`. Write the failing test first where the section names one. Build the cheaper substitute's failure into the checkpoint so the wrong thing cannot pass. UI sections consume the shared controls and slots named in `**Chrome:**` (one shell page or layout, named slots, the project's shared control library); a second toolbar, panel or dialog shape is a defect.
 
 Run gates while iterating, bounded to the touched area: the build for the touched projects, the affected test cases, and CLI runs over the named corpus files. Warnings are errors at the configured level.
 
@@ -128,7 +158,7 @@ Commit the section work (in one or more commits as steps complete), recording th
 <plan corrections, if any>
 ```
 
-Commit locally through the plan review, the round and its fixes, and push once, when the completion review starts, so CI runs beside it and `main` only gets work that passed the round (owner, 2026-11-19); the stamp waits for that push's run to be green. After that push, and after each later one (a reconciliation's repair, the stamp), read `python scripts/ci_status.py --since-last`: it names every run that finished since the last read, each failure with its commit, URL and failed jobs, and the runs still going. A reported failure is the next step, red first (`process-phase` step 3). It only reports: nothing here refuses or delays a commit or a push.
+Commit locally through the plan review, the round and its fixes, and push once, when the completion review starts, so CI runs beside it and `main` only gets work that passed the round (owner, 2026-11-19); the stamp waits for that push's run to be green. Never pass `--no-verify` to bypass hooks. After a refused commit, inspect the full staged diff (`git diff --cached`), unstage any unintended paths (`git restore --staged <path>`) while preserving their working-tree edits, use selective hunk staging (`git add -p <path>`) when a file mixes intended and unintended edits, re-stage only the intended changes, verify the final staged patch (`git diff --cached`), and commit again. Check `git log --oneline -1` and `git status --short` after every commit. After that push, and after each later one (a reconciliation's repair, the stamp), read `python scripts/ci_status.py --since-last`: it names every run that finished since the last read, each failure with its commit, URL and failed jobs, and the runs still going. A reported failure is the next step, red first (`process-phase` step 3). It only reports: nothing here refuses or delays a commit or a push.
 
 Then invoke `review-todo-section` on the same ref. It runs the review passes the pin's schedule sets. Under a three-pass pin: one round (`--kind round --candidate <tip>`), your fixes and a gate rerun, the completion review of the final candidate (`--kind completion`), and a reconciliation (`--kind reconciliation`) after each pass that returns gaps. Under a rotation pin: the one-pass completion and excellence review first (`--kind completion`), then the regular rounds. Either way, implement every in-scope gap and excellence item in this section and file the rest through `add-todo`. Review writes the stamp through `stamp --plan --completion`, which flips the row and syncs the plan. Commit the stamp and the regenerated plan as the stamp commit (`todo: stamp <ref>`).
 

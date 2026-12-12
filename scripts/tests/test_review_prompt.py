@@ -132,6 +132,18 @@ class FillEachKind(Filler):
                 else:
                     self.assertNotIn(closing, written)
 
+    def test_completion_and_reconciliation_prompts_ask_for_the_class_and_its_same_cause_rule(self):
+        # D00 T05 §2: the field and the rule that one cause keeps one slug.
+        for kind in ("completion", "reconciliation"):
+            with self.subTest(kind):
+                extra = ["--ref", REF] + (["--todo", TODO] if kind == "completion" else [])
+                self.ok(kind, *extra)
+                written = self.out.read_text(encoding="utf-8")
+                self.assertIn("one `Class: <slug>` line", written)
+                self.assertIn("the same slug for the same cause even when its line or wording moved"
+                              if kind == "completion" else "the same slug for the same cause, even when its line or "
+                              "wording moved", written)
+
     def test_saved_file_is_the_prompt_and_values_appear(self):
         text = self.ok("completion", "--ref", REF, "--todo", TODO, "--fidelity", "design/main-window.png")
         self.assertEqual(self.out.read_text(encoding="utf-8"), text)
@@ -853,8 +865,196 @@ class ThroughTheDispatcher(Harness):
         self.assertIsNotNone(summary)
         sent = self.calls()[-1]["stdin"]
         self.assertIn(CAND, sent)
-        self.assertEqual(sent, filled.read_text(encoding="utf-8").rstrip("\n") + self.module().review_pin.SEVERITY_RUBRIC)
+        self.assertEqual(sent, filled.read_text(encoding="utf-8").rstrip("\n") + self.module().review_pin.APPENDED_TO_EVERY_PASS)
         self.assertEqual(PLACEHOLDER.findall(sent), [])
+
+
+class ThreatModelPromptTests(Filler):
+    TM = "Windows and Linux Python 3.11+; single writer; normal repo files; CLI and repo TODO inputs."
+    graph = textwrap.dedent(f"""\
+        import json, sys
+        print(json.dumps({{"ref": {REF!r}, "path": {TODO!r}, "number": 7,
+                          "body": "## 7. Example\\n\\n**Surface:** no\\n**Threat model:** {TM}\\n", "exit": 0}}))
+    """)
+
+    def test_all_four_kinds_carry_threat_model_verbatim_and_plan_asks_adequacy(self):
+        shutil.copy(SCRIPTS / "review_pin.py", self.root / "scripts" / "review_pin.py")
+        (self.root / ".conclave").mkdir(exist_ok=True)
+        (self.root / ".conclave" / "reviewers.toml").write_text(textwrap.dedent("""\
+            schema_version = 1
+            [reviewers.sol]
+            cli = "codex"
+            model = "gpt-6.1-sol"
+            [routes]
+            claude = ["sol"]
+            [schedule]
+            policy = "three-pass"
+            threat_model = true
+            [schedule.plan]
+            lenses = ["plan"]
+            [[schedule.rounds]]
+            lenses = ["adversarial"]
+            [schedule.completion]
+            lenses = ["plan-delivery"]
+            [schedule.reconciliation]
+            lenses = ["adversarial", "plan-delivery"]
+        """), encoding="utf-8")
+        for kind in KINDS:
+            text = self.ok(kind, "--ref", REF)
+            with self.subTest(kind=kind):
+                self.assertIn(f"- Threat model: {self.TM}", text)
+                if kind == "plan":
+                    self.assertIn("accept the section's proposed `**Threat model:**`", text)
+                    self.assertIn("name what it must add as a `P1` or `P2` gap", text)
+
+    def test_default_or_disabled_pin_with_populated_model_omits_mandatory_plan_grading_instruction(self):
+        # Absent pin: carries the populated Threat model line, but omits mandatory P1/P2 adequacy grading.
+        absent = self.ok("plan", "--ref", REF)
+        self.assertIn(f"- Threat model: {self.TM}", absent)
+        self.assertNotIn("accept the section's proposed", absent)
+        # Explicit threat_model = false pin: also omits mandatory P1/P2 adequacy grading.
+        shutil.copy(SCRIPTS / "review_pin.py", self.root / "scripts" / "review_pin.py")
+        (self.root / ".conclave").mkdir(exist_ok=True)
+        (self.root / ".conclave" / "reviewers.toml").write_text(textwrap.dedent("""\
+            schema_version = 1
+            [reviewers.sol]
+            cli = "codex"
+            model = "gpt-6.1-sol"
+            [routes]
+            claude = ["sol"]
+            [schedule]
+            policy = "three-pass"
+            threat_model = false
+            [schedule.plan]
+            lenses = ["plan"]
+            [[schedule.rounds]]
+            lenses = ["adversarial"]
+            [schedule.completion]
+            lenses = ["plan-delivery"]
+            [schedule.reconciliation]
+            lenses = ["adversarial", "plan-delivery"]
+        """), encoding="utf-8")
+        disabled = self.ok("plan", "--ref", REF)
+        self.assertIn(f"- Threat model: {self.TM}", disabled)
+        self.assertNotIn("accept the section's proposed", disabled)
+
+    def test_corrupt_pin_refuses_and_preserves_prior_output(self):
+        shutil.copy(SCRIPTS / "review_pin.py", self.root / "scripts" / "review_pin.py")
+        (self.root / ".conclave").mkdir(exist_ok=True)
+        (self.root / ".conclave" / "reviewers.toml").write_text("schema_version = [broken\n", encoding="utf-8")
+        self.refused("plan", "cannot load reviewer pin", "--ref", REF)
+
+    def test_committed_section_only_in_git_resolves_and_refuses_contradiction(self):
+        # Initialize a git repo with the section committed, then remove it from working tree and have graph return empty body.
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=self.root, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=self.root, check=True)
+        todo_p = self.root / TODO
+        todo_p.parent.mkdir(parents=True, exist_ok=True)
+        todo_p.write_text(f"## 7. Example\n\n**Surface:** no\n**Threat model:** {self.TM}\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=self.root, check=True)
+        subprocess.run(["git", "commit", "-qm", "init"], cwd=self.root, check=True)
+        sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.root, text=True).strip()
+        todo_p.unlink()
+        (self.root / "scripts" / "todo-graph.py").write_text(textwrap.dedent(f"""\
+            import json
+            print(json.dumps({{"ref": {REF!r}, "path": {TODO!r}, "number": 7, "body": "", "exit": 0}}))
+        """), encoding="utf-8")
+        text = self.ok("round", "--candidate", sha, "--ref", REF, "--fidelity", "none (Surface: no)",
+                       "--purpose", "Test.", "--governing", "docs/plan.md", common=False)
+        self.assertIn(f"- Threat model: {self.TM}", text)
+        self.refused("round", "contradicts", "--candidate", sha, "--ref", REF, "--fidelity", "none (Surface: no)",
+                     "--threat-model", "Linux only.", "--purpose", "Test.", "--governing", "docs/plan.md", common=False)
+
+    def test_mismatched_todo_path_is_refused_against_ref(self):
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=self.root, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=self.root, check=True)
+        t1 = self.root / TODO
+        t2 = self.root / "todo/00-reviewer/TODO-02-other.md"
+        t1.parent.mkdir(parents=True, exist_ok=True)
+        t1.write_text(f"## 7. Real\n\n**Surface:** no\n**Threat model:** {self.TM}\n", encoding="utf-8")
+        t2.write_text("## 7. Other\n\n**Surface:** no\n**Threat model:** Linux only.\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=self.root, check=True)
+        subprocess.run(["git", "commit", "-qm", "two-todos"], cwd=self.root, check=True)
+        sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.root, text=True).strip()
+        self.refused("plan", "does not match section", "--candidate", sha, "--ref", REF,
+                     "--todo", "todo/00-reviewer/TODO-02-other.md", "--governing", "docs/plan.md", common=False)
+
+    def test_standalone_with_and_without_explicit_threat_model(self):
+        without = self.ok("reconciliation")
+        self.assertNotIn("- Threat model:", without)
+        with_tm = self.ok("reconciliation", "--threat-model", self.TM)
+        self.assertIn(f"- Threat model: {self.TM}", with_tm)
+
+    def test_ref_with_exact_match_and_contradiction_refusal(self):
+        exact = self.ok("completion", "--ref", REF, "--threat-model", self.TM)
+        self.assertIn(f"- Threat model: {self.TM}", exact)
+        self.refused("completion", "contradicts", "--ref", REF, "--threat-model", "Linux only.")
+        self.refused("completion", "must not be blank", "--ref", REF, "--threat-model", "   ")
+
+    def test_ref_without_graph_helper_handles_optional_threat_model(self):
+        (self.root / "scripts" / "todo-graph.py").unlink()
+        omitted = self.ok("round", "--ref", REF)
+        self.assertNotIn("- Threat model:", omitted)
+        explicit = self.ok("round", "--ref", REF, "--threat-model", self.TM)
+        self.assertIn(f"- Threat model: {self.TM}", explicit)
+
+    def test_enabled_pin_refuses_missing_threat_model(self):
+        (self.root / "scripts" / "todo-graph.py").write_text(textwrap.dedent(f"""\
+            import json
+            print(json.dumps({{"ref": {REF!r}, "path": {TODO!r}, "number": 7,
+                              "body": "## 7. Example\\n\\n**Surface:** no\\n", "exit": 0}}))
+        """), encoding="utf-8")
+        shutil.copy(SCRIPTS / "review_pin.py", self.root / "scripts" / "review_pin.py")
+        (self.root / ".conclave").mkdir(exist_ok=True)
+        (self.root / ".conclave" / "reviewers.toml").write_text(textwrap.dedent("""\
+            schema_version = 1
+            [reviewers.sol]
+            cli = "codex"
+            model = "gpt-6.1-sol"
+            [routes]
+            claude = ["sol"]
+            [schedule]
+            policy = "three-pass"
+            threat_model = true
+            [schedule.plan]
+            lenses = ["plan"]
+            [[schedule.rounds]]
+            lenses = ["adversarial"]
+            [schedule.completion]
+            lenses = ["plan-delivery"]
+            [schedule.reconciliation]
+            lenses = ["adversarial", "plan-delivery"]
+        """), encoding="utf-8")
+        self.refused("reconciliation", "has no **Threat model:** line", "--ref", REF)
+
+    def test_default_pin_plan_prompt_omits_threat_model_and_instructions_for_absent_blank_or_duplicate(self):
+        for label, extra_line in (
+            ("absent", ""),
+            ("blank", "**Threat model:**   \\n"),
+            ("duplicate", "**Threat model:** a\\n**Threat model:** b\\n"),
+        ):
+            with self.subTest(case=label):
+                (self.root / "scripts" / "todo-graph.py").write_text(textwrap.dedent(f"""\
+                    import json
+                    print(json.dumps({{"ref": {REF!r}, "path": {TODO!r}, "number": 7,
+                                      "body": "## 7. Example\\n\\n**Surface:** no\\n{extra_line}", "exit": 0}}))
+                """), encoding="utf-8")
+                text = self.ok("plan", "--ref", REF)
+                self.assertNotIn("- Threat model:", text)
+                self.assertNotIn("accept the section's proposed", text)
+
+    def test_unreadable_findings_file_refuses_instead_of_falling_back_to_candidate(self):
+        bad_bytes = self.root / "docs/reviews/00-reviewer/D00-T01-s7.md"
+        bad_bytes.parent.mkdir(parents=True, exist_ok=True)
+        bad_bytes.write_bytes(b"\xff\xfe\x00invalid utf8")
+        self.refused("reconciliation", "cannot be read to recover the accepted threat model", "--ref", REF,
+                     "--findings", "docs/reviews/00-reviewer/D00-T01-s7.md")
+        bad_dir = self.root / "docs/reviews/00-reviewer/as-dir.md"
+        bad_dir.mkdir(parents=True, exist_ok=True)
+        self.refused("reconciliation", "cannot be read to recover the accepted threat model", "--ref", REF,
+                     "--findings", "docs/reviews/00-reviewer/as-dir.md")
 
 
 if __name__ == "__main__":

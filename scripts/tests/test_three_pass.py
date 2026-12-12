@@ -157,7 +157,8 @@ class ThreePass(Harness):
         # The dispatcher asks git for the section's pin and changed files, so git is on the fake PATH here.
         system_root = {"SYSTEMROOT": os.environ["SYSTEMROOT"]} if os.name == "nt" else {}
         return {"PATH": os.pathsep.join([str(self.bin), str(Path(sys.executable).parent), self.git_dir]),
-                "FAKE_LOG": str(self.log), "FAKE_CHILD_PID": str(Path(self._tmp.name) / "child.pid"), **system_root,
+                "FAKE_LOG": str(self.log), "FAKE_CHILD_PID": str(Path(self._tmp.name) / "child.pid"),
+                "CONCLAVE_WRITER_MODEL": "claude-opus-4-6", **system_root,
                 **{var: str(self.scratch) for var in ("TMP", "TEMP", "TMPDIR")},
                 **{f"FAKE_{k.upper()}": v for k, v in modes.items()}}
 
@@ -193,7 +194,7 @@ class ThreePass(Harness):
 
     def resolve(self, sha, note=None):
         """Append a writer resolution entry naming commit `sha` to `self.record`."""
-        line = note if note is not None else f"- Implemented: repaired gap in {sha[:8]}"
+        line = note if note is not None else f"- Implemented: gap 1, repaired gap, in {sha[:8]} at src/app/a.py:1; unittest -> 1 passed"
         with open(self.record, "a", encoding="utf-8", newline="") as handle:
             handle.write(f"\n{line}\n")
 
@@ -321,6 +322,46 @@ class Chain(ThreePass):
         record = RECORD
         receipt = graph.stamp(self.repo, "D00 T01 §1", restored, [{"round": 1, "report": record, "verdict": "clean"}],
                               ["true -> ok"], "2026-11-17", completion={"report": record, "verdict": "reconciled"},
+                              plan=record)
+        data = json.loads((self.repo / receipt).read_text(encoding="utf-8"))
+        self.assertEqual((data["passes_spent"], data["completion"]["candidate"]), (5, restored))
+        self.assertTrue(graph.graph(self.repo)["D00 T01 §1"].done)
+
+    def test_a_below_blocking_reconciliation_on_a_changed_contract_takes_another(self):
+        # D00 T04 §1, 2026-11-26: a reconciliation ended with P3 gaps (below blocking = ["P1", "P2"]) on a
+        # candidate whose section contract had changed since the failed completion; `stamp` refused `:filed` and
+        # the dispatcher refused another reconciliation. Restoring the contract must take another reconciliation
+        # and stamp cleanly.
+        library = SCRIPTS_DIR / "lib/todo_graph.py"
+        if not library.is_file():
+            library = SCRIPTS_DIR.parent.parent.parent / "todo/templates/scripts/lib/todo_graph.py"
+        if not library.is_file():
+            self.skipTest("the todo kit's scripts/lib/todo_graph.py is not beside this reviewer kit")
+        (self.repo / "scripts/lib").mkdir(exist_ok=True)
+        shutil.copy(library, self.repo / "scripts/lib/todo_graph.py")
+        todo = "todo/00-core/TODO-01-core.md"
+        section = TODO_FILE.replace("{how}", "{how}")
+        indexes = {"todo/00-core/INDEX.md": "# Index\n- TODO-01-core.md\n",
+                   "todo/TODO-00-INDEX.md": "# Index\n- 00-core/TODO-01-core.md\n"}
+        blocking = PIN.replace("pass_cap = 5", 'pass_cap = 5\nblocking = ["P1", "P2"]')
+        self.base = self.commit("section", {todo: section.format(how="a mutation fails it"),
+                                            ".conclave/reviewers.toml": blocking, **indexes})
+        self.to_completion()
+        changed = self.commit("reworded", {todo: section.format(how="another mutation fails it")})
+        self.resolve(changed)
+        self.ok("reconciliation", changed, top="P3", gaps=True)
+        restored = self.commit("restored", {todo: section.format(how="a mutation fails it")})
+        self.resolve(restored)
+        self.ok("reconciliation", restored)
+        self.refused("reconciliation", restored, "already returned complete")
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("todo_graph_under_test_p3", self.repo / "scripts/lib/todo_graph.py")
+        graph = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = graph
+        spec.loader.exec_module(graph)
+        record = RECORD
+        receipt = graph.stamp(self.repo, "D00 T01 §1", restored, [{"round": 1, "report": record, "verdict": "clean"}],
+                              ["true -> ok"], "2026-11-26", completion={"report": record, "verdict": "reconciled"},
                               plan=record)
         data = json.loads((self.repo / receipt).read_text(encoding="utf-8"))
         self.assertEqual((data["passes_spent"], data["completion"]["candidate"]), (5, restored))
@@ -1045,11 +1086,13 @@ class NoLenses(ThreePass):
 
 
 class Antigravity(ThreePass):
-    def test_a_pass_reviewed_through_antigravity_records_the_scheduled_effort(self):
-        # Completion review of D00 T01 §3: the record held no effort, so the stamp's replay of the schedule refused it.
-        argon = PIN.replace('cli = "codex"\nmodel = "gpt-6.1-sol"\neffort = "xhigh"',
-                            'cli = "agy"\nmodel = "gemini-4-argon-medium"').replace('gemini = ["sol"]\n', "")
-        self.base = self.commit("antigravity reviewer", {".conclave/reviewers.toml": argon})
+    def test_a_pass_reviewed_through_antigravity_passes_and_records_the_scheduled_effort(self):
+        # Neon accepts explicit scheduled efforts (including mixed efforts and step-omitted overrides).
+        neon = PIN.replace('cli = "codex"\nmodel = "gpt-6.1-sol"\neffort = "xhigh"',
+                           'cli = "agy"\nmodel = "gemini-4-neon-medium"\neffort = "high"').replace(
+            'gemini = ["sol"]\n', "").replace(
+            '[schedule.completion]\neffort = "medium"', '[schedule.completion]\neffort = "low"')
+        self.base = self.commit("antigravity reviewer", {".conclave/reviewers.toml": neon})
         module = self.module()
         schedule = module.load_pin(self.repo / ".conclave/reviewers.toml")["schedule"]
         say = reply("plan", LENSES["plan"])
@@ -1057,11 +1100,20 @@ class Antigravity(ThreePass):
                                         "--candidate", self.base, "--record", str(self.record), agy="say", say=say)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual((summary["cli"], summary["effort"]), ("agy", "medium"))
-        # No effort flag reaches agy; the prompt itself (passed inline as -p= on Linux) does mention the effort.
-        self.assertFalse([a for a in self.calls()[-1]["argv"] if "effort" in a and not a.startswith("-p=")])
+        self.assertIn("--effort=medium", self.calls()[-1]["argv"])
         (entry,) = self.findings()["plans"]
         expected = module.scheduled(schedule, "plan", [], False)
         self.assertEqual((entry["effort"], entry["lenses"]), (expected["effort"], expected["lenses"]))
+
+        # A step without effort overrides the reviewer-level default and passes no --effort flag.
+        omitted = neon.replace('[schedule.plan]\neffort = "medium"\n', '[schedule.plan]\n')
+        base2 = self.commit("antigravity omitted step effort", {".conclave/reviewers.toml": omitted})
+        rec2 = self.repo / "docs/reviews/01-x/D01-T01-s2.md"
+        result2, summary2 = self.dispatch("--kind", "plan", "--writer", "claude", "--prompt", str(self.prompt),
+                                          "--candidate", base2, "--record", str(rec2), agy="say", say=say)
+        self.assertEqual(result2.returncode, 0, result2.stdout + result2.stderr)
+        self.assertIsNone(summary2["effort"])
+        self.assertFalse([a for a in self.calls()[-1]["argv"] if a.startswith("--effort")])
 
 
 class Decoding(ThreePass):
@@ -1328,16 +1380,16 @@ class ResolutionGuard(ThreePass):
                 if note is not None:
                     self.resolve(repaired, note)
                 before_bytes = self.record.read_bytes()
-                res = self.refused("reconciliation", repaired, "has no resolution entry")
-                self.assertIn("plain-text description outside links", res.stderr)
+                res = self.refused("reconciliation", repaired, "review-dispatch refused:")
+                self.assertIn("- Implemented: gap <N>, <what>, in <sha> at <file:line>; <check> -> <result>", res.stderr)
                 self.assertIn("## Writer note: <plain-text reason>", res.stderr)
                 self.assertEqual(self.record.read_bytes(), before_bytes, "refusal must leave findings file unchanged")
         if subprocess.run(["git", "rev-parse", "--verify", "--quiet", "fetch_head^{commit}"],
                           cwd=self.repo, capture_output=True).returncode == 0:
             self.record.write_bytes(baseline)
-            self.resolve(repaired, f"- Implemented: {repaired[:8]} fetch_head")
+            self.resolve(repaired, f"- Implemented: {repaired[:8]} fetch_head at src/app/a.py:1; unittest -> 1 passed")
             before_bytes = self.record.read_bytes()
-            self.refused("reconciliation", repaired, "has no resolution entry")
+            self.refused("reconciliation", repaired, "missing plain-text description")
             self.assertEqual(self.record.read_bytes(), before_bytes, "refusal must leave findings file unchanged")
         short4 = self.git("rev-parse", "--short=4", repaired)
         good_impl_cases = (
@@ -1439,8 +1491,8 @@ class ResolutionGuard(ThreePass):
             ("Markdown-linked backticked SHA",
              f"- Implemented: repaired the guard in [`{repaired[:8]}`](https://example.com/commit/{repaired[:8]})."),
             ("comma-separated Markdown-linked backticked SHAs",
-             f"- Implemented: fixed [`{built[:8]}`](https://example.com/commit/{built[:8]}),"
-             f"[`{repaired[:8]}`](https://example.com/commit/{repaired[:8]})"),
+             f"- Implemented: fixed [`{repaired[:8]}`](https://example.com/commit/{repaired[:8]}),"
+             f"[`{repaired}`](https://example.com/commit/{repaired})"),
             ("short=4 SHA", f"- Implemented: fixed in {short4}"),
             ("uppercase SHA", f"- Implemented: fixed in {repaired[:8].upper()}"),
             ("non-ASCII Unicode description", f"- Implemented: 修復 {repaired[:8]}"),
@@ -1459,7 +1511,10 @@ class ResolutionGuard(ThreePass):
         for label, note in good_impl_cases:
             with self.subTest(good_impl=label):
                 self.record.write_bytes(baseline)
-                self.resolve(repaired, note)
+                ev = " at src/app/a.py:1; unittest -> 1 passed"
+                head, sep, tail = note.partition("\n\n")
+                full_note = f"{head}{ev}{sep}{tail}" if sep else f"{note}{ev}"
+                self.resolve(repaired, full_note)
                 before_calls = len(self.calls())
                 self.ok("reconciliation", repaired)
                 self.assertEqual(len(self.calls()), before_calls + 1)
@@ -1488,7 +1543,7 @@ class ResolutionGuard(ThreePass):
             return real_git(*args)
 
         with unittest.mock.patch.object(module, "ROOT", self.repo), unittest.mock.patch.object(module, "git", counting_git):
-            line = "- Implemented: fixed " + " ".join(["deadbeef"] * 12)
+            line = "- Implemented: fixed " + " ".join(["deadbeef"] * 12) + " at src/app/a.py:1; unittest -> 1 passed"
             self.assertFalse(module._has_resolution_entry([line]))
         self.assertEqual(len(calls), 1, f"expected 1 deduplicated git lookup, got {len(calls)}")
         # Linear-time reference definition collection (no quadratic rescan across adjacent definitions).
@@ -1535,7 +1590,7 @@ class ResolutionGuard(ThreePass):
 
     def test_reconciliation_accepts_filed_and_writer_note_including_stamp_exemption(self):
         cases = (
-            ("filed out-of-scope", "- Filed: D00 T01 §2 (out-of-scope gap)"),
+            ("filed out-of-scope", "- Filed: D00 T01 §2 (out-of-scope gap) because this belongs to another kit"),
             ("writer note titled", "## Writer note: contested grade\n\n- Finding 1 has no real Path:."),
             ("writer note body for stamp checkbox rule",
              "## Writer note:\n\n- Finding only reports pending stamp checkbox, exempt per "
@@ -1601,7 +1656,15 @@ class ResolutionGuard(ThreePass):
                 self.setUp()
                 self.to_completion(top="P2", gaps=True)
                 repaired = self.commit("repair", {"src/app/a.py": "x = 2\n"})
-                entry = template.replace("<gap>", "gap 1").replace("<commit>", repaired[:8])
+                entry = (template
+                         .replace("<N>", "1")
+                         .replace("<what>", "repaired guard")
+                         .replace("<gap>", "gap 1")
+                         .replace("<sha>", repaired[:8])
+                         .replace("<commit>", repaired[:8])
+                         .replace("<file:line>", "src/app/a.py:1")
+                         .replace("<check>", "unittest")
+                         .replace("<result>", "1 passed"))
                 self.resolve(repaired, entry)
                 before_calls = len(self.calls())
                 self.ok("reconciliation", repaired)
@@ -1624,14 +1687,14 @@ class ResolutionGuard(ThreePass):
         before_bytes = self.record.read_bytes()
         self.refused("reconciliation", repaired, "has no resolution entry")
         self.assertEqual(self.record.read_bytes(), before_bytes)
-        self.resolve(repaired, f"- Implemented: fixed gap 1 in {repaired[:8]}")
+        self.resolve(repaired, f"- Implemented: fixed gap 1 in {repaired[:8]} at src/app/a.py:1; unittest -> 1 passed")
         self.ok("reconciliation", repaired, gaps=True, top="P2")
         repaired2 = self.commit("repair 2", {"src/app/a.py": "x = 3\n"})
         # Completion's resolution entry must not satisfy Reconciliation 1's gaps.
         before_bytes = self.record.read_bytes()
         self.refused("reconciliation", repaired2, "has no resolution entry")
         self.assertEqual(self.record.read_bytes(), before_bytes)
-        self.resolve(repaired2, f"- Implemented: fixed gap 2 in {repaired2[:8]}")
+        self.resolve(repaired2, f"- Implemented: fixed gap 2 in {repaired2[:8]} at src/app/a.py:1; unittest -> 1 passed")
         before_calls = len(self.calls())
         self.ok("reconciliation", repaired2)
         self.assertEqual(len(self.calls()), before_calls + 1)
@@ -1639,19 +1702,19 @@ class ResolutionGuard(ThreePass):
     def test_document_level_ref_def_from_earlier_pass_resolves_in_later_reconciliation(self):
         self.to_completion(top="P2", gaps=True)
         repaired = self.commit("repair1", {"src/app/a.py": "x = 2\n"})
-        self.resolve(repaired, f"- Implemented: fixed gap 1 in {repaired[:8]}\n\n[repair]: /diff")
+        self.resolve(repaired, f"- Implemented: fixed gap 1 in {repaired[:8]} at src/app/a.py:1; unittest -> 1 passed\n\n[repair]: /diff")
         self.ok("reconciliation", repaired, top="P2", gaps=True)
         repaired2 = self.commit("repair2", {"src/app/a.py": "x = 3\n"})
-        self.resolve(repaired2, f"- Implemented: [repair] {repaired2[:8]}")
+        self.resolve(repaired2, f"- Implemented: [repair] {repaired2[:8]} at src/app/a.py:1; unittest -> 1 passed")
         before_bytes = self.record.read_bytes()
-        res = self.refused("reconciliation", repaired2, "has no resolution entry")
-        self.assertIn("plain-text description outside links", res.stderr)
+        res = self.refused("reconciliation", repaired2, "missing plain-text description")
+        self.assertIn("- Implemented: gap <N>, <what>, in <sha> at <file:line>; <check> -> <result>", res.stderr)
         self.assertEqual(self.record.read_bytes(), before_bytes)
 
     def test_retry_after_no_review_reconciliation_keeps_resolution_and_accepts_post_attempt_note(self):
         self.to_completion(top="P2", gaps=True)
         repaired = self.commit("repair", {"src/app/a.py": "x = 2\n"})
-        self.resolve(repaired, f"- Implemented: fixed gap in {repaired[:8]}")
+        self.resolve(repaired, f"- Implemented: fixed gap in {repaired[:8]} at src/app/a.py:1; unittest -> 1 passed")
         res, _ = self.run_pass("reconciliation", repaired, say="no verdict lines")
         self.assertEqual(res.returncode, 1)
         # Retry still sees the resolution written before the failed no-review attempt.
@@ -1672,10 +1735,1780 @@ class ResolutionGuard(ThreePass):
             "2026-11-22T00:00:00Z", repaired, "reconciliation",
         )
         self.refused("reconciliation", repaired, "has no resolution entry")
-        self.resolve(repaired, f"- Implemented: fixed gap in {repaired[:8]}")
+        self.resolve(repaired, f"- Implemented: fixed gap in {repaired[:8]} at src/app/a.py:1; unittest -> 1 passed")
         before_calls = len(self.calls())
         self.ok("reconciliation", repaired)
         self.assertEqual(len(self.calls()), before_calls + 1)
+
+
+def _class_pin(*, recurrence_cap=3, at_cap="ship", finding_classes=True, pass_cap=12):
+    extra = [f"pass_cap = {pass_cap}", f'at_cap = "{at_cap}"', 'blocking = ["P1", "P2"]']
+    if finding_classes:
+        extra.append("finding_classes = true")
+    if recurrence_cap is not None:
+        extra.append(f"recurrence_cap = {recurrence_cap}")
+    return PIN.replace("pass_cap = 5", "\n".join(extra))
+
+
+def _class_reply(kind, items, highest="P2", gaps=True, recurring=None):
+    lines = []
+    if kind == "completion":
+        lines.append("## Gap list")
+        lines.append("")
+    lines.extend(items)
+    lines.append("")
+    lines.extend(f"LENS {lens}: {'findings' if gaps else 'clean'}" for lens in LENSES[kind])
+    lines.append(f"HIGHEST: {highest}")
+    if kind == "reconciliation" and recurring is not None:
+        lines.append(f"RECURRING: {recurring}")
+    lines.append(f"{kind.upper()}: {'gaps' if gaps else 'complete'}")
+    return "\n".join(lines) + "\n"
+
+
+class LedgerRecurrenceAndRedesign(ThreePass):
+    def _setup_pin(self, pin_text):
+        self.base = self.commit("pin-classes", {".conclave/reviewers.toml": pin_text})
+
+    def _run_to_completion(self, files, comp_items, highest="P2"):
+        self.ok("plan", self.base)
+        built = self.commit("build", files)
+        self.ok("round", built)
+        self.ok("completion", built, say=_class_reply("completion", comp_items, highest=highest, gaps=True))
+        return built
+
+    def test_blame_attributes_reworded_slug_across_ledger_refusal_and_reconciliation(self):
+        self._setup_pin(_class_pin(recurrence_cap=3, at_cap="ship"))
+        self._run_to_completion(
+            {"src/app/a.py": "a = 1\nb = 2\n"},
+            ["1. **P2.** Initial bug at `src/app/a.py:1`.\n   Class: orig-class"],
+        )
+        rep1 = self.commit("repair 1", {"src/app/a.py": "a = 10\nb = 2\n"})
+        self.resolve(rep1, f"- Implemented: gap 1, updated a, in {rep1[:8]} at src/app/a.py:1; unittest -> 1 passed")
+        # Reconciliation 1 closes orig-class on the old case and opens a reworded slug on line 1 added by rep1.
+        self.ok("reconciliation", rep1, say=_class_reply(
+            "reconciliation",
+            [
+                "1. **closed.** Narrow case fixed.\n   Class: orig-class",
+                "2. **open, P2.** Reworded bug at `src/app/a.py:1`.\n   Class: reworded-a",
+            ],
+            recurring="none",
+        ))
+        # Mutate the live working tree without committing and run --ledger to prove blame reads the committed candidate.
+        (self.repo / "src/app/a.py").write_text("totally different working tree\n", encoding="utf-8")
+        res_mid, data_mid = self.dispatch("--ledger", str(self.record), "--json")
+        self.assertEqual(res_mid.returncode, 0, res_mid.stderr)
+        self.assertEqual(data_mid["classes"]["orig-class"]["open_in"], ["completion", "reconciliation 1"])
+        rep2 = self.commit("repair 2", {"src/app/a.py": "a = 20\nb = 2\n"})
+        self.resolve(rep2, f"- Implemented: gap 2, updated a, in {rep2[:8]} at src/app/a.py:1; unittest -> 1 passed")
+        self.ok("reconciliation", rep2, say=_class_reply(
+            "reconciliation",
+            [
+                "1. **closed.** Previous reworded case fixed.\n   Class: orig-class",
+                "2. **open, P2.** Third wording at `src/app/a.py:1`.\n   Class: reworded-b",
+            ],
+            recurring="none",
+        ))
+        # --ledger, dispatch refusal, and reconciliation must all agree on `orig-class` with aliases retained.
+        res, data = self.dispatch("--ledger", str(self.record), "--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("orig-class", data["classes"])
+        self.assertEqual(len(data["classes"]["orig-class"]["open_in"]), 3)
+        self.assertEqual(set(data["classes"]["orig-class"]["aliases"]), {"reworded-a", "reworded-b"})
+        rep3 = self.commit("repair 3", {"src/app/a.py": "a = 30\nb = 2\n"})
+        self.resolve(rep3, f"- Implemented: gap 1, updated a, in {rep3[:8]} at src/app/a.py:1; unittest -> 1 passed")
+        self.refused("reconciliation", rep3, "`orig-class` (open in completion, reconciliation 1, reconciliation 2)")
+        # Adding the valid ## Redesign: orig-class note clears the refusal and grants the verification pass.
+        self.resolve(rep3, "## Redesign: orig-class\nMechanism: replaced ad-hoc assignment with state machine\nRegression: `tests/test_app.py::test_state_machine`")
+        self.ok("reconciliation", rep3, say=_class_reply(
+            "reconciliation",
+            ["1. **closed.** Fixed after redesign.\n   Class: orig-class"],
+            highest="none", gaps=False, recurring="none",
+        ))
+
+    def test_blame_falls_back_on_shared_commit_conflicting_citations_unrelated_and_invalid_citations(self):
+        self._setup_pin(_class_pin(recurrence_cap=None))
+        self._run_to_completion(
+            {"src/app/a.py": "a = 1\nb = 2\nc = 3\n"},
+            [
+                "1. **P2.** Bug A at `src/app/a.py:1`.\n   Class: class-a",
+                "2. **P2.** Bug B at `src/app/a.py:2`.\n   Class: class-b",
+            ],
+        )
+        # Shared repair commit fixes BOTH class-a and class-b in one commit.
+        shared = self.commit("shared repair", {"src/app/a.py": "a = 10\nb = 20\nc = 3\n"})
+        self.resolve(shared, f"- Implemented: gap 1 and gap 2, shared fix, in {shared[:8]} at src/app/a.py:1; unittest -> 1 passed")
+        # Separate single-class repairs for class-a and class-b to test conflicting citations.
+        fix_a = self.commit("fix a", {"src/app/a.py": "a = 11\nb = 20\nc = 3\n"})
+        fix_b = self.commit("fix b", {"src/app/a.py": "a = 11\nb = 21\nc = 3\n"})
+        self.resolve(fix_a, f"- Implemented: gap 1, fixed a, in {fix_a[:8]} at src/app/a.py:1; unittest -> 1 passed")
+        self.resolve(fix_b, f"- Implemented: gap 2, fixed b, in {fix_b[:8]} at src/app/a.py:2; unittest -> 1 passed")
+        self.ok("reconciliation", fix_b, say=_class_reply(
+            "reconciliation",
+            [
+                "1. **closed.** Closed A.\n   Class: class-a",
+                "2. **closed.** Closed B.\n   Class: class-b",
+                # Cites both fix_a (line 1) and fix_b (line 2) -> conflicting classes -> must stay `conflict-slug`.
+                "3. **open, P2.** Conflicting lines `src/app/a.py:1` and `src/app/a.py:2`.\n   Class: conflict-slug",
+                # Cites line 3 from initial unrelated build commit + invalid/missing/abs paths -> stays `invalid-slug`.
+                "4. **open, P2.** Unrelated `src/app/a.py:3`, missing `no/such.py:9`, out-of-range `src/app/a.py:999`, "
+                "abs `/etc/passwd:1`, traversal `../x.py:1`, Evidence: ran without path.\n   Class: invalid-slug",
+            ],
+        ))
+        res, data = self.dispatch("--ledger", str(self.record), "--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("conflict-slug", data["classes"])
+        self.assertIn("invalid-slug", data["classes"])
+        self.assertEqual(data["classes"]["class-a"]["open_in"], ["completion"])
+        self.assertEqual(data["classes"]["class-b"]["open_in"], ["completion"])
+
+        # Also test a purely shared repair commit (no separate fix_a/fix_b): must NOT guess between class-a/class-b.
+        self.tearDown()
+        self.setUp()
+        self._setup_pin(_class_pin(recurrence_cap=None))
+        self._run_to_completion(
+            {"src/app/a.py": "a = 1\nb = 2\n"},
+            [
+                "1. **P2.** Bug A.\n   Class: class-a",
+                "2. **P2.** Bug B.\n   Class: class-b",
+            ],
+        )
+        shared2 = self.commit("shared only", {"src/app/a.py": "a = 10\nb = 20\n"})
+        self.resolve(shared2, f"- Implemented: gap 1 and gap 2, shared fix, in {shared2[:8]} at src/app/a.py:1; unittest -> 1 passed")
+        self.ok("reconciliation", shared2, say=_class_reply(
+            "reconciliation",
+            [
+                "1. **closed.** Closed A.\n   Class: class-a",
+                "2. **closed.** Closed B.\n   Class: class-b",
+                "3. **open, P2.** New finding at `src/app/a.py:1`.\n   Class: fresh-slug",
+            ],
+        ))
+        res2, data2 = self.dispatch("--ledger", str(self.record), "--json")
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        self.assertIn("fresh-slug", data2["classes"])
+        self.assertEqual(data2["classes"]["class-a"]["state"], "closed")
+
+    def test_continuous_chain_refusal_redesign_redispatch_and_terminal_stop_both_at_cap_policies(self):
+        for at_cap, close_then_reopen, terminal_needle in (
+            ("ship", False, "stamp it capped"),
+            ("hold", False, "stays blocked for a redesign"),
+            ("ship", True, "stamp it capped"),
+            ("hold", True, "stays blocked for a redesign"),
+        ):
+            with self.subTest(at_cap=at_cap, close_then_reopen=close_then_reopen):
+                self.tearDown()
+                self.setUp()
+                self._setup_pin(_class_pin(recurrence_cap=3, at_cap=at_cap))
+                self._run_to_completion(
+                    {"src/app/a.py": "x = 1\n"},
+                    ["1. **P2.** Bug.\n   Class: flaky-io"],
+                )
+                r1 = self.commit("r1", {"src/app/a.py": "x = 2\n"})
+                self.resolve(r1, f"- Implemented: gap 1, fixed flaky, in {r1[:8]} at src/app/a.py:1; unittest -> 1 passed")
+                if close_then_reopen:
+                    # Close flaky-io in rec 1 while keeping another class open, then reopen in rec 2 and rec 3.
+                    self.ok("reconciliation", r1, say=_class_reply(
+                        "reconciliation",
+                        [
+                            "1. **closed.** Fixed flaky.\n   Class: flaky-io",
+                            "2. **open, P2.** Other.\n   Class: other-one",
+                        ],
+                        recurring="none",
+                    ))
+                    r1b = self.commit("r1b", {"src/app/a.py": "x = 25\n"})
+                    self.resolve(r1b, f"- Implemented: gap 2, fixed other, in {r1b[:8]} at src/app/a.py:1; unittest -> 1 passed")
+                    self.ok("reconciliation", r1b, say=_class_reply(
+                        "reconciliation",
+                        [
+                            "1. **open, P2.** Reopened once.\n   Class: flaky-io",
+                            "2. **closed.** Closed other.\n   Class: other-one",
+                        ],
+                        recurring="none",
+                    ))
+                else:
+                    self.ok("reconciliation", r1, say=_class_reply(
+                        "reconciliation",
+                        ["1. **open, P2.** Still open.\n   Class: flaky-io"],
+                        recurring="none",
+                    ))
+                r2 = self.commit("r2", {"src/app/a.py": "x = 3\n"})
+                self.resolve(r2, f"- Implemented: gap 1, fixed flaky, in {r2[:8]} at src/app/a.py:1; unittest -> 1 passed")
+                # 3rd open report (2nd reopen): reviewer marks RECURRING: none.
+                self.ok("reconciliation", r2, say=_class_reply(
+                    "reconciliation",
+                    ["1. **open, P2.** Open a third time.\n   Class: flaky-io"],
+                    recurring="none",
+                ))
+                r3 = self.commit("r3", {"src/app/a.py": "x = 4\n"})
+                self.resolve(r3, f"- Implemented: gap 1, fixed flaky, in {r3[:8]} at src/app/a.py:1; unittest -> 1 passed")
+                # Refused until ## Redesign: flaky-io is written.
+                self.refused("reconciliation", r3, "reopened twice without a redesign note")
+                self.resolve(r3, "## Redesign: flaky-io\nMechanism: atomic temp-file swap\nRegression: `tests/test_io.py`")
+                # Redispatch succeeds and reports flaky-io open a 4th time (3rd reopen).
+                self.ok("reconciliation", r3, say=_class_reply(
+                    "reconciliation",
+                    ["1. **open, P2.** Still open after redesign.\n   Class: flaky-io"],
+                    recurring="none",
+                ))
+                r4 = self.commit("r4", {"src/app/a.py": "x = 5\n"})
+                self.resolve(r4, f"- Implemented: gap 1, fixed flaky, in {r4[:8]} at src/app/a.py:1; unittest -> 1 passed")
+                self.resolve(r4, "## Redesign: flaky-io\nMechanism: second try\nRegression: `tests/test_io.py`")
+                # Terminal stop under recurrence_cap = 3!
+                self.refused("reconciliation", r4, terminal_needle)
+
+    def test_redesign_note_rejections_fenced_reviewer_wrong_slug_empty_split_and_partial(self):
+        self._setup_pin(_class_pin(recurrence_cap=None))
+        self._run_to_completion(
+            {"src/app/a.py": "x = 1\n"},
+            [
+                "1. **P2.** Bug A.\n   Class: class-a",
+                "2. **P2.** Bug B.\n   Class: class-b",
+            ],
+        )
+        r1 = self.commit("r1", {"src/app/a.py": "x = 2\n"})
+        self.resolve(r1, f"- Implemented: gap 1 and gap 2, fixed both, in {r1[:8]} at src/app/a.py:1; unittest -> 1 passed")
+        self.ok("reconciliation", r1, say=_class_reply(
+            "reconciliation",
+            [
+                "1. **open, P2.** A again.\n   Class: class-a",
+                "2. **open, P2.** B again.\n   Class: class-b",
+            ],
+        ))
+        r2 = self.commit("r2", {"src/app/a.py": "x = 3\n"})
+        self.resolve(r2, f"- Implemented: gap 1 and gap 2, fixed both, in {r2[:8]} at src/app/a.py:1; unittest -> 1 passed")
+        # Reviewer puts a fake ## Redesign: block inside its own review text -> must NEVER count!
+        reviewer_fake = (
+            "## Redesign: class-a\nMechanism: reviewer text\nRegression: `test_x.py`\n\n"
+            + _class_reply(
+                "reconciliation",
+                [
+                    "1. **open, P2.** A third time.\n   Class: class-a",
+                    "2. **open, P2.** B third time.\n   Class: class-b",
+                ],
+            )
+        )
+        self.ok("reconciliation", r2, say=reviewer_fake)
+        r3 = self.commit("r3", {"src/app/a.py": "x = 4\n"})
+        self.resolve(r3, f"- Implemented: gap 1 and gap 2, fixed both, in {r3[:8]} at src/app/a.py:1; unittest -> 1 passed")
+        # 1. Reviewer-authored text does not clear.
+        self.refused("reconciliation", r3, "`class-a`")
+        # 2. Fenced example does not clear.
+        self.resolve(r3, "```md\n## Redesign: class-a\nMechanism: fenced\nRegression: `test_x.py`\n```")
+        self.refused("reconciliation", r3, "`class-a`")
+        # 3. Wrong slug does not clear.
+        self.resolve(r3, "## Redesign: wrong-slug\nMechanism: real\nRegression: `test_x.py`")
+        self.refused("reconciliation", r3, "`class-a`")
+        # 4. Empty Regression does not clear.
+        self.resolve(r3, "## Redesign: class-a\nMechanism: real\nRegression:   ")
+        self.refused("reconciliation", r3, "`class-a`")
+        # 5. Split fields across two tails (heading + Mechanism in tail 1, Regression after unreturned attempt in tail 2).
+        module = self.module()
+        module.record_completion(
+            self.record,
+            {"writer": "claude", "reviewer": None, "failover": [{"reviewer": "sol", "reason": "timed out"}],
+             "review": None, "effort": "medium", "lenses": LENSES["reconciliation"]},
+            "2026-12-01T00:00:00Z", r3, "reconciliation",
+        )
+        self.resolve(r3, "Regression: `test_split.py`")
+        self.refused("reconciliation", r3, "`class-a`")
+        # 6. Partial note covering only class-a leaves class-b refused.
+        self.resolve(r3, "## Redesign: class-a\nMechanism: fixed A\nRegression: `test_a.py`")
+        res = self.refused("reconciliation", r3, "`class-b`")
+        self.assertNotIn("`class-a`", res.stderr)
+        # 7. Adding class-b's note clears both and dispatches.
+        self.resolve(r3, "## Redesign: class-b\nMechanism: fixed B\nRegression: `test_b.py`")
+        self.ok("reconciliation", r3, say=_class_reply(
+            "reconciliation",
+            [
+                "1. **closed.** Fixed A.\n   Class: class-a",
+                "2. **closed.** Fixed B.\n   Class: class-b",
+            ],
+            highest="none", gaps=False,
+        ))
+
+    def test_legacy_plan_pin_vs_working_pin_preserves_mark_only_behavior(self):
+        # Plan under a legacy pin (finding_classes absent, recurrence_cap = 3), then enable finding_classes on disk.
+        self._setup_pin(_class_pin(recurrence_cap=3, finding_classes=False))
+        self.ok("plan", self.base)
+        built = self.commit("build-and-new-pin", {
+            "src/app/a.py": "x = 1\n",
+            ".conclave/reviewers.toml": _class_pin(recurrence_cap=3, finding_classes=True),
+        })
+        self.ok("round", built)
+        self.ok("completion", built, top="P2", gaps=True)
+        def legacy_recon(top, gaps):
+            lines = [f"1. text.", *[f"LENS {l}: {'findings' if gaps else 'clean'}" for l in LENSES["reconciliation"]],
+                     f"HIGHEST: {top}", "RECURRING: none", f"RECONCILIATION: {'gaps' if gaps else 'complete'}"]
+            return "\n".join(lines) + "\n"
+
+        r1 = self.commit("r1", {"src/app/a.py": "x = 2\n"})
+        self.resolve(r1)
+        self.ok("reconciliation", r1, say=legacy_recon("P2", True))
+        r2 = self.commit("r2", {"src/app/a.py": "x = 3\n"})
+        self.resolve(r2)
+        self.ok("reconciliation", r2, say=legacy_recon("P2", True))
+        r3 = self.commit("r3", {"src/app/a.py": "x = 4\n"})
+        self.resolve(r3)
+        # Legacy pin has no finding_classes, so no redesign refusal fires when reviewer marked RECURRING: none.
+        self.ok("reconciliation", r3, say=legacy_recon("none", False))
+
+    def test_round1_regressions_comments_headings_citations_dispositions_aliases_and_cache(self):
+        m = self.module()
+        # Finding 1: HTML comments and indented ATX heading boundaries cannot clear the redesign gate.
+        commented = [([], ["<!--", "## Redesign: alpha", "Mechanism: hidden", "Regression: test_a", "-->"])]
+        self.assertEqual(m.valid_redesign_notes(commented), set())
+        indented = [([], ["## Redesign: alpha", "Mechanism: real", "  ## Redesign: beta", "Regression: test_b"])]
+        self.assertEqual(m.valid_redesign_notes(indented), set())
+        # Finding 2 & 9: Oversized line number never raises ValueError; extensionless Dockerfile:1 is accepted.
+        self.assertEqual(m._item_citations({"lines": ["src/test.py:" + "9" * 4301]}), [])
+        self.assertEqual(m._item_citations({"lines": ["See `Dockerfile:1` and `Makefile:12`."]}),
+                         [("Dockerfile", 1), ("Makefile", 12)])
+        # Finding 4: Closing `beta` when `beta` is both an alias of `alpha` AND its own open class does NOT account for `alpha`.
+        ledger = {
+            "passes": [],
+            "classes": {
+                "alpha": {"state": "open", "open_in": ["completion"], "reopened": 0, "closed_at": None, "aliases": ["beta"]},
+                "beta": {"state": "open", "open_in": ["reconciliation 1"], "reopened": 0, "closed_at": None},
+            },
+        }
+        review = "1. **closed.** Fixed beta.\n   Class: beta\n\nHIGHEST: none\nRECONCILIATION: complete\n"
+        probs = m.class_problems(review, "reconciliation", ["P1", "P2"], ledger)
+        self.assertTrue(any("alpha" in p for p in probs), probs)
+        # Finding 6, 7 & 10: Plural lists, explanatory historical SHAs, and multiline - Implemented: continuations.
+        old_sha = self.commit("old-intro", {"Dockerfile": "FROM scratch\n"})
+        fix_sha = self.commit("fix-commit", {"Dockerfile": "FROM alpine\n"})
+        pass_items = [
+            {"number": 1, "effective_class": "class-a"},
+            {"number": 2, "effective_class": "class-b"},
+        ]
+        found_plural = {
+            "completions": [{"writer_lines": [], "writer_raw": [
+                f"- Implemented: gaps 1 and 2 in {fix_sha[:8]}",
+            ]}],
+            "reconciliations": [],
+        }
+        cc_plural = {}
+        m._record_repair_commits(found_plural, found_plural["completions"][0], None, pass_items, self.repo, cc_plural, {})
+        self.assertEqual(cc_plural.get(fix_sha), {"class-a", "class-b"})
+
+        found_hist = {
+            "completions": [{"writer_lines": [], "writer_raw": [
+                f"- Implemented: gap 1 corrected regression from {old_sha[:8]}",
+                f"  in {fix_sha[:8]}",
+            ]}],
+            "reconciliations": [],
+        }
+        cc_hist = {}
+        m._record_repair_commits(found_hist, found_hist["completions"][0], None, pass_items, self.repo, cc_hist, {})
+        self.assertEqual(cc_hist.get(fix_sha), {"class-a"})
+        self.assertNotIn(old_sha, cc_hist)
+
+        # Finding 8 & 9: Single-class Dockerfile:1 blames to class-a; adding missing.py:1 triggers conservative fallback.
+        blames = {}
+        self.assertEqual(m._blame_item_class({"lines": ["Bug at `Dockerfile:1`."]}, fix_sha, cc_hist, self.repo, blames),
+                         "class-a")
+        self.assertIsNone(m._blame_item_class({"lines": ["Bug at `Dockerfile:1` and `missing.py:1`."]},
+                                              fix_sha, cc_hist, self.repo, blames))
+        # Gap 3 (completion): 4-space-indented closing fence inside a fenced example does NOT close the fence.
+        indented_fence = [([], ["~~~md", "    ~~~", "## Redesign: flaky-io", "Mechanism: hidden", "Regression: test_f", "~~~"])]
+        self.assertEqual(m.valid_redesign_notes(indented_fence), set())
+        # Gap 1 & 2 (completion): tracked dot-directories blame cleanly; mixed valid + out-of-repo falls back to None.
+        self.assertEqual(m._item_citations({"lines": ["See `.github/workflows/tests.yml:3` and `good.py:1`."]}),
+                         [(".github/workflows/tests.yml", 3), ("good.py", 1)])
+        wf_sha = self.commit("fix-workflow", {".github/workflows/tests.yml": "name: CI\non: push\n"})
+        cc_wf = {wf_sha: {"ci-class"}}
+        self.assertEqual(
+            m._blame_item_class({"lines": ["Bug at `.github/workflows/tests.yml:1`."]}, wf_sha, cc_wf, self.repo, {}),
+            "ci-class",
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": ["Bug at `.github/workflows/tests.yml:1` and `../outside.py:2`."]},
+                                wf_sha, cc_wf, self.repo, {}),
+        )
+        # Reconciliation 2 redesign (gaps 2 & 6): tokenizer + wrapper-strip + right-parse handles every combination of
+        # Markdown emphasis/delimiters with invalid/drive paths, plus single-letter filenames with :line:col.
+        for bad_cite in (
+            "**../outside.py:2**",
+            "**../outside.py:2**?",
+            "_../outside.py:2_!",
+            "_../outside.py:2_",
+            "C:/outside/foo.py:2",
+            "_C:/outside/foo.py:2_",
+            "(**_C:\\outside\\foo.py:2:5_.**)",
+            "[/etc/passwd:1]",
+            "`C:/other/old Dockerfile:1`",
+            "bad\x00.py:1",
+        ):
+            self.assertIsNone(
+                m._blame_item_class({"lines": [f"Does .github/workflows/tests.yml:1 also affect {bad_cite}"]},
+                                    wf_sha, cc_wf, self.repo, {}),
+                f"expected conservative fallback for mixed citation with {bad_cite!r}",
+            )
+        self.assertIsNone(
+            m._blame_item_class({"lines": ["See `Dockerfile:1` and `old Dockerfile:1`."]},
+                                fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": ["See `Dockerfile:1` and `old (backup) Dockerfile:1`."]},
+                                fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": ["See `C:/backup/archive,Dockerfile:1`."]},
+                                fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": ['Evidence: traced "C:/backup/copy of Dockerfile:1": error']},
+                                fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": ["See `old Dockerfile:1`."]}, fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": ["/tmp/old Dockerfile:1: error"]}, fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": ["C:/other/old Dockerfile:1: error: invalid option"]},
+                                fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": ["See `C:/Program Files (x86)/old Dockerfile:1`."]},
+                                fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": ["See `C:/other/old Dockerfile:1`."]}, fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": ["See `C:/other/old Dockerfile:1.`"]}, fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": ["See `C:/other/old Dockerfile:1: error: invalid option`."]},
+                                fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": ["See `other/old Dockerfile:1: error: invalid option`."]},
+                                fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": ["See `[archive] Dockerfile:1`."]},
+                                fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": ["See `[ERROR] Dockerfile:1`."]},
+                                fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertEqual(
+            m._blame_item_class({"lines": ["See `ERROR Dockerfile:1: invalid option`."]},
+                                fix_sha, cc_hist, self.repo, {}),
+            "class-a",
+        )
+        self.assertEqual(
+            m._blame_item_class({"lines": ["See `[ERROR] Dockerfile:1: invalid option`."]},
+                                fix_sha, cc_hist, self.repo, {}),
+            "class-a",
+        )
+        self.assertEqual(
+            m._blame_item_class({"lines": ["See `(WARNING) Dockerfile:1: invalid option`."]},
+                                fix_sha, cc_hist, self.repo, {}),
+            "class-a",
+        )
+        self.assertEqual(
+            m._blame_item_class({"lines": ["See `[ERROR] [parser] Dockerfile:1: invalid option`."]},
+                                fix_sha, cc_hist, self.repo, {}),
+            "class-a",
+        )
+        self.assertEqual(
+            m._parse_item_citations({"lines": ["See `debug-forge.py:1` and `error-handler.py:2`."]}),
+            ([("debug-forge.py", 1), ("error-handler.py", 2)], False),
+        )
+        self.assertEqual(
+            m._blame_item_class({"lines": ["When the repo lives under /tmp/foo and Dockerfile:1 runs."]},
+                                fix_sha, cc_hist, self.repo, {}),
+            "class-a",
+        )
+        self.assertEqual(
+            m._blame_item_class({"lines": ["Under C:/work the failure is in Dockerfile:1."]},
+                                fix_sha, cc_hist, self.repo, {}),
+            "class-a",
+        )
+        self.assertEqual(
+            m._blame_item_class({"lines": ["Under C:/work inspect Dockerfile:1."]},
+                                fix_sha, cc_hist, self.repo, {}),
+            "class-a",
+        )
+        self.assertEqual(
+            m._blame_item_class({"lines": ["Under C:/work inspect Dockerfile:1: the check fails."]},
+                                fix_sha, cc_hist, self.repo, {}),
+            "class-a",
+        )
+        self.assertEqual(
+            m._blame_item_class({"lines": ["C:/work is the checkout. The failure is in Dockerfile:1."]},
+                                fix_sha, cc_hist, self.repo, {}),
+            "class-a",
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": ["Evidence: traced C:/backup/copy of Dockerfile:1"]},
+                                fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": ["Evidence: traced C:/backup/copy of Dockerfile:1: error"]},
+                                fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": ['Evidence: traced "C:/backup/Smith, John/copy of Dockerfile:1"']},
+                                fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": ['The diagnostic cites "C:/backup/copy of Dockerfile:1".']},
+                                fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": ['The diagnostic cites "C:/backup/archived, copy of Dockerfile:1".']},
+                                fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": ['The diagnostic cites "C:/backup/December 2026, copy of Dockerfile:1".']},
+                                fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": ['The diagnostic cites "C:/December 2026, copy of Dockerfile:1".']},
+                                fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertEqual(
+            m._blame_item_class({"lines": ['Evidence: traced "C:/work, inspect Dockerfile:1"']},
+                                fix_sha, cc_hist, self.repo, {}),
+            "class-a",
+        )
+        repo_posix = str(self.repo.resolve()).replace("\\", "/")
+        self.assertEqual(
+            m._blame_item_class({"lines": [f'Evidence: traced "{repo_posix}, revisit Dockerfile:1"']},
+                                fix_sha, cc_hist, self.repo, {}),
+            "class-a",
+        )
+        self.assertEqual(
+            m._blame_item_class({"lines": [f'Evidence: traced "{repo_posix}/, revisit Dockerfile:1"']},
+                                fix_sha, cc_hist, self.repo, {}),
+            "class-a",
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": [f'The diagnostic cites "{repo_posix}.backup/old Dockerfile:1".']},
+                                fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertEqual(
+            m._blame_item_class({"lines": [f'Evidence: traced "{repo_posix} (current checkout), revisit Dockerfile:1"']},
+                                fix_sha, cc_hist, self.repo, {}),
+            "class-a",
+        )
+        self.assertEqual(
+            m._blame_item_class({"lines": [f'Evidence: traced "{repo_posix}, revisit .github/workflows/tests.yml:1"']},
+                                wf_sha, cc_wf, self.repo, {}),
+            "ci-class",
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": [f'The diagnostic cites "{repo_posix} - Copy/old Dockerfile:1".']},
+                                fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": [f'The diagnostic cites "{repo_posix}, backup/old Dockerfile:1".']},
+                                fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": [f'The diagnostic cites "{repo_posix} (archive), backup/old Dockerfile:1".']},
+                                fix_sha, cc_hist, self.repo, {}),
+        )
+        self.assertEqual(
+            m._blame_item_class({"lines": ["See `ERROR:parser:Dockerfile:1: invalid option`"]},
+                                fix_sha, cc_hist, self.repo, {}),
+            "class-a",
+        )
+        self.assertEqual(
+            m._blame_item_class({"lines": ["See `2026-12-01 10:55:53,227 ERROR parser: Dockerfile:1: invalid option`"]},
+                                fix_sha, cc_hist, self.repo, {}),
+            "class-a",
+        )
+        self.assertEqual(
+            m._blame_item_class(
+                {"lines": ["See `2026-12-01 10:55:53,227 - parser - ERROR - Dockerfile:1: invalid option`"]},
+                fix_sha, cc_hist, self.repo, {},
+            ),
+            "class-a",
+        )
+        self.assertEqual(
+            m._blame_item_class(
+                {"lines": ["See `2026-12-01T09:11:17,859+0000 ERROR parser: Dockerfile:1: invalid option`"]},
+                fix_sha, cc_hist, self.repo, {},
+            ),
+            "class-a",
+        )
+        self.assertEqual(
+            m._parse_item_citations({"lines": ["See `Dockerfile:7,3rdparty/parser.py:12`."]}),
+            ([("Dockerfile", 7), ("3rdparty/parser.py", 12)], False),
+        )
+        self.assertEqual(
+            m._blame_item_class({"lines": ['Evidence: traced "C:/work is the checkout, inspect .github/workflows/tests.yml:1"']},
+                                wf_sha, cc_wf, self.repo, {}),
+            "ci-class",
+        )
+        self.assertEqual(
+            m._blame_item_class({"lines": ["See `In file included from Dockerfile:1:`"]},
+                                fix_sha, cc_hist, self.repo, {}),
+            "class-a",
+        )
+        self.assertEqual(
+            m._blame_item_class({"lines": ["See `In file included from Dockerfile:1,`"]},
+                                fix_sha, cc_hist, self.repo, {}),
+            "class-a",
+        )
+        self.assertEqual(
+            m._blame_item_class({"lines": ["See `from Dockerfile:1,`"]},
+                                fix_sha, cc_hist, self.repo, {}),
+            "class-a",
+        )
+        self.assertEqual(
+            m._blame_item_class({"lines": ['Evidence: traced "C:/work is the checkout, inspect Dockerfile:1"']},
+                                fix_sha, cc_hist, self.repo, {}),
+            "class-a",
+        )
+        self.assertEqual(
+            m._blame_item_class({"lines": ['The reviewer wrote "C:/work is the checkout. Inspect Dockerfile:1."']},
+                                fix_sha, cc_hist, self.repo, {}),
+            "class-a",
+        )
+        self.assertEqual(
+            m._blame_item_class({"lines": ['The reviewer wrote "C:/work is the checkout, inspect Dockerfile:1."']},
+                                fix_sha, cc_hist, self.repo, {}),
+            "class-a",
+        )
+        self.assertEqual(
+            m._blame_item_class(
+                {"lines": ['The reviewer wrote "C:/work contains the checkout and the failure is in Dockerfile:1."']},
+                fix_sha, cc_hist, self.repo, {},
+            ),
+            "class-a",
+        )
+        # Gap 12 (Reconciliation 11/12): _split_code_span_list must stay O(n) on comma-heavy spans (fails quadratic).
+        t0 = time.perf_counter()
+        self.assertEqual(len(m._split_code_span_list("," * 80000)), 1)
+        self.assertLess(time.perf_counter() - t0, 0.25, "_split_code_span_list regressed to quadratic scanning")
+        self.assertEqual(
+            m._parse_item_citations({"lines": ["Both `Dockerfile:12, .github/workflows/tests.yml:1` fail."]}),
+            ([("Dockerfile", 12), (".github/workflows/tests.yml", 1)], False),
+        )
+        self.assertEqual(
+            m._blame_item_class({"lines": ["See `Dockerfile:1, Dockerfile:1`."]}, fix_sha, cc_hist, self.repo, {}),
+            "class-a",
+        )
+        self.assertEqual(
+            m._parse_item_citations({"lines": ["See `.github/workflows/tests.yml:1:5`, `Dockerfile:1:2:`, `a:1:5`, `__init__.py:1`."]}),
+            ([(".github/workflows/tests.yml", 1), ("Dockerfile", 1), ("a", 1), ("__init__.py", 1)], False),
+        )
+        single_sha = self.commit("fix-single", {"a": "x = 1\n"})
+        self.assertEqual(
+            m._blame_item_class({"lines": ["Diagnostic at a:1:5"]}, single_sha, {single_sha: {"short-class"}}, self.repo, {}),
+            "short-class",
+        )
+        self.assertEqual(
+            m._blame_item_class({"lines": ["Diagnostic at .github/workflows/tests.yml:1:5"]},
+                                wf_sha, cc_wf, self.repo, {}),
+            "ci-class",
+        )
+        self.assertEqual(
+            m._parse_item_citations({"lines": ["bad\x00.py:1"]}),
+            ([], True),
+        )
+        self.assertIsNone(
+            m._blame_item_class({"lines": ["bad\x00.py:1"]}, wf_sha, cc_wf, self.repo, {}),
+        )
+        # Finding 12: Shared blame_cache avoids duplicate git blame launches on repeated lookups.
+        git_calls = [0]
+        real_git_in = m._git_in
+
+        def spy_git_in(*args, **kwargs):
+            git_calls[0] += 1
+            return real_git_in(*args, **kwargs)
+
+        with unittest.mock.patch.object(m, "_git_in", side_effect=spy_git_in):
+            m._blame_item_class({"lines": ["Bug at `Dockerfile:1`."]}, fix_sha, cc_hist, self.repo, blames)
+        self.assertEqual(git_calls[0], 0, "cached blame result must not re-invoke git")
+
+    def test_quoted_external_citations_and_declined_redesign_gate(self):
+        m = self.module()
+        repo_posix = str(self.repo.resolve()).replace("\\", "/")
+        forge_sha = self.commit("fix-forge", {"forge.py": "\n".join(f"line_{i} = {i}" for i in range(1, 10)) + "\n"})
+        spaced_sha = self.commit(
+            "fix-spaced",
+            {"folder name/old forge.py": "\n".join(f"spaced_{i} = {i}" for i in range(1, 10)) + "\n"},
+        )
+        stripped_sha = self.commit(
+            "fix-stripped",
+            {"data/forge.py": "\n".join(f"stripped_{i} = {i}" for i in range(1, 10)) + "\n"},
+        )
+        literal_sha = self.commit(
+            "fix-literal",
+            {"test data/forge.py": "\n".join(f"literal_{i} = {i}" for i in range(1, 10)) + "\n"},
+        )
+        wf_sha = self.commit("fix-wf", {".github/workflows/tests.yml": "name: ci\n"})
+        cc = {
+            forge_sha: {"base-class"},
+            spaced_sha: {"spaced-class"},
+            stripped_sha: {"stripped-class"},
+            literal_sha: {"literal-class"},
+            wf_sha: {"ci-class"},
+        }
+
+        # 1. Sibling archive across double quotes, single quotes, backticks, `is` in dir name, apostrophe inside
+        #    double quotes, `<repo_root> is archived/...`, and Windows backslash + forward-slash UNC paths:
+        #    has_invalid=True, cites=[], and blame returns None even though forge.py:7 maps to base-class.
+        for ext_line in (
+            'The diagnostic cites "C:/backup/December is archived/old forge.py:7".',
+            "The diagnostic cites 'C:/backup/December archive/old forge.py:7'.",
+            'The diagnostic cites `C:/backup/December archive/old forge.py:7`.',
+            'See "C:/backup/O\'Brien archive/old forge.py:7".',
+            f'See "{repo_posix} is archived/old forge.py:7".',
+            r'The diagnostic cites "\\server\share\December archive\old forge.py:7".',
+            'See "//server/share/December archive/old forge.py:7".',
+        ):
+            ext_item = {"lines": [ext_line]}
+            cites, has_invalid = m._parse_item_citations(ext_item, repo_root=self.repo, candidate=wf_sha)
+            self.assertTrue(has_invalid, f"expected invalid for: {ext_line}")
+            self.assertEqual(cites, [], f"expected no cites for: {ext_line}")
+            self.assertIsNone(m._blame_item_class(ext_item, wf_sha, cc, self.repo, {}), ext_line)
+
+        # 2. Quoted <repo_root>, December archive/old forge.py:7 emits full path (never basename forge.py:7) so blame
+        #    returns None even though forge.py:7 maps to base-class.
+        arch_item = {"lines": [f'The diagnostic cites "{repo_posix}, December archive/old forge.py:7".']}
+        cites, has_invalid = m._parse_item_citations(arch_item, repo_root=self.repo, candidate=wf_sha)
+        self.assertEqual(cites, [("December archive/old forge.py", 7)])
+        self.assertFalse(has_invalid)
+        self.assertIsNone(m._blame_item_class(arch_item, wf_sha, cc, self.repo, {}))
+
+        # 3. Quoted <repo_root>, tracked relative path without verb blames cleanly across all three quote delimiters.
+        for q in ('"', "'", "`"):
+            rel_item = {"lines": [f"Evidence: traced {q}{repo_posix}, .github/workflows/tests.yml:1{q}"]}
+            self.assertEqual(m._blame_item_class(rel_item, wf_sha, cc, self.repo, {}), "ci-class")
+
+        # 4. Tracked file with spaces (double quote, single quote, backtick; comma/slash and semicolon/backslash)
+        #    blames full path (spaced-class), NOT forge.py.
+        for q in ('"', "'", "`"):
+            for sep, rel in ((",", "folder name/old forge.py"), (";", r"folder name\old forge.py")):
+                spaced_item = {"lines": [f"Evidence: traced {q}{repo_posix}{sep} {rel}:7{q}"]}
+                self.assertEqual(m._blame_item_class(spaced_item, wf_sha, cc, self.repo, {}), "spaced-class")
+
+        # 5. Literal path precedence over leading verb stripping: both `test data/forge.py` and `data/forge.py` exist
+        #    at wf_sha with different blame commits; literal path wins, non-zero git read error refuses fallback,
+        #    trailing-space directory segment is not vetoed, PermissionError on Path.resolve does not abort, and
+        #    repeated copies invoke git ls-tree only once.
+        lit_item = {"lines": [f'Evidence: traced "{repo_posix}, test data/forge.py:7"']}
+        self.assertEqual(m._blame_item_class(lit_item, wf_sha, cc, self.repo, {}), "literal-class")
+        bad_git = subprocess.CompletedProcess(["git"], 128, "", "fatal: unable to read object")
+        with unittest.mock.patch.object(m.subprocess, "run", return_value=bad_git):
+            self.assertEqual(m._parse_item_citations(lit_item, repo_root=self.repo, candidate=wf_sha), ([], True))
+        self.assertEqual(
+            m._parse_item_citations({"lines": [f'See "{repo_posix}, docs/Example /forge.py:7".']},
+                                    repo_root=self.repo, candidate=wf_sha),
+            ([("docs/Example /forge.py", 7)], False),
+        )
+        # Zero live filesystem probes during quoted-path normalization (including symlink-spelled checkout roots).
+        with unittest.mock.patch.object(Path, "resolve", side_effect=AssertionError("must not call Path.resolve")):
+            cites_p, inv_p = m._parse_item_citations(
+                {"lines": ['See "C:/backup/O\'Brien archive/old forge.py:7".']}, repo_root=self.repo, candidate=wf_sha
+            )
+            self.assertEqual((cites_p, inv_p), ([], True))
+            fake_link = self.repo.parent / "symlink-spelling-checkout"
+            fake_link_posix = str(fake_link).replace("\\", "/")
+            cites_sym, inv_sym = m._parse_item_citations(
+                {"lines": [f'Evidence: traced "{fake_link_posix}, .github/workflows/tests.yml:1"']},
+                repo_root=fake_link,
+                candidate=wf_sha,
+            )
+            self.assertEqual((cites_sym, inv_sym), ([(".github/workflows/tests.yml", 1)], False))
+        ls_calls = [0]
+        real_run = m.subprocess.run
+        def count_ls(*args, **kwargs):
+            if args and isinstance(args[0], list) and "ls-tree" in args[0]:
+                ls_calls[0] += 1
+            return real_run(*args, **kwargs)
+        repeated = {"lines": [f'Evidence: traced "{repo_posix}, inspect forge.py:7"'] * 10}
+        with unittest.mock.patch.object(m.subprocess, "run", side_effect=count_ls):
+            cites_r, inv_r = m._parse_item_citations(repeated, repo_root=self.repo, candidate=wf_sha)
+        self.assertEqual((cites_r, inv_r), ([("forge.py", 7)], False))
+        self.assertEqual(ls_calls[0], 1)
+
+        # 6. Historical replay after rename in a newer commit still resolves spaced-class at the older candidate wf_sha.
+        (self.repo / "folder name/old forge.py").unlink()
+        self.commit("rename-spaced", {"folder name/renamed forge.py": "moved = 1\n"})
+        spaced_item = {"lines": [f'Evidence: traced "{repo_posix}, folder name/old forge.py:7"']}
+        self.assertEqual(m._blame_item_class(spaced_item, wf_sha, cc, self.repo, {}), "spaced-class")
+
+        # 7. Git/OS read failure at subprocess.run boundary preserves the exact reported slug in ledger_from_findings.
+        meta = {"writer": "agy", "reviewer": "astra", "cli": "codex"}
+        comp_for_err = "## Gap list\n\n1. **P2.** Initial.\n   Class: spaced-class\nLENS plan-delivery: findings\nLENS record: clean\nHIGHEST: P2\nCOMPLETION: gaps"
+        rec_for_err = (
+            f'## Gap list\n\n1. **open, P2.** Reworded at "{repo_posix}, folder name/old forge.py:7".\n'
+            "   Class: reworded-slug\n"
+            "LENS adversarial: findings\nLENS integration: clean\nLENS plan-delivery: clean\nLENS record: clean\n"
+            "HIGHEST: P2\nRECURRING: 0\nRECONCILIATION: gaps"
+        )
+        found_err = {
+            "plans": [],
+            "rounds": [],
+            "completions": [{**meta, "review": comp_for_err, "candidate": forge_sha,
+                             "writer_lines": [f"- Implemented: gap 1 in {spaced_sha}"],
+                             "writer_raw": [f"- Implemented: gap 1 in {spaced_sha}"]}],
+            "reconciliations": [{**meta, "review": rec_for_err, "candidate": wf_sha,
+                                 "writer_lines": [], "writer_raw": []}],
+        }
+        # Without failure, blame maps reworded-slug -> spaced-class.
+        ok_ledger = m.ledger_from_findings(found_err, ["P1", "P2"], repo_root=self.repo)
+        self.assertIn("spaced-class", ok_ledger["classes"])
+        self.assertEqual(ok_ledger["classes"]["spaced-class"]["state"], "open")
+        self.assertNotIn("reworded-slug", ok_ledger["classes"])
+        # With subprocess.run raising OSError, the ledger preserves the exact reported slug.
+        with unittest.mock.patch.object(m.subprocess, "run", side_effect=OSError("git unavailable")):
+            err_ledger = m.ledger_from_findings(found_err, ["P1", "P2"], repo_root=self.repo)
+        self.assertIn("reworded-slug", err_ledger["classes"])
+        self.assertEqual(err_ledger["classes"]["reworded-slug"]["state"], "open")
+
+        # 8. Shared redesign_needed gate rejects freeze, decline, Markdown-emphasized decline, first-person deferral,
+        #    and no-change mechanisms (both with recurrence_cap and cap-disabled, during dispatch AND prefix replay),
+        #    while accepting affirmative mechanisms mentioning `frozen-set` or `code-freeze flag`.
+        sched_capped = {"policy": "three-pass", "blocking": ["P1", "P2"], "finding_classes": True, "recurrence_cap": 3}
+        sched_uncapped = {"policy": "three-pass", "blocking": ["P1", "P2"], "finding_classes": True}
+
+        def found_with_mechanism(mech_text):
+            comp_rev = "## Gap list\n\n1. **P2.** First.\n   Class: alpha-bug\nLENS plan-delivery: findings\nLENS record: clean\nHIGHEST: P2\nCOMPLETION: gaps"
+            rec_rev = "## Gap list\n\n1. **open, P2.** Again.\n   Class: alpha-bug\nLENS adversarial: findings\nLENS integration: clean\nLENS plan-delivery: clean\nLENS record: clean\nHIGHEST: P2\nRECURRING: 1\nRECONCILIATION: gaps"
+            tail_raw = [
+                "## Redesign: alpha-bug",
+                f"- Mechanism: {mech_text}",
+                "- Regression: test_alpha_bug_class covers the whole class.",
+            ]
+            return {
+                "plans": [],
+                "rounds": [],
+                "completions": [{**meta, "review": comp_rev, "candidate": forge_sha, "writer_lines": [], "writer_raw": []}],
+                "reconciliations": [
+                    {**meta, "review": rec_rev, "candidate": spaced_sha, "writer_lines": [], "writer_raw": []},
+                    {**meta, "review": rec_rev, "candidate": wf_sha, "writer_lines": tail_raw, "writer_raw": tail_raw},
+                ],
+            }
+
+        for rejected_mech in (
+            "Frozen at `2495e6f7` for final pass (`pass_cap = 33`).",
+            "Declined further heuristic edits to keep the parser simple.",
+            "**Declined** further heuristic edits.",
+            "We deferred the redesign to the next section.",
+            "Deferred the redesign. Added a regression test.",
+            "We will defer the redesign until the next pass.",
+            "We will defer further heuristic edits until the next pass.",
+            "We decided to leave the mechanism unchanged.",
+            "We made no changes.",
+            "We made no changes this pass.",
+            "We did not change the mechanism.",
+            "We did not change the `parser`.",
+            "We have not replaced the parser.",
+            "Deferred to D00 T05 §9 follow-up.",
+            "No mechanism change; existing tests pass.",
+            "Code freeze; leaving parser unchanged.",
+        ):
+            for sched in (sched_capped, sched_uncapped):
+                for plen in (None, 3):
+                    due, _ledger, redesigned = m.redesign_needed(
+                        found_with_mechanism(rejected_mech), sched, prefix_len=plen, repo_root=self.repo
+                    )
+                    self.assertEqual([slug for slug, _ in due], ["alpha-bug"],
+                                     f"must reject ({sched}, plen={plen}): {rejected_mech}")
+                    self.assertNotIn("alpha-bug", redesigned)
+
+        for accepted_mech in (
+            "Replaced frozen-set cache with normalized dict lookup in `review-dispatch.py`.",
+            "Frozen-set lookup replaced the mutable class cache.",
+            "Replaced the code-freeze flag with a revision comparison.",
+            "Code-freeze flag now gates writes by revision.",
+            "Replaced the parser with a state machine that will skip fenced blocks.",
+            "Replaced the parser with a state machine that will skip change records inside fenced blocks.",
+            "A state machine now drives the parser and will skip change records inside fenced blocks.",
+            "The new parser will defer the work item until its parent record arrives.",
+            "Replaced the parser with a state machine and made no changes to its public API.",
+            "Replaced the parser and made no changes to the parser API.",
+            "A state machine replaces the parser with no changes to its public API.",
+            "`str.split() -> shlex.split()`",
+            "Replaced the whitelist with a clause grammar so examples like `Deferred the redesign.` are rejected.",
+        ):
+            due_ok, _ledger, redesigned_ok = m.redesign_needed(
+                found_with_mechanism(accepted_mech), sched_capped, repo_root=self.repo
+            )
+            self.assertEqual(due_ok, [], f"must accept: {accepted_mech}")
+            self.assertIn("alpha-bug", redesigned_ok)
+
+
+class ThreatModelDispatchTests(ThreePass):
+    TM_PIN = PIN.replace('policy = "three-pass"', 'policy = "three-pass"\nblocking = ["P1", "P2"]\nthreat_model = true')
+    TODO_PATH = "todo/00-core/TODO-01-core.md"
+    TM_INITIAL = "Windows and Linux Python 3.11+; single writer; normal repo files; CLI and repo TODO inputs."
+    TM_WIDENED = "Windows and Linux Python 3.11+; single writer; atomic temp writes; normal repo files; CLI and untrusted Markdown replies."
+    TM_NARROWED = "Linux only."
+
+    def _todo_with(self, s1_extra="", s2_extra=""):
+        text = TODO_FILE.replace(
+            "| 1 | §1 | Thing | -- | [ ] |\n",
+            "| 1 | §1 | Thing | -- | [ ] |\n| 2 | §2 | Sibling | -- | [ ] |\n",
+            1,
+        ).replace(
+            "**Surface:** no\n",
+            f"**Surface:** no\n{s1_extra}",
+            1,
+        )
+        sibling = f"## 2. Sibling\n\n**Phase:** 0\n**Needs:** none\n**Surface:** no\n{s2_extra}\n**Build order:**\n\n1. Do it. Done when: ok.\n\n- [ ] Work.\n- [ ] Commit: `x: sibling`\n\n**Test checkpoint:** `true` exits 0.\n\n## Verification\n"
+        return text.replace("## Verification\n", sibling, 1)
+
+    def test_default_pin_allows_model_free_section(self):
+        sha = self.commit("model-free", {self.TODO_PATH: TODO_FILE})
+        self.ok("plan", sha)
+        sent = self.calls()[-1]["stdin"]
+        self.assertNotIn("Threat model rule", sent)
+        self.assertNotIn("## Accepted threat model", sent)
+
+    def test_enabled_pin_refuses_missing_blank_duplicate_sibling_and_working_tree_only_before_launch(self):
+        cases = {
+            "missing": self._todo_with(""),
+            "blank": self._todo_with("**Threat model:**   \n"),
+            "placeholder": self._todo_with("**Threat model:** CHANGEME: platforms and interpreter versions; concurrent writers; hostile or special filesystem objects; input origin.\n"),
+            "fenced-only": self._todo_with("```markdown\n**Threat model:** Windows and Linux.\n```\n"),
+            "fenced-indented-close": self._todo_with("~~~markdown\n    ~~~\n**Threat model:** example\n~~~\n"),
+            "duplicate": self._todo_with(f"**Threat model:** {self.TM_INITIAL}\n**Threat model:** {self.TM_WIDENED}\n"),
+            "sibling-only": self._todo_with("", f"**Threat model:** {self.TM_INITIAL}\n"),
+        }
+        for label, content in cases.items():
+            with self.subTest(case=label):
+                sha = self.commit(f"case-{label}", {".conclave/reviewers.toml": self.TM_PIN, self.TODO_PATH: content})
+                self.refused("plan", sha, "Threat model")
+        # Working-tree-only Threat model (committed file lacks it) must refuse before launch.
+        sha = self.commit("wt-only", {".conclave/reviewers.toml": self.TM_PIN, self.TODO_PATH: self._todo_with("")})
+        (self.repo / self.TODO_PATH).write_text(self._todo_with(f"**Threat model:** {self.TM_INITIAL}\n"), encoding="utf-8")
+        self.refused("plan", sha, "Threat model")
+        # Committed Threat model (even alongside a fenced example) removed in working tree must still succeed.
+        real_plus_fenced = (
+            f"**Threat model:** {self.TM_INITIAL}\n"
+            "```markdown\n## 2. Fake heading\n**Threat model:** Fake fenced example.\n```\n"
+        )
+        sha_good = self.commit("committed-tm", {".conclave/reviewers.toml": self.TM_PIN,
+                                                self.TODO_PATH: self._todo_with(real_plus_fenced)})
+        (self.repo / self.TODO_PATH).write_text(self._todo_with(""), encoding="utf-8")
+        self.ok("plan", sha_good)
+        sent = self.calls()[-1]["stdin"]
+        self.assertIn("at plan review, grade the adequacy", sent)
+        self.assertIn("hostile input from outside the project stays in every model", sent)
+
+    def test_plan_locked_across_round_completion_reconciliation_direct_prompt_and_replan(self):
+        indexes = {"todo/00-core/INDEX.md": "# Index\n- TODO-01-core.md\n",
+                   "todo/TODO-00-INDEX.md": "# Index\n- 00-core/TODO-01-core.md\n"}
+        plan_sha = self.commit("plan-tm", {".conclave/reviewers.toml": self.TM_PIN,
+                                           self.TODO_PATH: self._todo_with(f"**Threat model:** {self.TM_INITIAL}\n"),
+                                           **indexes})
+        # Direct --prompt on --kind plan with contradicting text still binds the reviewer to the committed model.
+        bad_plan_prompt = self.scratch / "direct-plan.md"
+        bad_plan_prompt.write_text("Plan review.\n- Threat model: Linux only.\n", encoding="utf-8")
+        res_plan, _ = self.dispatch("--writer", "claude", "--prompt", str(bad_plan_prompt), "--kind", "plan",
+                                    "--candidate", plan_sha, "--record", str(self.record),
+                                    codex="say", say=reply("plan", LENSES["plan"], "none", False))
+        self.assertEqual(res_plan.returncode, 0, res_plan.stderr)
+        sent_plan = self.calls()[-1]["stdin"]
+        self.assertIn("## Proposed threat model", sent_plan)
+        self.assertIn(self.TM_INITIAL, sent_plan)
+        # Narrowing or altering threat model before round must be refused before launching reviewer.
+        narrowed_round = self.commit("narrowed-round", {self.TODO_PATH: self._todo_with(f"**Threat model:** {self.TM_NARROWED}\n"),
+                                                        "src.py": "x = 1\n"})
+        self.refused("round", narrowed_round, "differs from the plan-reviewed threat model")
+        # Restoring plan-reviewed threat model succeeds on round; direct --prompt with contradicting text still gets
+        # authoritative accepted threat model appended.
+        round_sha = self.commit("round-tm", {self.TODO_PATH: self._todo_with(f"**Threat model:** {self.TM_INITIAL}\n"),
+                                             "src.py": "x = 1\n"})
+        bad_prompt = self.scratch / "direct.md"
+        bad_prompt.write_text("Review this.\n- Threat model: Linux only.\n", encoding="utf-8")
+        res, _ = self.dispatch("--writer", "claude", "--prompt", str(bad_prompt), "--kind", "round",
+                               "--candidate", round_sha, "--record", str(self.record),
+                               codex="say", say=reply("round", LENSES["round"], "none", False))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        sent_round = self.calls()[-1]["stdin"]
+        self.assertIn("## Accepted threat model", sent_round)
+        self.assertIn(self.TM_INITIAL, sent_round)
+        self.assertIn("outside the section's accepted threat model is `P3`", sent_round)
+        self.assertIn("hostile input from outside the project stays in every model", sent_round)
+        # Narrowing threat model before completion must be refused before launching reviewer.
+        narrowed_sha = self.commit("narrowed", {self.TODO_PATH: self._todo_with(f"**Threat model:** {self.TM_NARROWED}\n"),
+                                                "src.py": "x = 2\n"})
+        self.refused("completion", narrowed_sha, "differs from the plan-reviewed threat model")
+        # Restoring accepted threat model succeeds on completion (returning gaps) and reconciliation.
+        comp_sha = self.commit("comp-tm", {self.TODO_PATH: self._todo_with(f"**Threat model:** {self.TM_INITIAL}\n"),
+                                           "src.py": "x = 3\n"})
+        self.ok("completion", comp_sha, top="P2", gaps=True)
+        sent_comp = self.calls()[-1]["stdin"]
+        self.assertIn(self.TM_INITIAL, sent_comp)
+        # Narrowing during repair before reconciliation is also refused.
+        bad_repair = self.commit("bad-repair", {self.TODO_PATH: self._todo_with(f"**Threat model:** {self.TM_NARROWED}\n"),
+                                                "src.py": "x = 4\n"})
+        with self.record.open("a", encoding="utf-8") as fh:
+            fh.write(f"\n- Implemented: fixed bug in {bad_repair} at src.py:1; unittest -> 1 passed\n")
+        self.refused("reconciliation", bad_repair, "differs from the plan-reviewed threat model")
+        # Permitted replan through the real todo_graph.replan command archives chain1 and accepts a widened model.
+        library = SCRIPTS_DIR / "lib/todo_graph.py"
+        if not library.is_file():
+            library = SCRIPTS_DIR.parent.parent.parent / "todo/templates/scripts/lib/todo_graph.py"
+        if not library.is_file():
+            self.skipTest("the todo kit's scripts/lib/todo_graph.py is not beside this reviewer kit")
+        (self.repo / "scripts/lib").mkdir(exist_ok=True)
+        shutil.copy(library, self.repo / "scripts/lib/todo_graph.py")
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("todo_graph_tm_replan", self.repo / "scripts/lib/todo_graph.py")
+        graph = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = graph
+        spec.loader.exec_module(graph)
+        archived = graph.replan(self.repo, "D00 T01 §1", "2026-12-01", "2026-12-01T12:00Z")["kept"]
+        self.assertTrue((self.repo / archived).is_file())
+        self.assertFalse(self.record.exists())
+        updated_todo = (self.repo / self.TODO_PATH).read_text(encoding="utf-8").replace(
+            f"**Threat model:** {self.TM_NARROWED}", f"**Threat model:** {self.TM_WIDENED}"
+        )
+        replan_sha = self.commit("replan-tm", {self.TODO_PATH: updated_todo})
+        self.ok("plan", replan_sha)
+        self.assertIn(self.TM_WIDENED, self.calls()[-1]["stdin"])
+        replan_round = self.commit("replan-round", {"src.py": "x = 5\n"})
+        self.ok("round", replan_round)
+        self.assertIn(self.TM_WIDENED, self.calls()[-1]["stdin"])
+
+
+class PlanSelfCheckTests(ThreePass):
+    def setUp(self):
+        super().setUp()
+        self.pin_text = PIN.replace('policy = "three-pass"', 'policy = "three-pass"\nplan_self_check = true')
+        (self.repo / ".conclave/reviewers.toml").write_text(self.pin_text, encoding="utf-8")
+        self.plan_sha = self.commit("enable-plan-self-check")
+
+    def _valid_block(self, overrides=None):
+        overrides = overrides or {}
+        lines = ["## Plan self-check:", ""]
+        for n in range(1, 14):
+            ans = overrides.get(n, f"Verified item {n} against repository files and tests.")
+            if ans is not None:
+                lines.append(f"{n}. {ans}")
+        return "\n".join(lines) + "\n"
+
+    def test_plan_self_check_refusals_and_retry_readback(self):
+        # 1. Omitted --record refused with zero reviewer calls.
+        self.refused("plan", self.plan_sha, "requires --record", record=False)
+        self.assertEqual(self.calls(), [])
+
+        # 2. Missing findings file refused with zero reviewer calls.
+        self.refused("plan", self.plan_sha, "does not exist")
+        self.assertEqual(self.calls(), [])
+
+        # 3. Invalid UTF-8 bytes refused with zero reviewer calls and unchanged bytes.
+        self.record.parent.mkdir(parents=True, exist_ok=True)
+        bad_bytes = b"\xff\xfe## Plan self-check:\n"
+        self.record.write_bytes(bad_bytes)
+        self.refused("plan", self.plan_sha, "utf-8")
+        self.assertEqual(self.record.read_bytes(), bad_bytes)
+        self.assertEqual(self.calls(), [])
+
+        # 4. Missing heading, duplicate heading, heading hidden in fence/comment, borrowed items after ## Notes,
+        # missing item number, duplicate item number, and placeholder/empty answers are all refused.
+        cases = [
+            ("missing_heading", "Just notes.\n", "missing `## Plan self-check:`"),
+            ("duplicate_heading", self._valid_block() + "\n" + self._valid_block(), "duplicate `## Plan self-check:`"),
+            ("fenced_heading", "```markdown\n" + self._valid_block() + "```\n", "missing `## Plan self-check:`"),
+            ("fenced_answers",
+             "## Plan self-check:\n\n~~~\n" + "\n".join(f"{n}. Verified item {n}." for n in range(1, 14)) + "\n~~~\n",
+             "missing item(s): 1"),
+            ("indented_fence_close",
+             "## Plan self-check:\n\n```\n    ```\n" + "\n".join(f"{n}. Verified item {n}." for n in range(1, 14)) + "\n```\n",
+             "missing item(s): 1"),
+            ("commented_heading", "<!--\n" + self._valid_block() + "-->\n", "missing `## Plan self-check:`"),
+            ("multi_comment_opener", "<!-- one --> <!--\n" + self._valid_block() + "-->\n", "missing `## Plan self-check:`"),
+            ("borrowed_after_notes",
+             self._valid_block({12: None, 13: None}) + "\n## Notes\n\n12. Borrowed answer.\n13. Borrowed answer.\n",
+             "missing item(s): 12, 13"),
+            ("missing_item_7", self._valid_block({7: None}), "missing item(s): 7"),
+            ("duplicate_item_3", self._valid_block() + "3. Duplicate answer for item 3.\n", "duplicate item number(s): 3"),
+            ("out_of_range_100", self._valid_block() + "100. Extra out-of-range item.\n", "out-of-range item number(s): 100"),
+            ("oversized_5000_digits", self._valid_block() + ("9" * 5000) + ". Oversized marker.\n", "out-of-range item number(s):"),
+            ("placeholder_item_5", self._valid_block({5: "TBD"}), "empty or placeholder answer(s) for item(s): 5"),
+            ("punctuated_placeholder_6", self._valid_block({6: "TBD."}), "empty or placeholder answer(s) for item(s): 6"),
+            ("emphasized_placeholder_8", self._valid_block({8: "**TODO**"}), "empty or placeholder answer(s) for item(s): 8"),
+            ("split_emphasis_placeholder_8", self._valid_block({8: "**TO**DO"}), "empty or placeholder answer(s) for item(s): 8"),
+            ("linked_placeholder_8", self._valid_block({8: "[TODO](#task)"}), "empty or placeholder answer(s) for item(s): 8"),
+            ("balanced_paren_linked_placeholder_8", self._valid_block({8: "[TODO](docs/API_(v2).md)"}), "empty or placeholder answer(s) for item(s): 8"),
+            ("quoted_title_paren_linked_placeholder_8", self._valid_block({8: '[TODO](docs.md "Version (2")'}), "empty or placeholder answer(s) for item(s): 8"),
+            ("angle_dest_linked_placeholder_8", self._valid_block({8: "[TODO](<docs/API_(v2.md>)"}), "empty or placeholder answer(s) for item(s): 8"),
+            ("nested_image_link_escaped_placeholder_8", self._valid_block({8: "[![N\\/A](img_(1).png)](docs/API_(v2).md)"}), "empty or placeholder answer(s) for item(s): 8"),
+            ("escaped_punct_placeholder_8", self._valid_block({8: "N\\/A"}), "empty or placeholder answer(s) for item(s): 8"),
+            ("html_entity_placeholder_8", self._valid_block({8: "T&#79;DO"}), "empty or placeholder answer(s) for item(s): 8"),
+            ("html_entity_slash_placeholder_8", self._valid_block({8: "N&#47;A"}), "empty or placeholder answer(s) for item(s): 8"),
+            ("inline_html_placeholder_8", self._valid_block({8: "<b>TO</b>DO"}), "empty or placeholder answer(s) for item(s): 8"),
+            ("code_span_placeholder_8", self._valid_block({8: "`` TODO ``"}), "empty or placeholder answer(s) for item(s): 8"),
+            ("nested_linked_placeholder_8", self._valid_block({8: "[**N/A**](#ref)"}), "empty or placeholder answer(s) for item(s): 8"),
+            ("empty_item_9", self._valid_block({9: ""}), "empty or placeholder answer(s) for item(s): 9"),
+        ]
+        for label, content, needle in cases:
+            with self.subTest(case=label):
+                self.record.write_text(content, encoding="utf-8")
+                before = self.record.read_bytes()
+                self.refused("plan", self.plan_sha, needle)
+                self.assertEqual(self.record.read_bytes(), before)
+                self.assertEqual(self.calls(), [])
+
+        # 5. Retry after fixing the findings file (including an angle-bracketed path `<src/review.py>` on item 12 and
+        # a substantive Unicode-only answer on item 13) invokes the reviewer once, preserves the writer block, appends
+        # exactly one plan pass, and reads back cleanly.
+        valid_text = self._valid_block({
+            12: "<src/review.py>",
+            13: "已核对所有平台与文件系统威胁模型并补充回归测试",
+        })
+        self.record.write_text(valid_text, encoding="utf-8")
+        res = self.ok("plan", self.plan_sha)
+        self.assertEqual(res["kind"], "plan")
+        self.assertEqual(len(self.calls()), 1)
+        recorded = self.record.read_text(encoding="utf-8")
+        self.assertIn("## Plan self-check:", recorded)
+        self.assertIn("12. <src/review.py>", recorded)
+        self.assertIn("13. 已核对所有平台与文件系统威胁模型并补充回归测试", recorded)
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("rd_check", self.repo / "scripts/review-dispatch.py")
+        rd = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rd)
+        parsed = rd.read_findings(recorded)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(len(parsed["plans"]), 1)
+        self.assertEqual(parsed["plans"][0]["candidate"], self.plan_sha)
+
+    def test_plan_self_check_off_preserves_existing_behavior(self):
+        (self.repo / ".conclave/reviewers.toml").write_text(PIN, encoding="utf-8")
+        sha = self.commit("disable-plan-self-check")
+        self.assertFalse(self.record.exists())
+        self.ok("plan", sha)
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_visible_markdown_text_linear_time(self):
+        import importlib.util
+        import time
+        spec = importlib.util.spec_from_file_location("rd_linear", self.repo / "scripts/review-dispatch.py")
+        rd = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rd)
+        adversarial = [
+            ("unmatched_open_brackets_16k", "[" * 16000),
+            ("unmatched_link_openers_16k", "[](" * 5500),
+            ("nested_links_4k", ("[" * 4000) + "TODO" + ("]()" * 4000)),
+            ("unmatched_backticks_increasing", " ".join("`" * k for k in range(1, 180))),
+        ]
+        for label, payload in adversarial:
+            with self.subTest(payload=label):
+                t0 = time.perf_counter()
+                out = rd._visible_markdown_text(payload)
+                elapsed = time.perf_counter() - t0
+                self.assertLess(elapsed, 0.5, f"{label} took {elapsed:.3f}s")
+                if label == "nested_links_4k":
+                    self.assertEqual(out, "TODO")
+
+
+class DoneWhenCheckTests(ThreePass):
+    TODO_PATH = "todo/00-core/TODO-01-demo.md"
+    TODO_TEXT = (
+        "# Demo\n\n"
+        "## 1. Demo section\n\n"
+        "**Phase:** 0\n**Needs:** none\n**Surface:** no\n\n"
+        "- [x] Add `forge.py` alpha parser validation. Done when: alpha unit test passes.\n"
+        "- [x] Add `forge.py` beta emitter serializer. Done when: beta unit test passes.\n"
+        "- [ ] Commit: `demo: add alpha and beta`\n"
+    )
+
+    def setUp(self):
+        super().setUp()
+        self.pin_text = PIN.replace('policy = "three-pass"', 'policy = "three-pass"\ndone_when_check = true')
+        (self.repo / ".conclave/reviewers.toml").write_text(self.pin_text, encoding="utf-8")
+        (self.repo / self.TODO_PATH).parent.mkdir(parents=True, exist_ok=True)
+        self.plan_sha = self.commit("setup-done-when", {self.TODO_PATH: self.TODO_TEXT})
+        self.ok("plan", self.plan_sha)
+        self.round_sha = self.commit("impl-round", {"src.py": "x = 1\n"})
+        self.ok("round", self.round_sha)
+        self.comp_sha = self.commit("impl-comp", {"src.py": "x = 2\n"})
+        self.base_calls = len(self.calls())
+
+    def _valid_block(self, sha=None, overrides=None):
+        sha = sha or self.comp_sha
+        overrides = overrides or {}
+        lines = ["## Done-when check:", "", f"- Candidate: {sha}"]
+        defaults = {
+            1: "[PASS] alpha parser validation -> python -m unittest test_alpha -> Ran 3 tests OK (0 failures, 0 errors)",
+            2: "[PASS] beta emitter serializer -> python -m unittest test_beta -> Ran 2 tests OK",
+        }
+        for n in (1, 2):
+            val = overrides.get(n, defaults[n])
+            if val is not None:
+                lines.append(f"{n}. {val}")
+        return "\n".join(lines) + "\n"
+
+    def _write_dw(self, block_text, record=None):
+        src = self.repo / "scratch_dw.md"
+        src.write_bytes(block_text.encode("utf-8"))
+        cmd = [sys.executable, str(self.repo / "scripts/review-dispatch.py"),
+               "--record", str(record or self.record), "--write-done-when", str(src)]
+        return subprocess.run(cmd, cwd=self.repo, capture_output=True, text=True, encoding="utf-8")
+
+    def test_done_when_refusals_atomic_write_and_stale_prompt_handoff(self):
+        # 1. Pre-lock refusals: omitted --record and non-section --record.
+        self.refused("completion", self.comp_sha, "requires --record", record=False)
+        standalone = self.repo / "docs/reviews/standalone.md"
+        standalone.parent.mkdir(parents=True, exist_ok=True)
+        standalone.write_text("standalone notes\n", encoding="utf-8")
+        saved_rec = self.record
+        try:
+            self.record = standalone
+            self.refused("completion", self.comp_sha, "requires a section findings file")
+        finally:
+            self.record = saved_rec
+        self.assertEqual(standalone.read_text(encoding="utf-8"), "standalone notes\n")
+        self.assertEqual(len(self.calls()), self.base_calls)
+
+        # 2. Missing Done-when block refused without mutating prior receipts.
+        orig_receipts = self.record.read_bytes()
+        self.refused("completion", self.comp_sha, "missing `## Done-when check:`")
+        self.assertEqual(self.record.read_bytes(), orig_receipts)
+        self.assertEqual(len(self.calls()), self.base_calls)
+
+        # 3. Atomic --write-done-when refuses malformed block file without mutating findings.
+        bad_write = self._write_dw("Not a done-when heading\n")
+        self.assertEqual(bad_write.returncode, 2)
+        self.assertEqual(self.record.read_bytes(), orig_receipts)
+
+        # 4. Comprehensive refusal cases under the section lock.
+        cases = [
+            ("wrong_candidate_sha", self._valid_block(sha=self.round_sha), "is bound to candidate"),
+            ("missing_candidate_line", "## Done-when check:\n\n1. [PASS] alpha parser -> cmd -> 1 OK\n2. [PASS] beta emitter -> cmd -> 1 OK\n", "missing `- Candidate:"),
+            ("duplicate_heading", self._valid_block() + "\n" + self._valid_block(), "duplicate `## Done-when check:`"),
+            ("fenced_heading", "```markdown\n" + self._valid_block() + "```\n", "missing `## Done-when check:`"),
+            ("commented_heading", "<!--\n" + self._valid_block() + "-->\n", "missing `## Done-when check:`"),
+            ("missing_item_2", self._valid_block(overrides={2: None}), "missing item(s): 2"),
+            ("borrowed_after_notes", self._valid_block(overrides={2: None}) + "\n## Notes\n\n2. [PASS] beta emitter -> cmd -> OK\n", "missing item(s): 2"),
+            ("duplicate_item_1", self._valid_block() + "1. [PASS] alpha parser -> cmd -> OK\n", "duplicate item number(s): 1"),
+            ("extra_row_3", self._valid_block() + "3. [PASS] extra row -> cmd -> OK\n", "out-of-range item number(s): 3"),
+            ("malformed_beside_valid", self._valid_block() + "- [x] stray bullet\n", "malformed non-item line"),
+            ("shared_anchor_only", self._valid_block(overrides={2: "[PASS] forge.py -> python -m unittest -> Ran 2 tests OK"}), "distinguishing ordered phrase"),
+            ("copied_both_item_tokens", self._valid_block(overrides={
+                1: "[PASS] alpha beta -> probe -> ok",
+                2: "[PASS] alpha beta -> probe -> ok",
+            }), "does not match checklist item 1 in word order"),
+            ("nonzero_exit_code", self._valid_block(overrides={1: "[PASS] alpha parser -> probe -> exit code 1"}), "records a failure"),
+            ("negative_signal_exit_code", self._valid_block(overrides={1: "[PASS] alpha parser -> probe -> exit code -9"}), "records a failure"),
+            ("negative_returncode", self._valid_block(overrides={2: "[PASS] beta emitter -> probe -> returncode=-15"}), "records a failure"),
+            ("nonzero_returncode", self._valid_block(overrides={2: "[PASS] beta emitter -> probe -> returncode=2"}), "records a failure"),
+            ("missing_result_field", self._valid_block(overrides={1: "[PASS] alpha parser -> python -m unittest"}), "must follow"),
+            ("fail_status_marker", self._valid_block(overrides={1: "[FAIL] alpha parser -> python -m unittest -> 1 failure"}), "non-passing status"),
+            ("fail_in_result", self._valid_block(overrides={1: "[PASS] alpha parser -> python -m unittest -> FAILED (failures=1)"}), "records a failure"),
+            ("placeholder_result", self._valid_block(overrides={2: "[PASS] beta emitter -> python -m unittest -> TBD"}), "placeholder observed result"),
+        ]
+        for label, block, needle in cases:
+            with self.subTest(case=label):
+                self.record.write_bytes(orig_receipts + b"\n" + block.encode("utf-8"))
+                before = self.record.read_bytes()
+                self.refused("completion", self.comp_sha, needle)
+                self.assertEqual(self.record.read_bytes(), before)
+                self.assertEqual(len(self.calls()), self.base_calls)
+
+        # Restore exact original receipts (with CRLF) before testing atomic --write-done-when + stale-prompt retry.
+        crlf_receipts = orig_receipts.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+        self.record.write_bytes(crlf_receipts)
+
+        # 5. Atomic append, then atomic replace preserving prior CRLF receipt bytes as an exact byte-for-byte prefix.
+        stale_block = self._valid_block(sha=self.round_sha)
+        w1 = self._write_dw(stale_block)
+        self.assertEqual(w1.returncode, 0, w1.stderr)
+        self.assertEqual(json.loads(w1.stdout)["action"], "appended")
+        self.assertTrue(self.record.read_bytes().startswith(crlf_receipts))
+        self.refused("completion", self.comp_sha, "is bound to candidate")
+
+        fresh_block = (
+            "  ## Done-when check:\r\n"
+            "\r\n"
+            f"- Candidate: {self.comp_sha}\r\n"
+            "1. [PASS] alpha parser validation -> python -m unittest test_alpha -> 0 failed, 0 skipped\r\n"
+            "2. [PASS] beta emitter serializer -> python -m unittest test_beta -> Ran 2 tests OK (failed=0)\r\n"
+        )
+        w2 = self._write_dw(fresh_block)
+        self.assertEqual(w2.returncode, 0, w2.stderr)
+        self.assertEqual(json.loads(w2.stdout)["action"], "replaced")
+        self.assertTrue(self.record.read_bytes().startswith(crlf_receipts))
+
+        # 6. Retry with a stale prompt (holding no Done-when block) still delivers the lock-validated block verbatim
+        # (including leading heading indentation and CRLF) to the stub reviewer, accepts `0 failed`, records
+        # completion cleanly, and reads back all 3 passes via read_findings.
+        res = self.ok("completion", self.comp_sha)
+        self.assertEqual(res["kind"], "completion")
+        self.assertEqual(len(self.calls()), self.base_calls + 1)
+        delivered_prompt = self.calls()[-1]["stdin"]
+        self.assertIn("## Writer's Done-when check (verified by dispatcher)", delivered_prompt)
+        self.assertIn("  ## Done-when check:", delivered_prompt)
+        self.assertIn("0 failed, 0 skipped", delivered_prompt)
+        self.assertIn(fresh_block.replace("\r\n", "\n"), delivered_prompt.replace("\r\n", "\n"))
+
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("rd_dw_check", self.repo / "scripts/review-dispatch.py")
+        rd = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rd)
+        err, verbatim = rd.check_done_when_check(
+            self.record.read_bytes().decode("utf-8"),
+            rd._extract_section_checklist(self.TODO_TEXT),
+            self.comp_sha,
+        )
+        self.assertIsNone(err)
+        self.assertEqual(verbatim, fresh_block)
+        parsed = rd.read_findings(self.record.read_text(encoding="utf-8"))
+        self.assertIsNotNone(parsed)
+        self.assertEqual(len(parsed["plans"]), 1)
+        self.assertEqual(len(parsed["rounds"]), 1)
+        self.assertEqual(len(parsed["completions"]), 1)
+
+    def test_malformed_todo_checkbox_is_refused(self):
+        bad_todo = (
+            "# Demo\n\n"
+            "## 1. Demo section\n\n"
+            "**Phase:** 0\n**Needs:** none\n**Surface:** no\n\n"
+            "- [README](README.md) link bullet is allowed\n"
+            "- [x] Add `forge.py` alpha parser validation. Done when: alpha unit test passes.\n"
+            "- [x Add `forge.py` beta emitter serializer. Done when: beta unit test passes.\n"
+            "- [ ] Commit: `demo: add alpha and beta`\n"
+        )
+        sha = self.commit("malformed-checkbox", {self.TODO_PATH: bad_todo})
+        w = self._write_dw(self._valid_block(sha=sha))
+        self.assertEqual(w.returncode, 0, w.stderr)
+        self.refused("completion", sha, "malformed checklist item")
+        self.assertEqual(len(self.calls()), self.base_calls)
+
+    def test_write_done_when_acquires_lock_before_source_validation_and_survives_replace_failure(self):
+        import importlib.util
+        from unittest import mock
+        spec = importlib.util.spec_from_file_location("rd_dw_lock", self.repo / "scripts/review-dispatch.py")
+        rd = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rd)
+        rd.ROOT = self.repo
+
+        orig_bytes = self.record.read_bytes()
+        bad_src = self.repo / "bad_dw.md"
+        bad_src.write_text("Not a done-when heading\n", encoding="utf-8")
+        with mock.patch.object(rd, "lock_section", side_effect=rd.Refused("section lock held by another pass")):
+            with self.assertRaises(rd.Refused) as ctx:
+                rd.write_done_when_block(str(self.record), str(bad_src), 10)
+        self.assertIn("section lock held", str(ctx.exception))
+        self.assertEqual(self.record.read_bytes(), orig_bytes)
+
+        good_src = self.repo / "good_dw.md"
+        good_src.write_text(self._valid_block(sha=self.comp_sha), encoding="utf-8")
+        before_files = set(self.record.parent.iterdir())
+        with mock.patch.object(rd, "lock_section", return_value=None), \
+             mock.patch.object(rd.os, "replace", side_effect=PermissionError("sharing violation")):
+            with self.assertRaises(PermissionError):
+                rd.write_done_when_block(str(self.record), str(good_src), 10)
+        self.assertEqual(self.record.read_bytes(), orig_bytes)
+        self.assertEqual(set(self.record.parent.iterdir()), before_files)
+
+    def test_shared_vocabulary_word_order_requires_unambiguous_phrase(self):
+        swap_todo = (
+            "# Demo\n\n"
+            "## 1. Demo section\n\n"
+            "**Phase:** 0\n**Needs:** none\n**Surface:** no\n\n"
+            "- [x] Convert JSON to YAML. Done when: JSON to YAML round-trip passes.\n"
+            "- [x] Convert YAML to JSON. Done when: YAML to JSON round-trip passes.\n"
+            "- [ ] Commit: `demo: add converters`\n"
+        )
+        sha = self.commit("shared-vocab-items", {self.TODO_PATH: swap_todo})
+        ambiguous = (
+            "## Done-when check:\n\n"
+            f"- Candidate: {sha}\n"
+            "1. [PASS] JSON -> python -m unittest test_j2y -> Ran 1 test OK\n"
+            "2. [PASS] YAML -> python -m unittest test_y2j -> Ran 1 test OK\n"
+        )
+        w1 = self._write_dw(ambiguous)
+        self.assertEqual(w1.returncode, 0, w1.stderr)
+        before = self.record.read_bytes()
+        self.refused("completion", sha, "ambiguous across checklist item")
+        self.assertEqual(self.record.read_bytes(), before)
+        self.assertEqual(len(self.calls()), self.base_calls)
+
+        swapped = (
+            "## Done-when check:\n\n"
+            f"- Candidate: {sha}\n"
+            "1. [PASS] Convert YAML to JSON -> python -m unittest test_j2y -> Ran 1 test OK\n"
+            "2. [PASS] Convert JSON to YAML -> python -m unittest test_y2j -> Ran 1 test OK\n"
+        )
+        w2 = self._write_dw(swapped)
+        self.assertEqual(w2.returncode, 0, w2.stderr)
+        self.refused("completion", sha, "does not match checklist item 1 in word order")
+        self.assertEqual(len(self.calls()), self.base_calls)
+
+        unambiguous = (
+            "## Done-when check:\n\n"
+            f"- Candidate: {sha}\n"
+            "1. [PASS] Convert JSON to YAML -> python -m unittest test_j2y -> Ran 1 test OK\n"
+            "2. [PASS] Convert YAML to JSON -> python -m unittest test_y2j -> Ran 1 test OK\n"
+        )
+        w3 = self._write_dw(unambiguous)
+        self.assertEqual(w3.returncode, 0, w3.stderr)
+        res = self.ok("completion", sha)
+        self.assertEqual(res["kind"], "completion")
+        self.assertEqual(len(self.calls()), self.base_calls + 1)
+
+    def test_contained_checklist_item_requires_full_action_anchor(self):
+        contained_todo = (
+            "# Demo\n\n"
+            "## 1. Demo section\n\n"
+            "**Phase:** 0\n**Needs:** none\n**Surface:** no\n\n"
+            "- [x] Convert JSON to YAML. Done when: output round-trips to JSON.\n"
+            "- [x] Convert JSON to YAML recursively. Done when: conversion passes.\n"
+            "- [ ] Commit: `demo: add recursive converter`\n"
+        )
+        sha = self.commit("contained-items", {self.TODO_PATH: contained_todo})
+        partial = (
+            "## Done-when check:\n\n"
+            f"- Candidate: {sha}\n"
+            "1. [PASS] JSON -> probe -> ok\n"
+            "2. [PASS] recursively -> probe -> ok\n"
+        )
+        w1 = self._write_dw(partial)
+        self.assertEqual(w1.returncode, 0, w1.stderr)
+        before = self.record.read_bytes()
+        self.refused("completion", sha, "ambiguous across checklist item")
+        self.assertEqual(self.record.read_bytes(), before)
+        self.assertEqual(len(self.calls()), self.base_calls)
+
+        reversed_order = (
+            "## Done-when check:\n\n"
+            f"- Candidate: {sha}\n"
+            "1. [PASS] Convert YAML to JSON -> probe -> ok\n"
+            "2. [PASS] recursively -> probe -> ok\n"
+        )
+        w_rev = self._write_dw(reversed_order)
+        self.assertEqual(w_rev.returncode, 0, w_rev.stderr)
+        self.refused("completion", sha, "does not match checklist item 1 in word order")
+        self.assertEqual(len(self.calls()), self.base_calls)
+
+        leaking_other = (
+            "## Done-when check:\n\n"
+            f"- Candidate: {sha}\n"
+            "1. [PASS] Convert JSON to YAML recursively -> probe -> ok\n"
+            "2. [PASS] recursively -> probe -> ok\n"
+        )
+        w2 = self._write_dw(leaking_other)
+        self.assertEqual(w2.returncode, 0, w2.stderr)
+        self.refused("completion", sha, "does not match checklist item 1 in word order")
+        self.assertEqual(len(self.calls()), self.base_calls)
+
+        full_action = (
+            "## Done-when check:\n\n"
+            f"- Candidate: {sha}\n"
+            "1. [PASS] Convert JSON to YAML -> probe -> ok\n"
+            "2. [PASS] Convert JSON to YAML recursively -> probe -> ok\n"
+        )
+        w3 = self._write_dw(full_action)
+        self.assertEqual(w3.returncode, 0, w3.stderr)
+        res = self.ok("completion", sha)
+        self.assertEqual(res["kind"], "completion")
+        self.assertEqual(len(self.calls()), self.base_calls + 1)
+
+    def test_empty_committed_checklist_is_refused(self):
+        empty_todo = "# Demo\n\n## 1. Empty section\n\n**Phase:** 0\n**Needs:** none\n**Surface:** no\n\n- [ ] Commit: `demo: empty`\n"
+        sha = self.commit("empty-checklist", {self.TODO_PATH: empty_todo})
+        w = self._write_dw(self._valid_block(sha=sha))
+        self.assertEqual(w.returncode, 0, w.stderr)
+        self.refused("completion", sha, "no non-Commit checklist items")
+        self.assertEqual(len(self.calls()), self.base_calls)
+
+    def test_done_when_check_off_preserves_existing_behavior(self):
+        (self.repo / ".conclave/reviewers.toml").write_text(PIN, encoding="utf-8")
+        plan_sha = self.commit("disable-done-when")
+        self.record = self.repo / "docs/reviews/00-core/D00-T01-s2.md"
+        self.ok("plan", plan_sha)
+        r_sha = self.commit("off-round", {"src.py": "x = 3\n"})
+        self.ok("round", r_sha)
+        c_sha = self.commit("off-comp", {"src.py": "x = 4\n"})
+        res = self.ok("completion", c_sha)
+        self.assertEqual(res["kind"], "completion")
+
+
+class FiledBecauseResolutionTests(ThreePass):
+    def test_filed_because_refusals_mixed_entries_and_fenced_examples(self):
+        c1 = self.commit("plan-filed-check", {"work.py": "v = 0\n"})
+        self.ok("plan", c1)
+        c2 = self.commit("round-filed-check", {"work.py": "v = 1\n"})
+        self.ok("round", c2)
+        c3 = self.commit("comp-filed-check", {"work.py": "v = 2\n"})
+        self.ok("completion", c3, gaps=True)
+        repair = self.commit("repair-for-filed-check", {"work.py": "v = 3\n"})
+        base = self.record.read_bytes()
+        base_calls = len(self.calls())
+
+        bad_cases = (
+            ("missing_because", "- Filed: D00 T01 §2 (gap 1, out-of-scope)"),
+            ("empty_because", "- Filed: D00 T01 §2 (gap 1, out-of-scope) because   "),
+            ("placeholder_because", "- Filed: D00 T01 §2 (gap 1, out-of-scope) because TBD"),
+            ("because_inside_parens", "- Filed: D00 T01 §2 (gap 1, because another kit owns it)"),
+            ("reason_only_inside_parens", "- Filed: D00 T01 §2 (gap 1, out-of-scope) because (another kit owns it)"),
+            ("second_paren_because", "- Filed: D00 T01 §2 (gap 1, out-of-scope) (because another kit owns it)"),
+            ("keyword_synthesis_across_paren", "- Filed: D00 T01 §2 (gap 1) be(note)cause another kit owns it"),
+            ("keyword_synthesis_unmatched_rparen", "- Filed: D00 T01 §2 (gap 1) be)cause another kit owns it"),
+            ("keyword_synthesis_html_comment", "- Filed: D00 T01 §2 (gap 1) be<!-- note -->cause another kit owns it"),
+            ("keyword_synthesis_hidden_comment_plus_emphasis",
+             "- Filed: D00 T01 §2 (gap 1) <!-- because --> be**ca**use another kit owns it"),
+            ("link_with_quoted_title_paren",
+             '- Filed: D00 T01 §2 [because another kit owns it](https://example.org "owner (team")'),
+            ("placeholder_split_by_comment", "- Filed: D00 T01 §2 because T<!--hidden-->BD"),
+            ("email_autolink_single_label", "- Filed: D00 T01 §2 because <dev@localhost>"),
+            ("link_only_because", "- Filed: D00 T01 §2 (gap 1, out-of-scope) because [link](https://example.com)"),
+            ("comment_only_because", "- Filed: D00 T01 §2 (gap 1, out-of-scope) because <!-- hidden -->"),
+            ("mixed_impl_then_bad_filed",
+             f"- Implemented: fixed gap 1 in {repair[:8]} at src/app/a.py:1; unittest -> 1 passed\n- Filed: D00 T01 §2 (gap 2, no reason)"),
+            ("mixed_bad_filed_then_impl",
+             f"- Filed: D00 T01 §2 (gap 2, no reason)\n- Implemented: fixed gap 1 in {repair[:8]} at src/app/a.py:1; unittest -> 1 passed"),
+            ("mixed_malformed_filed_beside_valid",
+             "- Filed: bad target\n- Filed: D00 T01 §2 (gap 1, out-of-scope) because another module owns it"),
+        )
+        for label, tail in bad_cases:
+            with self.subTest(case=label):
+                self.record.write_bytes(base + ("\n" + tail + "\n").encode("utf-8"))
+                self.refused("reconciliation", repair, "because")
+                self.assertEqual(len(self.calls()), base_calls)
+
+        # Fenced example without because alongside a valid filing with a visible substantive reason is accepted.
+        valid_tail = (
+            "\n```markdown\n- Filed: D00 T01 §2 (fenced example without reason)\n```\n"
+            "- Filed: D00 T01 §2 (gap 1, out-of-scope) because the unattended kit owns heartbeat scheduling\n"
+        )
+        self.record.write_bytes(base + valid_tail.encode("utf-8"))
+        res = self.ok("reconciliation", repair)
+        self.assertEqual(res["kind"], "reconciliation")
+        self.assertEqual(len(self.calls()), base_calls + 1)
+
+        # Linear-time refusal on long unmatched `[` runs (no quadratic rescan).
+        import importlib.util
+        import time
+        spec = importlib.util.spec_from_file_location("rd_filed_lin", self.repo / "scripts/review-dispatch.py")
+        rd = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rd)
+        t0 = time.perf_counter()
+        self.assertFalse(rd._filed_line_has_because("- Filed: D00 T01 §2 " + ("[" * 16000)))
+        self.assertLess(time.perf_counter() - t0, 0.5)
+
+
+class ImplementedEvidenceTests(ThreePass):
+    """D00 T06 §6: every unfenced `- Implemented:` item carries a distinct plain-text description, exact commit-typed
+    git SHA, commit-verified blob `file:line` location(s), and a passing `; <check> -> <result>` clause."""
+
+    def test_evidence_fields_hidden_tags_checks_and_diagnostics(self):
+        self.to_completion(top="P2", gaps=True)
+        repair = self.commit("repair", {"src/app/a.py": "x = 1\ny = 2\n", "src/app/empty.py": ""})
+        # Create an annotated tag pointing to `repair` (its object type is `tag`, not `commit`).
+        self.git("tag", "-a", "v1.0-fix", "-m", "annotated release tag", repair)
+        tag_sha = self.git("rev-parse", "v1.0-fix")
+        self.assertNotEqual(tag_sha, repair)
+        base = self.record.read_bytes()
+        base_calls = len(self.calls())
+
+        # Every bad case must be refused with zero reviewer calls and a diagnostic identifying the failing field.
+        bad_cases = (
+            ("missing_sha", "- Implemented: gap 1, fixed bug at src/app/a.py:1; unittest -> 1 passed", "non-commit SHA"),
+            ("unknown_sha", "- Implemented: gap 1, fixed bug in deadbeef at src/app/a.py:1; unittest -> 1 passed", "non-commit SHA"),
+            ("annotated_tag_sha", f"- Implemented: gap 1, fixed bug in {tag_sha[:8]} at src/app/a.py:1; unittest -> 1 passed", "non-commit SHA"),
+            ("hidden_sha_comment", f"- Implemented: gap 1, fixed bug <!-- {repair[:8]} --> at src/app/a.py:1; unittest -> 1 passed", "non-commit SHA"),
+            ("hidden_sha_link_url", f"- Implemented: gap 1, [fixed bug](https://example.com/{repair[:8]}) at src/app/a.py:1; unittest -> 1 passed", "non-commit SHA"),
+            ("missing_file_line", f"- Implemented: gap 1, fixed bug in {repair[:8]}; unittest -> 1 passed", "file:line"),
+            ("hidden_file_line_link", f"- Implemented: gap 1, fixed bug in {repair[:8]} at [src/app/a.py:1](https://example.com); unittest -> 1 passed", "file:line"),
+            ("hidden_file_line_comment", f"- Implemented: gap 1, fixed bug in {repair[:8]} <!-- src/app/a.py:1 -->; unittest -> 1 passed", "file:line"),
+            ("hidden_file_line_parens", f"- Implemented: gap 1, fixed bug in {repair[:8]} (src/app/a.py:1); unittest -> 1 passed", "file:line"),
+            ("missing_check_clause", f"- Implemented: gap 1, fixed bug in {repair[:8]} at src/app/a.py:1", "'; <check> -> <result>'"),
+            ("hidden_check_in_parens", f"- Implemented: gap 1, fixed bug in {repair[:8]} at src/app/a.py:1 (; unittest -> 1 passed)", "'; <check> -> <result>'"),
+            ("missing_arrow", f"- Implemented: gap 1, fixed bug in {repair[:8]} at src/app/a.py:1; unittest passed", "'-> <result>'"),
+            ("empty_check_name", f"- Implemented: gap 1, fixed bug in {repair[:8]} at src/app/a.py:1; -> passed", "check command"),
+            ("placeholder_check", f"- Implemented: gap 1, fixed bug in {repair[:8]} at src/app/a.py:1; TBD -> passed", "check command"),
+            ("placeholder_split_comment", f"- Implemented: gap 1, fixed bug in {repair[:8]} at src/app/a.py:1; unittest -> T<!--x-->BD", "check result"),
+            ("link_only_result", f"- Implemented: gap 1, fixed bug in {repair[:8]} at src/app/a.py:1; unittest -> [passed](https://example.com)", "check result"),
+            ("comment_only_result", f"- Implemented: gap 1, fixed bug in {repair[:8]} at src/app/a.py:1; unittest -> <!-- passed -->", "check result"),
+            ("explicit_failure", f"- Implemented: gap 1, fixed bug in {repair[:8]} at src/app/a.py:1; unittest -> 2 failed", "failure"),
+            ("mixed_pass_then_fail", f"- Implemented: gap 1, fixed bug in {repair[:8]} at src/app/a.py:1; unittest -> 12 passed, 1 failed", "failure"),
+            ("mixed_fail_then_pass", f"- Implemented: gap 1, fixed bug in {repair[:8]} at src/app/a.py:1; unittest -> 1 failed, 12 passed", "failure"),
+            ("leading_zero_exit_01", f"- Implemented: gap 1, fixed bug in {repair[:8]} at src/app/a.py:1; unittest -> 12 passed, exit 01", "nonzero exit"),
+            ("neutral_non_passing", f"- Implemented: gap 1, fixed bug in {repair[:8]} at src/app/a.py:1; unittest -> ran tests", "passed"),
+            ("description_omitted_with_gap_prefix", f"- Implemented: gap 1, in {repair[:8]} at src/app/a.py:1; unittest -> 1 passed", "plain-text description"),
+            ("bare_marker_beside_valid_filed",
+             "- Implemented:\n- Filed: D00 T01 §2 (gap 1, deferred) because another module owns it", "missing description"),
+            ("mixed_valid_then_invalid_same_tail",
+             f"- Implemented: gap 1, fixed bug, in {repair[:8]} at src/app/a.py:1; unittest -> 1 passed\n"
+             f"- Implemented: gap 2, commit only in {repair[:8]}", "'; <check> -> <result>'"),
+            ("mixed_invalid_then_valid_same_tail",
+             f"- Implemented: gap 2, commit only in {repair[:8]}\n"
+             f"- Implemented: gap 1, fixed bug, in {repair[:8]} at src/app/a.py:1; unittest -> 1 passed", "'; <check> -> <result>'"),
+            ("hidden_desc_in_parens", f"- Implemented: (fixed) in {repair[:8]} at src/app/a.py:1; unittest -> passed", "plain-text description"),
+            ("hidden_sha_in_parens", f"- Implemented: fixed in ({repair[:8]}) at src/app/a.py:1; unittest -> passed", "non-commit SHA"),
+            ("hidden_check_only_in_parens", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:1; (unittest) -> passed", "check command"),
+            ("hidden_result_only_in_parens", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:1; unittest -> (passed)", "check result"),
+            ("negated_pass_result", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:1; unittest -> not passed", "negated non-passing"),
+            ("negative_exit_code", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:1; unittest -> passed, exit -1", "nonzero exit"),
+            ("exited_with_code_1", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:1; unittest -> passed, exited with code 1", "nonzero exit"),
+            ("return_code_1", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:1; unittest -> passed, return code 1", "nonzero exit"),
+            ("exit_plus_1", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:1; unittest -> passed, exit +1", "nonzero exit"),
+            ("hex_exit_code_windows", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:1; unittest -> exit code 0xC0000005", "nonzero exit"),
+            ("exit_code_was_1", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:1; unittest -> passed, exit code was 1", "nonzero exit"),
+            ("hex_exit_code_1", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:1; unittest -> passed, exit 0x1", "nonzero exit"),
+            ("process_returned_1", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:1; unittest -> 12 passed, process returned 1", "nonzero exit"),
+            ("hyphenated_exit_code_1", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:1; unittest -> 12 passed, exit-code: 1", "nonzero exit"),
+            ("underscored_return_status_2", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:1; unittest -> 12 passed, return_status=2", "nonzero exit"),
+            ("exited_with_signal_9", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:1; unittest -> 12 passed, exited with signal 9", "nonzero exit"),
+            ("windows_errorlevel_1", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:1; unittest -> 12 passed, ERRORLEVEL=1", "nonzero exit"),
+            ("called_process_error_no_hang", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:1; unittest -> returned non-zero exit status 1", "nonzero exit"),
+            ("status_unknown_after_0_tests", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:1; unittest -> status unknown after 0 tests", "passed"),
+            ("oversized_line_number", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:" + ("9" * 4301) + "; unittest -> passed", "past EOF"),
+            ("genuine_commit_hiding_unknown_sha", f"- Implemented: fixed parsing in deadbeef and {repair[:8]} at src/app/a.py:1; unittest -> passed", "unknown or non-commit SHA"),
+            ("extensionless_missing_second_file", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:1 and MISSING:99; unittest -> passed", "does not exist"),
+            ("malformed_line_suffix", f"- Implemented: fixed in {repair[:8]} at src/app/a.py:1abc; unittest -> passed", "malformed file:line"),
+        )
+        for label, tail, needle in bad_cases:
+            with self.subTest(case=label):
+                self.record.write_bytes(base + ("\n" + tail + "\n").encode("utf-8"))
+                res = self.refused("reconciliation", repair, needle)
+                self.assertIn("- Implemented: gap <N>, <what>, in <sha> at <file:line>; <check> -> <result>", res.stderr)
+                self.assertEqual(len(self.calls()), base_calls)
+
+        # Following the advertised diagnostic format (including adding description after gap 1, bare marker with
+        # continuation, and 0 failed / exit 0) clears the refusal.
+        good_cases = (
+            ("full_format", f"- Implemented: gap 1, fixed parser, in {repair[:8]} at src/app/a.py:2; unittest -> 12 passed, 0 failed"),
+            ("exit_zero", f"- Implemented: gap 1, fixed parser, in {repair[:8]} at src/app/a.py:1; pytest -> exit 0"),
+            ("exit_zero_with_duration", f"- Implemented: gap 1, fixed parser, in {repair[:8]} at src/app/a.py:1; pytest -> exit 0 in 1.2s"),
+            ("hex_exit_zero", f"- Implemented: gap 1, fixed parser, in {repair[:8]} at src/app/a.py:1; pytest -> exit code 0x0"),
+            ("wide_zero_exit", f"- Implemented: gap 1, fixed parser, in {repair[:8]} at src/app/a.py:1; pytest -> exit 00000000000"),
+            ("git_status_clean_after_2_checks", f"- Implemented: gap 1, fixed parser, in {repair[:8]} at src/app/a.py:1; git status -> git status clean after 2 checks"),
+            ("bare_marker_continuation", f"- Implemented:\n  gap 1, fixed parser, in {repair[:8]} at src/app/a.py:1; unittest -> ok"),
+            ("fenced_invalid_plus_valid",
+             "```md\n- Implemented: commit only in deadbeef\n```\n"
+             f"- Implemented: gap 1, fixed parser, in {repair[:8]} at src/app/a.py:1; unittest -> passed"),
+            ("inline_multiline_html_comment_marker_ignored",
+             "ordinary prose <!--\n- Implemented:\n-->\n"
+             f"- Implemented: gap 1, fixed parser, in {repair[:8]} at src/app/a.py:1; unittest -> passed"),
+        )
+        for label, tail in good_cases:
+            with self.subTest(good=label):
+                self.record.write_bytes(base + ("\n" + tail + "\n").encode("utf-8"))
+                before = len(self.calls())
+                self.ok("reconciliation", repair)
+                self.assertEqual(len(self.calls()), before + 1)
+
+    def test_file_line_commit_revision_paths_submodules_and_blob_read_failure(self):
+        self.to_completion(top="P2", gaps=True)
+        # Commit a 2-line file, a 5-line file, an empty 0-line blob, a directory, and a gitlink (submodule) entry.
+        short_commit = self.commit("short commit", {
+            "src/app/short.py": "a = 1\nb = 2\n",
+            "src/app/long.py": "1\n2\n3\n4\n5\n",
+            "src/app/empty.py": "",
+        })
+        self.git("update-index", "--add", "--cacheinfo", f"160000,{short_commit},submod")
+        self.git("commit", "-m", "add gitlink submodule")
+        repair = self.git("rev-parse", "HEAD")
+        # Now mutate the working tree in BOTH directions: make short.py 10 lines, and shrink long.py to 1 line!
+        (self.repo / "src/app/short.py").write_text("\n".join(f"line{i}" for i in range(1, 11)) + "\n", encoding="utf-8")
+        (self.repo / "src/app/long.py").write_text("only_one\n", encoding="utf-8")
+        base = self.record.read_bytes()
+        base_calls = len(self.calls())
+
+        bad_locs = (
+            ("past_commit_eof_even_though_worktree_longer", "src/app/short.py:5", "past EOF"),
+            ("line_zero", "src/app/short.py:0", ">= 1"),
+            ("negative_line", "src/app/short.py:-2", ">= 1"),
+            ("empty_blob_line_1", "src/app/empty.py:1", "past EOF (0 lines)"),
+            ("missing_path", "src/app/nope.py:1", "does not exist"),
+            ("directory_tree", "src/app:1", "not a file blob"),
+            ("submodule_gitlink", "submod:1", "not a file blob"),
+            ("posix_absolute", "/etc/passwd:1", "not absolute"),
+            ("windows_drive_backslash", r"C:\work\a.py:1", "not absolute"),
+            ("windows_drive_slash", "C:/work/a.py:1", "not absolute"),
+            ("windows_unc", r"\\server\share\a.py:1", "not absolute"),
+            ("traversal", "../escape.py:1", "traversal"),
+            ("mixed_valid_and_invalid_loc", "src/app/short.py:1 and src/app/short.py:99", "past EOF"),
+        )
+        for label, loc, needle in bad_locs:
+            with self.subTest(loc_case=label):
+                note = f"- Implemented: gap 1, fixed parser, in {repair[:8]} at {loc}; unittest -> 1 passed"
+                self.record.write_bytes(base + ("\n" + note + "\n").encode("utf-8"))
+                self.refused("reconciliation", repair, needle)
+                self.assertEqual(len(self.calls()), base_calls)
+
+        # Longer in commit (5 lines), shorter in working tree (1 line): line 5 MUST be accepted against commit!
+        good_note = f"- Implemented: gap 1, fixed parser, in {repair[:8]} at src/app/long.py:5; unittest -> 1 passed"
+        self.record.write_bytes(base + ("\n" + good_note + "\n").encode("utf-8"))
+        self.ok("reconciliation", repair)
+        self.assertEqual(len(self.calls()), base_calls + 1)
+
+        # Simulated git blob-read failure via module monkeypatch: refuses before calling reviewer, recovers on retry.
+        self.record.write_bytes(base + ("\n" + good_note + "\n").encode("utf-8"))
+        module = self.module()
+        orig_git = module.git
+
+        def failing_blob_git(*args):
+            if len(args) >= 2 and args[0] == "cat-file" and args[1] == "blob":
+                return subprocess.CompletedProcess(["git", *args], 128, b"", b"fatal: unable to read object\n")
+            return orig_git(*args)
+
+        module.git = failing_blob_git
+        try:
+            with self.assertRaises(module.Refused) as ctx:
+                module.check_three_pass_order("reconciliation", self.record, repair, module.load_pin(self.repo / ".conclave/reviewers.toml")["schedule"])
+            self.assertIn("could not verify file:line evidence", str(ctx.exception))
+        finally:
+            module.git = orig_git
+        # Once access returns, the exact same note succeeds.
+        before = len(self.calls())
+        self.ok("reconciliation", repair)
+        self.assertEqual(len(self.calls()), before + 1)
+
+    def test_separate_retry_tails_in_both_orders_and_rotation_round_dispatch(self):
+        self.to_completion(top="P2", gaps=True)
+        repair = self.commit("repair", {"src/app/a.py": "x = 2\n"})
+        valid_note = f"- Implemented: gap 1, fixed bug, in {repair[:8]} at src/app/a.py:1; unittest -> 1 passed"
+        invalid_note = f"- Implemented: gap 2, commit only in {repair[:8]}"
+        module = self.module()
+        base = self.record.read_bytes()
+        base_calls = len(self.calls())
+
+        for order, first_tail, second_tail in (
+            ("valid_then_invalid", valid_note, invalid_note),
+            ("invalid_then_valid", invalid_note, valid_note),
+        ):
+            with self.subTest(retry_order=order):
+                self.record.write_bytes(base + ("\n" + first_tail + "\n").encode("utf-8"))
+                module.record_completion(
+                    self.record,
+                    {"writer": "claude", "reviewer": None, "failover": [{"reviewer": "sol", "reason": "timed out"}],
+                     "review": None, "effort": "medium", "lenses": LENSES["reconciliation"]},
+                    "2026-12-03T00:00:00Z", repair, "reconciliation",
+                )
+                with open(self.record, "a", encoding="utf-8", newline="") as handle:
+                    handle.write("\n" + second_tail + "\n")
+                self.refused("reconciliation", repair, "invalid `- Implemented:` entry")
+                self.assertEqual(len(self.calls()), base_calls)
+
+        # Rotation pin: commit-only `- Implemented:` under completion refuses regular-round dispatch with zero calls,
+        # and fixing it allows the round.
+        self.tearDown()
+        self.setUp()
+        rot_pin = PIN.partition("[schedule]")[0]
+        self.base = self.commit("rot-pin", {".conclave/reviewers.toml": rot_pin})
+        built = self.commit("build", {"src/app/a.py": "x = 1\n"})
+        self.ok("completion", built, say="1. **P2.** Fix `src/app/a.py:1`.\nCOMPLETION: gaps")
+        rot_fix = self.commit("rot-fix", {"src/app/a.py": "x = 2\n"})
+        rot_base = self.record.read_bytes()
+        rot_calls = len(self.calls())
+        self.record.write_bytes(rot_base + f"\n- Implemented: gap 1, commit only in {rot_fix[:8]}\n".encode("utf-8"))
+        self.refused("round", None, "invalid `- Implemented:` entry")
+        self.assertEqual(len(self.calls()), rot_calls)
+        self.record.write_bytes(
+            rot_base + f"\n- Implemented: gap 1, fixed bug, in {rot_fix[:8]} at src/app/a.py:1; unittest -> 1 passed\n".encode("utf-8")
+        )
+        self.ok("round", None, say="Nothing found.\nOVERALL: approve")
+        self.assertEqual(len(self.calls()), rot_calls + 1)
 
 
 if __name__ == "__main__":

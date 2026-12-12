@@ -16,12 +16,12 @@
 
 schema_version = 1
 
-# GPT-6.2 Astra through the Codex CLI, read-only sandbox. `effort` is optional
+# GPT-6.3 Astra through the Codex CLI, read-only sandbox. `effort` is optional
 # here and on every schedule step: with a schedule the step decides, and a
 # step without one leaves the choice to the Codex CLI's own configuration.
 [reviewers.astra]
 cli = "codex"
-model = "gpt-6.2-astra"
+model = "gpt-6.3-astra"
 effort = "medium"
 
 # Claude and Antigravity write. Codex (Astra) only reviews.
@@ -56,6 +56,17 @@ pass_cap = 33
 # P1 and P2 hold the stamp (owner, 2026-11-19: P1 alone would ship real P2 defects); likelihood-weighted
 # SEVERITY_RUBRIC (D00 T01 §11) keeps synthetic edge cases at P3 without dropping reconciliation lenses.
 blocking = ["P1", "P2"]
+# Convergence defaults (proven on the SDK in D00 T05 §6):
+# - finding_classes = true tracks each blocking finding's Class: slug in the derived ledger (remove or set false to disable).
+# - recurrence_cap = 3 stops a chain at 3 open passes of a blocking class without a valid ## Redesign: note,
+#   or grants one post-redesign verification pass before stopping past 3; remove the key to disable.
+# - replan_cap = 2 limits kept -chain<k>.md replans per section; remove the key to disable.
+# - threat_model = true requires a **Threat model:** line at plan review and grades out-of-model findings P3
+#   (except untrusted external input the project accepts, which stays in every model); remove or set false to opt out.
+finding_classes = true
+recurrence_cap = 3
+replan_cap = 2
+threat_model = true
 
 [schedule.plan]
 effort = "medium"
@@ -81,14 +92,6 @@ lenses = ["adversarial", "integration", "plan-delivery", "record"]
 #                          or files the last pass's findings and stamps
 #                          `capped`, and a lower pass_cap also ends sections
 #                          already under review.
-#
-# recurrence_cap = 3       under [schedule]: stop a section's chain when a
-#                          finding that holds the stamp has been reported open
-#                          in three passes (the completion review and two
-#                          reconciliations whose repairs did not close it). Each
-#                          reconciliation then ends with a `RECURRING:` line and
-#                          marks each repeat with the passes it cites. New
-#                          findings at the same severity never trip it.
 #
 # no_progress_cap = 3      under [schedule]: stop after three reconciliations
 #                          in a row whose worst finding got no less severe.
