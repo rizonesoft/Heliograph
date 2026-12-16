@@ -12,6 +12,11 @@ and checks adherence to the project's design contract in one of three modes:
               bans color-literal outside theme resources and brand folders.
   off         repositories without a design contract or config: exits 0 cleanly.
 
+Optional token registry (config "tokens": a JSON file; "token_prefix", else the file's
+"prefix"): every var(--<prefix>-*) reference must name a key of that file or a custom
+property defined in a linted file (unknown-token), and box-shadow/text-shadow lengths
+must come from tokens (shadow-literal). PHP templates are linted like HTML.
+
 Findings above a shrink-only baseline (.conclave/design-lint-baseline.json) fail
 with exit 1 and <file>:<line>:<rule>:<message> lines.
 
@@ -39,13 +44,17 @@ CREATION_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" e
 DEFAULT_BASELINE = ".conclave/design-lint-baseline.json"
 CONFIG_PATH = ".conclave/design-lint.json"
 VALID_MODES = frozenset({"strict", "theme-only", "off"})
-CONFIG_KEYS = frozenset({"schema_version", "mode", "contract", "ui_roots", "exclude", "generated", "baseline"})
+CONFIG_KEYS = frozenset({
+    "schema_version", "mode", "contract", "ui_roots", "exclude", "generated", "baseline", "tokens", "token_prefix",
+})
 ALL_RULES = (
     "color-literal",
     "font-family-literal",
     "font-size-literal",
     "spacing-radius-literal",
     "emoji-icon",
+    "shadow-literal",
+    "unknown-token",
 )
 STRICT_MARKERS = (
     "design/SPEC.md",
@@ -102,7 +111,8 @@ CS_EXTS = frozenset({".cs"})
 CPP_EXTS = frozenset({".c", ".cc", ".cpp", ".cxx", ".c++", ".h", ".hh", ".hpp", ".hxx", ".h++", ".inl", ".ipp"})
 CSS_EXTS = frozenset({".css", ".scss"})
 WEB_CODE_EXTS = frozenset({".tsx", ".jsx", ".ts", ".js", ".html", ".htm", ".vue", ".svelte"})
-ALL_EXTS = XAML_EXTS | CS_EXTS | CPP_EXTS | CSS_EXTS | WEB_CODE_EXTS
+PHP_EXTS = frozenset({".php"})
+ALL_EXTS = XAML_EXTS | CS_EXTS | CPP_EXTS | CSS_EXTS | WEB_CODE_EXTS | PHP_EXTS
 
 ALWAYS_UI_EXTS = frozenset({".xaml", ".css", ".scss", ".tsx", ".jsx", ".vue", ".svelte"})
 HTML_UI_SEGMENTS = frozenset({
@@ -226,10 +236,19 @@ CSS_FONT_SIZE_RE = re.compile(
     re.IGNORECASE,
 )
 CSS_SPACING_PROP_RE = re.compile(
-    r"(?<![-\w])(?:padding|margin|gap|row-gap|column-gap|border-radius)"
+    r"(?<![-\w])(?:padding|margin|gap|row-gap|column-gap|border-radius"
+    r"|border-(?:top|bottom|start|end)-(?:left|right|start|end)-radius)"
     r"(?:-(?:top|right|bottom|left|inline|block|start|end))*\s*:\s*([^;}\n]+)",
     re.IGNORECASE,
 )
+CSS_NAMED_COLOR_RE = re.compile(
+    r"(?<![-\w])(?:color|background(?:-color)?|border(?:-(?:top|right|bottom|left))?(?:-color)?|outline(?:-color)?"
+    r"|fill|stroke|text-decoration-color|caret-color|accent-color)\s*:([^;}\n\"']+)",
+    re.IGNORECASE,
+)
+CSS_SHADOW_RE = re.compile(r"(?<![-\w])(?:box-shadow|text-shadow)\s*:\s*([^;}\n\"']+)", re.IGNORECASE)
+VAR_REF_RE = re.compile(r"var\(\s*--([A-Za-z0-9_-]+)")
+CUSTOM_PROP_DEF_ANY_RE = re.compile(r"(?:^|[;{\s\"'])--([A-Za-z0-9_-]+)\s*:")
 JS_FONT_FAMILY_RE = re.compile(
     r"\bfontFamily\s*[:=]\s*([\"'])(?!var\()([^\"']+)\1"
 )
@@ -295,6 +314,9 @@ def _load_config_dict(raw_text: str) -> dict:
         raise ConfigError(f"{CONFIG_PATH}: mode must be one of {', '.join(sorted(VALID_MODES))}")
     if "contract" in data and not (isinstance(data["contract"], str) and data["contract"].strip()):
         raise ConfigError(f"{CONFIG_PATH}: 'contract' must be a non-empty string")
+    for key in ("tokens", "token_prefix"):
+        if key in data and not (isinstance(data[key], str) and data[key].strip()):
+            raise ConfigError(f"{CONFIG_PATH}: '{key}' must be a non-empty string")
     return {
         "schema_version": 1,
         "mode": mode,
@@ -305,6 +327,8 @@ def _load_config_dict(raw_text: str) -> dict:
         "baseline": _clean_rel(data.get("baseline") or DEFAULT_BASELINE)
         if isinstance(data.get("baseline", DEFAULT_BASELINE), str)
         else _raise_cfg(f"{CONFIG_PATH}: 'baseline' must be a string"),
+        "tokens": _clean_rel(data["tokens"]) if "tokens" in data else "",
+        "token_prefix": data.get("token_prefix", "").strip(),
     }
 
 
@@ -330,13 +354,17 @@ def _auto_detect_mode(root: Path, index_paths: set[str] | None = None) -> str:
     return "off"
 
 
-def resolve_config(root: Path, staged: bool = False) -> dict:
+def resolve_config(root: Path, staged: bool = False, commit: str | None = None) -> dict:
     cfg_text: str | None = None
-    index_paths: set[str] | None = None
+    tree_paths: set[str] | None = None
     if staged:
-        index_paths = _index_paths(root)
-        if CONFIG_PATH in index_paths:
+        tree_paths = _index_paths(root)
+        if CONFIG_PATH in tree_paths:
             cfg_text = _read_index_text(root, CONFIG_PATH)
+    elif commit is not None:
+        tree_paths = _commit_paths(root, commit)
+        if CONFIG_PATH in tree_paths:
+            cfg_text = _read_commit_text(root, commit, CONFIG_PATH)
     elif (root / CONFIG_PATH).is_file():
         try:
             cfg_text = (root / CONFIG_PATH).read_text(encoding="utf-8")
@@ -348,13 +376,45 @@ def resolve_config(root: Path, staged: bool = False) -> dict:
 
     return {
         "schema_version": 1,
-        "mode": _auto_detect_mode(root, index_paths),
+        "mode": _auto_detect_mode(root, tree_paths),
         "contract": "",
         "ui_roots": [],
         "exclude": [],
         "generated": [],
         "baseline": DEFAULT_BASELINE,
+        "tokens": "",
+        "token_prefix": "",
     }
+
+
+def load_token_registry(text: str, source: str, prefix: str) -> tuple[str, set[str]]:
+    """Return (prefix, token names) from a token JSON file: every object key that starts with '<prefix>-'."""
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        raise ConfigError(f"{source} is not valid JSON: {exc}") from exc
+    if not prefix and isinstance(data, dict) and isinstance(data.get("prefix"), str):
+        prefix = data["prefix"].strip()
+    if not prefix:
+        raise ConfigError(f"{CONFIG_PATH}: 'token_prefix' is required when {source} has no top-level \"prefix\"")
+    names: set[str] = set()
+
+    def walk(node: object) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if isinstance(key, str) and key.startswith(prefix + "-"):
+                    names.add(key)
+                walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    walk(data)
+    return prefix, names
+
+
+def defined_custom_props(text: str) -> set[str]:
+    return set(CUSTOM_PROP_DEF_ANY_RE.findall(text))
 
 
 def _matches_prefix(rel_posix: str, prefix: str) -> bool:
@@ -390,7 +450,7 @@ def is_candidate_ui_file(rel_posix: str, cfg: dict) -> bool:
 
     if ext in ALWAYS_UI_EXTS:
         return True
-    if ext in (".html", ".htm"):
+    if ext in (".html", ".htm") or ext in PHP_EXTS:
         return any(p in HTML_UI_SEGMENTS for p in low_parts)
     if any(p in CODE_UI_SEGMENTS for p in low_parts):
         return True
@@ -409,6 +469,8 @@ def strip_comments(text: str, ext: str) -> str:
     """Replace comments with spaces while keeping newlines and string literals intact."""
     if ext in XAML_EXTS or ext in (".html", ".htm", ".vue", ".svelte"):
         return re.sub(r"<!--.*?-->", lambda m: _preserve_newlines(m.group(0)), text, flags=re.S)
+    if ext in PHP_EXTS:
+        text = re.sub(r"<!--.*?-->", lambda m: _preserve_newlines(m.group(0)), text, flags=re.S)
 
     allow_line = ext != ".css"
     out: list[str] = []
@@ -559,7 +621,13 @@ def _mask_css_custom_props(line: str, *, web: bool = False) -> str:
     return "".join(out)
 
 
-def lint_content(rel_posix: str, raw_text: str, mode: str) -> list[dict]:
+def lint_content(
+    rel_posix: str,
+    raw_text: str,
+    mode: str,
+    tokens: tuple[str, set[str]] | None = None,
+) -> list[dict]:
+    """Lint one file. `tokens` is (prefix, known names) when a token registry is configured."""
     if mode == "off":
         return []
     head = "\n".join(raw_text.splitlines()[:12])
@@ -576,6 +644,27 @@ def lint_content(rel_posix: str, raw_text: str, mode: str) -> list[dict]:
     def add(lineno: int, rule: str, msg: str) -> None:
         if not _has_exemption(raw_lines, lineno, rule):
             findings.append({"file": rel_posix, "line": lineno, "rule": rule, "message": msg})
+
+    def named_color_checks(idx: int, line: str) -> None:
+        for m_nc in CSS_NAMED_COLOR_RE.finditer(line):
+            value = re.sub(r"var\([^)]*\)|url\([^)]*\)", "", m_nc.group(1))
+            for word in re.findall(r"(?<![-\w#])[A-Za-z]+(?![-\w(])", value):
+                low = word.lower()
+                if low in XAML_NAMED_COLORS and low not in XAML_SAFE_NAMED_COLORS:
+                    add(idx, "color-literal", f"raw named color '{word}'")
+
+    def token_checks(idx: int, line: str) -> None:
+        if not (strict and tokens):
+            return
+        prefix, known = tokens
+        for m_ref in VAR_REF_RE.finditer(line):
+            name = m_ref.group(1)
+            if name.startswith(prefix + "-") and name not in known:
+                add(idx, "unknown-token", f"var(--{name}) is not in the token registry")
+        for m_sh in CSS_SHADOW_RE.finditer(line):
+            val = re.sub(r"var\([^)]*\)", "", m_sh.group(1))
+            if re.search(r"(?<![\w.])[1-9][0-9.]*\s*(?:px|rem|em)\b", val, re.I):
+                add(idx, "shadow-literal", f"literal shadow '{m_sh.group(1).strip()}'")
 
     if ext in XAML_EXTS:
         for idx, line in enumerate(clean_lines, 1):
@@ -666,6 +755,7 @@ def lint_content(rel_posix: str, raw_text: str, mode: str) -> list[dict]:
             for m in CSS_FUNC_COLOR_RE.finditer(css_line):
                 if "var(" not in m.group(1).lower():
                     add(idx, "color-literal", f"raw functional color '{m.group(0)}'")
+            named_color_checks(idx, css_line)
             if strict:
                 if CSS_FONT_FAMILY_RE.search(css_line):
                     add(idx, "font-family-literal", "literal font-family instead of var(--...)")
@@ -678,6 +768,7 @@ def lint_content(rel_posix: str, raw_text: str, mode: str) -> list[dict]:
                         add(idx, "spacing-radius-literal", f"literal spacing/radius '{m_sp.group(1).strip()}'")
                 if EMOJI_RE.search(line):
                     add(idx, "emoji-icon", "emoji glyph used in CSS")
+            token_checks(idx, line)
         return findings
 
     # Web TSX / JSX / TS / JS / HTML / Vue / Svelte
@@ -691,6 +782,8 @@ def lint_content(rel_posix: str, raw_text: str, mode: str) -> list[dict]:
         for m in CSS_FUNC_COLOR_RE.finditer(masked):
             if "var(" not in m.group(1).lower():
                 add(idx, "color-literal", f"raw functional color '{m.group(0)}'")
+        if ext in CSS_EXTS or ext in PHP_EXTS or ext in (".html", ".htm", ".vue", ".svelte"):
+            named_color_checks(idx, css_line)
         if strict:
             if CSS_FONT_FAMILY_RE.search(css_line) or JS_FONT_FAMILY_RE.search(line):
                 add(idx, "font-family-literal", "literal font-family instead of token")
@@ -712,6 +805,7 @@ def lint_content(rel_posix: str, raw_text: str, mode: str) -> list[dict]:
                     add(idx, "spacing-radius-literal", f"literal spacing/radius '{val}'")
             if EMOJI_RE.search(line):
                 add(idx, "emoji-icon", "emoji glyph used in UI source")
+        token_checks(idx, line)
     return findings
 
 
@@ -741,6 +835,81 @@ def _read_index_text(root: Path, rel: str) -> str:
     if shown.returncode != 0:
         raise ConfigError(f"cannot read staged :{rel}: {shown.stderr.decode('utf-8', 'replace').strip()}")
     return shown.stdout.decode("utf-8", "replace")
+
+
+def _verify_commit_oid(root: Path, rev: str) -> str:
+    resolved = _git(root, "rev-parse", "--verify", "--quiet", rev)
+    if resolved.returncode != 0 or not resolved.stdout.strip():
+        raise ConfigError(f"--commit {rev!r} does not resolve to a commit")
+    oid = resolved.stdout.strip()
+    kind = _git(root, "cat-file", "-t", oid)
+    if kind.returncode != 0 or kind.stdout.strip() != "commit":
+        raise ConfigError(f"--commit {rev!r} is not a commit object")
+    return oid
+
+
+def _commit_paths(root: Path, commit: str) -> set[str]:
+    listed = _git(root, "ls-tree", "-r", "-z", "--name-only", commit, binary=True)
+    if listed.returncode != 0:
+        raise ConfigError(f"git ls-tree {commit} failed: {listed.stderr.decode('utf-8', 'replace').strip()}")
+    return {p.decode("utf-8", "replace") for p in listed.stdout.split(b"\x00") if p}
+
+
+def _read_commit_text(root: Path, commit: str, rel: str) -> str:
+    shown = _git(root, "show", f"{commit}:{rel}", binary=True)
+    if shown.returncode != 0:
+        raise ConfigError(f"cannot read {commit}:{rel}: {shown.stderr.decode('utf-8', 'replace').strip()}")
+    return shown.stdout.decode("utf-8", "replace")
+
+
+def _git_bytes(root: Path, *args: bytes) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [b"git", *args],
+        cwd=str(root),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        creationflags=CREATION_FLAGS,
+        timeout=30,
+    )
+
+
+def _decode_git_path(raw: bytes) -> str:
+    return raw.decode("utf-8", "surrogateescape")
+
+
+def _commit_ui_entries(root: Path, commit: str, cfg: dict) -> tuple[list[str], dict[str, str]]:
+    listed = _git(
+        root,
+        "diff-tree",
+        "--no-commit-id",
+        "--name-only",
+        "-r",
+        "-m",
+        "--first-parent",
+        "--root",
+        "-z",
+        "--diff-filter=ACMR",
+        commit,
+        binary=True,
+    )
+    if listed.returncode != 0:
+        raise ConfigError(f"git diff-tree {commit} failed: {listed.stderr.decode('utf-8', 'replace').strip()}")
+    raw_paths = sorted({p for p in listed.stdout.split(b"\x00") if p})
+    changed_rels = [_decode_git_path(p) for p in raw_paths]
+    targets: dict[str, str] = {}
+    commit_bytes = commit.encode("ascii")
+    for raw_rel, rel in zip(raw_paths, changed_rels):
+        if not is_candidate_ui_file(rel, cfg):
+            continue
+        if os.name == "nt":
+            shown = _git(root, "show", f"{commit}:{rel}", binary=True)
+        else:
+            shown = _git_bytes(root, b"show", commit_bytes + b":" + raw_rel)
+        if shown.returncode != 0:
+            err = shown.stderr.decode("utf-8", "replace").strip()
+            raise ConfigError(f"cannot read {commit}:{rel.encode('utf-8', 'backslashreplace').decode('ascii')}: {err}")
+        targets[rel] = shown.stdout.decode("utf-8", "replace")
+    return changed_rels, targets
 
 
 def _staged_ui_entries(root: Path, cfg: dict) -> tuple[list[str], dict[str, str]]:
@@ -874,6 +1043,12 @@ def _self_test() -> int:
         assert len(lint_content("src/ui/bad.css", bad.read_text(encoding="utf-8"), "strict")) == 1
         good = ".x { color: var(--ink); }\n"
         assert len(lint_content("src/ui/bad.css", good, "strict")) == 0
+        php = '<div style="color: #123456"><?php echo 1; ?></div>\n'
+        assert len(lint_content("public/w.php", php, "strict")) == 1
+        reg = ("fc", {"fc-ink"})
+        assert len(lint_content("src/ui/t.css", ".x { color: var(--fc-nope); }\n", "strict", reg)) == 1
+        assert len(lint_content("src/ui/t.css", ".x { color: var(--fc-ink); }\n", "strict", reg)) == 0
+        assert len(lint_content("src/ui/t.css", ".x { box-shadow: 0 2px 8px var(--fc-ink); }\n", "strict", reg)) == 1
     print("design-lint self-test: ok")
     return 0
 
@@ -886,6 +1061,7 @@ def run(argv: list[str] | None = None) -> int:
     parser.add_argument("--reason", default="", help="Required reason when --allow-add grows the baseline")
     parser.add_argument("--base", default=None, help="Git revision to verify baseline did not grow unapproved")
     parser.add_argument("--staged", action="store_true", help="Lint only staged git index files")
+    parser.add_argument("--commit", default=None, help="Lint only UI files changed in a git commit")
     parser.add_argument("--summary", action="store_true", help="Print violation counts by rule")
     parser.add_argument("--self-test", action="store_true", help="Run built-in smoke checks")
     args = parser.parse_args(argv)
@@ -893,13 +1069,23 @@ def run(argv: list[str] | None = None) -> int:
     if args.self_test:
         return _self_test()
 
+    if args.commit is not None and args.staged:
+        print("design-lint: --commit cannot be combined with --staged", file=sys.stderr)
+        return 2
+    if args.commit is not None and args.update_baseline:
+        print("design-lint: --update-baseline cannot be combined with --commit", file=sys.stderr)
+        return 2
+
     if args.allow_add and not args.reason.strip():
         print("design-lint: --allow-add requires a non-empty --reason", file=sys.stderr)
         return 2
 
     root = Path.cwd().resolve()
+    commit_oid: str | None = None
     try:
-        cfg = resolve_config(root, staged=args.staged)
+        if args.commit is not None:
+            commit_oid = _verify_commit_oid(root, args.commit)
+        cfg = resolve_config(root, staged=args.staged, commit=commit_oid)
     except ConfigError as exc:
         print(f"design-lint: {exc}", file=sys.stderr)
         return 2
@@ -914,6 +1100,13 @@ def run(argv: list[str] | None = None) -> int:
         if args.staged:
             index_set = _index_paths(root)
             baseline_data = _parse_baseline(_read_index_text(root, baseline_rel), f":{baseline_rel}") if baseline_rel in index_set else None
+        elif commit_oid is not None:
+            commit_set = _commit_paths(root, commit_oid)
+            baseline_data = (
+                _parse_baseline(_read_commit_text(root, commit_oid, baseline_rel), f"{commit_oid}:{baseline_rel}")
+                if baseline_rel in commit_set
+                else None
+            )
         else:
             baseline_data = _load_baseline_disk(baseline_path)
     except ConfigError as exc:
@@ -924,6 +1117,12 @@ def run(argv: list[str] | None = None) -> int:
     if args.staged:
         try:
             changed_rels, targets = _staged_ui_entries(root, cfg)
+        except ConfigError as exc:
+            print(f"design-lint: {exc}", file=sys.stderr)
+            return 2
+    elif commit_oid is not None:
+        try:
+            changed_rels, targets = _commit_ui_entries(root, commit_oid, cfg)
         except ConfigError as exc:
             print(f"design-lint: {exc}", file=sys.stderr)
             return 2
@@ -948,17 +1147,57 @@ def run(argv: list[str] | None = None) -> int:
                 print(f"design-lint: {exc}", file=sys.stderr)
                 return 2
             growth_faults = _verify_baseline_vs_base(baseline_data, prev_data, "HEAD")
-            if growth_faults:
-                for msg in growth_faults:
-                    print(msg)
-                return 1
+        else:
+            growth_faults = _verify_baseline_vs_base(baseline_data, None, "<root>")
+        if growth_faults:
+            for msg in growth_faults:
+                print(msg)
+            return 1
+    elif commit_oid is not None and baseline_rel in changed_rels:
+        parent_check = _git(root, "rev-parse", "--verify", "--quiet", f"{commit_oid}^")
+        if parent_check.returncode == 0 and parent_check.stdout.strip():
+            try:
+                prev_data = _load_baseline_git(root, parent_check.stdout.strip(), baseline_rel)
+            except ConfigError as exc:
+                print(f"design-lint: {exc}", file=sys.stderr)
+                return 2
+            growth_faults = _verify_baseline_vs_base(baseline_data, prev_data, f"{commit_oid}^")
+        else:
+            growth_faults = _verify_baseline_vs_base(baseline_data, None, "<root>")
+        if growth_faults:
+            for msg in growth_faults:
+                print(msg)
+            return 1
 
-    if not args.staged:
+    if not args.staged and commit_oid is None:
         targets = _gather_worktree_files(root, cfg)
+
+    if not args.staged and commit_oid is None and cfg["ui_roots"] and not targets:
+        print(f"design-lint: no UI files found under ui_roots {', '.join(cfg['ui_roots'])}", file=sys.stderr)
+
+    token_registry: tuple[str, set[str]] | None = None
+    if cfg["tokens"]:
+        try:
+            if args.staged:
+                tok_text = _read_index_text(root, cfg["tokens"])
+            elif commit_oid is not None:
+                tok_text = _read_commit_text(root, commit_oid, cfg["tokens"])
+            else:
+                tok_path = root / cfg["tokens"]
+                if not tok_path.is_file():
+                    raise ConfigError(f"{CONFIG_PATH}: tokens file {cfg['tokens']} does not exist")
+                tok_text = tok_path.read_text(encoding="utf-8")
+            prefix, names = load_token_registry(tok_text, cfg["tokens"], cfg["token_prefix"])
+        except ConfigError as exc:
+            print(f"design-lint: {exc}", file=sys.stderr)
+            return 2
+        for text in targets.values():
+            names |= {n for n in defined_custom_props(text) if n.startswith(prefix + "-")}
+        token_registry = (prefix, names)
 
     all_findings: list[dict] = []
     for rel, text in sorted(targets.items()):
-        all_findings.extend(lint_content(rel, text, cfg["mode"]))
+        all_findings.extend(lint_content(rel, text, cfg["mode"], token_registry))
 
     if args.update_baseline:
         if args.staged:
@@ -983,6 +1222,7 @@ def run(argv: list[str] | None = None) -> int:
         return 0
 
     if args.summary:
+        print(f"files: {len(targets)}")
         counts_by_rule: dict[str, int] = defaultdict(int)
         for item in all_findings:
             counts_by_rule[item["rule"]] += 1

@@ -25,7 +25,10 @@ _spec.loader.exec_module(unattended)
 TEMPLATE = TEMPLATES / ".conclave" / "unattended.json"
 PROMPT = TEMPLATES / "docs" / "unattended-prompt.md"
 # In the SDK these files are the kit's templates; installed in a project they are the project's own, which it edits.
-IN_KIT = TEMPLATES.name == "templates" and TEMPLATES.parent.name == "unattended"
+# The SDK's own tree: the kit's templates in Conclave-SDK (kits/unattended/templates beside forge.py), never a project
+# that happens to sit in folders of those names.
+IN_KIT = (TEMPLATES.name == "templates" and TEMPLATES.parent.name == "unattended"
+          and TEMPLATES.parent.parent.name == "kits" and (TEMPLATES.parent.parent.parent / "forge.py").is_file())
 in_kit_only = unittest.skipUnless(IN_KIT, "checks the shipped template; a project's profile is its own")
 # The loader tests use their own profile and prompt, so they hold whatever a project does with its copies.
 FIXTURE = {"schema_version": 1, "name": "impossible-os", "agent": "claude", "model": "claude-opus-5-5", "effort": "high",
@@ -36,7 +39,7 @@ FIXTURE = {"schema_version": 1, "name": "impossible-os", "agent": "claude", "mod
 
 def windowless():
     """No console window of its own for any process a test starts on Windows (a console child of a parent with
-    none opens one over the owner's work: 2026-11-12, Office's launcher tests flashed 5 to 10); 0 elsewhere."""
+    none opens one over the owner's work: 2026-11-12, launcher tests flashed 5 to 10); 0 elsewhere."""
     return subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
 
@@ -70,21 +73,22 @@ class LoadProfileTest(unittest.TestCase):
     def test_the_template_set_for_a_project_loads(self):
         shutil.copyfile(PROMPT, self.root / "docs" / "unattended-prompt.md")
         configured = {**json.loads(TEMPLATE.read_text(encoding="utf-8")),
-                      "name": "impossible-os", "model": "claude-opus-5-5", "effort": "high"}
+                      "name": "impossible-os", "model": "claude-opus-5-5"}
         self.write(configured)
         loaded = unattended.load_profile(self.root)
         self.assertEqual(loaded, configured)
+        self.assertEqual(loaded["effort"], "medium")
         self.assertEqual((loaded["agent"], loaded["branch"], loaded["min_disk_gb"], loaded["min_ram_gb"],
                           loaded["tick_seconds"], loaded["idle_minutes"], loaded["stall_hours"]),
                          ("claude", "main", 20, 2, 300, 45, 6))
         self.assertEqual(loaded["prompt_file"], "docs/unattended-prompt.md")
 
     @in_kit_only
-    def test_the_shipped_template_unchanged_names_the_three_to_set(self):
+    def test_the_shipped_template_requires_only_name_and_model(self):
         self.write(TEMPLATE.read_text(encoding="utf-8"))
         message = self.refused("name", json.loads(TEMPLATE.read_text(encoding="utf-8")))
-        for key in ("name", "model", "effort"):
-            self.assertIn(key, message)
+        self.assertIn("name, model", message)
+        self.assertNotIn("effort", message)
         self.assertIn("set", message)
 
     def test_each_null_is_named(self):
@@ -114,8 +118,8 @@ class LoadProfileTest(unittest.TestCase):
         for bad in ("gemini", "Claude", "", None, 1):
             with self.subTest(bad=bad):
                 self.refused("agent", self.with_(agent=bad))
-        for good in ("claude", "codex", "agy"):
-            self.write(self.with_(agent=good))
+        for good, model in (("claude", "claude-opus-5-5"), ("codex", "gpt-6.2-astra"), ("agy", "gemini-4-neon-high")):
+            self.write(self.with_(agent=good, model=model))
             self.assertEqual(unattended.load_profile(self.root)["agent"], good)
 
     def test_the_name_must_be_a_session_name(self):
@@ -179,17 +183,27 @@ class LoadProfileTest(unittest.TestCase):
     def test_the_effort_must_be_one_the_agent_takes(self):
         self.assertIn("for claude", self.refused("effort", self.with_(effort="minimal")))
         self.refused("effort", self.with_(agent="codex", effort="max"))
-        self.refused("effort", self.with_(agent="agy", effort="minimal"))  # agy --help: low|medium|high|xhigh|max
-        for agent, effort in (("claude", "max"), ("codex", "minimal"), ("agy", "xhigh")):
-            self.write(self.with_(agent=agent, effort=effort))
+        self.refused("effort", self.with_(agent="agy", model="gemini-4-neon-medium", effort="minimal"))
+        for agent, model, effort in (("claude", "claude-opus-5-5", "max"),
+                                     ("codex", "gpt-6.2-astra", "minimal"),
+                                     ("agy", "gemini-4-neon-xhigh", "xhigh")):
+            self.write(self.with_(agent=agent, model=model, effort=effort))
             self.assertEqual(unattended.load_profile(self.root)["effort"], effort)
 
     def test_orchestrator_models_require_null_effort_and_non_orchestrators_refuse_it(self):
         for good in ("gemini-pro-orchestrator", "gemini-pro-orchestrator-preview"):
             self.assertTrue(unattended.is_agy_orchestrator(good), good)
-        for bad in ("gemini-4-carbon-medium", "gemini-pro-orchestrator-", " gemini-pro-orchestrator",
+        for bad in ("gemini-4-neon-medium", "gemini-pro-orchestrator-", " gemini-pro-orchestrator",
                     "gemini-pro-orchestrator\0", None, 1):
             self.assertFalse(unattended.is_agy_orchestrator(bad), repr(bad))
+        self.write(self.with_(agent="agy", model="gemini-4-neon-medium", effort="medium"))
+        loaded_neon = unattended.load_profile(self.root)
+        self.assertEqual((loaded_neon["agent"], loaded_neon["model"], loaded_neon["effort"]),
+                         ("agy", "gemini-4-neon-medium", "medium"))
+        for bad_model, bad_effort in (("gemini-4-neon-medium", "high"), ("gemini-4-argon", "high")):
+            with self.subTest(model=bad_model, effort=bad_effort):
+                self.assertIn("Antigravity carries the effort in the model name",
+                              self.refused("effort", self.with_(agent="agy", model=bad_model, effort=bad_effort)))
         for model in ("gemini-pro-orchestrator", "gemini-pro-orchestrator-2026"):
             self.write(self.with_(agent="agy", model=model, effort=None))
             loaded = unattended.load_profile(self.root)
@@ -198,7 +212,7 @@ class LoadProfileTest(unittest.TestCase):
                 with self.subTest(model=model, effort=bad_effort):
                     self.assertIn("manages its own effort and rejects --effort",
                                   self.refused("effort", self.with_(agent="agy", model=model, effort=bad_effort)))
-        for case in ({"agent": "agy", "model": "gemini-4-carbon-medium", "effort": None},
+        for case in ({"agent": "agy", "model": "gemini-4-neon-medium", "effort": None},
                      {"agent": "claude", "model": "gemini-pro-orchestrator", "effort": None},
                      {"agent": "codex", "model": "gpt-6.2-astra", "effort": None}):
             with self.subTest(case=case):
@@ -272,13 +286,16 @@ class LoadProfileTest(unittest.TestCase):
             self.assertNotIn(name, text)
 
 
+TMUX = unattended.tmux_command()
+
+
 posix_only = unittest.skipUnless(os.name == "posix", "the launch lock is fcntl.flock: Linux and WSL")
 
 
 class RunnersTest(unittest.TestCase):
     """D02 T02 §10: one profile, several runners (`start --agent`), each with its own model and effort."""
 
-    RUNNERS = {"agy": {"model": "gemini-4-carbon-medium", "effort": "medium"},
+    RUNNERS = {"agy": {"model": "gemini-4-neon-medium", "effort": "medium"},
                "codex": {"model": "gpt-6.2-astra", "effort": "minimal"}}
 
     def setUp(self):
@@ -297,7 +314,7 @@ class RunnersTest(unittest.TestCase):
     def test_a_runner_runs_with_its_own_model_and_effort(self):
         profile = self.load(self.RUNNERS)
         self.assertEqual({k: unattended.runner(profile, "agy")[k] for k in ("agent", "model", "effort")},
-                         {"agent": "agy", "model": "gemini-4-carbon-medium", "effort": "medium"})
+                         {"agent": "agy", "model": "gemini-4-neon-medium", "effort": "medium"})
         self.assertIs(unattended.runner(profile, None), profile)
         self.assertIs(unattended.runner(profile, "claude"), profile)
         with self.assertRaisesRegex(unattended.ProfileError, "runners.agy: the profile names no runner for agy"):
@@ -307,7 +324,14 @@ class RunnersTest(unittest.TestCase):
         cases = {"an unknown agent": ({"gemini": {"model": "m", "effort": "low"}}, "runners.gemini: is not an agent"),
                  "a missing model": ({"agy": {"effort": "low"}}, "runners.agy: needs exactly model and effort"),
                  "an empty model": ({"agy": {"model": " ", "effort": "low"}}, "runners.agy.model"),
-                 "an effort the agent does not take": ({"codex": {"model": "m", "effort": "max"}},
+                 "a bare alias model": ({"codex": {"model": "opus", "effort": "low"}}, "exact non-moving model id"),
+                 "a suffixed alias model": ({"codex": {"model": "opus[1m]", "effort": "low"}}, "exact non-moving model id"),
+                 "a sonnet suffixed alias": ({"codex": {"model": "sonnet[1m]", "effort": "low"}}, "exact non-moving model id"),
+                 "a moving alias model": ({"codex": {"model": "gpt-latest", "effort": "low"}}, "exact non-moving model id"),
+                 "a punctuation model": ({"codex": {"model": "claude-opus-4-6!", "effort": "low"}}, "ASCII model id"),
+                 "a quoted model": ({"codex": {"model": '"gpt-6.2-astra"', "effort": "low"}}, "ASCII model id"),
+                 "an overlength model": ({"codex": {"model": "gpt-" + "x" * 130, "effort": "low"}}, "ASCII model id"),
+                 "an effort the agent does not take": ({"codex": {"model": "gpt-6.2-astra", "effort": "max"}},
                                                        "runners.codex.effort: must be one of minimal"),
                  "an extra key": ({"agy": {"model": "m", "effort": "low", "tools": []}}, "needs exactly"),
                  "the profile's own agent": ({"claude": {"model": "m", "effort": "low"}}, "the profile's own agent"),
@@ -339,8 +363,14 @@ class RunnersTest(unittest.TestCase):
                 {"agy": {"model": "gemini-pro-orchestrator"}},
                 "runners.agy: needs exactly model and effort"),
             "null effort on non-orchestrator agy": (
-                {"agy": {"model": "gemini-4-carbon-medium", "effort": None}},
+                {"agy": {"model": "gemini-4-neon-medium", "effort": None}},
                 "runners.agy.effort"),
+            "mismatched agy effort suffix": (
+                {"agy": {"model": "gemini-4-neon-medium", "effort": "high"}},
+                "Antigravity carries the effort in the model name"),
+            "unsuffixed agy model": (
+                {"agy": {"model": "gemini-4-argon", "effort": "high"}},
+                "Antigravity carries the effort in the model name"),
             "dangling hyphen orchestrator model": (
                 {"agy": {"model": "gemini-pro-orchestrator-", "effort": None}},
                 "runners.agy.model"),
@@ -438,9 +468,24 @@ class ClaimTest(unittest.TestCase):
                                          started="2026-11-12T10:00:00Z")
         self.assertEqual(json.loads(self.claim_path().read_text(encoding="utf-8")), written)
         self.assertEqual(written, {"session": "session-a", "tmux_session": "demo-run", "pid": 4242,
-                                   "agent": "claude", "started": "2026-11-12T10:00:00Z"})
+                                   "agent": "claude", "started": "2026-11-12T10:00:00Z",
+                                   "tmux_socket": unattended.tmux_socket_path()})
         self.assertEqual([p.name for p in self.claim_path().parent.iterdir()], ["unattended-launch.json"],
                          "the temporary file was left behind")
+
+    def test_a_claim_from_another_tmux_server_is_unknown_never_stale(self):
+        for socket in (None, "/elsewhere/tmux-1000/conclave-unattended"):
+            with self.subTest(socket=socket):
+                claim = {"session": "session-a", "tmux_session": "demo-run", "pid": 4242,
+                         "agent": "claude", "started": "2026-11-12T10:00:00Z"}
+                if socket is not None:
+                    claim["tmux_socket"] = socket
+                self.claim_path().parent.mkdir(parents=True, exist_ok=True)
+                self.claim_path().write_text(json.dumps(claim), encoding="utf-8")
+                seen, live, reason = unattended.read_claim(self.root, lambda name: False)
+                self.assertEqual(seen, claim)
+                self.assertIsNone(live)
+                self.assertIn("another tmux server", reason)
 
     def test_a_failed_write_leaves_the_old_claim_whole(self):
         self.claim()
@@ -577,19 +622,89 @@ class ClaimTest(unittest.TestCase):
                                        (1, "error connecting to /tmp/tmux-1000/default (No such file or directory)\n",
                                         False),
                                        (1, "error connecting to /tmp/tmux-1000/default (Permission denied)\n", None)):
-            with self.subTest(stderr=stderr), answer(code, stderr):
+            with self.subTest(stderr=stderr), answer(code, stderr), \
+                    unittest.mock.patch.object(unattended, "_listening_servers", return_value=[]):
                 self.assertIs(unattended.tmux_session_exists("demo-run"), expected)
         for error in (FileNotFoundError(2, "No such file", "tmux"), subprocess.TimeoutExpired(["tmux"], 30)):
             with self.subTest(error=error), unittest.mock.patch.object(unattended.subprocess, "run",
                                                                        side_effect=error):
                 self.assertIsNone(unattended.tmux_session_exists("demo-run"))
 
+    @unittest.skipUnless(os.name == "posix", "the listener check reads Linux's /proc")
+    def test_an_absence_is_believed_only_from_the_one_server_on_the_path(self):
+        def answer(code, stderr):
+            return unittest.mock.patch.object(unattended.subprocess, "run", return_value=subprocess.CompletedProcess(
+                [], code, stdout="", stderr=stderr))
+        # An absence is believed only from the one server on the path (2026-11-30): a removed socket whose server
+        # cannot recreate it, a path two servers claim (one started on the vacated path answers for the other's
+        # runs) and a /proc that cannot say are unknowns, never absences.
+        missing = "/nonexistent/tmux-test/default"
+        for servers, restored, stderr in (([4242], False, "no server running on x\n"),
+                                          ([4242, 4343], False, "can't find session: =demo-run\n"),
+                                          (None, False, "can't find session: =demo-run\n")):
+            with self.subTest(servers=servers, stderr=stderr), answer(1, stderr), \
+                    unittest.mock.patch.object(unattended, "tmux_socket_path", return_value=missing), \
+                    unittest.mock.patch.object(unattended, "_listening_servers", return_value=servers), \
+                    unittest.mock.patch.object(unattended, "restore_tmux_socket", return_value=restored):
+                self.assertIsNone(unattended.tmux_session_exists("demo-run"))
+
+    @unittest.skipUnless(os.name == "posix", "the listener check reads Linux's /proc")
+    def test_a_socket_another_caller_restored_is_asked_again(self):
+        # The heartbeat (or status) restored the socket between this caller's first answer and its listener check.
+        replies = iter((subprocess.CompletedProcess([], 1, stdout="", stderr="no server running on x\n"),
+                        subprocess.CompletedProcess([], 0, stdout="", stderr="")))
+        with unittest.mock.patch.object(unattended.subprocess, "run", side_effect=lambda *a, **k: next(replies)), \
+                unittest.mock.patch.object(unattended, "tmux_socket_path", return_value=__file__), \
+                unittest.mock.patch.object(unattended, "_listening_servers", return_value=[4242]), \
+                unittest.mock.patch.object(unattended, "restore_tmux_socket") as restore:
+            self.assertIs(unattended.tmux_session_exists("demo-run"), True)
+        restore.assert_not_called()  # the file is there: nothing to restore, only to ask again
+
+    @unittest.skipUnless(os.path.exists("/proc/net/unix"), "the socket table is Linux's /proc")
+    def test_a_listener_on_a_removed_socket_path_with_spaces_is_found(self):
+        folder = tempfile.TemporaryDirectory(prefix="tmux tests ")
+        self.addCleanup(folder.cleanup)
+        path = os.path.join(folder.name, "default")
+        fake = os.path.join(folder.name, "tmux")  # its process is named tmux, as a server is
+        os.symlink(sys.executable, fake)
+        code = ("import os, socket, sys, time; s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(); "
+                "os.unlink(sys.argv[1]); print('ready', flush=True); time.sleep(60)")
+        server = subprocess.Popen([fake, "-c", code, path], stdout=subprocess.PIPE, text=True,
+                                  creationflags=windowless())
+        self.addCleanup(lambda: (server.kill(), server.wait(), server.stdout.close()))
+        self.assertEqual(server.stdout.readline().strip(), "ready")
+        self.assertFalse(os.path.exists(path))
+        self.assertEqual(unattended._listening_servers(path), [server.pid])
+        self.assertEqual(unattended._listening_servers(path + "-other"), [])
+        # The runs' own server: $TMUX does not apply to -L, and the folder resolves as tmux resolves it.
+        label = f"tmux-{os.getuid()}/{unattended.TMUX_SOCKET}"
+        self.assertEqual(unattended.tmux_socket_path({"TMUX": "/tmp/a/default,1,0", "TMUX_TMPDIR": folder.name + "/"}),
+                         f"{os.path.realpath(folder.name)}/{label}")
+        self.assertEqual(unattended.tmux_socket_path({}), f"{os.path.realpath('/tmp')}/{label}")
+
+    def test_tmux_socket_path_works_without_os_getuid(self):
+        # On Windows os.getuid does not exist; tmux_socket_path must still return a deterministic socket path
+        # so cross-OS heartbeat tests and marker checks work without crashing.
+        fake_os = type("FakeOS", (), {"environ": {}, "path": os.path})()
+        with unittest.mock.patch.object(unattended, "os", fake_os):
+            path = unattended.tmux_socket_path({"TMUX_TMPDIR": "/tmp"})
+        self.assertEqual(path, os.path.join(os.path.realpath("/tmp"), "tmux-0", unattended.TMUX_SOCKET))
+
     @unittest.skipUnless(shutil.which("tmux"), "tmux is not installed here (the WSL run has it)")
     def test_a_real_tmux_session_is_live_and_a_prefix_is_not(self):
+        # A private server: a test never touches the operator's own tmux server or its socket.
+        private = tempfile.TemporaryDirectory()
+        self.addCleanup(private.cleanup)
+        env = {k: v for k, v in os.environ.items() if k != "TMUX"}
+        patch = unittest.mock.patch.dict(os.environ, {**env, "TMUX_TMPDIR": private.name}, clear=True)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.addCleanup(subprocess.run, [*TMUX, "kill-server"], capture_output=True, timeout=30,
+                        creationflags=windowless())
         name = f"claim-test-{os.getpid()}"
-        subprocess.run(["tmux", "new-session", "-d", "-s", name, "sleep 60"], check=True, timeout=30,
+        subprocess.run([*TMUX, "new-session", "-d", "-s", name, "sleep 60"], check=True, timeout=30,
                        creationflags=windowless())
-        self.addCleanup(subprocess.run, ["tmux", "kill-session", "-t", f"={name}"], capture_output=True, timeout=30,
+        self.addCleanup(subprocess.run, [*TMUX, "kill-session", "-t", f"={name}"], capture_output=True, timeout=30,
                         creationflags=windowless())
         self.assertIs(unattended.tmux_session_exists(name), True)
         self.assertIs(unattended.tmux_session_exists(name[:-1]), False)
@@ -683,6 +798,11 @@ class ShipCountTest(unittest.TestCase):
         # git keeps quoting a name with a control character even with core.quotePath off.
         self.assertEqual(self.lib._unquote('"todo/02-caf\\303\\251/TODO-01-demo.md"'), "todo/02-café/TODO-01-demo.md")
 
+    def test_a_withdrawn_row_is_no_ship(self):
+        # `[-]` is the operator's cancellation (`todo-graph.py withdraw`): closed, but nothing shipped.
+        tip = self.commit("[-]", "[ ]", "withdraw §1")
+        self.assertEqual(self.lib.ships_between(self.root, self.base, tip), 0)
+
     def test_rows_outside_a_todo_files_order_table_ship_nothing(self):
         # Round 1 of D02 T02 §8: an example row in todo/README.md, or in a section's body, read as a ship.
         readme = self.root / "todo" / "README.md"
@@ -747,11 +867,12 @@ class WindowlessTest(unittest.TestCase):
 
     # The kit's own Python files: in an installed project scripts/ also holds the other kits' files, which are theirs.
     # The renderer and its tests are the launchers kit's (D07 T01 section 3), checked by that kit's own suite.
-    KIT_FILES = ("lib/unattended.py", "tests/test_document.py", "tests/test_preflight.py", "tests/test_run.py",
-                 "tests/test_shortcut.py", "tests/test_unattended.py", "unattended-preflight.py", "unattended-run.py")
+    KIT_FILES = ("lib/unattended.py", "tests/test_agy_stall.py", "tests/test_document.py", "tests/test_preflight.py",
+                 "tests/test_run.py", "tests/test_shortcut.py", "tests/test_unattended.py", "tests/test_writer_model.py",
+                 "unattended-preflight.py", "unattended-run.py")
 
     def test_the_kit_file_list_is_complete_in_the_kit_itself(self):
-        if SCRIPTS.parent.name != "templates":
+        if not IN_KIT:
             self.skipTest("an installed copy: scripts/ holds other kits' files too")
         found = sorted(p.relative_to(SCRIPTS).as_posix() for p in SCRIPTS.rglob("*.py") if "__pycache__" not in p.parts)
         self.assertEqual(found, sorted(self.KIT_FILES), "a kit file is missing from WindowlessTest.KIT_FILES")

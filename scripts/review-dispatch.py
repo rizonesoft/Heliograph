@@ -150,8 +150,7 @@ def valid_one_pass_footer(text, kind):
 def returned_one_pass(entry, kind):
     """A recorded completion, reconciliation or plan pass that is a review: returned by a reviewer of another model
     family than the writer and ending in that kind's verdict lines. The todo kit's stamp uses this same predicate."""
-    return bool(entry.get("reviewer")) and entry.get("writer") in WRITER_FAMILY \
-        and FAMILY.get(entry.get("cli")) not in (None, WRITER_FAMILY[entry["writer"]]) \
+    return bool(entry.get("reviewer")) and review_pin.counts_as_review(entry.get("writer"), entry.get("cli")) \
         and valid_one_pass_footer(entry.get("review"), kind)
 
 
@@ -6122,7 +6121,8 @@ def main(argv=None):
             return 2
         clis = {cli: find_cli(cli) is not None for cli in CLIS}
         report = {"ok": True, "schema_version": pin["schema_version"], "reviewers": pin["reviewers"],
-                  "routes": pin["routes"], **({"schedule": pin["schedule"]} if "schedule" in pin else {}), "clis": clis}
+                  "routes": pin["routes"], **({"same_family": pin["same_family"]} if "same_family" in pin else {}),
+                  **({"schedule": pin["schedule"]} if "schedule" in pin else {}), "clis": clis}
         print(json.dumps(report) if args.json else "ok")
         return 0
     if args.list_rounds:

@@ -443,5 +443,79 @@ class BaselineAndStagedTests(DesignLintHarness):
         self.assertEqual(staged_still_strict.returncode, 1, staged_still_strict.stdout + staged_still_strict.stderr)
 
 
+class PhpAndTokenRegistryTests(DesignLintHarness):
+    def _config(self, **extra):
+        cfg = {"schema_version": 1, "mode": "strict", "contract": "design/SPEC.md",
+               "ui_roots": ["public/wp-content/plugins"]}
+        cfg.update(extra)
+        self.write("design/SPEC.md", "# Spec\n")
+        self.write_json(".conclave/design-lint.json", cfg)
+
+    def test_php_templates_are_linted_like_html(self):
+        self._config()
+        self.write(
+            "public/wp-content/plugins/fc-x/fc-x.php",
+            "<?php\n// #abcdef in a comment is ignored\n?>\n<!-- #fedcba too -->\n"
+            "<div style=\"color: #123456; font-size: 14px\"></div>\n",
+        )
+        res = self.run_lint()
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("fc-x.php:5:color-literal", res.stdout)
+        self.assertIn("fc-x.php:5:font-size-literal", res.stdout)
+        self.assertNotIn("fc-x.php:2:", res.stdout)
+        self.assertNotIn("fc-x.php:4:", res.stdout)
+
+    def test_empty_ui_roots_are_reported_and_summary_counts_files(self):
+        self._config()
+        res = self.run_lint()
+        self.assertEqual(res.returncode, 0)
+        self.assertIn("no UI files found under ui_roots", res.stderr)
+        self.write("public/wp-content/plugins/fc-x/a.css", ".a { color: var(--ink); }\n")
+        summary = self.run_lint("--summary")
+        self.assertIn("files: 1", summary.stdout)
+
+    def test_token_registry_flags_unknown_tokens_and_shadow_literals(self):
+        self.write_json("design/tokens/fc.json", {"prefix": "fc", "color": {"fc-ink": {"value": "#111827"}}})
+        self._config(tokens="design/tokens/fc.json")
+        self.write(
+            "public/wp-content/plugins/fc-x/a.css",
+            ":root { --fc-local: 1px; }\n"
+            ".a { color: var(--fc-ink); }\n"
+            ".b { color: var(--fc-missing); }\n"
+            ".c { box-shadow: 0 2px 8px var(--fc-ink); }\n"
+            ".d { box-shadow: var(--fc-local); margin: var(--fc-local); }\n"
+            ".e { color: var(--other-thing); }\n",
+        )
+        res = self.run_lint()
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        lines = res.stdout.splitlines()
+        self.assertIn("public/wp-content/plugins/fc-x/a.css:3:unknown-token:var(--fc-missing) is not in the token registry", lines)
+        self.assertTrue(any(l.startswith("public/wp-content/plugins/fc-x/a.css:4:shadow-literal") for l in lines), lines)
+        self.assertEqual(len(lines), 2, lines)
+
+    def test_token_rules_are_off_without_a_registry_and_missing_registry_is_an_error(self):
+        self._config()
+        self.write("public/wp-content/plugins/fc-x/a.css", ".c { box-shadow: 0 2px 8px var(--fc-ink); color: var(--fc-nope); }\n")
+        self.assertEqual(self.run_lint().returncode, 0)
+        self._config(tokens="design/tokens/missing.json")
+        res = self.run_lint()
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("does not exist", res.stderr)
+
+    def test_named_colors_and_corner_radii_are_flagged(self):
+        self._config()
+        self.write(
+            "public/wp-content/plugins/fc-x/a.css",
+            ".a { color: red; }\n"
+            ".b { background: transparent; color: inherit; border: 1px solid currentColor; }\n"
+            ".c { border-top-left-radius: 8px; }\n",
+        )
+        res = self.run_lint()
+        lines = res.stdout.splitlines()
+        self.assertIn("public/wp-content/plugins/fc-x/a.css:1:color-literal:raw named color 'red'", lines)
+        self.assertTrue(any(l.startswith("public/wp-content/plugins/fc-x/a.css:3:spacing-radius-literal") for l in lines), lines)
+        self.assertEqual(len(lines), 2, lines)
+
+
 if __name__ == "__main__":
     unittest.main()

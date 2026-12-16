@@ -47,8 +47,37 @@ if (-not $Project) { $Project = $root }
 
 function Refuse([string]$why) { "project-shortcuts: $why; nothing was written"; exit 1 }
 
+if ($Remove -and $Inspect) { Refuse 'pass either -Remove or -Inspect, not both' }
+
+# Links are written and read through IShellLinkW (scripts/lib/ShellLink.cs), which also supplies ShellPath.Long so
+# existing Windows paths normalize before identity derivation across create, -Remove, and -Inspect.
+$shellLink = Join-Path $here 'lib\ShellLink.cs'
+if (-not (Test-Path -LiteralPath $shellLink -PathType Leaf)) {
+  Refuse "missing $shellLink (python forge.py kit <project> launchers installs it)"
+}
+Add-Type -LiteralPath $shellLink
+
 # --- the project's identity ---------------------------------------------------------------------------------------
+function Get-IdentityKey([string]$id) {
+  $h = [System.Security.Cryptography.SHA256]::Create()
+  try {
+    return -join ($h.ComputeHash([Text.Encoding]::UTF8.GetBytes($id))[0..3] | ForEach-Object { $_.ToString('x2') })
+  } finally {
+    $h.Dispose()
+  }
+}
+
+function Get-CanonicalPath([string]$p) {
+  if (-not $p) { return '' }
+  try { return [Conclave.ShellPath]::Long($p).TrimEnd('\').ToLowerInvariant() }
+  catch { return $p.TrimEnd('\').ToLowerInvariant() }
+}
+
 $linux = $null
+$projectExists = $false
+$legacyKeys = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+$legacyIconDirs = [Collections.Generic.List[string]]::new()
+$iconDirDefaulted = -not [bool]$IconDir
 if ($Project -match '^\\\\wsl(?:\.localhost|\$)\\([^\\]+)\\?(.*)$') {
   if (-not $Distro) { $Distro = $Matches[1] }
   elseif ($Matches[1] -ne $Distro) { Refuse "the project is in distro '$($Matches[1])', not '$Distro'" }
@@ -66,8 +95,21 @@ if ($null -ne $linux) {
 } else {
   $found = Resolve-Path -LiteralPath $Project -ErrorAction Ignore
   if ($found) {
-    # ProviderPath: .Path keeps PowerShell's provider prefix on some paths, which no other program reads.
-    $Project = $found.ProviderPath.TrimEnd('\')
+    $projectExists = $true
+    # ProviderPath strips PowerShell's provider prefix; ShellPath.Long expands 8.3 short names so short, mixed, and
+    # long spellings of one Windows folder share one identity.
+    $rawPath = $found.ProviderPath.TrimEnd('\')
+    $Project = [Conclave.ShellPath]::Long($rawPath).TrimEnd('\')
+    $shortPath = [Conclave.ShellPath]::Short($Project).TrimEnd('\')
+    foreach ($alt in @($rawPath, $shortPath)) {
+      if ($alt -and -not [String]::Equals($alt, $Project, [StringComparison]::OrdinalIgnoreCase)) {
+        [void]$legacyKeys.Add((Get-IdentityKey $alt.ToLowerInvariant()))
+        if ($iconDirDefaulted) {
+          $altName = Split-Path $alt -Leaf
+          if ($altName) { $legacyIconDirs.Add((Join-Path $env:LOCALAPPDATA $altName)) }
+        }
+      }
+    }
   } elseif ($Remove -or $Inspect) {
     $Project = [IO.Path]::GetFullPath($Project).TrimEnd('\')   # removal/inspection work when the folder is gone
   } else {
@@ -77,20 +119,84 @@ if ($null -ne $linux) {
   $name = Split-Path $Project -Leaf
 }
 if (-not $IconDir) { $IconDir = Join-Path $env:LOCALAPPDATA $name }
-$mark = "conclave-launcher: $identity"
-$sha = [System.Security.Cryptography.SHA256]::Create()
-# Every comparison of an identity below is exact (-ceq): PowerShell's -eq ignores case.
-$key = -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($identity))[0..3] | ForEach-Object { $_.ToString('x2') })
-
-if ($Remove -and $Inspect) { Refuse 'pass either -Remove or -Inspect, not both' }
-
-# Links are written and read through IShellLinkW (scripts/lib/ShellLink.cs), which keeps every field in Unicode at its
-# full length across create, -Remove, and -Inspect.
-$shellLink = Join-Path $here 'lib\ShellLink.cs'
-if (-not (Test-Path -LiteralPath $shellLink -PathType Leaf)) {
-  Refuse "missing $shellLink (python forge.py kit <project> launchers installs it)"
+else {
+  [System.Management.Automation.ProviderInfo]$iconProv = $null
+  [System.Management.Automation.PSDriveInfo]$iconDrive = $null
+  $resolvedIconDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($IconDir, [ref]$iconProv, [ref]$iconDrive)
+  if (-not $iconProv -or $iconProv.Name -ne 'FileSystem') {
+    $provName = if ($iconProv) { $iconProv.Name } else { 'unknown' }
+    Refuse "-IconDir must be a filesystem path (got provider '$provName': '$IconDir')"
+  }
+  $IconDir = $resolvedIconDir
 }
-Add-Type -LiteralPath $shellLink
+$mark = "conclave-launcher: $identity"
+$key = Get-IdentityKey $identity
+
+# Exact code-unit comparison: PowerShell's -ceq/-cne fold canonical Unicode equivalence (composed vs decomposed).
+# For an existing Windows directory, also recognize any pre-change short or mixed 8.3 spelling that expands to $Project.
+function Test-OwnedMark([string]$desc) {
+  if ($null -eq $desc) { return $false }
+  if ([String]::Equals($desc, $mark, [StringComparison]::Ordinal)) { return $true }
+  if ($null -eq $linux -and $projectExists -and $desc.StartsWith('conclave-launcher: ', [StringComparison]::Ordinal)) {
+    $stored = $desc.Substring('conclave-launcher: '.Length)
+    if ($stored -and -not $stored.StartsWith('wsl:', [StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $stored -PathType Container)) {
+      $expanded = [Conclave.ShellPath]::Long($stored).TrimEnd('\')
+      if ([String]::Equals($expanded, $Project, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
+  }
+  return $false
+}
+
+# Legacy 8.3 / mixed-spelling icons: deduplicate directories and files by canonical long path so an 8.3 alias of
+# $IconDir never enumerates, deletes, or moves the same file twice. Fail closed if an existing icon folder cannot
+# be enumerated so -Remove never deletes an ownership link before its icons can be inventoried.
+$iconScanError = ''
+function Get-LegacyIcons([object[]]$ownedLinks) {
+  $script:iconScanError = ''
+  $keys = [Collections.Generic.HashSet[string]]::new($legacyKeys, [StringComparer]::Ordinal)
+  $dirs = [Collections.Generic.List[string]]::new()
+  $dirs.Add($IconDir)
+  foreach ($d in $legacyIconDirs) { $dirs.Add($d) }
+  foreach ($link in $ownedLinks) {
+    $desc = $link.Description
+    $iconPath = $link.IconPath
+    if ($desc -and -not [String]::Equals($desc, $mark, [StringComparison]::Ordinal) -and $desc.StartsWith('conclave-launcher: ', [StringComparison]::Ordinal)) {
+      $storedId = $desc.Substring('conclave-launcher: '.Length)
+      $k = Get-IdentityKey $storedId
+      if ($k -ne $key) {
+        [void]$keys.Add($k)
+        if ($iconPath) {
+          $parent = Split-Path $iconPath -Parent
+          if ($parent) { $dirs.Add($parent) }
+        }
+      }
+    }
+  }
+  if ($keys.Count -eq 0) { return @() }
+  $seenDirs = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  $seenFiles = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  $found = [Collections.Generic.List[object]]::new()
+  foreach ($dir in $dirs) {
+    if (-not $dir) { continue }
+    $canonDir = Get-CanonicalPath $dir
+    if (-not $seenDirs.Add($canonDir)) { continue }
+    foreach ($k in $keys) {
+      if ($k -eq $key) { continue }
+      try {
+        $matches = @([IO.Directory]::GetFiles($dir, "launcher-*-$k.ico"))
+      } catch [IO.DirectoryNotFoundException] {
+        break
+      } catch {
+        $script:iconScanError = "the icon folder cannot be read: '$dir' ($($_.Exception.Message))"
+        return @()
+      }
+      foreach ($f in $matches) {
+        if ($seenFiles.Add((Get-CanonicalPath $f))) { $found.Add([IO.FileInfo]::new($f)) }
+      }
+    }
+  }
+  return @($found)
+}
 
 # --- inspection: reads owned links through ShellLink.cs without launching any of them ----------------------------
 if ($Inspect) {
@@ -98,7 +204,7 @@ if ($Inspect) {
     Refuse "the shortcut folder cannot be read: '$ShortcutDir'"
   }
   try {
-    $lnkFiles = @(Get-ChildItem -LiteralPath $ShortcutDir -Filter '*.lnk' -File -ErrorAction Stop)
+    $lnkFiles = @(Get-ChildItem -LiteralPath $ShortcutDir -Filter '*.lnk' -File -Force -ErrorAction Stop)
   } catch {
     Refuse "the shortcut folder cannot be read: '$ShortcutDir' ($($_.Exception.Message))"
   }
@@ -106,7 +212,7 @@ if ($Inspect) {
     $f = $_
     try {
       $l = [Conclave.ShellLink]::Read($f.FullName)
-      if ($l.Description -ceq $mark) {
+      if (Test-OwnedMark $l.Description) {
         [pscustomobject]@{
           Link        = $f.Name
           Target      = $l.Target
@@ -157,7 +263,14 @@ function Get-Owned {
       }
       continue
     }
-    if ($data.Description -ceq $mark) { $file }
+    if (Test-OwnedMark $data.Description) {
+      [pscustomobject]@{
+        FullName    = $file.FullName
+        Name        = $file.Name
+        Description = $data.Description
+        IconPath    = $data.IconPath
+      }
+    }
   }
 }
 
@@ -168,8 +281,25 @@ if ($Remove) {
   if ($unreadableLinks.Count -gt 0) {
     Refuse "could not read '$($unreadableLinks -join "', '")' to check ownership (close whatever holds it and retry)"
   }
+  $icons = [Collections.Generic.List[object]]::new()
+  $seenIcons = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  try {
+    $primaryIcons = @([IO.Directory]::GetFiles($IconDir, "launcher-*-$key.ico"))
+  } catch [IO.DirectoryNotFoundException] {
+    $primaryIcons = @()
+  } catch {
+    Refuse "the icon folder cannot be read: '$IconDir' ($($_.Exception.Message))"
+  }
+  foreach ($file in $primaryIcons) {
+    if ($seenIcons.Add((Get-CanonicalPath $file))) { $icons.Add([IO.FileInfo]::new($file)) }
+  }
+  # Read legacy marks/icon paths from owned links before deleting the links.
+  $legacyFound = @(Get-LegacyIcons $links)
+  if ($iconScanError) { Refuse $iconScanError }
+  foreach ($file in $legacyFound) {
+    if ($seenIcons.Add((Get-CanonicalPath $file.FullName))) { $icons.Add($file) }
+  }
   foreach ($link in $links) { Remove-Item -LiteralPath $link.FullName -Force; "removed: $($link.FullName)" }
-  $icons = @(Get-ChildItem -LiteralPath $IconDir -Filter "launcher-*-$key.ico" -File -ErrorAction Ignore)
   foreach ($file in $icons) { Remove-Item -LiteralPath $file.FullName -Force; "removed: $($file.FullName)" }
   "project-shortcuts: $($links.Count) link(s) and $($icons.Count) icon(s) of $identity removed"
   exit 0
@@ -348,8 +478,21 @@ $moved = [System.Collections.Generic.List[object]]::new()   # (destination, back
 $written = @($plan | ForEach-Object { Split-Path $_.Link -Leaf }) + @($staged | ForEach-Object { Split-Path $_.Temp -Leaf })
 $kept = @($plan | ForEach-Object { Split-Path $_.Icon -Leaf })
 $staleLinks = @($ownedBefore | Where-Object { $written -notcontains $_.Name } | ForEach-Object { $_.FullName })
-$staleIcons = @(Get-ChildItem -LiteralPath $IconDir -Filter "launcher-*-$key.ico" -File -ErrorAction Ignore |
-                Where-Object { $kept -notcontains $_.Name } | ForEach-Object { $_.FullName })
+$staleIconList = [Collections.Generic.List[string]]::new()
+$seenStaleIcons = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+foreach ($f in @(Get-ChildItem -LiteralPath $IconDir -Filter "launcher-*-$key.ico" -File -ErrorAction Ignore | Where-Object { $kept -notcontains $_.Name })) {
+  if ($seenStaleIcons.Add((Get-CanonicalPath $f.FullName))) { $staleIconList.Add($f.FullName) }
+}
+$staleLegacy = @(Get-LegacyIcons $ownedBefore)
+if ($iconScanError) {
+  Unstage
+  "project-shortcuts: $iconScanError; every earlier link and icon is kept"
+  exit 1
+}
+foreach ($f in $staleLegacy) {
+  if ($seenStaleIcons.Add((Get-CanonicalPath $f.FullName))) { $staleIconList.Add($f.FullName) }
+}
+$staleIcons = @($staleIconList)
 $stale = $staleLinks + $staleIcons
 try {
   foreach ($s in $staged) {
@@ -361,7 +504,7 @@ try {
     $entry = [pscustomobject]@{ Dest = $s.Dest; Backup = $backup; Placed = $false }
     $moved.Add($entry)
     # Verify ownership of any link that appeared or changed at a planned destination during staging.
-    if ($s.IsLink -and $backup -and (Get-Mark $backup) -cne $mark) {
+    if ($s.IsLink -and $backup -and -not (Test-OwnedMark (Get-Mark $backup))) {
       throw "'$($s.Dest)' changed during the run and is no longer this project's link"
     }
     Move-Item -LiteralPath $s.Temp -Destination $s.Dest
@@ -372,7 +515,7 @@ try {
     Move-Item -LiteralPath $old -Destination $backup
     $moved.Add([pscustomobject]@{ Dest = $old; Backup = $backup; Placed = $false })
     # Verify ownership of the file actually moved aside before committing its deletion.
-    if ((Get-Mark $backup) -cne $mark) {
+    if (-not (Test-OwnedMark (Get-Mark $backup))) {
       throw "'$old' changed during the run and is no longer this project's link"
     }
   }

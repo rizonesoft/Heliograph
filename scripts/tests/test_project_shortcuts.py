@@ -1071,6 +1071,476 @@ class ProjectShortcutsTest(unittest.TestCase):
         self.assertEqual(wsl_calls[0][7], declared_bash("WordPress"))
         self.assertEqual(wsl_calls[0][8:], ["bash", "python3 scripts/open-dashboard.py"])
 
+    def _write_shell_link(self, link_path, *, target, arguments="", workdir="", description="", icon="", icon_index=0):
+        """Write a real .lnk through scripts/lib/ShellLink.cs for seeding legacy or foreign-mark test fixtures."""
+        cs = str(self.project / "scripts/lib/ShellLink.cs")
+        script = (
+            "$ErrorActionPreference = 'Stop'; "
+            "Add-Type -LiteralPath $env:SL_CS; "
+            "$d = [Conclave.ShellLinkData]::new(); "
+            "$d.Target = $env:SL_TARGET; $d.Arguments = $env:SL_ARGS; $d.WorkingDirectory = $env:SL_WORKDIR; "
+            "$d.Description = $env:SL_DESC; $d.IconPath = $env:SL_ICON; $d.IconIndex = [int]$env:SL_ICON_IDX; "
+            "[Conclave.ShellLink]::Write($env:SL_PATH, $d)"
+        )
+        done = run_tree(
+            [PWSH, "-NoProfile", "-NonInteractive", "-Command", script],
+            timeout=60,
+            env={
+                **os.environ,
+                "SL_CS": cs,
+                "SL_PATH": str(link_path),
+                "SL_TARGET": str(target),
+                "SL_ARGS": arguments,
+                "SL_WORKDIR": str(workdir),
+                "SL_DESC": description,
+                "SL_ICON": str(icon),
+                "SL_ICON_IDX": str(icon_index),
+            },
+        )
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+
+    def test_composed_and_decomposed_unicode_wsl_paths_stay_distinct_across_all_checks(self):
+        nfc_path = "/srv/caf\u00e9"
+        nfd_path = "/srv/cafe\u0301"
+        nfc_proj = self.make_project("proj-nfc", dict(PROFILE, title="Cafe NFC"))
+        nfd_proj = self.make_project("proj-nfd", dict(PROFILE, title="Cafe NFD"))
+        # Create links for both canonically equivalent WSL paths in the same shortcut/icon folders.
+        for proj, wsl_path in ((nfc_proj, nfc_path), (nfd_proj, nfd_path)):
+            done = self.run_script("-Distro", "Ubuntu", "-Project", wsl_path, project=proj)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(self.links(), ["Cafe NFC (Claude).lnk", "Cafe NFD (Claude).lnk"])
+        # -Inspect must keep NFC and NFD distinct (ordinal mark comparison).
+        insp_nfc = self.run_script("-Distro", "Ubuntu", "-Project", nfc_path, "-Inspect", project=nfc_proj)
+        self.assertEqual(insp_nfc.returncode, 0, insp_nfc.stdout + insp_nfc.stderr)
+        self.assertIn("Cafe NFC (Claude).lnk", insp_nfc.stdout)
+        self.assertNotIn("Cafe NFD (Claude).lnk", insp_nfc.stdout)
+        insp_nfd = self.run_script("-Distro", "Ubuntu", "-Project", nfd_path, "-Inspect", project=nfd_proj)
+        self.assertEqual(insp_nfd.returncode, 0, insp_nfd.stdout + insp_nfd.stderr)
+        self.assertIn("Cafe NFD (Claude).lnk", insp_nfd.stdout)
+        self.assertNotIn("Cafe NFC (Claude).lnk", insp_nfd.stdout)
+        # Rerunning NFC must not touch NFD's link (Get-Owned + stale sweep).
+        rerun_nfc = self.run_script("-Distro", "Ubuntu", "-Project", nfc_path, project=nfc_proj)
+        self.assertEqual(rerun_nfc.returncode, 0, rerun_nfc.stdout + rerun_nfc.stderr)
+        self.assertEqual(self.links(), ["Cafe NFC (Claude).lnk", "Cafe NFD (Claude).lnk"])
+        # Staging-race (replacement & stale-link backup checks) with a canonically equivalent foreign Unicode mark.
+        foreign_lnk = self.base / "foreign-nfd.lnk"
+        self._write_shell_link(
+            foreign_lnk,
+            target=str(self.wt_dir / "wt.exe"),
+            description=f"conclave-launcher: wsl:ubuntu:{nfd_path}",
+        )
+        foreign_bytes = foreign_lnk.read_bytes()
+        wrapper_py = self.base / "inject_unicode_race.py"
+        wrapper_py.write_text(
+            "import os, runpy, shutil, sys\n"
+            "args = sys.argv[1:]\n"
+            "if args and args[0] == '-B':\n"
+            "    args = args[1:]\n"
+            "sys.argv = args\n"
+            "try:\n"
+            "    runpy.run_path(args[0], run_name='__main__')\n"
+            "except SystemExit as exc:\n"
+            "    code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)\n"
+            "else:\n"
+            "    code = 0\n"
+            "if code == 0 and 'overlay' in args:\n"
+            "    shutil.copyfile(os.environ['RACE_SRC'], os.environ['RACE_DST'])\n"
+            "sys.exit(code)\n",
+            encoding="utf-8",
+        )
+        wrapper_cmd = self.base / "inject_unicode_race.cmd"
+        wrapper_cmd.write_text(f'@"{sys.executable}" "{wrapper_py}" %*\r\n', encoding="utf-8")
+        # 1. Replacement backup check: foreign NFD link placed at NFC's destination during staging.
+        nfc_link = self.desk / "Cafe NFC (Claude).lnk"
+        race_rep = run_tree(
+            [PWSH, "-NoProfile", "-NonInteractive", "-File", str(nfc_proj / "scripts/project-shortcuts.ps1"),
+             "-Distro", "Ubuntu", "-Project", nfc_path, "-ShortcutDir", str(self.desk), "-IconDir", str(self.icons),
+             "-Wsl", str(self.wsl), "-Python", str(wrapper_cmd)],
+            timeout=120,
+            env=self.env(RACE_SRC=str(foreign_lnk), RACE_DST=str(nfc_link)),
+        )
+        self.assertEqual(race_rep.returncode, 1, race_rep.stdout + race_rep.stderr)
+        self.assertIn("changed during the run and is no longer this project's link", race_rep.stdout)
+        self.assertEqual(nfc_link.read_bytes(), foreign_bytes)
+        self.assertEqual(self.leftovers(), [])
+        # Restore NFC link before testing the stale-link backup check.
+        nfc_link.unlink()
+        self.assertEqual(self.run_script("-Distro", "Ubuntu", "-Project", nfc_path, project=nfc_proj).returncode, 0)
+        # 2. Stale-link backup check: rename NFC title so Cafe NFC (Claude).lnk becomes stale, then swap it with NFD.
+        self.write_profile(nfc_proj, dict(PROFILE, title="Cafe NFC Renamed"))
+        race_stale = run_tree(
+            [PWSH, "-NoProfile", "-NonInteractive", "-File", str(nfc_proj / "scripts/project-shortcuts.ps1"),
+             "-Distro", "Ubuntu", "-Project", nfc_path, "-ShortcutDir", str(self.desk), "-IconDir", str(self.icons),
+             "-Wsl", str(self.wsl), "-Python", str(wrapper_cmd)],
+            timeout=120,
+            env=self.env(RACE_SRC=str(foreign_lnk), RACE_DST=str(nfc_link)),
+        )
+        self.assertEqual(race_stale.returncode, 1, race_stale.stdout + race_stale.stderr)
+        self.assertIn("changed during the run and is no longer this project's link", race_stale.stdout)
+        self.assertEqual(nfc_link.read_bytes(), foreign_bytes)
+        self.assertNotIn("Cafe NFC Renamed (Claude).lnk", self.links())
+        self.assertEqual(self.leftovers(), [])
+        # Restore clean NFC link and verify -Remove removes only NFC, leaving NFD intact.
+        nfc_link.unlink()
+        self.write_profile(nfc_proj, dict(PROFILE, title="Cafe NFC"))
+        self.assertEqual(self.run_script("-Distro", "Ubuntu", "-Project", nfc_path, project=nfc_proj).returncode, 0)
+        rem_nfc = self.run_script("-Distro", "Ubuntu", "-Project", nfc_path, "-Remove", project=nfc_proj)
+        self.assertEqual(rem_nfc.returncode, 0, rem_nfc.stdout + rem_nfc.stderr)
+        self.assertEqual(self.links(), ["Cafe NFD (Claude).lnk"])
+        self.assertEqual(len(list(self.icons.iterdir())), 1)
+        rem_nfd = self.run_script("-Distro", "Ubuntu", "-Project", nfd_path, "-Remove", project=nfd_proj)
+        self.assertEqual(rem_nfd.returncode, 0, rem_nfd.stdout + rem_nfd.stderr)
+        self.assertEqual((self.links(), list(self.icons.iterdir())), ([], []))
+
+    def test_windows_8_3_short_path_shares_identity_and_upgrades_legacy_short_marks(self):
+        long_leaf = "Long Example Project Name"
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetShortPathNameW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32]
+        kernel32.GetShortPathNameW.restype = ctypes.c_uint32
+
+        def short_of(path):
+            buf = ctypes.create_unicode_buffer(1024)
+            n = kernel32.GetShortPathNameW(str(path), buf, len(buf))
+            self.assertGreater(n, 0)
+            return buf.value.rstrip("\\")
+
+        proj = self.make_project(long_leaf, dict(PROFILE, title="Short Path App"))
+        short_path = short_of(proj)
+        long_path = str(proj.resolve()).rstrip("\\")
+        if short_path.lower() == long_path.lower():
+            # Default TEMP may sit on a secondary volume with 8.3 disabled; try the system-drive temp folder.
+            sys_temp = Path(os.environ.get("LOCALAPPDATA", "")) / "Temp"
+            if sys_temp.is_dir():
+                c_tmp = tempfile.TemporaryDirectory(dir=str(sys_temp))
+                self.addCleanup(c_tmp.cleanup)
+                c_proj = Path(c_tmp.name) / long_leaf
+                shutil.copytree(proj, c_proj)
+                proj = c_proj
+                short_path = short_of(proj)
+                long_path = str(proj.resolve()).rstrip("\\")
+        if short_path.lower() == long_path.lower():
+            self.skipTest("no writable volume on this host has 8.3 short names enabled")
+        short_leaf = Path(short_path).name
+        local_appdata = self.base / "localappdata"
+        local_appdata.mkdir()
+        # 1. Create using 8.3 short path with default IconDir (omitting -IconDir): icon lands under long leaf folder.
+        cmd_short = [PWSH, "-NoProfile", "-NonInteractive", "-File", str(proj / "scripts/project-shortcuts.ps1"),
+                     "-Project", short_path, "-ShortcutDir", str(self.desk),
+                     "-Wsl", str(self.wsl), "-Python", sys.executable]
+        done = run_tree(cmd_short, timeout=180, env=self.env(LOCALAPPDATA=str(local_appdata)))
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        link = self.read_named("Short Path App (Claude)")
+        self.assertEqual(link["description"], f"conclave-launcher: {long_path.lower()}")
+        expected_long_icon_dir = local_appdata / long_leaf
+        self.assertTrue(expected_long_icon_dir.is_dir(), list(local_appdata.iterdir()))
+        self.assertEqual(Path(link["icon"]).parent.resolve(), expected_long_icon_dir.resolve())
+        # -Inspect from both long and short spellings sees the same link.
+        for spelling in (long_path, short_path):
+            insp = run_tree(
+                [PWSH, "-NoProfile", "-NonInteractive", "-File", str(proj / "scripts/project-shortcuts.ps1"),
+                 "-Project", spelling, "-ShortcutDir", str(self.desk), "-Inspect",
+                 "-Wsl", str(self.wsl), "-Python", sys.executable],
+                timeout=120, env=self.env(LOCALAPPDATA=str(local_appdata)),
+            )
+            self.assertEqual(insp.returncode, 0, insp.stdout + insp.stderr)
+            self.assertIn("Short Path App (Claude).lnk", insp.stdout)
+        # Clean up before seeding pre-change 8.3 legacy state.
+        rem0 = run_tree(
+            [PWSH, "-NoProfile", "-NonInteractive", "-File", str(proj / "scripts/project-shortcuts.ps1"),
+             "-Project", long_path, "-ShortcutDir", str(self.desk), "-Remove",
+             "-Wsl", str(self.wsl), "-Python", sys.executable],
+            timeout=120, env=self.env(LOCALAPPDATA=str(local_appdata)),
+        )
+        self.assertEqual(rem0.returncode, 0, rem0.stdout + rem0.stderr)
+        self.assertEqual(self.links(), [])
+        self.assertEqual(list(expected_long_icon_dir.glob("*.ico")), [])
+        # 2. Seed pre-change 8.3 short-path mark + legacy icon under short-leaf folder; test -Inspect, upgrade, -Remove.
+        legacy_identity = short_path.lower()
+        legacy_mark = f"conclave-launcher: {legacy_identity}"
+        legacy_key = hashlib.sha256(legacy_identity.encode("utf-8")).hexdigest()[:8]
+        legacy_icon_dir = local_appdata / short_leaf
+        legacy_icon_dir.mkdir(parents=True, exist_ok=True)
+        legacy_icon = legacy_icon_dir / f"launcher-claude-{legacy_key}.ico"
+        legacy_icon.write_bytes(b"legacy-ico")
+        legacy_lnk = self.desk / "Short Path App (Claude).lnk"
+        self._write_shell_link(
+            legacy_lnk, target=str(self.wt_dir / "wt.exe"), workdir=short_path,
+            description=legacy_mark, icon=str(legacy_icon),
+        )
+        insp_leg = run_tree(
+            [PWSH, "-NoProfile", "-NonInteractive", "-File", str(proj / "scripts/project-shortcuts.ps1"),
+             "-Project", long_path, "-ShortcutDir", str(self.desk), "-Inspect",
+             "-Wsl", str(self.wsl), "-Python", sys.executable],
+            timeout=120, env=self.env(LOCALAPPDATA=str(local_appdata)),
+        )
+        self.assertEqual(insp_leg.returncode, 0, insp_leg.stdout + insp_leg.stderr)
+        self.assertIn("Short Path App (Claude).lnk", insp_leg.stdout)
+        self.assertIn(legacy_mark, insp_leg.stdout)
+        # Rerun upgrades mark to canonical long path and sweeps legacy short-key icon.
+        upgrade = run_tree(
+            [PWSH, "-NoProfile", "-NonInteractive", "-File", str(proj / "scripts/project-shortcuts.ps1"),
+             "-Project", long_path, "-ShortcutDir", str(self.desk),
+             "-Wsl", str(self.wsl), "-Python", sys.executable],
+            timeout=180, env=self.env(LOCALAPPDATA=str(local_appdata)),
+        )
+        self.assertEqual(upgrade.returncode, 0, upgrade.stdout + upgrade.stderr)
+        upgraded = self.read_named("Short Path App (Claude)")
+        self.assertEqual(upgraded["description"], f"conclave-launcher: {long_path.lower()}")
+        self.assertFalse(legacy_icon.exists(), "legacy 8.3 icon must be swept after upgrade")
+        # 3. Re-seed pre-change 8.3 link + legacy icon and verify -Remove removes both cleanly.
+        legacy_icon_dir.mkdir(parents=True, exist_ok=True)
+        legacy_icon.write_bytes(b"legacy-ico-2")
+        self._write_shell_link(
+            legacy_lnk, target=str(self.wt_dir / "wt.exe"), workdir=short_path,
+            description=legacy_mark, icon=str(legacy_icon),
+        )
+        rem_leg = run_tree(
+            [PWSH, "-NoProfile", "-NonInteractive", "-File", str(proj / "scripts/project-shortcuts.ps1"),
+             "-Project", long_path, "-ShortcutDir", str(self.desk), "-Remove",
+             "-Wsl", str(self.wsl), "-Python", sys.executable],
+            timeout=120, env=self.env(LOCALAPPDATA=str(local_appdata)),
+        )
+        self.assertEqual(rem_leg.returncode, 0, rem_leg.stdout + rem_leg.stderr)
+        self.assertEqual(self.links(), [])
+        self.assertFalse(legacy_icon.exists(), "legacy 8.3 icon must be removed by -Remove")
+        self.assertEqual(list(expected_long_icon_dir.glob("*.ico")), [])
+        # 4. Mixed short-parent + long-leaf legacy mark (e.g. C:\...\TMPXXX~1\Long Example Project Name) and
+        #    8.3-aliased localappdata directory (where long leaf and short leaf resolve to the same physical folder).
+        mixed_parent = str(Path(short_path).parent)
+        mixed_path = f"{mixed_parent}\\{long_leaf}"
+        if mixed_path.lower() != long_path.lower() and mixed_path.lower() != short_path.lower():
+            mixed_id = mixed_path.lower()
+            mixed_mark = f"conclave-launcher: {mixed_id}"
+            mixed_key = hashlib.sha256(mixed_id.encode("utf-8")).hexdigest()[:8]
+            # Put localappdata on the same 8.3-enabled volume as proj so expected_long_icon_dir gets an 8.3 alias.
+            same_vol_appdata = proj.parent / "appdata_83"
+            same_vol_long_dir = same_vol_appdata / long_leaf
+            same_vol_long_dir.mkdir(parents=True, exist_ok=True)
+            mixed_icon = same_vol_long_dir / f"launcher-claude-{mixed_key}.ico"
+            mixed_icon.write_bytes(b"mixed-legacy-ico")
+            self._write_shell_link(
+                legacy_lnk, target=str(self.wt_dir / "wt.exe"), workdir=mixed_path,
+                description=mixed_mark, icon=str(mixed_icon),
+            )
+            insp_mix = run_tree(
+                [PWSH, "-NoProfile", "-NonInteractive", "-File", str(proj / "scripts/project-shortcuts.ps1"),
+                 "-Project", long_path, "-ShortcutDir", str(self.desk), "-Inspect",
+                 "-Wsl", str(self.wsl), "-Python", sys.executable],
+                timeout=120, env=self.env(LOCALAPPDATA=str(same_vol_appdata)),
+            )
+            self.assertEqual(insp_mix.returncode, 0, insp_mix.stdout + insp_mix.stderr)
+            self.assertIn("Short Path App (Claude).lnk", insp_mix.stdout)
+            self.assertIn(mixed_mark, insp_mix.stdout)
+            # Upgrade must not fail with duplicate-icon move when long and short icon dirs alias the same folder.
+            up_mix = run_tree(
+                [PWSH, "-NoProfile", "-NonInteractive", "-File", str(proj / "scripts/project-shortcuts.ps1"),
+                 "-Project", long_path, "-ShortcutDir", str(self.desk),
+                 "-Wsl", str(self.wsl), "-Python", sys.executable],
+                timeout=180, env=self.env(LOCALAPPDATA=str(same_vol_appdata)),
+            )
+            self.assertEqual(up_mix.returncode, 0, up_mix.stdout + up_mix.stderr)
+            self.assertFalse(mixed_icon.exists(), "mixed-spelling legacy icon must be swept after upgrade")
+            # 4b. Re-seed mixed icon + link in the aliased folder (same_vol_long_dir, where long and short names
+            #     alias the same physical directory) and verify -Remove does not delete the same file twice.
+            mixed_icon.write_bytes(b"mixed-legacy-ico-2")
+            self._write_shell_link(
+                legacy_lnk, target=str(self.wt_dir / "wt.exe"), workdir=mixed_path,
+                description=mixed_mark, icon=str(mixed_icon),
+            )
+            rem_alias = run_tree(
+                [PWSH, "-NoProfile", "-NonInteractive", "-File", str(proj / "scripts/project-shortcuts.ps1"),
+                 "-Project", long_path, "-ShortcutDir", str(self.desk), "-Remove",
+                 "-Wsl", str(self.wsl), "-Python", sys.executable],
+                timeout=120, env=self.env(LOCALAPPDATA=str(same_vol_appdata)),
+            )
+            self.assertEqual(rem_alias.returncode, 0, rem_alias.stdout + rem_alias.stderr)
+            self.assertEqual(self.links(), [])
+            self.assertFalse(mixed_icon.exists())
+            self.assertEqual(list(same_vol_long_dir.glob("*.ico")), [])
+            # 4c. Separate legacy folder (distinct from primary IconDir): verify ACL (RD,RA) denial refuses
+            #     -Remove before deleting any link, and restoring access lets -Remove clean up both link and icon.
+            sep_legacy_dir = proj.parent / "separate_legacy_icons"
+            sep_legacy_dir.mkdir(parents=True, exist_ok=True)
+            sep_mixed_icon = sep_legacy_dir / f"launcher-claude-{mixed_key}.ico"
+            sep_mixed_icon.write_bytes(b"mixed-legacy-ico-3")
+            self._write_shell_link(
+                legacy_lnk, target=str(self.wt_dir / "wt.exe"), workdir=mixed_path,
+                description=mixed_mark, icon=str(sep_mixed_icon),
+            )
+            user = os.environ.get("USERNAME", "")
+            self.assertTrue(user, "USERNAME must be set on Windows")
+            deny = run_tree(["icacls", str(sep_legacy_dir), "/deny", f"{user}:(RD,RA)"], timeout=30)
+            self.assertEqual(deny.returncode, 0, deny.stdout + deny.stderr)
+            try:
+                denied = run_tree(
+                    [PWSH, "-NoProfile", "-NonInteractive", "-File", str(proj / "scripts/project-shortcuts.ps1"),
+                     "-Project", long_path, "-ShortcutDir", str(self.desk), "-Remove",
+                     "-Wsl", str(self.wsl), "-Python", sys.executable],
+                    timeout=120, env=self.env(LOCALAPPDATA=str(same_vol_appdata)),
+                )
+                self.assertEqual(denied.returncode, 1, denied.stdout + denied.stderr)
+                self.assertIn("the icon folder cannot be read", denied.stdout)
+                self.assertEqual(self.links(), ["Short Path App (Claude).lnk"])
+            finally:
+                run_tree(["icacls", str(sep_legacy_dir), "/remove:d", user], timeout=30)
+            rem_mix = run_tree(
+                [PWSH, "-NoProfile", "-NonInteractive", "-File", str(proj / "scripts/project-shortcuts.ps1"),
+                 "-Project", long_path, "-ShortcutDir", str(self.desk), "-Remove",
+                 "-Wsl", str(self.wsl), "-Python", sys.executable],
+                timeout=120, env=self.env(LOCALAPPDATA=str(same_vol_appdata)),
+            )
+            self.assertEqual(rem_mix.returncode, 0, rem_mix.stdout + rem_mix.stderr)
+            self.assertEqual(self.links(), [])
+            self.assertFalse(sep_mixed_icon.exists())
+
+    def test_remove_refuses_when_icon_folder_denies_read_and_attributes_and_recovers_on_restore(self):
+        # Independent of 8.3 availability: denying both RD (list) and RA (read attributes) on the icon directory
+        # must refuse -Remove before deleting any link, and restoring access must let -Remove finish cleanly.
+        done = self.run_script()
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(self.links(), ["Example Site (Claude).lnk"])
+        self.assertEqual(len(list(self.icons.iterdir())), 1)
+        user = os.environ.get("USERNAME", "")
+        self.assertTrue(user, "USERNAME must be set on Windows")
+        deny = run_tree(["icacls", str(self.icons), "/deny", f"{user}:(RD,RA)"], timeout=30)
+        self.assertEqual(deny.returncode, 0, deny.stdout + deny.stderr)
+        try:
+            denied = self.run_script("-Remove")
+            self.assertEqual(denied.returncode, 1, denied.stdout + denied.stderr)
+            self.assertIn("the icon folder cannot be read", denied.stdout)
+            self.assertEqual(self.links(), ["Example Site (Claude).lnk"])
+        finally:
+            run_tree(["icacls", str(self.icons), "/remove:d", user], timeout=30)
+        restored = self.run_script("-Remove")
+        self.assertEqual(restored.returncode, 0, restored.stdout + restored.stderr)
+        self.assertEqual((self.links(), list(self.icons.iterdir())), ([], []))
+        # Also verify a non-directory path at -IconDir (where Directory.Exists returns false and GetFiles throws IOException).
+        self.assertEqual(self.run_script().returncode, 0)
+        blocked_file = self.base / "blocked_icon_path"
+        blocked_file.write_text("not a dir", encoding="utf-8")
+        blocked = self.run_script("-Remove", icons=blocked_file)
+        self.assertEqual(blocked.returncode, 1, blocked.stdout + blocked.stderr)
+        self.assertIn("the icon folder cannot be read", blocked.stdout)
+        self.assertEqual(self.links(), ["Example Site (Claude).lnk"])
+        blocked_file.unlink()
+        self.assertEqual(self.run_script("-Remove").returncode, 0)
+        self.assertEqual((self.links(), list(self.icons.iterdir())), ([], []))
+        # Independent of 8.3 availability: exercise Get-LegacyIcons on a separate legacy icon directory (distinct from
+        # readable primary self.icons) using a non-canonical case spelling that expands to self.project.
+        long_path = str(self.project.resolve()).rstrip("\\")
+        alt_id = long_path.upper()
+        alt_mark = f"conclave-launcher: {alt_id}"
+        alt_key = hashlib.sha256(alt_id.encode("utf-8")).hexdigest()[:8]
+        sep_dir = self.base / "separate_legacy_icons_standalone"
+        sep_dir.mkdir(parents=True, exist_ok=True)
+        sep_ico = sep_dir / f"launcher-claude-{alt_key}.ico"
+        sep_ico.write_bytes(b"sep-legacy-ico")
+        sep_lnk = self.desk / "Example Site (Claude).lnk"
+        self._write_shell_link(
+            sep_lnk, target=str(self.wt_dir / "wt.exe"), workdir=long_path,
+            description=alt_mark, icon=str(sep_ico),
+        )
+        deny_sep = run_tree(["icacls", str(sep_dir), "/deny", f"{user}:(RD,RA)"], timeout=30)
+        self.assertEqual(deny_sep.returncode, 0, deny_sep.stdout + deny_sep.stderr)
+        try:
+            denied_sep = self.run_script("-Remove")
+            self.assertEqual(denied_sep.returncode, 1, denied_sep.stdout + denied_sep.stderr)
+            self.assertIn("the icon folder cannot be read", denied_sep.stdout)
+            self.assertEqual(self.links(), ["Example Site (Claude).lnk"])
+        finally:
+            run_tree(["icacls", str(sep_dir), "/remove:d", user], timeout=30)
+        ok_sep = self.run_script("-Remove")
+        self.assertEqual(ok_sep.returncode, 0, ok_sep.stdout + ok_sep.stderr)
+        self.assertEqual(self.links(), [])
+        self.assertFalse(sep_ico.exists())
+        # Separate legacy non-directory path (Directory.Exists returns false, GetFiles throws IOException in Get-LegacyIcons).
+        blocked_leg = self.base / "blocked_legacy_icon_path"
+        blocked_leg.write_text("not a dir", encoding="utf-8")
+        self._write_shell_link(
+            sep_lnk, target=str(self.wt_dir / "wt.exe"), workdir=long_path,
+            description=alt_mark, icon=str(blocked_leg / f"launcher-claude-{alt_key}.ico"),
+        )
+        denied_leg_file = self.run_script("-Remove")
+        self.assertEqual(denied_leg_file.returncode, 1, denied_leg_file.stdout + denied_leg_file.stderr)
+        self.assertIn("the icon folder cannot be read", denied_leg_file.stdout)
+        self.assertEqual(self.links(), ["Example Site (Claude).lnk"])
+        blocked_leg.unlink()
+        ok_leg_file = self.run_script("-Remove")
+        self.assertEqual(ok_leg_file.returncode, 0, ok_leg_file.stdout + ok_leg_file.stderr)
+        self.assertEqual(self.links(), [])
+
+    def test_relative_icon_dir_resolves_against_powershell_location(self):
+        # Independent of 8.3 availability: relative -IconDir must resolve against PowerShell's Set-Location, not .NET CWD.
+        rel_base = self.base / "rel_location"
+        rel_icons = rel_base / "rel-icons"
+        rel_icons.mkdir(parents=True, exist_ok=True)
+        long_path = str(self.project.resolve()).rstrip("\\")
+        long_key = hashlib.sha256(long_path.lower().encode("utf-8")).hexdigest()[:8]
+        rel_ico = rel_icons / f"launcher-claude-{long_key}.ico"
+        rel_ico.write_bytes(b"rel-ico")
+        ps_rel = (
+            "Set-Location -LiteralPath $env:REL_BASE; "
+            "& $env:REL_SCRIPT -Project $env:REL_PROJ "
+            "-ShortcutDir $env:REL_DESK -IconDir 'rel-icons' -Remove "
+            "-Wsl $env:REL_WSL -Python $env:REL_PY"
+        )
+        rem_rel = run_tree(
+            [PWSH, "-NoProfile", "-NonInteractive", "-Command", ps_rel], timeout=120,
+            env=self.env(REL_BASE=str(rel_base), REL_SCRIPT=str(self.project / "scripts/project-shortcuts.ps1"),
+                         REL_PROJ=long_path, REL_DESK=str(self.desk), REL_WSL=str(self.wsl), REL_PY=sys.executable),
+        )
+        self.assertEqual(rem_rel.returncode, 0, rem_rel.stdout + rem_rel.stderr)
+        self.assertFalse(rel_ico.exists(), "relative -IconDir must resolve against PowerShell Set-Location")
+
+    def test_icon_dir_provider_refuses_non_filesystem_and_accepts_provider_qualified_filesystem(self):
+        # Non-FileSystem PowerShell provider path (e.g. HKCU:\Software) must refuse with exit 1 naming -IconDir
+        # and filesystem, writing nothing to either the shortcut folder or the working directory.
+        cwd_dir = self.base / "provider_cwd"
+        cwd_dir.mkdir()
+        desk_existed_before = self.desk.exists()
+        desk_before = sorted(p.name for p in self.desk.iterdir()) if desk_existed_before else None
+        refused = run_tree(
+            [PWSH, "-NoProfile", "-NonInteractive", "-File", str(self.project / "scripts/project-shortcuts.ps1"),
+             "-ShortcutDir", str(self.desk), "-IconDir", r"HKCU:\Software",
+             "-Wsl", str(self.wsl), "-Python", sys.executable],
+            timeout=120, cwd=str(cwd_dir), env=self.env(),
+        )
+        self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+        self.assertIn("-IconDir", refused.stdout)
+        self.assertIn("filesystem", refused.stdout.lower())
+        self.assertEqual(self.desk.exists(), desk_existed_before, "non-filesystem -IconDir must not create ShortcutDir")
+        if desk_existed_before:
+            self.assertEqual(sorted(p.name for p in self.desk.iterdir()), desk_before)
+        self.assertEqual(list(cwd_dir.iterdir()), [], "non-filesystem -IconDir must not create folders in CWD")
+        # Valid provider-qualified FileSystem path must be accepted cleanly.
+        fs_icons = self.base / "fs_provider_icons"
+        ok = run_tree(
+            [PWSH, "-NoProfile", "-NonInteractive", "-File", str(self.project / "scripts/project-shortcuts.ps1"),
+             "-ShortcutDir", str(self.desk), "-IconDir", f"Microsoft.PowerShell.Core\\FileSystem::{fs_icons}",
+             "-Wsl", str(self.wsl), "-Python", sys.executable],
+            timeout=120, cwd=str(cwd_dir), env=self.env(),
+        )
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        self.assertEqual(self.links(), ["Example Site (Claude).lnk"])
+        self.assertEqual(len(list(fs_icons.glob("*.ico"))), 1)
+
+    def test_inspect_includes_hidden_owned_link_and_excludes_hidden_foreign_link(self):
+        done = self.run_script()
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        owned_lnk = self.desk / "Example Site (Claude).lnk"
+        foreign_lnk = self.desk / "Other Project (Claude).lnk"
+        self._write_shell_link(
+            foreign_lnk, target=str(self.wt_dir / "wt.exe"),
+            description="conclave-launcher: c:\\other-hidden-project",
+        )
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.assertTrue(kernel32.SetFileAttributesW(str(owned_lnk), 0x02))
+        self.assertTrue(kernel32.SetFileAttributesW(str(foreign_lnk), 0x02))
+        insp = self.run_script("-Inspect")
+        self.assertEqual(insp.returncode, 0, insp.stdout + insp.stderr)
+        self.assertIn("Example Site (Claude).lnk", insp.stdout)
+        self.assertNotIn("Other Project (Claude).lnk", insp.stdout)
+
 
 
 @unittest.skipUnless(BASH, "the shell tests need a real bash (Git's on Windows)")

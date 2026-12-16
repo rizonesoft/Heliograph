@@ -15,7 +15,16 @@
   "needs": [
     "wsl-windows-interop",
     "dotnet-windows",
-    "operator"
+    "operator",
+    "windows-host",
+    "arm64-host",
+    "display-session",
+    "office",
+    "libreoffice",
+    "store-account",
+    "attended",
+    "owner-decision",
+    "third-party"
   ],
   "probes": {
     "wsl-windows-interop": [
@@ -27,6 +36,16 @@
       "sh",
       "-c",
       "command -v dotnet.exe >/dev/null 2>&1 && dotnet.exe --list-sdks 2>/dev/null | grep -q '^11\\.'"
+    ],
+    "windows-host": [
+      "python3",
+      "tools/windows_host.py",
+      "windows"
+    ],
+    "display-session": [
+      "python3",
+      "tools/windows_host.py",
+      "desktop"
     ]
   }
 }

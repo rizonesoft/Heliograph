@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import hashlib
 import importlib.util
 import json
 import locale
@@ -51,11 +52,15 @@ MARKER = "build/unattended-run.json"
 # their own, the id the run's guard records (None until then).
 # `start_commit` and `run_started` are the run's baseline (HEAD and the time of its fresh start, both kept by a resume,
 # where `started` is the resume's own time) and `ship_limit` its bound (`start --ships N`, None when unbounded).
-MARKER_KEYS = ("session", "agent_session", "tmux_session", "heartbeat_session", "agent", "pgid", "started", "resumed",
-               "start_commit", "run_started", "ship_limit")
+MARKER_KEYS = ("session", "agent_session", "tmux_session", "heartbeat_session", "agent", "model",
+               "writer", "writer_model", "pgid", "started", "resumed", "start_commit", "run_started",
+               "ship_limit", "tmux_socket")
 # Keys a marker written before them lacks, read as unknown: the agent session before D02 T02 §6, the baseline and the
-# bound before D02 T02 §8 (such a run is unbounded, and the heartbeat's first look is its baseline).
-LEGACY_KEYS = ("agent_session", "start_commit", "run_started", "ship_limit")
+# bound before D02 T02 §8 (such a run is unbounded, and the heartbeat's first look is its baseline), the model before
+# D00 T06 §2, and writer/writer_model before D00 T06 §8.
+# The socket before 2026-11-30 (None: the operator's default tmux server, where the kit then ran its runs).
+LEGACY_KEYS = ("agent_session", "model", "writer", "writer_model", "start_commit", "run_started", "ship_limit",
+               "tmux_socket")
 GUARD = "build/claude-campaign-guard.json"
 HEALTH = "build/unattended-health.json"  # written by the heartbeat on every tick
 # What unattended-shortcut.ps1 last wrote (D02 T02 §12): its arguments, for -Refresh, and each link's command, which
@@ -81,9 +86,57 @@ HISTORY_LIMIT = 50000
 ATTENDED_SECONDS = 15 * 60
 INSIDE = "CONCLAVE_UNATTENDED_RUN"  # set inside the run, so a run cannot stop itself
 AUTOMATION = "CONCLAVE_AUTOMATION"  # set by the automations kit for a scheduled task: no run starts under it
+HAVE_ENV = "CONCLAVE_HAVE"
+ROOT_ENV = "CONCLAVE_UNATTENDED_ROOT"
+UNATTENDED_STRIPPED_NEEDS = frozenset({"attended", "production"})
+
+
+def _resolved_root(root: Path) -> str:
+    return str(root.resolve())
+
+
+def sanitize_conclave_have(raw: str | None) -> str:
+    """Strip attended and production capabilities from a comma-separated CONCLAVE_HAVE value while preserving all others."""
+    if not raw:
+        return ""
+    kept = [
+        token.strip()
+        for token in raw.split(",")
+        if token.strip() and token.strip().lower() not in UNATTENDED_STRIPPED_NEEDS
+    ]
+    return ",".join(kept)
+
+
+def _tmux_global_env(var: str) -> str | None:
+    """Read `var` from the tmux server's global environment when a server is running, else None.
+    Raises `RunError` if tmux fails unexpectedly (for example on timeout) rather than silently dropping capabilities."""
+    if os.name == "nt":
+        return None
+    shown = tmux("show-environment", "-g", var)
+    if shown.returncode != 0:
+        detail = (shown.stderr or shown.stdout or "").lower()
+        if shown.returncode == 1 and any(
+            msg in detail for msg in ("no server running", "can't find", "unknown variable", "no such file", "error connecting")
+        ):
+            return None
+        raise RunError(f"could not read tmux global {var}: {(shown.stderr or shown.stdout).strip()[-200:] or f'exit {shown.returncode}'}")
+    line = shown.stdout.strip()
+    if not line or line.startswith("-") or "=" not in line:
+        return None
+    return line.partition("=")[2]
+
+
+def effective_conclave_have(env: dict[str, str] | None = None) -> str:
+    """Compute the sanitized CONCLAVE_HAVE for an unattended child: shell value wins when present (including ''),
+    otherwise fall back to sanitizing the tmux server's global CONCLAVE_HAVE so valid server capabilities survive."""
+    source = os.environ if env is None else env
+    if HAVE_ENV in source:
+        return sanitize_conclave_have(source[HAVE_ENV])
+    return sanitize_conclave_have(_tmux_global_env(HAVE_ENV))
 # Every process of a run carries this in its environment (inherited even by one that starts its own session, such as
 # a reviewer the dispatcher detaches), so a stop or a resume finds and ends the whole run, not only its group.
 TAG = "CONCLAVE_UNATTENDED_TAG"
+WRITER_MODEL_ENV = "CONCLAVE_WRITER_MODEL"
 # The preflight's own checks (git, the guard self-test, Codex trust), on top of the profile's checks' own timeouts.
 PREFLIGHT_SLACK_SECONDS = 900
 STOP_GRACE_SECONDS = 10
@@ -100,6 +153,8 @@ STOP_LOCK_WAIT_SECONDS = 5
 # The run `stop` ended, kept in the heartbeat's tmux session environment (memory, no disk): the heartbeat records
 # that end when `stop` could not, and keeps trying until the disk takes it.
 STOPPED = "CONCLAVE_UNATTENDED_STOPPED"
+STOPPED_WRITER = "CONCLAVE_UNATTENDED_STOPPED_WRITER"
+STOPPED_MODEL = "CONCLAVE_UNATTENDED_STOPPED_MODEL"
 STOP_REASON = "stopped by the operator"
 # How long a started or resumed agent must stay up to count as started.
 STARTUP_SECONDS = float(os.environ.get("CONCLAVE_STARTUP_GRACE") or 10)
@@ -130,12 +185,12 @@ lib = _load("unattended_lib", HERE / "lib" / "unattended.py")
 
 def tmux(*args: str, check: bool = False) -> subprocess.CompletedProcess:
     try:
-        done = subprocess.run(["tmux", *args], capture_output=True, text=True, timeout=30,
+        done = subprocess.run(lib.tmux_command(*args), capture_output=True, text=True, timeout=30,
                               creationflags=lib.windowless())
     except (OSError, subprocess.SubprocessError) as exc:
         if check:
             raise RunError(f"tmux {args[0]} could not run: {exc}") from None
-        return subprocess.CompletedProcess(["tmux", *args], -1, stdout="", stderr=str(exc))
+        return subprocess.CompletedProcess(lib.tmux_command(*args), -1, stdout="", stderr=str(exc))
     if check and done.returncode != 0:
         raise RunError(f"tmux {args[0]} failed: {(done.stderr or done.stdout).strip()[-300:]}")
     return done
@@ -165,10 +220,27 @@ def read_marker(root: Path) -> tuple[dict | None, str | None]:
     except (OSError, ValueError) as exc:
         return None, f"{MARKER} cannot be read ({exc})"
     if isinstance(data, dict) and set(MARKER_KEYS) - set(LEGACY_KEYS) <= set(data) <= set(MARKER_KEYS):
+        has_writer = "writer" in data
+        has_writer_model = "writer_model" in data
+        if has_writer != has_writer_model:
+            return None, f"{MARKER} must hold both writer and writer_model or neither"
+        if has_writer:
+            if not (isinstance(data["writer"], str) and data["writer"] and not any(c.isspace() for c in data["writer"])):
+                return None, f"{MARKER} holds a writer that is not a writer name"
+            if not (isinstance(data["writer_model"], str) and data["writer_model"]
+                    and not any(c.isspace() for c in data["writer_model"])):
+                return None, f"{MARKER} holds a writer_model that is not a model id"
+            if data["writer"] != data.get("agent"):
+                return None, f"{MARKER} writer {data['writer']!r} disagrees with agent {data.get('agent')!r}"
+            if data["writer_model"] != data.get("model"):
+                return None, f"{MARKER} writer_model {data['writer_model']!r} disagrees with model {data.get('model')!r}"
         if "agent_session" not in data:
             # Before D02 T02 §6 the tag was Claude Code's session and the only agent was Claude.
             data = {**data, "agent_session": data.get("session") if data.get("agent") == "claude" else None}
         data = {**{key: None for key in LEGACY_KEYS}, **data}
+        if not has_writer:
+            data["writer"] = data["agent"]
+            data["writer_model"] = data["model"]
     if not isinstance(data, dict) or set(data) != set(MARKER_KEYS):
         return None, f"{MARKER} does not hold {', '.join(MARKER_KEYS)}"
     if data["start_commit"] is not None and not (isinstance(data["start_commit"], str)
@@ -185,6 +257,8 @@ def read_marker(root: Path) -> tuple[dict | None, str | None]:
         return None, f"{MARKER} holds no process group"
     if data["agent_session"] is not None and not (isinstance(data["agent_session"], str) and data["agent_session"]):
         return None, f"{MARKER} holds an agent session that is not a session id"
+    if data["model"] is not None and not (isinstance(data["model"], str) and data["model"] and not any(c.isspace() for c in data["model"])):
+        return None, f"{MARKER} holds a model that is not a model id"
     return data, None
 
 
@@ -229,15 +303,14 @@ def agent_command(root: Path, profile: dict, tag: str, resume_id: str | None) ->
         return ["codex", *options, "--", prompt]
     if agent == "agy":
         # Antigravity's flags take `--name=value`; --prompt-interactive runs the prompt and keeps the session open.
-        # Orchestrator models manage reasoning effort across phases internally and reject --effort.
+        # Checked on agy 1.5.20: plain models carry their effort in the model name (`-<effort>`) and reject --effort,
+        # and Orchestrator models manage effort internally (effort must be null). Never pass --effort to agy.
         if lib.is_agy_orchestrator(model):
             if effort is not None:
                 raise RunError(f"model {model!r} manages its own effort and rejects --effort")
-            argv = ["agy", f"--model={model}"]
-        else:
-            if not isinstance(effort, str) or not effort.strip():
-                raise RunError(f"model {model!r} on 'agy' requires a non-empty effort")
-            argv = ["agy", f"--model={model}", f"--effort={effort}"]
+        elif not isinstance(effort, str) or not effort.strip():
+            raise RunError(f"model {model!r} on 'agy' requires a non-empty effort")
+        argv = ["agy", f"--model={model}"]
         if resume_id:
             argv.append(f"--conversation={resume_id}")
         if skip:
@@ -258,11 +331,14 @@ def run_preflight(root: Path, resume_session: str | None, profile: dict, out) ->
     # Its profile checks run in sessions of their own, outside its group: the tag reaches them all.
     tag = f"preflight-{uuid.uuid4()}"
     hung = []  # the launcher's window closed: the checks run in sessions its hangup does not reach, so they are ended here
-    previous = signal.getsignal(signal.SIGHUP)
+    previous = signal.getsignal(signal.SIGHUP) if hasattr(signal, "SIGHUP") else None
     if previous == signal.SIG_DFL:
         signal.signal(signal.SIGHUP, lambda *_: hung.append(True))
+    sanitized_have = effective_conclave_have()
     proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            start_new_session=True, env={**os.environ, TAG: tag}, creationflags=lib.windowless())
+                            start_new_session=True,
+                            env={**os.environ, INSIDE: "1", TAG: tag, HAVE_ENV: sanitized_have},
+                            creationflags=lib.windowless())
     deadline = time.monotonic() + limit
     spoken = locale.getpreferredencoding(False)  # the preflight's own output encoding
     pending, overran = b"", False
@@ -294,7 +370,7 @@ def run_preflight(root: Path, resume_session: str | None, profile: dict, out) ->
         _end_preflight(proc, tag)
         raise
     finally:
-        if previous == signal.SIG_DFL:
+        if previous == signal.SIG_DFL and hasattr(signal, "SIGHUP"):
             signal.signal(signal.SIGHUP, previous)
     if overran or hung:
         _end_preflight(proc, tag)
@@ -316,6 +392,196 @@ def _alive(name: str) -> bool | None:
     return lib.tmux_session_exists(name)
 
 
+def _parse_created_ref(stdout: str) -> tuple[str, str] | None:
+    for line in stdout.splitlines():
+        parts = line.strip().split("\t")
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].startswith("$") and parts[1][1:].isdigit():
+            return parts[0], parts[1]
+    return None
+
+
+def _tmux_session_id(name: str) -> tuple[str, tuple[str, str] | None, str | None]:
+    """Resolve a tmux session name to its server-scoped `(server_pid, $N)` identity.
+    Returns ('absent', None, None), ('present', (server_pid, sid), None), or ('error', None, reason)."""
+    listed = tmux("list-sessions", "-F", "#{pid}\t#{session_name}\t#{session_id}")
+    if listed.returncode < 0:
+        err = (listed.stderr or listed.stdout or "").strip()
+        return "error", None, err or f"tmux list-sessions could not run (exit {listed.returncode})"
+    if listed.returncode != 0:
+        err = (listed.stderr or listed.stdout or "").strip()
+        low = err.lower()
+        if ("permission denied" not in low and "operation not permitted" not in low
+                and ("no server running" in low or "no sessions" in low or "no such file or directory" in low)):
+            return "absent", None, None
+        return "error", None, err or f"tmux list-sessions exited {listed.returncode}"
+    for raw in listed.stdout.splitlines():
+        parts = raw.split("\t")
+        if len(parts) < 3:
+            continue
+        server_pid, sid = parts[0].strip(), parts[-1].strip()
+        sess_name = "\t".join(parts[1:-1])
+        if sess_name == name and server_pid.isdigit() and sid.startswith("$") and sid[1:].isdigit():
+            return "present", (server_pid, sid), None
+    return "absent", None, None
+
+
+def _inspect_session(name: str) -> tuple[str, tuple[str, str] | None, str | None]:
+    """Inspect a tmux session by name and read its CONCLAVE_UNATTENDED_ROOT using its immutable session_id.
+    Returns ('absent', None, None), ('present', (server_pid, sid), recorded_root_or_none), or ('error', ref, reason)."""
+    state, ref, reason = _tmux_session_id(name)
+    if state != "present" or not ref:
+        return state, ref, reason
+    _server_pid, sid = ref
+    shown = tmux("show-environment", "-t", sid, ROOT_ENV)
+    if shown.returncode < 0:
+        err = (shown.stderr or shown.stdout or "").strip()
+        return "error", ref, err or f"tmux show-environment could not run (exit {shown.returncode})"
+    if shown.returncode == 0:
+        line = shown.stdout.rstrip("\r\n")
+        prefix = f"{ROOT_ENV}="
+        if line.startswith(prefix):
+            val = line[len(prefix):]
+            return "present", ref, (val or None)
+        if line == f"-{ROOT_ENV}":
+            return "present", ref, None
+        return "error", ref, f"unexpected show-environment output: {line!r}"
+    err = (shown.stderr or shown.stdout or "").strip()
+    low = err.lower()
+    if "unknown variable" in low:
+        return "present", ref, None
+    if ("permission denied" not in low and "operation not permitted" not in low
+            and ("can't find session" in low or "no server running" in low or "no such file or directory" in low)):
+        return "absent", None, None
+    return "error", ref, err or f"tmux show-environment exited {shown.returncode}"
+
+
+def _tmux_guarded_kill(ref: tuple[str, str], name: str, out) -> bool:
+    """Kill tmux session `sid` only if the tmux server PID still matches `server_pid`.
+    Returns True if killed or already gone (including server restart); False if kill failed while session may survive."""
+    server_pid, sid = ref
+    res = tmux("if-shell", "-F", f"#{{==:#{{pid}},{server_pid}}}",
+               f"kill-session -t {sid}", "display-message -p __SERVER_MISMATCH__")
+    if res.returncode < 0:
+        err = (res.stderr or res.stdout or "").strip()
+        print(f"stop: failed to kill tmux session {name} ({sid}): {err or f'exit {res.returncode}'}", file=out)
+        return False
+    if res.returncode == 0:
+        return True
+    err = (res.stderr or res.stdout or "").strip()
+    low = err.lower()
+    if ("permission denied" not in low and "operation not permitted" not in low
+            and ("can't find session" in low or "no server running" in low or "no such file or directory" in low)):
+        return True
+    print(f"stop: failed to kill tmux session {name} ({sid}): {err or f'exit {res.returncode}'}", file=out)
+    return False
+
+
+def _tmux_guarded_setenv(ref: tuple[str, str], var: str, value: str) -> bool:
+    """Set `var=value` on tmux session `sid` only if the tmux server PID still matches `server_pid`."""
+    server_pid, sid = ref
+    res = tmux("if-shell", "-F", f"#{{==:#{{pid}},{server_pid}}}",
+               f"set-environment -t {sid} {var} {shlex.quote(value)}", "display-message -p __SERVER_MISMATCH__")
+    return res.returncode == 0 and "__SERVER_MISMATCH__" not in res.stdout
+
+
+def _publish_stopped_env(ref: tuple[str, str], stopped: str, writer: str | None = None,
+                         model: str | None = None) -> str | None:
+    """Publish stop metadata first and STOPPED last on `ref`. Returns None on success, or the failed var name."""
+    writes: list[tuple[str, str]] = []
+    if writer:
+        writes.append((STOPPED_WRITER, writer))
+    if model:
+        writes.append((STOPPED_MODEL, model))
+    writes.append((STOPPED, stopped))
+    for var, val in writes:
+        if not _tmux_guarded_setenv(ref, var, val):
+            return var
+    return None
+
+
+def _pane_pids(session_id: str) -> list[int]:
+    listed = tmux("list-panes", "-s", "-t", session_id, "-F", "#{pane_pid}")
+    if listed.returncode != 0:
+        return []
+    pids = []
+    for line in listed.stdout.splitlines():
+        tok = line.strip()
+        if tok.isdigit():
+            pids.append(int(tok))
+    return pids
+
+
+def _legacy_run_session_owned(session_id: str, marker: dict) -> bool:
+    """Independent evidence tying an untagged pre-upgrade run session to `marker` via its unique process tag."""
+    session = marker.get("session")
+    if not session:
+        return False
+    needle = f"{TAG}={session}".encode()
+    for pid in _pane_pids(session_id):
+        try:
+            env = Path(f"/proc/{pid}/environ").read_bytes()
+        except OSError:
+            continue
+        if needle in env.split(b"\0"):
+            return True
+    return False
+
+
+def _legacy_heartbeat_owned(session_id: str, expected_root: str) -> bool:
+    """Independent evidence tying an untagged pre-upgrade heartbeat session to `expected_root`."""
+    for pid in _pane_pids(session_id):
+        try:
+            argv = [a.decode("utf-8", errors="replace")
+                    for a in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0") if a]
+        except OSError:
+            continue
+        if not any(Path(arg).name == "unattended-run.py" for arg in argv):
+            continue
+        for idx, arg in enumerate(argv):
+            if arg == "--root" and idx + 1 < len(argv):
+                try:
+                    if str(Path(argv[idx + 1]).resolve()) == expected_root:
+                        return True
+                except OSError:
+                    if argv[idx + 1] == expected_root:
+                        return True
+    return False
+
+
+def _check_session_ownership(name: str, root: Path, *, marker: dict | None,
+                             role: str) -> tuple[str, tuple[str, str] | None, str | None]:
+    """Verify whether tmux session `name` belongs to `root` before mutating or killing it.
+    Returns ('absent', None, None), ('owned', (server_pid, sid), None), or ('refused', ref, reason)."""
+    expected = _resolved_root(root)
+    state, ref, detail = _inspect_session(name)
+    if state == "absent":
+        return "absent", None, None
+    if state == "error":
+        return "refused", ref, f"could not verify checkout ownership of tmux session {name} ({detail})"
+    recorded = detail
+    if recorded == expected:
+        return "owned", ref, None
+    if recorded is not None:
+        return "refused", ref, f"tmux session {name} belongs to another checkout ({recorded}), not {expected}"
+    if marker is not None and ref is not None:
+        _server_pid, sid = ref
+        if role == "run" and _legacy_run_session_owned(sid, marker):
+            return "owned", ref, None
+        if role == "heartbeat" and _legacy_heartbeat_owned(sid, expected):
+            return "owned", ref, None
+    return "refused", ref, f"tmux session {name} has no {ROOT_ENV} tag matching {expected}"
+
+
+def run_alive(marker: dict, name: str | None = None) -> bool | None:
+    """Whether the marked run's tmux session `name` (its run session by default) is live, asked only of the server
+    the run was started on. A run on another server (one an older kit started on the default server, or a start
+    under another TMUX_TMPDIR) is an unknown here, never an absence: tmux's word from the wrong server must not end
+    it."""
+    if marker.get("tmux_socket") != lib.tmux_socket_path():
+        return None
+    return _alive(name or marker["tmux_session"])
+
+
 def _group_alive(pgid: int) -> bool:
     try:
         os.killpg(pgid, 0)
@@ -326,24 +592,169 @@ def _group_alive(pgid: int) -> bool:
     return True
 
 
-def tagged(session: str) -> list[int]:
-    """The processes whose environment carries this run's tag, read from /proc (empty where /proc cannot say)."""
+def _same_uid(pid_str: str) -> bool:
+    """True when `/proc/<pid_str>` is owned by the current user (or on platforms without `os.getuid`)."""
+    uid_fn = getattr(os, "getuid", None)
+    if uid_fn is None:
+        return True
+    try:
+        return os.stat(f"/proc/{pid_str}").st_uid == uid_fn()
+    except OSError:
+        return False
+
+
+def _pid_pgid(pid: int) -> int | None:
+    """Process group ID of `pid` via `os.getpgid`, or None when unavailable or gone."""
+    getpgid = getattr(os, "getpgid", None)
+    if getpgid is None:
+        return None
+    try:
+        return getpgid(pid)
+    except OSError:
+        return None
+
+
+def _pid_owned(pid: int, session: str) -> bool:
+    """True when `pid` is owned by the current user and its `/proc/<pid>/environ` carries `TAG=<session>`."""
+    pid_str = str(pid)
+    if not _same_uid(pid_str):
+        return False
+    needle = f"{TAG}={session}".encode()
+    try:
+        return needle in Path(f"/proc/{pid_str}/environ").read_bytes().split(b"\0")
+    except OSError:
+        return False
+
+
+def _tagged_status(session: str) -> tuple[list[int], str | None]:
+    """Processes of this user carrying `TAG=<session>`, plus an error string if `/proc` cannot be listed."""
     needle = f"{TAG}={session}".encode()
     found = []
     try:
         entries = os.listdir("/proc")
-    except OSError:
-        return found
+    except OSError as exc:
+        return found, f"/proc cannot be listed ({exc})"
     for entry in entries:
         if not entry.isdigit() or int(entry) == os.getpid():
+            continue
+        if not _same_uid(entry):
             continue
         try:
             with open(f"/proc/{entry}/environ", "rb") as handle:
                 if needle in handle.read().split(b"\0"):
                     found.append(int(entry))
         except OSError:
-            continue  # it ended while being read, or is not this user's
-    return found
+            continue  # it ended while being read, or is not readable
+    return found, None
+
+
+def tagged(session: str) -> list[int]:
+    """The processes of this user whose environment carries this run's tag, read from /proc (empty where /proc cannot say)."""
+    return _tagged_status(session)[0]
+
+
+def _boot_time() -> float | None:
+    """When this system booted, in seconds since the epoch, read from /proc/stat; None where unavailable."""
+    try:
+        return next(float(line.split()[1]) for line in Path("/proc/stat").read_text().splitlines()
+                    if line.startswith("btime "))
+    except (OSError, ValueError, IndexError, StopIteration):
+        return None
+
+
+def _pgid_cleanup_status(marker: dict) -> tuple[int | None, str | None]:
+    """Verify whether `marker`'s process group still belongs to this run.
+
+    Returns `(pgid, None)` when proven owned by this run and user, `(None, None)` when proven stale/recycled/invalid or
+    absent with no tagged same-UID member, and `(None, reason)` when `/proc` cannot be listed to verify ownership.
+    """
+    boot = _boot_time()
+    started = _epoch(marker.get("started"))
+    if boot is not None and started is not None and started < boot:
+        return None, None
+    pgid = marker.get("pgid")
+    session = marker.get("session")
+    if not isinstance(pgid, int) or isinstance(pgid, bool) or pgid <= 0:
+        return None, None
+    if not isinstance(session, str) or not session:
+        return None, None
+    getpgrp = getattr(os, "getpgrp", None)
+    if getpgrp is not None and pgid == getpgrp():
+        return None, None
+    needle = f"{TAG}={session}".encode()
+    try:
+        env = Path(f"/proc/{pgid}/environ").read_bytes()
+    except OSError:
+        # Leader exited or its environ is unreadable (e.g. non-dumpable/foreign recycled leader): fail closed unless a
+        # live, readable, same-UID member of `pgid` proves ownership with this run's tag.
+        try:
+            entries = os.listdir("/proc")
+        except OSError as exc:
+            return None, f"/proc cannot be listed ({exc})"
+        for entry in entries:
+            if not entry.isdigit() or int(entry) == os.getpid():
+                continue
+            if _pid_pgid(int(entry)) != pgid:
+                continue
+            if not _same_uid(entry):
+                continue
+            try:
+                member_env = Path(f"/proc/{entry}/environ").read_bytes()
+            except OSError:
+                continue
+            if needle in member_env.split(b"\0"):
+                return pgid, None
+        return None, None
+    if needle in env.split(b"\0") and _same_uid(str(pgid)):
+        return pgid, None
+    return None, None
+
+
+def _pgid_for_cleanup(marker: dict) -> int | None:
+    """The marker's process group when proven to belong to this run and user, or None otherwise."""
+    return _pgid_cleanup_status(marker)[0]
+
+
+def _started_at(pid: str) -> float | None:
+    """When process `pid` started, in seconds since the epoch, read from /proc; None where /proc cannot say."""
+    try:
+        ticks = int(Path(f"/proc/{pid}/stat").read_text(encoding="ascii", errors="replace").rpartition(")")[2]
+                    .split()[19])
+    except (OSError, ValueError, IndexError):
+        return None
+    boot = _boot_time()
+    return (boot + ticks / os.sysconf("SC_CLK_TCK")) if boot is not None else None
+
+
+def processes_gone(session: str, pgid: int | None, started: str) -> bool:
+    """True only when /proc proves the run over: its process group is gone and no process of this user carries its
+    tag. A process of this user whose environment cannot be read (one that is not dumpable, such as `op` or
+    ssh-agent) could carry the tag only if it started after the run did; such a process, or a /proc that cannot be
+    listed, leaves the answer False, so the run is never ended on a guess."""
+    if pgid and _group_alive(pgid):
+        return False
+    try:
+        since = datetime.strptime(started, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp() - 1
+        entries = os.listdir("/proc")
+    except (OSError, ValueError, TypeError):
+        return False
+    needle = f"{TAG}={session}".encode()
+    for entry in entries:
+        if not entry.isdigit() or int(entry) == os.getpid():
+            continue
+        try:
+            if os.stat(f"/proc/{entry}").st_uid != os.getuid():
+                continue  # another user's process cannot carry this run's tag
+            with open(f"/proc/{entry}/environ", "rb") as handle:
+                if needle in handle.read().split(b"\0"):
+                    return False
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # it ended while being read
+        except OSError:
+            began = _started_at(entry)
+            if began is None or began >= since:
+                return False  # unreadable, and it may be one of the run's own
+    return True
 
 
 def describe(pids: list[int]) -> str:
@@ -362,18 +773,41 @@ def describe(pids: list[int]) -> str:
     return ", ".join(parts)
 
 
-def end_run_processes(session: str, pgid: int | None, grace: float = STOP_GRACE_SECONDS) -> list[int]:
+def end_run_processes(session: str, pgid: int | None, grace: float = STOP_GRACE_SECONDS,
+                      *, marker: dict | None = None) -> list[int]:
     """End the run's process group and every process tagged with its session: wait up to `grace` for them to go
-    (tmux has already sent its hangup), then SIGKILL what is left. Returns the pids still alive afterwards."""
+    (tmux has already sent its hangup), then SIGKILL what is left. Returns the pids still alive afterwards.
+    When `marker` is supplied, process-group and `/proc` tagged-process ownership are verified before waiting and
+    re-verified immediately before `SIGKILL`; an unreadable `/proc` raises `RunError` without signalling so callers
+    retain the marker."""
+    def _current_tagged() -> list[int]:
+        if marker is not None:
+            pids, err = _tagged_status(session)
+            if err:
+                raise RunError(f"process ownership cannot be verified ({err}); no signal sent and {MARKER} is kept")
+            return pids
+        return tagged(session)
+
+    if marker is not None:
+        pgid, verify_err = _pgid_cleanup_status(marker)
+        if verify_err:
+            raise RunError(f"process ownership cannot be verified ({verify_err}); no signal sent and {MARKER} is kept")
+        _current_tagged()
     deadline = time.monotonic() + grace
-    while (tagged(session) or (pgid and _group_alive(pgid))) and time.monotonic() < deadline:
+    while (_current_tagged() or (pgid and _group_alive(pgid))) and time.monotonic() < deadline:
         time.sleep(0.2)
+    if marker is not None and pgid is not None:
+        pgid, verify_err = _pgid_cleanup_status(marker)
+        if verify_err:
+            raise RunError(f"process ownership cannot be verified ({verify_err}); no signal sent and {MARKER} is kept")
     if pgid and _group_alive(pgid):
         try:
             os.killpg(pgid, signal.SIGKILL)
         except ProcessLookupError:
             pass  # the group ended at the last moment
-    for pid in tagged(session):
+    for pid in _current_tagged():
+        if marker is not None and not _pid_owned(pid, session):
+            continue  # PID exited or was recycled before SIGKILL
         try:
             os.kill(pid, signal.SIGKILL)
         except ProcessLookupError:
@@ -383,9 +817,9 @@ def end_run_processes(session: str, pgid: int | None, grace: float = STOP_GRACE_
     deadline = time.monotonic() + max(grace, KILL_WAIT_SECONDS)
     # The group too: a killed leader stays in it until its parent (tmux) reaps it, a moment after the kill; read as
     # alive at once, it made a clean stop or resume report a survivor (CI and WSL, 2026-11-13).
-    while (tagged(session) or (pgid and _group_alive(pgid))) and time.monotonic() < deadline:
+    while (_current_tagged() or (pgid and _group_alive(pgid))) and time.monotonic() < deadline:
         time.sleep(0.2)
-    return tagged(session) + ([pgid] if pgid and _group_alive(pgid) else [])
+    return _current_tagged() + ([pgid] if pgid and _group_alive(pgid) else [])
 
 
 def _without_menus(run_session: str) -> None:
@@ -404,14 +838,31 @@ def _without_menus(run_session: str) -> None:
     tmux("set-option", "-t", f"={run_session}:", "key-table", table, check=True)
 
 
-def _launch(root: Path, run_session: str, argv: list[str], session: str) -> int:
+_LAST_LAUNCHED_REF: dict[str, tuple[str, str]] = {}
+
+
+def _launch(root: Path, run_session: str, argv: list[str], session: str, writer_model: str | None = None) -> int:
     """Start `argv` as the only window of the detached tmux session `run_session`, with a 50,000-line history (tmux
     applies history-limit to new windows only, so a placeholder window is replaced), inside the repository and with
     the inside-the-run variable set, and see that it stays up for the startup check. Returns the agent's pid, which
     leads its own process group. On any failure the session and the group are ended and RunError says why."""
-    tmux("new-session", "-d", "-s", run_session, "-n", "boot", "-c", str(root), "sleep 30", check=True)
+    sanitized_have = effective_conclave_have()
+    resolved = _resolved_root(root)
+    created = tmux("new-session", "-d", "-P", "-F", "#{pid}\t#{session_id}", "-s", run_session, "-n", "boot",
+                   "-e", f"{INSIDE}=1", "-e", f"{HAVE_ENV}={sanitized_have}",
+                   "-e", f"{ROOT_ENV}={resolved}",
+                   "-c", str(root), "sleep 30", check=True)
+    created_ref = _parse_created_ref(created.stdout)
+    if created_ref is not None:
+        _LAST_LAUNCHED_REF[session] = created_ref
+    else:
+        _LAST_LAUNCHED_REF.pop(session, None)
     pid = None
     try:
+        # Pin session-level environment so any subsequent window created in run_session also inherits the sanitized
+        # CONCLAVE_HAVE and CONCLAVE_UNATTENDED_RUN=1 rather than the tmux server's global environment.
+        tmux("set-environment", "-t", f"={run_session}", INSIDE, "1", check=True)
+        tmux("set-environment", "-t", f"={run_session}", HAVE_ENV, sanitized_have, check=True)
         # A session target ending in ":" (the exact name, then its current window): set-option and new-window
         # resolve -t through a pane, and a bare "=name" names no pane in tmux 3.6.
         tmux("set-option", "-t", f"={run_session}:", "history-limit", str(HISTORY_LIMIT), check=True)
@@ -423,7 +874,10 @@ def _launch(root: Path, run_session: str, argv: list[str], session: str) -> int:
         tmux("new-window", "-d", "-t", f"={run_session}:", "-n", "agent", "-c", str(root), "sleep 30", check=True)
         target = f"={run_session}:agent"
         tmux("set-option", "-w", "-t", target, "remain-on-exit", "on", check=True)  # for the startup check only
-        tmux("respawn-pane", "-k", "-t", target, "-c", str(root), "-e", f"{INSIDE}=1", "-e", f"{TAG}={session}",
+        env_args = ["-e", f"{INSIDE}=1", "-e", f"{TAG}={session}", "-e", f"{HAVE_ENV}={sanitized_have}"]
+        if writer_model:
+            env_args += ["-e", f"{WRITER_MODEL_ENV}={writer_model}"]
+        tmux("respawn-pane", "-k", "-t", target, "-c", str(root), *env_args,
              "exec " + shlex.join(argv), check=True)
         tmux("kill-window", "-t", f"={run_session}:boot", check=True)
         pid = int(tmux("display-message", "-p", "-t", target, "#{pane_pid}", check=True).stdout.strip())
@@ -443,12 +897,91 @@ def _launch(root: Path, run_session: str, argv: list[str], session: str) -> int:
         tmux("set-option", "-w", "-t", target, "remain-on-exit", "off", check=True)
         return pid
     except BaseException:
-        tmux("kill-session", "-t", f"={run_session}")
+        if created_ref is not None:
+            _tmux_guarded_kill(created_ref, run_session, sys.stderr)
+        else:
+            st, ref, _ = _check_session_ownership(run_session, root, marker=None, role="run")
+            if st == "owned" and ref:
+                _tmux_guarded_kill(ref, run_session, sys.stderr)
         end_run_processes(session, pid, grace=2)
         raise
 
 
-def start(root: Path, out=None, supervise: bool = True, ships: int | None = None, agent: str | None = None) -> int:
+# Set once a start has brought the project's kits up to date, so the start it re-runs on the new code does not again.
+KITS_CHECKED = "CONCLAVE_KITS_CHECKED"
+# Where the SDK's .private/global/deploy.py records its checkout on this machine (read with SDK_POINTER_ENV, for tests).
+SDK_POINTER = Path.home() / ".conclave" / "config" / "sdk.json"
+SDK_POINTER_ENV = "CONCLAVE_SDK_POINTER"
+
+
+def update_kits(root: Path, out) -> bool:
+    """Bring every kit this project has up to date before a fresh start, through the SDK's `forge.py fleet-update`:
+    each kit whose files are still standard is updated, tested and committed; one the project fine-tuned, or whose
+    tests fail, is left as it was and named. It never blocks a start: whatever goes wrong is said and the run starts
+    on the kits it has. True when a kit was committed, so the start runs again on the new code. A marked run (a resume)
+    keeps the kits it ran with, unless its session is already gone and its own agent ended it."""
+    if os.environ.get(KITS_CHECKED):
+        return False
+    if (root / MARKER).exists():
+        marked, problem = read_marker(root)
+        if problem or not marked or run_alive(marked) is not False or _read_finished(root, marked)[0] is not True:
+            print("kits: not updated: a run is marked, and a resume keeps the kits it ran with", file=out, flush=True)
+            return False
+    pointer = Path(os.environ.get(SDK_POINTER_ENV) or SDK_POINTER)
+    try:
+        forge = Path(json.loads(pointer.read_text(encoding="utf-8"))["path"]) / "forge.py"
+    except (OSError, ValueError, KeyError, TypeError):
+        print(f"kits: not updated: no Conclave-SDK pointer at {pointer} (the SDK's .private/global/deploy.py writes it)",
+              file=out, flush=True)
+        return False
+    if not forge.is_file():
+        print(f"kits: not updated: {forge} is not there (run the SDK's .private/global/deploy.py again)", file=out, flush=True)
+        return False
+    print("kits: bringing this project's kits up to date (forge.py fleet-update); a kit with updates is tested first",
+          file=out, flush=True)
+    committed = False
+    try:
+        # A session of its own: a window closed mid-update must not cut it off between its write and its commit or undo.
+        proc = subprocess.Popen([sys.executable, str(forge), "fleet-update", str(root)], stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, start_new_session=True,
+                                creationflags=lib.windowless())
+        def said(line: str) -> None:
+            nonlocal committed
+            try:
+                found = json.loads(line)
+            except ValueError:
+                if line.strip():
+                    print(f"kits: {line.rstrip()}", file=out, flush=True)
+                return
+            committed |= found.get("outcome") == "committed"
+            print(f"kits: {found.get('kit')}: {found.get('outcome')}"
+                  + (f" ({found['detail']})" if found.get("detail") else ""), file=out, flush=True)
+
+        # Read until the updater exits, not until its pipe closes: a process it left behind may hold the pipe.
+        pending = b""
+        with proc.stdout as pipe:
+            while True:
+                ended = proc.poll() is not None
+                if select.select([pipe], [], [], 0.5)[0]:
+                    chunk = os.read(pipe.fileno(), 65536)
+                    if chunk:
+                        *lines, pending = (pending + chunk).split(b"\n")
+                        for line in lines:
+                            said(line.decode("utf-8", "replace"))
+                        continue
+                    break  # the pipe closed
+                if ended:
+                    break
+        if pending:
+            said(pending.decode("utf-8", "replace"))
+        proc.wait()
+    except OSError as exc:
+        print(f"kits: not updated: fleet-update could not run ({exc})", file=out, flush=True)
+    return committed
+
+
+def start(root: Path, out=None, supervise: bool = True, ships: int | None = None, agent: str | None = None,
+          argv: list[str] | None = None) -> int:
     """Start the run, as the operator asked. `supervise` launches the heartbeat in its own tmux session when it is not
     running. `ships` bounds a fresh run to that many sections shipped; a resume keeps the run's own bound. Nothing
     calls this but the operator: no heartbeat, unit or task restarts a run."""
@@ -459,6 +992,12 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
         # run starts only when its operator starts it (owner decision 2026-11-12, D02 T02 §9).
         raise UsageError(f"start refused: it came from the scheduled task {task} ({AUTOMATION} is set), and a run "
                          "starts only when its operator starts it")
+    if update_kits(root, out) and argv is not None:
+        # The launcher itself may be new: the start goes on in a fresh process on the code just committed. `argv`
+        # is this start's own command line (main passes it; a start called in process has none and goes on here).
+        print("kits: updated; starting again on the new code", file=out, flush=True)
+        os.execve(sys.executable, [sys.executable, str(Path(__file__).resolve()), *argv],
+                  {**os.environ, KITS_CHECKED: "1"})
     base = lib.load_profile(root)
     try:
         profile = lib.runner(base, agent)  # `--agent`: one of the profile's runners, with its model and effort
@@ -471,12 +1010,65 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
             raise RunError(f"{problem}: stop the run (or remove {MARKER}) before starting another")
         if marker:
             run_session, heartbeat = marker["tmux_session"], marker["heartbeat_session"]
-        live = _alive(run_session)
+        live = run_alive(marker) if marker else _alive(run_session)
+        if live is None and marker and marker.get("tmux_socket") != lib.tmux_socket_path():
+            raise RunError(f"run {marker['session']} lives on another tmux server "
+                           f"({marker.get('tmux_socket') or 'the default one, from an older kit'}); nothing was "
+                           f"ended: stop it with 'python3 scripts/unattended-run.py stop', which ends it by its process group")
         if live is None:
             raise RunError(f"whether tmux session {run_session} is running cannot be told: tmux could not be asked")
         if live:
+            if marker and (
+                marker["writer"] != profile["agent"]
+                or (marker.get("writer_model") is not None and marker["writer_model"] != profile["model"])
+            ):
+                raise RunError(
+                    f"tmux session {run_session} is already running (writer {marker['writer']!r}, model "
+                    f"{marker['writer_model']!r}); attach with 'python3 scripts/unattended-run.py attach', or stop it "
+                    f"('python3 scripts/unattended-run.py stop') before starting a new campaign with "
+                    f"{profile['agent']!r} model {profile['model']!r}"
+                )
             raise RunError(f"tmux session {run_session} is already running: attach with "
                            "'python3 scripts/unattended-run.py attach', or stop it first")
+        if marker:
+            finished, ended_doc, owned_guard_doc, ended_problem = _read_finished(root, marker)
+            if ended_problem:
+                raise RunError(f"whether previous run {marker['session']} ended cannot be told ({ended_problem}); "
+                               "retry or stop the run")
+            if finished:
+                # Its own agent already ended this run (build/claude-campaign-ended.json), and the machine or tmux
+                # stopped before the heartbeat's next tick removed the marker. Retire it (recording its end in health
+                # and heartbeat state and preserving its end record) so start launches a fresh run instead of resuming
+                # an ended session whose first heartbeat tick would immediately kill it.
+                left = end_run_processes(marker["session"], None, grace=2, marker=marker)
+                if left:
+                    raise RunError(f"the previous run's processes {describe(left)} are still running after SIGKILL")
+                _end_finished_guard(root, owned_guard_doc, out)
+                retired_reason = (STOP_REASON if marker.get("tmux_socket") == lib.tmux_socket_path()
+                                  and _stopped_in_heartbeat(marker["heartbeat_session"]) == marker["session"]
+                                  else "the run ended itself")
+                try:
+                    _record_end(root, marker["session"], retired_reason, time.time(), out,
+                                writer=marker.get("writer"), writer_model=marker.get("writer_model"))
+                except OSError as exc:
+                    raise RunError(f"previous run {marker['session']} could not be retired ({exc}); {MARKER} is kept") \
+                        from None
+                lib.clear_claim(root, marker["session"], lock_held=True)
+                (root / MARKER).unlink(missing_ok=True)
+                why = (ended_doc or {}).get("reason") or "ended"
+                print(f"start: previous run {marker['session']} already ended ({why}); starting a fresh session",
+                      file=out)
+                prev_session = marker["tmux_session"]
+                marker = None
+                run_session, heartbeat = names(profile)
+                if run_session != prev_session:
+                    live = _alive(run_session)
+                    if live is None:
+                        raise RunError(f"whether tmux session {run_session} is running cannot be told: tmux could not "
+                                       "be asked")
+                    if live:
+                        raise RunError(f"tmux session {run_session} is already running: attach with "
+                                       "'python3 scripts/unattended-run.py attach', or stop it first")
         old = marker
         # The bound belongs to the run: a resume keeps it, and only the heartbeat enforces it (run.sh:91).
         kept = old["ship_limit"] if old else None
@@ -488,20 +1080,35 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
         if limit is not None and not supervise:
             raise UsageError(f"a run bounded to {limit} section(s) needs its heartbeat, which enforces the bound: "
                              "start it without --no-heartbeat")
+        if old and (
+            old["writer"] != profile["agent"]
+            or (old.get("writer_model") is not None and old["writer_model"] != profile["model"])
+        ):
+            raise RunError(
+                f"run {old['session']} used writer {old['writer']!r} model {old['writer_model']!r}, but the profile "
+                f"now names writer {profile['agent']!r} model {profile['model']!r}; stop the run "
+                "('python3 scripts/unattended-run.py stop') to start a new campaign with another model"
+            )
+        prev_marker_bytes = None
+        if old and (root / MARKER).is_file():
+            try:
+                prev_marker_bytes = (root / MARKER).read_bytes()
+            except OSError as exc:
+                raise RunError(f"{MARKER} could not be snapshotted before resume ({exc}); nothing was started") from None
         if marker:
             # The tmux session is gone, but that does not prove its processes are: a crashed run's leftovers are
             # ended before anything starts in its place.
-            left = end_run_processes(marker["session"], marker["pgid"], grace=2)
+            left = end_run_processes(marker["session"], None, grace=2, marker=marker)
             if left:
                 raise RunError(f"the previous run's processes {describe(left)} are still running after SIGKILL")
         # The agent session to resume: Claude Code's is the tag; Codex's and Antigravity's is what the run's guard
         # records, and without one (the agent died before it took the guard) the run starts fresh.
         guard = owned_guard(root, old)
         resume = (old["agent_session"] or (str(guard["session_id"]) if guard else None)) if old else None
-        if old and old["agent"] != profile["agent"]:
-            # The profile now names another agent: a session of one cannot be resumed by the other.
-            print(f"start: the crashed run was {old['agent']}, the profile now names {profile['agent']}; its "
-                  f"session is not resumed, and a fresh {profile['agent']} session starts", file=out)
+        if old and old.get("writer_model") is None and resume:
+            # Pre-D00-T06-s2 marker recorded no model: do not attribute an unknown-model session to the current profile.
+            print(f"start: the crashed run's marker recorded no model; its session is not resumed under "
+                  f"{profile['model']}, and a fresh session starts", file=out)
             resume = None
         code = run_preflight(root, old["session"] if old else None, profile, out)
         if code != 0:
@@ -513,24 +1120,34 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
         except lib.ShipCountError as exc:
             raise RunError(f"the run's start commit cannot be read ({exc})") from None
         session = agent_session = pid = None
+        if supervise:
+            hb_state, _hb_ref, hb_reason = _check_session_ownership(heartbeat, root, marker=old, role="heartbeat")
+            if hb_state == "refused":
+                raise RunError(f"cannot start supervised run: {hb_reason}")
         if old and not resume:
             _end_old_guard(root, old, out)  # nothing to resume: the crashed run's guard is ended before a fresh start
         if resume:
             try:
-                pid = _launch(root, run_session, agent_command(root, profile, old["session"], resume), old["session"])
+                pid = _launch(root, run_session, agent_command(root, profile, old["session"], resume),
+                              old["session"], writer_model=profile["model"])
                 session, agent_session = old["session"], resume
             except RunError as exc:
                 print(f"start: the resume of session {resume} did not stay up ({exc}); starting a fresh session",
                       file=out)
                 _end_old_guard(root, old, out)
+                _LAST_LAUNCHED_REF.pop(old["session"], None)
         if session is None:
             session = str(uuid.uuid4())
             agent_session = session if profile["agent"] == "claude" else None
-            pid = _launch(root, run_session, agent_command(root, profile, session, None), session)
+            pid = _launch(root, run_session, agent_command(root, profile, session, None),
+                          session, writer_model=profile["model"])
+        created_ref = _LAST_LAUNCHED_REF.pop(session, None)
         resumed = session == (old["session"] if old else None)
         marker = {"session": session, "agent_session": agent_session, "tmux_session": run_session,
-                  "heartbeat_session": heartbeat, "agent": profile["agent"], "pgid": pid, "started": started,
-                  "resumed": resumed,
+                  "heartbeat_session": heartbeat, "agent": profile["agent"], "model": profile["model"],
+                  "writer": profile["agent"], "writer_model": profile["model"],
+                  "pgid": pid, "started": started,
+                  "resumed": resumed, "tmux_socket": lib.tmux_socket_path(),
                   # A resume keeps the run's baseline (a run marked before D02 T02 §8 keeps having none); a fresh
                   # session, a fallback included, starts its own.
                   "start_commit": old["start_commit"] if resumed else head,
@@ -541,29 +1158,88 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
             if read_marker(root)[0] != marker:
                 raise OSError(f"{MARKER} did not read back as written")
         except OSError as exc:
-            tmux("kill-session", "-t", f"={run_session}")
+            if created_ref is not None:
+                _tmux_guarded_kill(created_ref, run_session, out)
+            else:
+                st, ref, _ = _check_session_ownership(run_session, root, marker=None, role="run")
+                if st == "owned" and ref:
+                    _tmux_guarded_kill(ref, run_session, out)
             end_run_processes(session, pid, grace=2)
-            (root / MARKER).unlink(missing_ok=True)
+            if prev_marker_bytes is not None:
+                try:
+                    lib.write_atomic(root / MARKER, prev_marker_bytes.decode("utf-8"))
+                except OSError as restore_exc:
+                    print(f"start: previous marker could not be restored ({restore_exc}); kept on disk", file=out)
+            else:
+                (root / MARKER).unlink(missing_ok=True)
             lib.clear_claim(root, session, lock_held=True)
             raise RunError(f"the run's state could not be written ({exc}); the run was ended") from None
+        if supervise:
+            if not _launch_heartbeat(root, heartbeat, out, marker=marker):
+                killed = True
+                if created_ref is not None:
+                    killed = _tmux_guarded_kill(created_ref, run_session, out)
+                else:
+                    st, ref, _ = _check_session_ownership(run_session, root, marker=marker, role="run")
+                    if st == "owned" and ref:
+                        killed = _tmux_guarded_kill(ref, run_session, out)
+                left = end_run_processes(session, pid, grace=2)
+                if killed and not left:
+                    lib.clear_claim(root, session, lock_held=True)
+                    (root / MARKER).unlink(missing_ok=True)
+                    raise RunError(f"heartbeat supervision failed for {heartbeat}; the newly launched run was stopped")
+                raise RunError(f"heartbeat supervision failed for {heartbeat} and rollback left survivors "
+                               f"(killed={killed}, processes={describe(left) if left else 'none'}); "
+                               f"{MARKER} and the claim are kept for retry")
         if not resumed:
             _clear_stall_notice(root, out, reason="a fresh run started")
     print(f"start: {'resumed' if marker['resumed'] else 'started'} session {session} in tmux session "
           f"{run_session} (attach: python3 scripts/unattended-run.py attach)", file=out)
-    if supervise:
-        _launch_heartbeat(root, heartbeat, out)
     return 0
 
 
-def _launch_heartbeat(root: Path, heartbeat: str, out, stopped: str | None = None) -> None:
+def _launch_heartbeat(root: Path, heartbeat: str, out, stopped: str | None = None,
+                      stopped_writer: str | None = None, stopped_model: str | None = None,
+                      marker: dict | None = None) -> bool:
     """The heartbeat runs in its own detached tmux session, one per run: a second start leaves a live one alone.
-    `stopped` names a run `stop` ended without recording it, for the heartbeat to record."""
-    if _alive(heartbeat) is not False:
-        return
+    `stopped` names a run `stop` ended without recording it, for the heartbeat to record.
+    Returns True when the heartbeat is running and owned by `root` (and all recovery vars delivered), False otherwise."""
+    hb_state, hb_ref, hb_reason = _check_session_ownership(heartbeat, root, marker=marker, role="heartbeat")
+    if hb_state == "refused":
+        print(f"{'stop' if stopped else 'start'}: refused to use heartbeat session: {hb_reason}", file=out)
+        return False
+    if hb_state == "owned" and hb_ref:
+        if stopped:
+            failed_var = _publish_stopped_env(hb_ref, stopped, writer=stopped_writer, model=stopped_model)
+            if failed_var is not None:
+                print(f"stop: failed to write {failed_var} to heartbeat session {heartbeat}", file=out)
+                return False
+        return True
+    sanitized_have = effective_conclave_have()
+    resolved = _resolved_root(root)
     command = shlex.join([sys.executable, str(HERE / "unattended-run.py"), "--root", str(root), "heartbeat"])
-    extra = ["-e", f"{STOPPED}={stopped}"] if stopped else []
-    tmux("new-session", "-d", "-s", heartbeat, *extra, "-c", str(root), "exec " + command, check=True)
+    extra = ["-e", f"{INSIDE}=1", "-e", f"{HAVE_ENV}={sanitized_have}", "-e", f"{ROOT_ENV}={resolved}"]
+    if stopped and stopped_writer:
+        extra += ["-e", f"{STOPPED_WRITER}={stopped_writer}"]
+    if stopped and stopped_model:
+        extra += ["-e", f"{STOPPED_MODEL}={stopped_model}"]
+    if stopped:
+        extra += ["-e", f"{STOPPED}={stopped}"]
+    try:
+        tmux("new-session", "-d", "-s", heartbeat, *extra, "-c", str(root), "exec " + command, check=True)
+    except RunError as exc:
+        print(f"{'stop' if stopped else 'start'}: could not start heartbeat {heartbeat}: {exc}", file=out)
+        return False
     print(f"{'stop' if stopped else 'start'}: heartbeat running in tmux session {heartbeat}", file=out)
+    return True
+
+
+def _tmux_session_env(var: str) -> str | None:
+    if not os.environ.get("TMUX"):
+        return None
+    shown = tmux("show-environment", var)
+    value = shown.stdout.strip().partition("=")[2] if shown.returncode == 0 else ""
+    return value or None
 
 
 def handoff_pending(root: Path) -> str | None:
@@ -573,6 +1249,19 @@ def handoff_pending(root: Path) -> str | None:
     if not stopped or (last.get("session") == stopped and (last.get("ended") or {}).get("reason") == STOP_REASON):
         return None
     return stopped
+
+
+def _stopped_in_heartbeat(heartbeat_session: str) -> str | None:
+    """The run `stop` flagged in `heartbeat_session`'s tmux environment, None when the session or variable is confirmed
+    absent, or raises RunError when tmux could not be asked."""
+    shown = tmux("show-environment", "-t", f"={heartbeat_session}", STOPPED)
+    if shown.returncode == 0:
+        return shown.stdout.strip().partition("=")[2] or None
+    said = (shown.stderr or "").lower()
+    if "unknown variable" in said or any(phrase in said for phrase in lib.TMUX_ABSENT):
+        return None
+    raise RunError(f"whether tmux session {heartbeat_session} carries a stop flag cannot be told: "
+                   f"{(shown.stderr or shown.stdout).strip()[-200:] or f'exit {shown.returncode}'}")
 
 
 def stopped_run() -> str | None:
@@ -596,10 +1285,13 @@ def read_state(root: Path, tag: str | None) -> dict:
 # the limit and the stall clock all read (`base`, the commit it counts from; `ships`; `counted`, the last commit
 # counted; `last_ship`), the run's start and bound as last seen, the stall notice's throttle and whether it was alive.
 STATE_KEYS = ("last_nudge", "last_error", "ended", "base", "ships", "counted", "last_ship", "run_started",
-              "ship_limit", "stall_notice_at", "alive")
+              "ship_limit", "stall_notice_at", "alive", "writer", "writer_model", "agy_stall_episode", "stall_nudges")
 STALL_PROMPT = ("Nothing has shipped for hours. Before more section work, find out why from git log, the gate log and "
                 "the test artifacts. Fix the cause in the layer that owns it, or record it and move to another "
                 "section. Never ask the operator a question.")
+AGY_STALL_PROMPT = ("The Gemini session looks stalled with uncommitted work. Continue with process-plan: inspect git "
+                    "status, finish or commit the open section work, and keep going. Never ask the operator a question.")
+ECHO_WINDOW_SECONDS = 5
 
 
 def _iso(epoch: float) -> str:
@@ -638,7 +1330,8 @@ def count_ships(root: Path, marker: dict, state: dict, now: float) -> None:
 def health_of(state: dict, now: float) -> dict:
     """The health file's contents, from the run's state alone, so the ended run's last write needs no marker."""
     since = _epoch((state.get("last_ship") or {}).get("at")) or _epoch(state.get("run_started"))
-    return {"alive": bool(state.get("alive")), "run": state.get("session"), "ships": state.get("ships") or 0,
+    return {"alive": bool(state.get("alive")), "run": state.get("session"), "writer": state.get("writer"),
+            "writer_model": state.get("writer_model"), "ships": state.get("ships") or 0,
             "ship_limit": state.get("ship_limit"), "last_ship": state.get("last_ship"),
             "hours_since_ship": round((now - since) / 3600, 2) if since is not None else None,
             "last_nudge": _iso(state["last_nudge"]) if state.get("last_nudge") else None, "updated": _iso(now)}
@@ -692,14 +1385,58 @@ def _clear_stall_notice(root: Path, out, reason: str) -> None:
         print(f"start: the previous run's stall notice could not be removed ({exc})", file=out)
 
 
+def _read_finished(root: Path, marker: dict) -> tuple[bool | None, dict | None, dict | None, str | None]:
+    """(finished, ended, owned_guard_doc, problem): True when the run's own agent ended it (the guard's end record
+    names the run's tag or its agent session, and no live guard owned by this run holds a different run_id), False when
+    it did not, and None with `problem` when `ENDED` or a relevant `GUARD` exists but cannot be read or parsed."""
+    try:
+        raw = (root / ENDED).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return False, None, None, None
+    except (OSError, UnicodeDecodeError) as exc:
+        return None, None, None, f"{ENDED} cannot be read ({exc})"
+    try:
+        ended = json.loads(raw)
+    except ValueError as exc:
+        return None, None, None, f"{ENDED} is not valid JSON ({exc})"
+    if not isinstance(ended, dict):
+        return None, None, None, f"{ENDED} is not a JSON object"
+    agent_session = marker.get("agent_session")
+    tag_matches = ended.get("launch_tag") == marker["session"]
+    if agent_session and not (tag_matches or ended.get("session_id") == agent_session):
+        return False, None, None, None
+    if not agent_session and not tag_matches and not ended.get("session_id"):
+        return False, None, None, None
+    try:
+        parsed = json.loads((root / GUARD).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        guard_data = None
+    except (OSError, ValueError) as exc:
+        return None, ended, None, f"{GUARD} cannot be read ({exc})"
+    else:
+        if not isinstance(parsed, dict):
+            return None, ended, None, f"{GUARD} is not a JSON object"
+        guard_data = parsed
+    if (not agent_session and guard_data and guard_data.get("launch_tag") == marker["session"]
+            and guard_data.get("session_id")):
+        agent_session = str(guard_data["session_id"])
+    matches = tag_matches or bool(agent_session and ended.get("session_id") == agent_session)
+    if not matches:
+        return False, None, None, None
+    if guard_data is None:
+        return True, ended, None, None
+    owned = guard_data.get("launch_tag") == marker["session"] or bool(
+        agent_session and str(guard_data.get("session_id")) == agent_session)
+    if owned and (not ended.get("run_id") or guard_data.get("run_id") != ended.get("run_id")):
+        return False, None, None, None
+    return True, ended, (guard_data if owned else None), None
+
+
 def run_finished(root: Path, marker: dict) -> bool:
-    """Whether the run's own agent ended it: the guard's end record names the run's tag or its agent session. A
-    guard that is merely absent proves nothing (the agent may not have taken it yet)."""
-    ended = read_json(root / ENDED)
-    if not ended:
-        return False
-    return ended.get("launch_tag") == marker["session"] or bool(
-        marker.get("agent_session") and ended.get("session_id") == marker["agent_session"])
+    """Whether the run's own agent ended it: the guard's end record names the run's tag or its agent session, and no
+    live guard owned by this run holds a different run_id. A guard that is merely absent proves nothing (the agent may
+    not have taken it yet); an unreadable guard or end record defers teardown to the next tick."""
+    return _read_finished(root, marker)[0] is True
 
 
 def _nudge(root: Path, run_session: str, profile: dict, state: dict, now: float, out,
@@ -742,11 +1479,13 @@ def attended(client: str, now: float) -> bool:
     return len(fields) < 2 or not fields[1].isdigit() or now - int(fields[1]) < ATTENDED_SECONDS
 
 
-def note_resumption(root: Path, out) -> None:
+def note_resumption(root: Path, out, observed: dict | None = None) -> None:
     """A nudge is a heartbeat resumption: the guard's stall breaker counts it (`heartbeat-still`), and ends the run
     as a stall after enough of them with no change to the tree (process-plan's heartbeat contract)."""
     marker, _ = read_marker(root)
-    guard = owned_guard(root, marker)
+    if observed is not None and marker != observed:
+        return
+    guard = owned_guard(root, observed if observed is not None else marker)
     if not guard:
         return
     done = subprocess.run([sys.executable, str(HERE / "campaign_guard.py"), "heartbeat-still", "--session",
@@ -756,10 +1495,598 @@ def note_resumption(root: Path, out) -> None:
     print(f"heartbeat: {said[-1][-200:] if said else f'heartbeat-still exited {done.returncode}'}", file=out)
 
 
-def end_run(root: Path, observed: dict, reason: str, state: dict, now: float, out, gone: bool = False) -> str:
+def _is_link(path: Path) -> bool:
+    """True when `path` is a symlink or Windows junction."""
+    if path.is_symlink():
+        return True
+    is_junc = getattr(path, "is_junction", None)
+    if callable(is_junc):
+        try:
+            return bool(is_junc())
+        except OSError:
+            return False
+    return False
+
+
+def _safe_contained_file(root: Path, rel: str) -> Path | None:
+    """Return `root / rel` when `rel` is a relative path inside `root` crossing no symlink or junction, else None."""
+    if not isinstance(rel, str) or not rel.strip() or "\0" in rel:
+        return None
+    norm = rel.replace("\\", "/")
+    if os.path.isabs(rel) or norm.startswith("/") or re.match(r"^[A-Za-z]:", norm):
+        return None
+    parts = [p for p in norm.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        return None
+    cur = root
+    if _is_link(cur):
+        return None
+    for part in parts:
+        cur = cur / part
+        if _is_link(cur):
+            return None
+    try:
+        resolved = cur.resolve()
+        root_resolved = root.resolve()
+    except OSError:
+        return None
+    if not resolved.is_relative_to(root_resolved):
+        return None
+    return cur
+
+
+def _probe_agent_pane(run_session: str) -> tuple[str | None, bool | None, int | None, str | None]:
+    """Return `(pane_id, pane_dead, window_activity, error)` for `={run_session}:agent`."""
+    shown = tmux("display-message", "-p", "-t", f"={run_session}:agent", "#{pane_id} #{pane_dead} #{window_activity}")
+    if shown.returncode != 0:
+        return None, None, None, f"tmux could not inspect agent pane of {run_session}"
+    parts = shown.stdout.strip().split()
+    if len(parts) != 3 or not parts[0] or parts[1] not in ("0", "1") or not parts[2].isdigit():
+        return None, None, None, f"tmux returned unreadable pane state for {run_session}: {shown.stdout.strip()!r}"
+    return parts[0], parts[1] == "1", int(parts[2]), None
+
+
+def _line_hashes(lines: list[str]) -> list[str]:
+    """Compact per-line hashes (8 hex chars each) for suffix-invariant pane comparison."""
+    return [hashlib.sha256(ln.encode("utf-8")).hexdigest()[:8] for ln in lines]
+
+
+def _capture_pane_snapshot(pane_id: str) -> tuple[dict | None, str | None]:
+    """Capture the pane's full joined scrollback (`capture-pane -p -J -S -`) and return `(snapshot, error)`.
+    `snapshot` holds `text` (in-memory only), `line_count`, `pane_hash`, `line_hashes` (up to the last 250 non-blank
+    lines for suffix-invariant echo checks), and `prompt_counts`."""
+    cap = tmux("capture-pane", "-p", "-J", "-S", "-", "-t", pane_id)
+    if cap.returncode != 0:
+        detail = (cap.stderr or cap.stdout).strip()[-200:] or f"exit {cap.returncode}"
+        return None, f"tmux capture-pane failed for {pane_id} ({detail})"
+    text = cap.stdout
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    digest = hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()[:16]
+    prompt_counts = {p: text.count(p) for p in (AGY_STALL_PROMPT, STALL_PROMPT, NUDGE_PROMPT)}
+    return {
+        "text": text,
+        "line_count": len(lines),
+        "pane_hash": digest,
+        "line_hashes": _line_hashes(lines[-250:]),
+        "prompt_counts": prompt_counts,
+    }, None
+
+
+def _non_bookkeeping_diff_lines(root: Path, rel_path: str) -> tuple[list[str] | None, str | None]:
+    """Return `(non_bookkeeping_diff_lines, error)` across unstaged and staged diffs of `rel_path`."""
+    found: list[str] = []
+    for extra in ([], ["--cached"]):
+        try:
+            done = subprocess.run(
+                ["git", "-C", str(root), "diff", "--unified=0", *extra, "--", rel_path],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=30, creationflags=lib.windowless(),
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return None, f"git diff failed for {rel_path} ({exc})"
+        if done.returncode != 0:
+            detail = (done.stderr or done.stdout).strip()[-200:] or f"exit {done.returncode}"
+            return None, f"git diff failed for {rel_path} ({detail})"
+        for line in done.stdout.splitlines():
+            if not line or line.startswith(("diff ", "index ", "--- ", "+++ ", "@@ ", "\\ ")):
+                continue
+            if line[0] in ("+", "-"):
+                body = line[1:]
+                if body.strip() and not body.startswith("- bookkeeping:"):
+                    found.append(line)
+    return found, None
+
+
+def _git_non_bookkeeping_dirty(root: Path, run_file_rel: str | None) -> tuple[list[str], str | None, str | None]:
+    """Return `(dirty_files, dirty_signature, error)` ignoring bookkeeping-only diffs in `run_file_rel`."""
+    try:
+        st = subprocess.run(
+            ["git", "-C", str(root), "status", "--porcelain=v1", "--untracked-files=all"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=30, creationflags=lib.windowless(),
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return [], None, f"git status failed ({exc})"
+    if st.returncode != 0:
+        return [], None, f"git status failed ({(st.stderr or st.stdout).strip()[-200:] or f'exit {st.returncode}'})"
+    run_norm = run_file_rel.replace("\\", "/") if isinstance(run_file_rel, str) else None
+    dirty_files: list[str] = []
+    sig_parts: list[str] = []
+    for raw in st.stdout.splitlines():
+        if len(raw) < 4:
+            continue
+        code = raw[:2]
+        path_part = raw[3:].strip()
+        if " -> " in path_part:
+            path_part = path_part.split(" -> ", 1)[1].strip()
+        if path_part.startswith('"') and path_part.endswith('"'):
+            path_part = path_part[1:-1]
+        rel = path_part.replace("\\", "/")
+        if not rel:
+            continue
+        if run_norm and rel == run_norm:
+            if code == "??":
+                candidate = _safe_contained_file(root, rel)
+                if candidate is None or not candidate.is_file():
+                    return [], None, f"unreadable untracked run_file {rel}"
+                try:
+                    lines = [ln for ln in candidate.read_bytes().decode("utf-8").splitlines()
+                             if ln.strip() and not ln.startswith("- bookkeeping:")]
+                except (OSError, UnicodeDecodeError) as exc:
+                    return [], None, f"unreadable untracked run_file {rel} ({exc})"
+                if not lines:
+                    continue
+                dirty_files.append(rel)
+                diff_hash = hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()[:16]
+                sig_parts.append(f"run:{rel}:diff={diff_hash}")
+                continue
+            diff_lines, diff_err = _non_bookkeeping_diff_lines(root, rel)
+            if diff_err is not None:
+                return [], None, diff_err
+            if not diff_lines:
+                continue
+            dirty_files.append(rel)
+            # Hash only non-bookkeeping diff lines (ignoring M  vs MM) so heartbeat appends never alter dirty_sig.
+            diff_hash = hashlib.sha256("\n".join(diff_lines).encode("utf-8")).hexdigest()[:16]
+            sig_parts.append(f"run:{rel}:diff={diff_hash}")
+            continue
+        dirty_files.append(rel)
+        stat_tag = "missing"
+        candidate = _safe_contained_file(root, rel)
+        if candidate is not None:
+            try:
+                info = candidate.stat()
+                stat_tag = f"{info.st_size}:{info.st_mtime_ns}"
+            except OSError:
+                stat_tag = "unreadable"
+        sig_parts.append(f"{code}:{rel}:{stat_tag}")
+    try:
+        head_proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=15, creationflags=lib.windowless(),
+        )
+        head = head_proc.stdout.strip() if head_proc.returncode == 0 else "unborn"
+    except (OSError, subprocess.SubprocessError):
+        head = "unborn"
+    digest = hashlib.sha256("\n".join(sorted(sig_parts)).encode("utf-8")).hexdigest()[:16]
+    return sorted(set(dirty_files)), f"{head}:{digest}", None
+
+
+def agy_stall_state(root: Path, run_session: str, now: float, *, run_file_rel: str | None = None) -> dict:
+    """Compute output silence, pane liveness/id, full-history pane snapshot, and non-bookkeeping dirty-tree state."""
+    pane_id, pane_dead, activity, pane_err = _probe_agent_pane(run_session)
+    if pane_err:
+        return {"dead": None, "pane_id": None, "activity": None, "silence_seconds": None,
+                "silence_minutes": None, "dirty_files": [], "dirty_sig": None, "pane_hash": None,
+                "pane_snapshot": None, "error": pane_err}
+    silence_seconds = max(0, int(now) - activity)
+    silence_minutes = round(silence_seconds / 60, 2)
+    if pane_dead:
+        return {"dead": True, "pane_id": pane_id, "activity": activity, "silence_seconds": silence_seconds,
+                "silence_minutes": silence_minutes, "dirty_files": [], "dirty_sig": None, "pane_hash": None,
+                "pane_snapshot": None, "error": None}
+    snapshot, cap_err = _capture_pane_snapshot(pane_id)
+    if cap_err:
+        return {"dead": False, "pane_id": pane_id, "activity": activity, "silence_seconds": silence_seconds,
+                "silence_minutes": silence_minutes, "dirty_files": [], "dirty_sig": None, "pane_hash": None,
+                "pane_snapshot": None, "error": cap_err}
+    dirty_files, dirty_sig, git_err = _git_non_bookkeeping_dirty(root, run_file_rel)
+    if git_err:
+        return {"dead": False, "pane_id": pane_id, "activity": activity, "silence_seconds": silence_seconds,
+                "silence_minutes": silence_minutes, "dirty_files": [], "dirty_sig": None,
+                "pane_hash": snapshot["pane_hash"], "pane_snapshot": snapshot, "error": git_err}
+    return {"dead": False, "pane_id": pane_id, "activity": activity, "silence_seconds": silence_seconds,
+            "silence_minutes": silence_minutes, "dirty_files": dirty_files, "dirty_sig": dirty_sig,
+            "pane_hash": snapshot["pane_hash"], "pane_snapshot": snapshot, "error": None}
+
+
+def _write_all_fd(fd: int, payload: bytes) -> None:
+    """Write every byte of `payload` to `fd`, raising OSError on zero-byte or failed writes."""
+    view = memoryview(payload)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError("short write: os.write returned 0 bytes")
+        view = view[written:]
+
+
+def _append_contained_line(root: Path, rel: str, tag: str, entry_line: str) -> tuple[bool, str | None]:
+    """Append `entry_line` to `root / rel` via a containment-verified `O_APPEND` handle (no parent symlink swap, no
+    clobbering concurrent edits), skipping only if the complete `entry_line` is already present."""
+    target = _safe_contained_file(root, rel)
+    if target is None:
+        return False, f"refusing unsafe run_file {rel!r} in {GUARD}"
+    parts = [p for p in rel.replace("\\", "/").split("/") if p]
+    if os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY"):
+        dir_fd = None
+        try:
+            dir_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            for part in parts[:-1]:
+                nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+                os.close(dir_fd)
+                dir_fd = nxt
+            fd = os.open(parts[-1], os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW, dir_fd=dir_fd)
+            try:
+                raw = os.pread(fd, 16 * 1024 * 1024, 0) if hasattr(os, "pread") else Path(target).read_bytes()
+                text = raw.decode("utf-8")
+                if any(ln == entry_line for ln in text.splitlines()):
+                    return True, None
+                prefix = b"" if (not raw or raw.endswith(b"\n")) else b"\n"
+                _write_all_fd(fd, prefix + (entry_line + "\n").encode("utf-8"))
+                return True, None
+            finally:
+                os.close(fd)
+        except FileNotFoundError:
+            return False, f"run_file {rel!r} does not exist"
+        except (OSError, UnicodeDecodeError) as exc:
+            return False, f"refusing unsafe or unreadable run_file {rel!r} ({exc})"
+        finally:
+            if dir_fd is not None:
+                os.close(dir_fd)
+    # Windows fallback (re-checked under launch_lock).
+    if not target.is_file():
+        return False, f"run_file {rel!r} does not exist"
+    try:
+        raw = target.read_bytes()
+        text = raw.decode("utf-8")
+        if any(ln == entry_line for ln in text.splitlines()):
+            return True, None
+        prefix = b"" if (not raw or raw.endswith(b"\n")) else b"\n"
+        with open(target, "ab") as fh:
+            fh.write(prefix + (entry_line + "\n").encode("utf-8"))
+        return True, None
+    except (OSError, UnicodeDecodeError) as exc:
+        return False, f"run_file {rel!r} could not be written ({exc})"
+
+
+def _append_run_file_nudge(root: Path, marker: dict, episode: dict) -> tuple[bool, str | None]:
+    """Append one idempotent `- bookkeeping: agy stall nudge [episode=<id>] ...` line to the owned guard's run file."""
+    try:
+        with lib.launch_lock(root):
+            current, unreadable = read_marker(root)
+            if unreadable or current != marker:
+                return False, None
+            guard = owned_guard(root, marker)
+            if not guard:
+                return False, None
+            run_file = guard.get("run_file")
+            if not isinstance(run_file, str) or not run_file.strip():
+                return False, None
+            tag = f"[episode={episode['id']}]"
+            files_preview = ", ".join(episode["dirty_files"][:5])
+            if len(episode["dirty_files"]) > 5:
+                files_preview += f" (+{len(episode['dirty_files']) - 5} more)"
+            entry_line = (f"- bookkeeping: agy stall nudge {tag} {episode['at']}: silent {episode['silence_minutes']}m "
+                          f"with {len(episode['dirty_files'])} dirty file(s): {files_preview}")
+            return _append_contained_line(root, run_file, tag, entry_line)
+    except lib.LaunchError as exc:
+        return False, f"launch lock busy during run_file log ({exc})"
+
+
+def _flush_pending_agy_log(root: Path, marker: dict, state: dict, out) -> None:
+    """Retry logging every unlogged delivered `agy` stall nudge without resending any prompt."""
+    nudges = state.get("stall_nudges")
+    if not isinstance(nudges, list):
+        return
+    ep = state.get("agy_stall_episode")
+    for item in nudges:
+        if not isinstance(item, dict) or item.get("logged"):
+            continue
+        ok, err = _append_run_file_nudge(root, marker, item)
+        if ok:
+            item["logged"] = True
+            if isinstance(ep, dict) and ep.get("id") == item.get("id"):
+                ep["logged"] = True
+            if state.get("last_error") and "run_file" in str(state["last_error"]):
+                state["last_error"] = None
+        elif err:
+            state["last_error"] = err
+            print(f"heartbeat: {err}", file=out)
+            break
+
+
+def _same_agy_episode(prev: object, probe: dict) -> bool:
+    """Whether `probe` belongs to the same already-claimed/delivered `agy` stall episode as `prev`.
+
+    Compares the current capture against the post-send baseline (`post_pane_hash`, `post_line_count`) recorded
+    immediately after `send-keys` completes, plus `window_activity` against `activity_after`. Because the post-send
+    baseline already reflects any prompt echo, line wrap, static status row below the input, or scrollback eviction
+    caused by our own prompt, no prompt-stripping heuristic is needed on delivered nudges: any subsequent change in
+    `(pane_hash, line_count)` or any activity past `activity_after + ECHO_WINDOW_SECONDS` rearms the stall. When
+    `post_pane_hash` is absent or still equals `pane_hash` (e.g. `attempted`/`partial` crash recovery or no-echo
+    terminals), falls back to exact pre-send comparison plus bounded prompt stripping within `ECHO_WINDOW_SECONDS`."""
+    if not isinstance(prev, dict) or prev.get("status") not in ("attempted", "partial", "delivered"):
+        return False
+    if prev.get("dirty_sig") != probe["dirty_sig"]:
+        return False
+    snap = probe.get("pane_snapshot")
+    after = prev.get("activity_after")
+    if isinstance(snap, dict):
+        prev_hash = prev.get("pane_hash")
+        prev_lines = prev.get("line_count")
+        post_hash = prev.get("post_pane_hash")
+        post_lines = prev.get("post_line_count")
+        # 1. Post-send baseline captured with visible echo/change: exact match against post-send snapshot.
+        if post_hash is not None and post_lines is not None and (post_hash != prev_hash or post_lines != prev_lines):
+            if after is not None and probe["activity"] > after + ECHO_WINDOW_SECONDS:
+                return False
+            return snap["pane_hash"] == post_hash and snap["line_count"] == post_lines
+        # 2. Byte-identical to pre-send capture (no visible prompt echo): rearm on any post-send activity advancement.
+        if prev_hash is not None and prev_lines is not None and snap["pane_hash"] == prev_hash and snap["line_count"] == prev_lines:
+            if after is not None and probe["activity"] > after:
+                return False
+            return True
+        # 3. Fallback when post-send baseline was not yet captured (e.g. `attempted`/`partial` or async echo).
+        if after is not None and probe["activity"] > after + ECHO_WINDOW_SECONDS:
+            return False
+        prompt = prev.get("prompt")
+        prev_hashes = prev.get("line_hashes")
+        if isinstance(prompt, str) and prompt and prompt in snap["text"] and isinstance(prev_hashes, list):
+            before_p, after_p = snap["text"].rsplit(prompt, 1)
+            after_lines = [ln.strip() for ln in after_p.splitlines() if ln.strip()]
+            stripped_lines = [ln.strip() for ln in (before_p + after_p).splitlines() if ln.strip()]
+            if after_lines:
+                stripped_hash = hashlib.sha256("\n".join(stripped_lines).encode("utf-8")).hexdigest()[:16]
+                return prev_hash is not None and prev_lines is not None and len(stripped_lines) == prev_lines and stripped_hash == prev_hash
+            if prev_lines is not None and len(stripped_lines) > prev_lines:
+                return False
+            cur_hashes = _line_hashes(stripped_lines[-250:])
+            if not cur_hashes:
+                return True
+            if len(cur_hashes) <= len(prev_hashes) and prev_hashes[-len(cur_hashes):] == cur_hashes:
+                return True
+            return False
+        if prev_hash is not None:
+            return snap["pane_hash"] == prev_hash
+    return after is None or probe["activity"] <= after + ECHO_WINDOW_SECONDS
+
+
+def _send_claimed_prompt(root: Path, run_session: str, state: dict, now: float,
+                         pane_id: str, prompt: str, episode: dict, prev_ep: object) -> bool:
+    """Persist pre-send `attempted` claim, send `-l` + `Enter` to verified `pane_id`, and record `delivered`,
+    `partial`, or `failed` outcome with post-send pane baseline. Must be called while holding `launch_lock(root)`."""
+    state["agy_stall_episode"] = episode
+    try:
+        lib.write_atomic(root / HEARTBEAT_STATE, json.dumps(state, indent=2) + "\n")
+    except OSError as exc:
+        state["agy_stall_episode"] = prev_ep
+        state["last_error"] = f"{HEARTBEAT_STATE} could not persist stall claim ({exc}); no nudge sent"
+        return False
+    typed = tmux("send-keys", "-t", pane_id, "-l", prompt)
+    if typed.returncode != 0:
+        episode["status"] = "failed"
+        state["last_error"] = f"tmux did not take the nudge for {run_session}: {(typed.stderr or '').strip()}"
+        try:
+            lib.write_atomic(root / HEARTBEAT_STATE, json.dumps(state, indent=2) + "\n")
+        except OSError as exc:
+            state["last_error"] = f"{state['last_error']}; {HEARTBEAT_STATE} write failed ({exc})"
+        return False
+    entered = tmux("send-keys", "-t", pane_id, "Enter")
+    if entered.returncode != 0:
+        episode["status"] = "partial"
+        state["last_error"] = f"tmux typed nudge but Enter failed for {run_session}: {(entered.stderr or '').strip()}"
+        try:
+            lib.write_atomic(root / HEARTBEAT_STATE, json.dumps(state, indent=2) + "\n")
+        except OSError as exc:
+            state["last_error"] = f"{state['last_error']}; {HEARTBEAT_STATE} write failed ({exc})"
+        return False
+    post_snap, _ = _capture_pane_snapshot(pane_id)
+    if post_snap is not None:
+        episode["post_pane_hash"] = post_snap["pane_hash"]
+        episode["post_line_count"] = post_snap["line_count"]
+    _, _, post_act, _ = _probe_agent_pane(run_session)
+    episode["activity_after"] = max(int(now), post_act or int(now))
+    episode["status"] = "delivered"
+    state["last_nudge"], state["last_error"] = now, None
+    return True
+
+
+def _locked_nudge_pane(root: Path, marker: dict, profile: dict, state: dict, now: float, out,
+                       probe: dict, prompt: str) -> None:
+    """Send an `idle_minutes`-gated prompt (`STALL_PROMPT` or `NUDGE_PROMPT`) to a verified live `agy` pane using the
+    same locked ownership check and pre-send persisted claim as `_agy_stall_nudge`."""
+    idle = profile["idle_minutes"] * 60
+    if state.get("last_nudge") and now - state["last_nudge"] < idle:
+        return
+    if _same_agy_episode(state.get("agy_stall_episode"), probe) and (state.get("agy_stall_episode") or {}).get("status") in ("attempted", "partial"):
+        return
+    run_session = marker["tmux_session"]
+    clients = tmux("list-clients", "-t", f"={run_session}", "-F", "#{client_readonly} #{client_activity}")
+    if clients.returncode != 0:
+        state["last_error"] = f"tmux could not list the clients of {run_session}; no nudge sent"
+        return
+    if any(attended(line, now) for line in clients.stdout.splitlines()):
+        return
+    sent_silence = None
+    try:
+        with lib.launch_lock(root):
+            current, unreadable = read_marker(root)
+            if unreadable or current != marker:
+                return
+            persisted = read_state(root, marker["session"])
+            if persisted.get("last_nudge") and now - persisted["last_nudge"] < idle:
+                state["last_nudge"] = persisted["last_nudge"]
+                return
+            if _same_agy_episode(persisted.get("agy_stall_episode"), probe) and (persisted.get("agy_stall_episode") or {}).get("status") in ("attempted", "partial"):
+                state["agy_stall_episode"] = persisted.get("agy_stall_episode")
+                return
+            cur_pane, pane_dead, activity, pane_err = _probe_agent_pane(run_session)
+            if pane_err:
+                state["last_error"] = pane_err
+                return
+            if pane_dead or cur_pane != probe["pane_id"] or now - activity < idle:
+                return
+            snap = probe.get("pane_snapshot") or {}
+            episode = {
+                "id": uuid.uuid4().hex[:12],
+                "dirty_sig": probe["dirty_sig"],
+                "dirty_files": list(probe["dirty_files"]),
+                "silence_minutes": round(max(0, int(now) - activity) / 60, 2),
+                "activity_before": activity,
+                "activity_after": int(now),
+                "pane_hash": probe.get("pane_hash"),
+                "line_count": snap.get("line_count"),
+                "line_hashes": snap.get("line_hashes"),
+                "prompt": prompt,
+                "prompt_count_before": (snap.get("prompt_counts") or {}).get(prompt, 0),
+                "status": "attempted",
+                "at": _iso(now),
+                "logged": True,
+            }
+            if not _send_claimed_prompt(root, run_session, state, now, cur_pane, prompt, episode, state.get("agy_stall_episode")):
+                return
+            sent_silence = int(now - activity)
+            try:
+                lib.write_atomic(root / HEARTBEAT_STATE, json.dumps(state, indent=2) + "\n")
+            except OSError as exc:
+                state["last_error"] = f"{HEARTBEAT_STATE} post-nudge write failed ({exc}); retried on next tick"
+    except lib.LaunchError as exc:
+        state["last_error"] = f"launch lock busy during nudge ({exc}); tried again next tick"
+        return
+    if sent_silence is not None:
+        print(f"heartbeat: nudged {run_session} after {sent_silence}s without activity", file=out)
+        note_resumption(root, out, observed=marker)
+
+
+def _agy_stall_nudge(root: Path, marker: dict, profile: dict, state: dict, now: float, out, probe: dict) -> None:
+    """Send at most one resume prompt per dirty-tree stall episode to a verified live `agy` pane under `launch_lock`."""
+    limit_seconds = profile.get("stall_minutes", lib.DEFAULT_STALL_MINUTES) * 60
+    if probe["silence_seconds"] < limit_seconds or not probe["dirty_files"]:
+        return
+    if _same_agy_episode(state.get("agy_stall_episode"), probe):
+        return
+    run_session = marker["tmux_session"]
+    clients = tmux("list-clients", "-t", f"={run_session}", "-F", "#{client_readonly} #{client_activity}")
+    if clients.returncode != 0:
+        state["last_error"] = f"tmux could not list the clients of {run_session}; no nudge sent"
+        return
+    if any(attended(line, now) for line in clients.stdout.splitlines()):
+        return
+    delivered_ep = None
+    try:
+        with lib.launch_lock(root):
+            current, unreadable = read_marker(root)
+            if unreadable or current != marker:
+                return
+            # Re-read persisted state under the lock so an overlapping heartbeat never double-claims one episode.
+            persisted = read_state(root, marker["session"])
+            if _same_agy_episode(persisted.get("agy_stall_episode"), probe):
+                state["agy_stall_episode"] = persisted.get("agy_stall_episode")
+                if persisted.get("stall_nudges") is not None:
+                    state["stall_nudges"] = persisted.get("stall_nudges")
+                return
+            pane_id, pane_dead, activity, pane_err = _probe_agent_pane(run_session)
+            if pane_err:
+                state["last_error"] = pane_err
+                return
+            if pane_dead or pane_id != probe["pane_id"] or max(0, int(now) - activity) < limit_seconds:
+                return
+            snap = probe.get("pane_snapshot") or {}
+            episode = {
+                "id": uuid.uuid4().hex[:12],
+                "dirty_sig": probe["dirty_sig"],
+                "dirty_files": list(probe["dirty_files"]),
+                "silence_minutes": round(max(0, int(now) - activity) / 60, 2),
+                "activity_before": activity,
+                "activity_after": int(now),
+                "pane_hash": probe.get("pane_hash"),
+                "line_count": snap.get("line_count"),
+                "line_hashes": snap.get("line_hashes"),
+                "prompt": AGY_STALL_PROMPT,
+                "prompt_count_before": (snap.get("prompt_counts") or {}).get(AGY_STALL_PROMPT, 0),
+                "status": "attempted",
+                "at": _iso(now),
+                "logged": False,
+            }
+            if not _send_claimed_prompt(root, run_session, state, now, pane_id, AGY_STALL_PROMPT, episode,
+                                        state.get("agy_stall_episode")):
+                return
+            nudges = list(persisted.get("stall_nudges") or state.get("stall_nudges") or [])
+            nudges.append({"id": episode["id"], "at": episode["at"],
+                           "silence_minutes": episode["silence_minutes"],
+                           "dirty_files": episode["dirty_files"], "logged": False})
+            state["stall_nudges"] = nudges
+            delivered_ep = episode
+            try:
+                lib.write_atomic(root / HEARTBEAT_STATE, json.dumps(state, indent=2) + "\n")
+            except OSError as exc:
+                state["last_error"] = f"{HEARTBEAT_STATE} post-nudge write failed ({exc}); retried on next tick"
+    except lib.LaunchError as exc:
+        state["last_error"] = f"launch lock busy during stall nudge ({exc}); tried again next tick"
+        return
+    if delivered_ep is not None:
+        _flush_pending_agy_log(root, marker, state, out)
+        print(f"heartbeat: nudged stalled agy session {run_session} after {delivered_ep['silence_minutes']}m "
+              f"with {len(delivered_ep['dirty_files'])} dirty file(s)", file=out)
+        note_resumption(root, out, observed=marker)
+
+
+def _merge_persisted_agy_state(root: Path, state: dict) -> None:
+    """Merge newer persisted `agy_stall_episode`, `stall_nudges`, and `last_nudge` into `state` under `launch_lock`
+    so an earlier-reading overlapping heartbeat never erases a newer claim or delivery record."""
+    on_disk = read_state(root, state.get("session"))
+    if on_disk.get("last_nudge") is not None:
+        if state.get("last_nudge") is None or on_disk["last_nudge"] > state["last_nudge"]:
+            state["last_nudge"] = on_disk["last_nudge"]
+    disk_nudges = on_disk.get("stall_nudges") or []
+    mem_nudges = state.get("stall_nudges") or []
+    if disk_nudges or mem_nudges:
+        merged: list[dict] = []
+        by_id: dict[str, dict] = {}
+        for item in [*disk_nudges, *mem_nudges]:
+            if not isinstance(item, dict) or not item.get("id"):
+                continue
+            eid = item["id"]
+            if eid in by_id:
+                if item.get("logged"):
+                    by_id[eid]["logged"] = True
+            else:
+                copy_item = dict(item)
+                by_id[eid] = copy_item
+                merged.append(copy_item)
+        state["stall_nudges"] = merged
+    disk_ep = on_disk.get("agy_stall_episode")
+    mem_ep = state.get("agy_stall_episode")
+    if isinstance(disk_ep, dict):
+        if not isinstance(mem_ep, dict):
+            state["agy_stall_episode"] = disk_ep
+        elif disk_ep.get("id") == mem_ep.get("id"):
+            rank = {"attempted": 0, "failed": 1, "partial": 2, "delivered": 3}
+            if rank.get(disk_ep.get("status"), -1) > rank.get(mem_ep.get("status"), -1):
+                state["agy_stall_episode"] = disk_ep
+            elif disk_ep.get("logged") and not mem_ep.get("logged"):
+                mem_ep["logged"] = True
+        elif (disk_ep.get("at") or "") > (mem_ep.get("at") or ""):
+            state["agy_stall_episode"] = disk_ep
+
+
+def end_run(root: Path, observed: dict, reason: str, state: dict, now: float, out, gone: bool = False,
+            finished: bool = False, dead_pane: bool = False) -> str:
     """Record the run `observed` as ended, under the launch lock and only while the marker still is `observed` (its
     whole record: a resume keeps the tag but starts a new process group, so the tag alone cannot tell the runs apart),
-    and, for a run seen dead (`gone`), only while tmux still says its session is gone. Stop its tmux session, every
+    and, for a run seen dead (`gone`), only while tmux still says its session is gone, and, for a run seen ended by
+    its agent (`finished`), only while `run_finished` still holds. Stop its tmux session, every
     process tagged with it and its group, end its own guard, then clear the run's claim and only then its marker.
     OVER when the run is over; REPLACED when the marker names the operator's newer run, which is left alone; RETRY
     when any step failed or the lock is held, keeping the marker for the next tick to try again."""
@@ -770,17 +2097,34 @@ def end_run(root: Path, observed: dict, reason: str, state: dict, now: float, ou
                 print(f"heartbeat: run {observed['session']} (process group {observed['pgid']}) is no longer the "
                       "marked run; the operator's current run is not touched", file=out)
                 return REPLACED
-            if gone and _alive(marker["tmux_session"]) is not False:
+            if gone and run_alive(marker) is not False:
                 state["last_error"] = (f"tmux session {marker['tmux_session']} is not confirmed gone under the launch "
                                        "lock; nothing ended, looked at again next tick")
                 print(f"heartbeat: {state['last_error']}", file=out)
                 return RETRY
-            tmux("kill-session", "-t", f"={marker['tmux_session']}")
-            left = end_run_processes(marker["session"], marker["pgid"])
-            guard = owned_guard(root, marker)
+            if dead_pane:
+                _, pane_dead, _, pane_err = _probe_agent_pane(marker["tmux_session"])
+                if pane_err or pane_dead is not True:
+                    state["last_error"] = (f"agent pane of {marker['tmux_session']} is not confirmed dead under the "
+                                           "launch lock; nothing ended, looked at again next tick")
+                    print(f"heartbeat: {state['last_error']}", file=out)
+                    return RETRY
+            finished_guard = None
+            if finished:
+                finished_ok, _, finished_guard, _ = _read_finished(root, marker)
+                if finished_ok is not True:
+                    state["last_error"] = (f"run {marker['session']} is no longer finished under the launch lock; "
+                                           "nothing ended, looked at again next tick")
+                    print(f"heartbeat: {state['last_error']}", file=out)
+                    return RETRY
+            if marker.get("tmux_socket") == lib.tmux_socket_path():
+                tmux("kill-session", "-t", f"={marker['tmux_session']}")
+            left = end_run_processes(marker["session"], None, marker=marker)
+            guard = finished_guard if finished else owned_guard(root, marker)
             failed = None
             if guard:
-                done = _end_guard(root, str(guard.get("session_id")))
+                done = _end_guard(root, str(guard.get("session_id")),
+                                  run_id=guard.get("run_id") if finished else None)
                 if done.returncode != 0:
                     failed = f"its guard did not end ({(done.stdout or done.stderr).strip()[-200:]})"
             if left:
@@ -795,10 +2139,15 @@ def end_run(root: Path, observed: dict, reason: str, state: dict, now: float, ou
         state["last_error"] = f"run {observed['session']} could not be ended: {why}; tried again next tick"
         print(f"heartbeat: {state['last_error']}", file=out)
         return RETRY
-    state["ended"] = {"reason": reason, "at": datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    writer = observed.get("writer") or observed.get("agent")
+    writer_model = observed.get("writer_model") or observed.get("model")
+    state["writer"] = writer
+    state["writer_model"] = writer_model
+    state["ended"] = {"reason": reason, "at": datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                      "writer": writer, "writer_model": writer_model}
     state["last_error"] = None
-    print(f"heartbeat: run {observed['session']} ended ({reason}); nothing restarts it, and the heartbeat stops",
-          file=out)
+    print(f"heartbeat: run {observed['session']} (writer {writer}, model {writer_model}) ended ({reason}); "
+          "nothing restarts it, and the heartbeat stops", file=out)
     return OVER
 
 
@@ -806,7 +2155,7 @@ def tick(root: Path, now: float, state: dict, out=None) -> int:
     """One heartbeat tick: FINISHED when the run is over, 0 otherwise. `state` is updated in place. A dead run is
     recorded as ended, never restarted (owner decision 2026-11-12)."""
     out = out or sys.stdout
-    profile = lib.load_profile(root)
+    profile = lib.load_profile(root, strict_model=False)
     marker, problem = read_marker(root)
     if problem:
         # A marker that is there but cannot be read (a failing disk, a write in flight) names a run this tick cannot
@@ -817,39 +2166,71 @@ def tick(root: Path, now: float, state: dict, out=None) -> int:
     if marker is None:
         print("heartbeat: no run marker; the heartbeat stops", file=out)
         return FINISHED
+    state["writer"] = marker.get("writer") or marker.get("agent")
+    state["writer_model"] = marker.get("writer_model") or marker.get("model")
     try:
         count_ships(root, marker, state, now)
     except lib.ShipCountError as exc:  # the count waits for the next tick; supervision does not
         state["last_error"] = f"ships could not be counted ({exc}); counted again next tick"
         print(f"heartbeat: {state['last_error']}", file=out)
-    if run_finished(root, marker):
+    finished, _, _, finished_problem = _read_finished(root, marker)
+    if finished_problem:
+        state["last_error"] = (f"whether run {marker['session']} ended cannot be told ({finished_problem}); "
+                               "looked at again next tick")
+        print(f"heartbeat: {state['last_error']}", file=out)
+        return 0
+    if finished:
         # A guard `stop` ended is the operator's stop, not the run ending itself: recorded as anything else, the
         # stop's hand-off reads as unrecorded and the heartbeat outlived the stop by a tick (2026-11-18). The stop's
         # flag in this heartbeat's session says so; the guard's end reason cannot, since the heartbeat's own cleanup
         # ends a guard as operator-stop too.
         stopped = stopped_run() == marker["session"]
-        return _ended(root, marker, STOP_REASON if stopped else "the run ended itself", state, now, out)
+        return _ended(root, marker, STOP_REASON if stopped else "the run ended itself", state, now, out,
+                      finished=True)
     if marker["ship_limit"] and (state.get("ships") or 0) >= marker["ship_limit"]:
         print(f"heartbeat: run {marker['session']} shipped {state['ships']} of its {marker['ship_limit']} section(s)",
               file=out)
         return _ended(root, marker, "the ship limit was reached", state, now, out)
-    live = _alive(marker["tmux_session"])
+    live = run_alive(marker)
     if live is None:
+        # tmux cannot say (a socket it cannot reach or restore), but the run's own processes can: with its process
+        # group and every process tagged with it gone, the run is over whatever tmux would answer.
+        if processes_gone(marker["session"], marker["pgid"], marker["started"]):
+            return _ended(root, marker, "its processes are gone", state, now, out)
         state["last_error"] = "tmux could not be asked whether the run is alive"
         return 0
     if not live:
         reason = STOP_REASON if stopped_run() == marker["session"] else "its session is gone"
         return _ended(root, marker, reason, state, now, out, gone=True)
     state["alive"] = True
+    _flush_pending_agy_log(root, marker, state, out)
     stalled = _stall(root, state, profile, now, out)
-    _nudge(root, marker["tmux_session"], profile, state, now, out, STALL_PROMPT if stalled else NUDGE_PROMPT)
+    if state.get("writer") == "agy":
+        guard = owned_guard(root, marker)
+        run_file_rel = guard.get("run_file") if isinstance(guard, dict) else None
+        probe = agy_stall_state(root, marker["tmux_session"], now, run_file_rel=run_file_rel)
+        if probe["error"]:
+            state["last_error"] = probe["error"]
+            return 0
+        if probe["dead"] is True:
+            return _ended(root, marker, "its agent pane ended", state, now, out, dead_pane=True)
+        if stalled:
+            _locked_nudge_pane(root, marker, profile, state, now, out, probe, STALL_PROMPT)
+        elif probe["dirty_files"]:
+            _agy_stall_nudge(root, marker, profile, state, now, out, probe)
+        else:
+            _locked_nudge_pane(root, marker, profile, state, now, out, probe, NUDGE_PROMPT)
+    else:
+        _nudge(root, marker["tmux_session"], profile, state, now, out, STALL_PROMPT if stalled else NUDGE_PROMPT)
     return 0
 
 
-def _ended(root: Path, marker: dict, reason: str, state: dict, now: float, out, gone: bool = False) -> int:
+def _ended(root: Path, marker: dict, reason: str, state: dict, now: float, out, gone: bool = False,
+           finished: bool = False, dead_pane: bool = False) -> int:
     """FINISHED once the run is ended (its last health then says it is not alive, and its stall notice, which says it
     is alive, goes), 0 while the cleanup waits."""
-    if end_run(root, marker, reason, state, now, out, gone=gone) != OVER:
+    extra = {"dead_pane": True} if dead_pane else {}
+    if end_run(root, marker, reason, state, now, out, gone=gone, finished=finished, **extra) != OVER:
         return 0
     state["alive"] = False
     remove_own_notice(root, marker["session"], out)
@@ -871,16 +2252,31 @@ def remove_own_notice(root: Path, tag: str | None, out, strict: bool = False) ->
             raise
 
 
-def record_stop(root: Path, tag: str, now: float, out) -> None:
-    """The operator's stop, recorded where the heartbeat would have: the run's state says it ended, its health says it
-    is not alive and its stall notice goes (the heartbeat was stopped first, so it cannot). Raises OSError when any of
-    it fails, so `stop` keeps the run's marker and a second stop records it."""
+def _record_end(root: Path, tag: str, reason: str, now: float, out, writer: str | None = None,
+                writer_model: str | None = None) -> None:
+    """Record a run's end where the heartbeat would have: health says not alive, the run's stall notice is removed
+    strictly, and heartbeat state holds the end record. Raises OSError when any step fails so callers keep the marker."""
     state = read_state(root, tag)
-    state.update(ended={"reason": STOP_REASON, "at": _iso(now)}, alive=False)
+    rec_writer = writer if writer is not None else state.get("writer")
+    rec_model = writer_model if writer_model is not None else state.get("writer_model")
+    state.update(
+        writer=rec_writer,
+        writer_model=rec_model,
+        ended={"reason": reason, "at": _iso(now), "writer": rec_writer, "writer_model": rec_model},
+        alive=False,
+    )
     # The state last: its end record says the whole record landed, which is what a heartbeat left to finish it reads.
     lib.write_atomic(root / HEALTH, json.dumps(health_of(state, now), indent=2) + "\n")
     remove_own_notice(root, tag, out, strict=True)
     lib.write_atomic(root / HEARTBEAT_STATE, json.dumps(state, indent=2) + "\n")
+
+
+def record_stop(root: Path, tag: str, now: float, out, writer: str | None = None,
+                writer_model: str | None = None) -> None:
+    """The operator's stop, recorded where the heartbeat would have: the run's state says it ended, its health says it
+    is not alive and its stall notice goes (the heartbeat was stopped first, so it cannot). Raises OSError when any of
+    it fails, so `stop` keeps the run's marker and a second stop records it."""
+    _record_end(root, tag, STOP_REASON, now, out, writer=writer, writer_model=writer_model)
 
 
 def heartbeat(root: Path, once: bool = False, clock=time.time, sleep=time.sleep, out=None) -> int:
@@ -907,7 +2303,14 @@ def heartbeat(root: Path, once: bool = False, clock=time.time, sleep=time.sleep,
                 return FINISHED
             # `stop` ended this run but could not record it: the heartbeat does, until it lands.
             unsaved, pending, tag = read_state(root, stopped), True, stopped
-            unsaved.update(ended={"reason": STOP_REASON, "at": _iso(clock())}, alive=False)
+            rec_writer = _tmux_session_env(STOPPED_WRITER) or unsaved.get("writer")
+            rec_model = _tmux_session_env(STOPPED_MODEL) or unsaved.get("writer_model")
+            unsaved.update(
+                writer=rec_writer,
+                writer_model=rec_model,
+                ended={"reason": STOP_REASON, "at": _iso(clock()), "writer": rec_writer, "writer_model": rec_model},
+                alive=False,
+            )
             print(f"heartbeat: run {stopped} was stopped by the operator; recording its end", file=out)
         written = None
         if pending:
@@ -941,6 +2344,7 @@ def heartbeat(root: Path, once: bool = False, clock=time.time, sleep=time.sleep,
                 if unreadable and not own:
                     raise lib.LaunchError(f"{unreadable}; written next tick")
                 if own:
+                    _merge_persisted_agy_state(root, unsaved)
                     lib.write_atomic(root / HEARTBEAT_STATE, json.dumps(unsaved, indent=2) + "\n")
                     written = HEALTH
                     lib.write_atomic(root / HEALTH, json.dumps(health_of(unsaved, clock()), indent=2) + "\n")
@@ -972,6 +2376,22 @@ def heartbeat(root: Path, once: bool = False, clock=time.time, sleep=time.sleep,
         sleep(seconds)
 
 
+def _end_finished_guard(root: Path, guard: dict | None, out) -> None:
+    """Remove an already-identified guard left behind by an interrupted `campaign_guard.py end`, without re-reading
+    the guard through `read_json` (which would turn a transient I/O error into None and drop the guard) and without
+    deleting `ENDED` (which `campaign_guard.py end` preserves under its lock). Passing `run_id` ensures a replacement
+    guard acquired for another run id is never ended."""
+    if not guard:
+        return
+    owner = str(guard.get("session_id"))
+    done = _end_guard(root, owner, run_id=guard.get("run_id"))
+    said = (done.stdout or done.stderr).strip()[-300:]
+    if done.returncode != 0:
+        raise RunError(f"the ended run's guard (session {owner}) could not be ended ({said}); nothing was "
+                       f"started, and {MARKER} still names that run")
+    print(f"start: the ended run's interrupted guard ended: {said}", file=out)
+
+
 def _end_old_guard(root: Path, old: dict, out) -> None:
     """A fresh session cannot take the crashed run's guard, so the launcher ends it, as the operator would, with the
     guard's own session id. If it cannot, nothing fresh starts: the marker still names the crashed run."""
@@ -991,32 +2411,51 @@ def _end_old_guard(root: Path, old: dict, out) -> None:
         print(f"start: the crashed run's guard ended: {said}", file=out)
 
 
-def _end_guard(root: Path, session: str) -> subprocess.CompletedProcess:
-    return subprocess.run([sys.executable, str(HERE / "campaign_guard.py"), "end", "--session", session,
-                           "--reason", "operator-stop", "--root", str(root)],
-                          capture_output=True, text=True, timeout=120, creationflags=lib.windowless())
+def _end_guard(root: Path, session: str, run_id: str | None = None) -> subprocess.CompletedProcess:
+    argv = [sys.executable, str(HERE / "campaign_guard.py"), "end", "--session", session,
+            "--reason", "operator-stop", "--root", str(root)]
+    if run_id:
+        argv += ["--run-id", str(run_id)]
+    return subprocess.run(argv, capture_output=True, text=True, timeout=120, creationflags=lib.windowless())
 
 
 def status(root: Path, out=None) -> int:
     out = out or sys.stdout
-    profile = lib.load_profile(root)
+    profile = lib.load_profile(root, strict_model=False)
     marker, problem = read_marker(root)
     run_session, heartbeat = (marker["tmux_session"], marker["heartbeat_session"]) if marker else names(profile)
 
     def state(name):
-        live = _alive(name)
+        live = run_alive(marker, name) if marker else _alive(name)
         return "unknown (tmux could not be asked)" if live is None else "live" if live else "stopped"
     print(f"run: {state(run_session)} (tmux session {run_session})", file=out)
     print(f"marker: {problem}" if problem else f"marker: {'present' if marker else 'none'}", file=out)
     print(f"session: {marker['session'] if marker else 'none'}", file=out)
     print(f"started: {marker['started'] if marker else 'never'}", file=out)
+    beat = read_json(root / HEARTBEAT_STATE)
+    health = read_json(root / HEALTH)
+    if marker:
+        rec_writer, rec_model = marker.get("writer"), marker.get("writer_model")
+    elif beat:
+        rec_writer, rec_model = beat.get("writer"), beat.get("writer_model")
+    elif health:
+        rec_writer, rec_model = health.get("writer"), health.get("writer_model")
+    else:
+        rec_writer, rec_model = None, None
+    print(f"writer: {rec_writer or 'none'}", file=out)
+    print(f"writer_model: {rec_model or 'none'}", file=out)
     print(f"heartbeat: {state(heartbeat)} (tmux session {heartbeat})", file=out)
     guard = read_json(root / GUARD)
     print(f"guard: phase {guard.get('phase')}, run {guard.get('run_id')}, session {guard.get('session_id')}"
           if guard else "guard: none", file=out)
-    beat = read_json(root / HEARTBEAT_STATE)
     print(f"heartbeat state: {json.dumps(beat, sort_keys=True)}" if beat else "heartbeat state: none", file=out)
-    health = read_json(root / HEALTH)
+    nudges = (beat or {}).get("stall_nudges") or []
+    ep = (beat or {}).get("agy_stall_episode")
+    if nudges or (isinstance(ep, dict) and ep.get("status") in ("attempted", "partial", "failed")):
+        extra = ""
+        if isinstance(ep, dict) and ep.get("status") in ("attempted", "partial", "failed"):
+            extra = f" (latest episode {ep.get('id')}: {ep.get('status')})"
+        print(f"stall nudges: {len(nudges)}{extra}", file=out)
     print(f"health: {json.dumps(health, sort_keys=True)}" if health else "health: none", file=out)
     try:
         notice = (root / NEEDS_OPERATOR).read_text(encoding="utf-8")
@@ -1166,14 +2605,14 @@ class Unfailing:
 
 
 def attach_command(run_session: str, watch: bool) -> list[str]:
-    return ["tmux", "attach-session", *(["-r"] if watch else []), "-t", f"={run_session}"]
+    return lib.tmux_command("attach-session", *(["-r"] if watch else []), "-t", f"={run_session}")
 
 
 def attach(root: Path, watch: bool) -> int:
     marker, _ = read_marker(root)
     run_session = marker["tmux_session"] if marker else names(lib.load_profile(root))[0]
-    if _alive(run_session) is not True:
-        raise RunError(f"tmux session {run_session} is not running")
+    if (run_alive(marker) if marker else _alive(run_session)) is not True:
+        raise RunError(f"tmux session {run_session} is not running on this kit's tmux server")
     argv = attach_command(run_session, watch)
     os.execvp(argv[0], argv)
     return 0  # not reached: the launcher becomes the tmux client
@@ -1185,13 +2624,26 @@ def stop(root: Path, out=None) -> int:
         print(f"stop: refused inside the run ({INSIDE}=1): a run does not stop itself; stop it from a terminal",
               file=out)
         return 2
-    profile = lib.load_profile(root)
+    profile = lib.load_profile(root, strict_model=False)
     with lib.launch_lock(root, wait=STOP_LOCK_WAIT_SECONDS):
         marker, problem = read_marker(root)
         if problem:
             print(f"stop: {problem}; stopping the profile's sessions", file=out)
         run_session, heartbeat = (marker["tmux_session"], marker["heartbeat_session"]) if marker else names(profile)
         session = marker["session"] if marker else None
+        same_server = not marker or marker.get("tmux_socket") == lib.tmux_socket_path()
+        run_state, run_ref, run_reason = ("absent", None, None)
+        hb_state, hb_ref, hb_reason = ("absent", None, None)
+        if same_server:
+            run_state, run_ref, run_reason = _check_session_ownership(run_session, root, marker=marker, role="run")
+            hb_state, hb_ref, hb_reason = _check_session_ownership(heartbeat, root, marker=marker, role="heartbeat")
+            if run_state == "refused":
+                print(f"stop: refused: {run_reason}", file=out)
+                if hb_state == "refused":
+                    print(f"stop: refused: {hb_reason}", file=out)
+                return 1
+            if hb_state == "refused":
+                print(f"stop: refused to touch heartbeat session: {hb_reason}", file=out)
         guard = read_json(root / GUARD)
         mine = owned_guard(root, marker)
         guard_failed = False
@@ -1203,13 +2655,25 @@ def stop(root: Path, out=None) -> int:
         elif guard:
             print(f"stop: the guard belongs to session {guard.get('session_id')}, not this run's; left in place",
                   file=out)
-        if session and _alive(heartbeat):
-            # Said first, in tmux's memory: if this stop cannot record the end, the heartbeat that stays records it.
-            tmux("set-environment", "-t", f"={heartbeat}", STOPPED, session)
-        tmux("kill-session", "-t", f"={run_session}")
-        if not session:
-            tmux("kill-session", "-t", f"={heartbeat}")
-        left = end_run_processes(session, marker["pgid"]) if marker else []
+        run_kill_failed = False
+        hb_kill_failed = False
+        if same_server:
+            if session and hb_state == "owned" and hb_ref:
+                # Said first, in tmux's memory (metadata before STOPPED): if this stop cannot record the end, the
+                # heartbeat that stays records it with full writer/model attribution.
+                _publish_stopped_env(hb_ref, session,
+                                     writer=marker.get("writer") if marker else None,
+                                     model=marker.get("writer_model") if marker else None)
+            if run_state == "owned" and run_ref:
+                if not _tmux_guarded_kill(run_ref, run_session, out):
+                    run_kill_failed = True
+            if not session and hb_state == "owned" and hb_ref:
+                if not _tmux_guarded_kill(hb_ref, heartbeat, out):
+                    hb_kill_failed = True
+        left = end_run_processes(session, None, marker=marker) if marker else []
+        if run_kill_failed:
+            print(f"stop: tmux session {run_session} could not be killed; {MARKER} and the claim are kept", file=out)
+            return 1
         if left:
             print(f"stop: processes {describe(left)} are still running after SIGKILL; {MARKER} and the claim are kept",
                   file=out)
@@ -1223,24 +2687,51 @@ def stop(root: Path, out=None) -> int:
             deadline = time.monotonic() + STOP_RECORD_SECONDS
             while True:
                 try:
-                    record_stop(root, session, time.time(), out)
+                    record_stop(root, session, time.time(), out,
+                                writer=marker.get("writer") if marker else None,
+                                writer_model=marker.get("writer_model") if marker else None)
                     break
                 except OSError as exc:
                     if time.monotonic() >= deadline:
                         recorded, failure = False, exc
                         break
                     time.sleep(1)
-            print(f"stop: claim {lib.clear_claim(root, session, lock_held=True)}", file=out)
-        # The marker goes either way: the run is stopped, and a later start must start fresh, not resume it.
-        (root / MARKER).unlink(missing_ok=True)
+            if recorded:
+                print(f"stop: claim {lib.clear_claim(root, session, lock_held=True)}", file=out)
         if recorded:
-            tmux("kill-session", "-t", f"={heartbeat}")
+            if marker or (hb_state != "refused" and not hb_kill_failed):
+                # The marker goes once the stop is recorded (or unmarked cleanup had no refused/failed heartbeat).
+                (root / MARKER).unlink(missing_ok=True)
+            if same_server and session and hb_state == "owned" and hb_ref:
+                if not _tmux_guarded_kill(hb_ref, heartbeat, out):
+                    hb_kill_failed = True
         else:
             # The heartbeat owns the end it could not record: it keeps trying until the disk takes it, then stops.
-            _launch_heartbeat(root, heartbeat, out, stopped=session)
+            handed = _launch_heartbeat(root, heartbeat, out, stopped=session,
+                                       stopped_writer=marker.get("writer") if marker else None,
+                                       stopped_model=marker.get("writer_model") if marker else None,
+                                       marker=marker)
+            if not handed:
+                print(f"stop: the run's end could not be recorded in {STOP_RECORD_SECONDS}s ({failure}), and "
+                      f"heartbeat handoff was refused; {MARKER} and the claim are kept for retry", file=out)
+                return 1
+            print(f"stop: claim {lib.clear_claim(root, session, lock_held=True)}", file=out)
+            (root / MARKER).unlink(missing_ok=True)
             print(f"stop: the run's end could not be recorded in {STOP_RECORD_SECONDS}s ({failure}); the heartbeat "
                   f"(tmux session {heartbeat}) records it once the disk takes it", file=out)
-    print(f"stop: run {session or 'with no marker'} stopped", file=out)
+        if hb_kill_failed:
+            print(f"stop: completed local cleanup for {session or 'unmarked checkout'}, but failed to kill "
+                  f"heartbeat session {heartbeat}", file=out)
+            return 1
+        if hb_state == "refused":
+            print(f"stop: completed local cleanup for {session or 'unmarked checkout'}, but left foreign/unverified "
+                  f"heartbeat session {heartbeat} untouched", file=out)
+            return 1
+    if marker:
+        print(f"stop: run {session} (writer {marker.get('writer')}, model {marker.get('writer_model')}) stopped",
+              file=out)
+    else:
+        print(f"stop: run {session or 'with no marker'} stopped", file=out)
     return 0
 
 
@@ -1357,7 +2848,8 @@ def main(argv: list[str] | None = None) -> int:
     root = Path(args.root).resolve()
     try:
         if args.command == "start":
-            return start(root, supervise=not args.no_heartbeat, ships=args.ships, agent=args.agent)
+            return start(root, supervise=not args.no_heartbeat, ships=args.ships, agent=args.agent,
+                         argv=sys.argv[1:] if argv is None else list(argv))
         if args.command == "status":
             return status(root)
         if args.command == "attach":

@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "title": "Heliograph",
+  "title": "Impossible Heliograph",
   "icon": "brand/icon.ico",
-  "agents": ["claude"],
+  "agents": ["claude", "agy", "codex"],
   "skip_permissions": false,
   "links": []
 }

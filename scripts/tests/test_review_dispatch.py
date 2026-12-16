@@ -679,7 +679,8 @@ class Dispatch(Harness):
                  good.replace('claude = ["sol"]', 'claude = []'): "route 'claude' must list exactly one reviewer",
                  good + 'opus = ["sol"]\n': "[routes] may only name the writers " + ", ".join(module.WRITERS),
                  good + 'codex = ["sol"]\n':
-                     "route 'codex' names sol, of the writer's own family; a review comes from a different family",
+                     "route 'codex' names sol, of the writer's own family; a review comes from a different family"
+                     ' (only a Codex writer may opt in, with same_family = ["codex"])',
                  good.replace('effort = "xhigh"', 'effort = "xhigh"\nsandbox = "workspace-write"'):
                      "reviewer 'sol' has unknown keys: sandbox"}
         for text, message in cases.items():

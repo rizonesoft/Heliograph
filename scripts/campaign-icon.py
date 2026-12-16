@@ -38,6 +38,8 @@ USAGE = ("usage: campaign-icon.py badge <base.png or .ico> <claude|agy|codex|wat
          "       campaign-icon.py overlay <base.png or .ico> <claude|agy|codex|wordpress|site> <target.ico>\n"
          "       campaign-icon.py frames <large.png> <small.png> <target.ico>")
 SIZES = (16, 20, 24, 32, 40, 48, 64, 96, 128, 256)
+MAX_DIMENSION = 4096
+MAX_ICO_PIXELS = 4096 * 4096
 SMALL_UP_TO = 64  # frames up to this size come from the heavier small drawing, where thin lines would close up
 MARK_FROM = 32  # below this a mark is a smudge: the colour alone tells the runners apart
 OVERSAMPLE = 4
@@ -101,12 +103,21 @@ def read_png(data: bytes) -> tuple[int, int, bytearray]:
         raise ValueError("not a PNG")
     pos, idat, palette, alpha_table = 8, bytearray(), None, None
     width = height = depth = colour = interlace = 0
+    seen_ihdr = False
+    seen_iend = False
     while pos < len(data):
+        if pos + 8 > len(data):
+            raise ValueError("truncated PNG chunk")
         length, kind = struct.unpack_from(">I4s", data, pos)
+        if pos + 12 + length > len(data):
+            raise ValueError("truncated PNG chunk")
         body = data[pos + 8:pos + 8 + length]
         pos += 12 + length
         if kind == b"IHDR":
+            if len(body) != 13:
+                raise ValueError("invalid PNG IHDR chunk")
             width, height, depth, colour, _, _, interlace = struct.unpack(">IIBBBBB", body)
+            seen_ihdr = True
         elif kind == b"PLTE":
             palette = body
         elif kind == b"tRNS":
@@ -114,16 +125,49 @@ def read_png(data: bytes) -> tuple[int, int, bytearray]:
         elif kind == b"IDAT":
             idat += body
         elif kind == b"IEND":
+            seen_iend = True
             break
+    if not seen_iend:
+        raise ValueError("truncated PNG: missing IEND chunk")
+    if not seen_ihdr or width <= 0 or height <= 0:
+        raise ValueError("invalid PNG dimensions")
+    if width > MAX_DIMENSION or height > MAX_DIMENSION:
+        raise ValueError(f"PNG dimensions exceed {MAX_DIMENSION}x{MAX_DIMENSION}")
     if depth != 8 or interlace:
         raise ValueError("only 8-bit, non-interlaced PNG is read")
-    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[colour]
+    channels_by_colour = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+    if colour not in channels_by_colour:
+        raise ValueError(f"unsupported PNG colour type {colour}")
+    channels = channels_by_colour[colour]
     stride = width * channels
-    raw = zlib.decompress(bytes(idat))
+    expected = height * (1 + stride)
+    try:
+        decomp = zlib.decompressobj()
+        raw = decomp.decompress(bytes(idat), expected + 1)
+        if len(raw) <= expected:
+            raw += decomp.flush(expected + 1 - len(raw))
+    except zlib.error as exc:
+        raise ValueError(f"corrupt PNG image data: {exc}") from exc
+    if len(raw) > expected or decomp.unconsumed_tail or not decomp.eof:
+        raise ValueError("PNG image data exceeds declared dimensions")
+    if len(raw) < expected:
+        raise ValueError("PNG image data is truncated")
+    trns_rgb = None
+    trns_gray = None
+    if colour == 2 and alpha_table is not None:
+        if len(alpha_table) != 6:
+            raise ValueError("invalid RGB tRNS chunk")
+        trns_rgb = struct.unpack(">HHH", alpha_table)
+    elif colour == 0 and alpha_table is not None:
+        if len(alpha_table) != 2:
+            raise ValueError("invalid greyscale tRNS chunk")
+        trns_gray = struct.unpack(">H", alpha_table)[0]
     rows, prev, pos = [], bytearray(stride), 0
     for _ in range(height):
         kind, line = raw[pos], bytearray(raw[pos + 1:pos + 1 + stride])
         pos += 1 + stride
+        if kind not in (0, 1, 2, 3, 4):
+            raise ValueError(f"unsupported PNG filter {kind}")
         for i in range(stride):
             left = line[i - channels] if i >= channels else 0
             up = prev[i]
@@ -147,15 +191,21 @@ def read_png(data: bytes) -> tuple[int, int, bytearray]:
             if colour == 6:
                 out[o:o + 4] = line[x * 4:x * 4 + 4]
             elif colour == 2:
-                out[o:o + 4] = bytes(line[x * 3:x * 3 + 3]) + b"\xff"
+                r, g, b = line[x * 3], line[x * 3 + 1], line[x * 3 + 2]
+                alpha = 0 if trns_rgb is not None and (r, g, b) == trns_rgb else 255
+                out[o:o + 4] = bytes((r, g, b, alpha))
             elif colour == 0:
-                out[o:o + 4] = bytes((line[x],) * 3) + b"\xff"
+                g = line[x]
+                alpha = 0 if trns_gray is not None and g == trns_gray else 255
+                out[o:o + 4] = bytes((g, g, g, alpha))
             elif colour == 4:
                 out[o:o + 4] = bytes((line[x * 2],) * 3) + bytes((line[x * 2 + 1],))
             else:
                 if palette is None:
                     raise ValueError("a palette PNG without its palette")
                 index = line[x]
+                if index * 3 + 3 > len(palette):
+                    raise ValueError("PNG palette index out of range")
                 alpha = alpha_table[index] if alpha_table and index < len(alpha_table) else 255
                 out[o:o + 4] = bytes(palette[index * 3:index * 3 + 3]) + bytes((alpha,))
     return width, height, out
@@ -210,14 +260,38 @@ def pack_ico(frames: list[tuple[int, bytes]]) -> bytes:
     return head + entries + blobs
 
 
+def _png_dimensions(data: bytes) -> tuple[int, int]:
+    """Read PNG (width, height) from IHDR before allocating any pixel buffer."""
+    if data[:8] != b"\x89PNG\r\n\x1a\n" or len(data) < 33:
+        raise ValueError("truncated PNG header")
+    length, kind = struct.unpack_from(">I4s", data, 8)
+    if kind != b"IHDR" or length != 13:
+        raise ValueError("invalid PNG IHDR chunk")
+    width, height = struct.unpack_from(">II", data, 16)
+    if width <= 0 or height <= 0 or width > MAX_DIMENSION or height > MAX_DIMENSION:
+        raise ValueError(f"PNG dimensions exceed {MAX_DIMENSION}x{MAX_DIMENSION}")
+    return width, height
+
+
 def read_ico(data: bytes) -> dict[int, tuple[int, int, bytearray]]:
     """The PNG frames of a Windows icon, by size."""
+    if len(data) < 6:
+        raise ValueError("truncated ICO header")
     count = struct.unpack_from("<HHH", data, 0)[2]
+    if 6 + 16 * count > len(data):
+        raise ValueError("truncated ICO directory")
     frames = {}
+    total_pixels = 0
     for i in range(count):
         w, _, _, _, _, _, length, offset = struct.unpack_from("<BBBBHHII", data, 6 + 16 * i)
+        if offset + length > len(data):
+            raise ValueError("truncated ICO frame")
         blob = data[offset:offset + length]
         if blob[:8] == b"\x89PNG\r\n\x1a\n":
+            pw, ph = _png_dimensions(blob)
+            total_pixels += pw * ph
+            if total_pixels > MAX_ICO_PIXELS:
+                raise ValueError("ICO total pixel budget exceeded")
             frames[w or 256] = read_png(blob)
     if not frames:
         raise ValueError("the icon holds no PNG frame")
@@ -425,7 +499,7 @@ def hex_colour(value: str) -> tuple[int, int, int]:
 
 
 def badge_frame(size: int, rgba: bytearray, fill: str, mark: str | None) -> bytearray:
-    """`rgba` (a `size`-square frame) with the runner's badge in the bottom right: Office's geometry, a white ring
+    """`rgba` (a `size`-square frame) with the runner's badge in the bottom right: standard badge geometry, a white ring
     around the runner's colour, and the mark in white from MARK_FROM pixels up."""
     out = bytearray(rgba)
     radius = size * 0.24
@@ -452,10 +526,13 @@ def base_frames(source: Path) -> dict[int, tuple[int, int, bytearray]]:
 
 
 def frame_at(frames: dict, size: int) -> bytearray:
-    """The base frame of exactly `size` pixels, or the smallest larger one area-averaged down."""
-    if size in frames and frames[size][0] == size:
+    """The base frame of exactly `size` square pixels, or the smallest larger one area-averaged down."""
+    if size in frames and frames[size][0] == size and frames[size][1] == size:
         return bytearray(frames[size][2])
-    larger = sorted(k for k in frames if (frames[k][0] >= size)) or sorted(frames, key=lambda k: -frames[k][0])
+    larger = sorted((k for k in frames if min(frames[k][0], frames[k][1]) >= size),
+                    key=lambda k: (max(frames[k][0], frames[k][1]), k))
+    if not larger:
+        larger = sorted(frames, key=lambda k: (-min(frames[k][0], frames[k][1]), -max(frames[k][0], frames[k][1]), k))
     width, height, rgba = frames[larger[0]]
     return resize(width, height, rgba, size)
 

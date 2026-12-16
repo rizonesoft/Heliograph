@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "name": "heliograph",
+  "name": "impossible-heliograph",
   "agent": "claude",
-  "model": "opus",
+  "model": "claude-opus-5-5",
   "effort": "medium",
   "prompt_file": "docs/unattended-prompt.md",
   "branch": "main",

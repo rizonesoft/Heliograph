@@ -20,7 +20,7 @@ A fresh install writes `.conclave/launchers.json` with `"title": null`, `"icon":
 
 Each entry in `links` is an object with `label`, `mark` (`site` or `wordpress`), and either `url` or `run` (never both).
 
-- `label`: 1 to 30 characters under the `title` naming rule, unique case-insensitively and by icon file slug, never an agent name, and never ending in `campaign`.
+- `label`: 1 to 30 characters under the `title` naming rule, unique case-insensitively and by icon file slug, containing at least one ASCII letter or digit (punctuation-only labels such as `!!!` are refused), never an agent name or reserved agent icon slug (such as `Claude!`, `Codex!`, or `Agy!`), and never ending in `campaign`.
 - `url`: an `https://` address, or an `http://` address on `localhost`, `.test`, or `.site`. The shortcut opens it with `rundll32.exe url.dll,FileProtocolHandler <url>` and no console window.
 - `run`: a single-line command. For a project on a Windows drive, the shortcut runs the command in a child PowerShell 7 (`pwsh.exe -EncodedCommand`) in the project directory unless `"wsl": true` is set, in which case it runs through `wsl.exe --cd <project> --exec bash -lc` (requiring `wsl.exe` on `PATH`). For a project in WSL, the shortcut always runs it through `wsl.exe -d <distro> --cd <linux path> --exec bash -lc` in a subshell in the project directory. Either way, if the command fails, the window stays open until Enter.
 
@@ -59,6 +59,16 @@ The script always reads `.conclave/launchers.json` and the icon file relative to
 
 Changes to `.conclave/launchers.json` (such as renaming `title` or removing a link) take effect when you rerun the command, and a successful rerun deletes stale everyday links of the same project that the profile no longer names.
 
+## How do I inspect the links?
+
+Run the same script in PowerShell 7 (`pwsh`) with `-Inspect` to read back this project's shortcuts (including hidden ones) without launching any link:
+
+```powershell
+pwsh -NoProfile -File scripts/project-shortcuts.ps1 -Inspect
+```
+
+Reuse the same `-ShortcutDir`, `-Distro`, and `-Project` arguments used when writing the links so inspection matches the same project identity and folder. Because `-Inspect` checks only the ownership mark stored in each shortcut's description, it works even when `.conclave/launchers.json` is invalid. An empty readable folder prints no records; an unreadable shortcut prints a per-file `Error` record naming that `.lnk` file.
+
 ## How do I remove the links?
 
 Run the same script in PowerShell 7 (`pwsh`) with `-Remove`:
@@ -67,7 +77,7 @@ Run the same script in PowerShell 7 (`pwsh`) with `-Remove`:
 pwsh scripts/project-shortcuts.ps1 -Remove
 ```
 
-Reuse the same `-ShortcutDir`, `-IconDir`, `-Distro`, and `-Project` arguments you used when writing the links so the script matches the same project identity and folders. Because `-Remove` uses only the project identity stored in each shortcut's description, it works even when `.conclave/launchers.json` is invalid, and it leaves shortcuts belonging to other projects untouched. If the project folder itself has already been deleted, run a surviving installed copy of `scripts/project-shortcuts.ps1` (with `scripts/lib/ShellLink.cs` beside it) with `-Remove -Project <original absolute path>` and the original `-Distro`, `-ShortcutDir`, and `-IconDir` arguments.
+Reuse the same `-ShortcutDir`, `-IconDir`, `-Distro`, and `-Project` arguments you used when writing the links so the script matches the same project identity and folders. Because `-Remove` uses only the project identity stored in each shortcut's description, it works even when `.conclave/launchers.json` is invalid, and it leaves shortcuts belonging to other projects untouched. If the project folder itself has already been deleted, run a surviving installed copy of `scripts/project-shortcuts.ps1` (with `scripts/lib/ShellLink.cs` beside it) with `-Remove -Project <original absolute long path>` (not an 8.3 short alias, which cannot be expanded once the folder is gone; if older shortcuts still carry a pre-upgrade short-path description, pass that stored spelling instead) and the original `-Distro`, `-ShortcutDir`, and `-IconDir` arguments.
 
 When the `unattended` kit is installed, `scripts/unattended-shortcut.ps1` owns the campaign (`<Title> <Runner> campaign`), Watch run, and Stop run shortcuts; everyday `-Remove` never touches those three. See [Unattended run shortcuts](unattended-run.md#shortcuts) to create or remove them.
 
@@ -85,7 +95,7 @@ When the profile is valid, `show` prints one line of JSON and exits 0. When it i
 - `icon: ... does not exist in the project` / `must stay inside the project` / `reached through a link`: place a real `.png` or `.ico` file inside the project and point `icon` at its relative path.
 - `campaign-icon.py` error after `show` succeeds: `show` checks only file metadata, so rendering can still fail if file-read permissions deny reading the icon bytes or if the file is not an 8-bit, non-interlaced PNG or an ICO with a readable PNG frame; check read permissions first, otherwise re-export it as an 8-bit, non-interlaced RGBA square PNG (256x256 or larger).
 - `agents: must name at least one of ...` / `is not an agent` / `is named twice`: list distinct values from `claude`, `codex`, `agy`.
-- `links[N].label` / `.mark` / `.run` / `.url` errors: keep labels 1 to 30 valid filename characters (not an agent name, not ending in `campaign`, unique by case and icon slug), use mark `site` or `wordpress`, keep `run` to one line, and use `https://` or `http://` on `localhost`, `.test`, or `.site`.
+- `links[N].label` / `.mark` / `.run` / `.url` errors: keep labels 1 to 30 valid filename characters with at least one ASCII letter or digit (punctuation-only slugs like `!!!` are refused), never an agent name or reserved agent icon slug (such as `Claude!`, `Codex!`, or `Agy!`), not ending in `campaign`, unique by case and icon slug; use mark `site` or `wordpress`, keep `run` to one line, and use `https://` or `http://` on `localhost`, `.test`, or `.site`.
 - `project-shortcuts: python is not on PATH` / `wsl.exe is not on PATH`: install Python 3 or WSL and put it on `PATH`.
 - `project-shortcuts: the project folder does not exist: '<Project>'`: the Windows `-Project` path was mistyped or does not exist; pass an existing Windows folder path, or omit `-Project` to use the script's own project folder.
 - `project-shortcuts: a Linux path needs -Distro` / `the project is in distro ...` / `WSL has no distro ...` / `the project path ... does not exist`: pass a matching `-Distro` and existing Linux path in WSL.
@@ -94,3 +104,4 @@ When the profile is valid, `show` prints one line of JSON and exits 0. When it i
 - `project-shortcuts: missing ...ShellLink.cs (python forge.py kit <project> launchers installs it)`: restore the launchers kit's shortcut helper (`python forge.py kit <project> launchers`).
 - `project-shortcuts: could not read '...' to check ownership (close whatever holds it and retry)`: another program holds an exclusive lock on a `.lnk` file in the shortcut folder; close it and rerun.
 - `project-shortcuts: the shortcut folder cannot be read: '<ShortcutDir>'`: pass an existing, readable `-ShortcutDir` folder (or fix permissions on the Desktop folder).
+- `project-shortcuts: -IconDir must be a filesystem path (got provider '<provider>': '<IconDir>')`: pass a Windows filesystem folder path (not a PowerShell registry or non-filesystem provider path such as `HKCU:\Software`).

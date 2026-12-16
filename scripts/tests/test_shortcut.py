@@ -99,7 +99,7 @@ elif rest[:1] == ["find"]:
 
 def windowless(group=False):
     """No console window of its own for any process a test starts on Windows (a console child of a parent with
-    none opens one over the owner's work: 2026-11-12, Office's launcher tests flashed 5 to 10), in a process group of
+    none opens one over the owner's work: 2026-11-12, launcher tests flashed 5 to 10), in a process group of
     its own with `group`; 0 elsewhere."""
     if os.name != "nt":
         return 0
@@ -332,17 +332,19 @@ class RendererPathTest(unittest.TestCase):
         self.assertEqual(renderer_for(top).name, "campaign-icon.py")
 
     def test_the_kit_tree_takes_the_launchers_kits_renderer(self):
-        if SCRIPTS.parent.name == "templates":
+        templates = SCRIPTS.parent  # the SDK's own tree only: kits/unattended/templates beside forge.py
+        if (templates.name == "templates" and templates.parent.name == "unattended"
+                and templates.parent.parent.name == "kits" and (templates.parent.parent.parent / "forge.py").is_file()):
             self.assertEqual(RENDERER, SCRIPTS.parents[2] / "launchers/templates/scripts/campaign-icon.py")
             self.assertTrue(RENDERER.is_file())
 
 class ShortcutFixture(unittest.TestCase):
     """The scratch project, the stand-in for wsl.exe and the helpers every shortcut test uses; it holds no test."""
 
-    PROFILE = {"schema_version": 1, "name": "demo", "agent": "claude", "model": "opus", "effort": "medium",
+    PROFILE = {"schema_version": 1, "name": "demo", "agent": "claude", "model": "claude-opus-4-6", "effort": "medium",
                "prompt_file": "docs/unattended-prompt.md", "branch": "main", "skip_permissions": True, "tools": [],
                "min_disk_gb": 1, "min_ram_gb": 1, "tick_seconds": 300, "idle_minutes": 45, "stall_hours": 6,
-               "preflight": [], "runners": {"agy": {"model": "gemini-4-carbon-medium", "effort": "medium"}}}
+               "preflight": [], "runners": {"agy": {"model": "gemini-4-neon-medium", "effort": "medium"}}}
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
@@ -1948,8 +1950,8 @@ class CampaignTitleTest(ShortcutFixture):
         claude = self.desk / "My Proj's Claude campaign.lnk"
         odd = self.desk / "Work.123.tmp.lnk"
         claude.rename(odd)
-        carbon = self.desk / "My Proj's Gemini campaign.lnk"
-        subprocess.run(["attrib", "+h", str(carbon)], check=True, capture_output=True, creationflags=windowless())
+        gemini_link = self.desk / "My Proj's Gemini campaign.lnk"
+        subprocess.run(["attrib", "+h", str(gemini_link)], check=True, capture_output=True, creationflags=windowless())
         done = self.shortcut("-Remove")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertEqual((sorted(p.name for p in self.desk.iterdir()), list(self.icons.glob("*.ico"))), ([], []))

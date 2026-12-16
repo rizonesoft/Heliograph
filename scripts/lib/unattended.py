@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import tempfile
 import time
@@ -19,8 +20,8 @@ import time
 SCHEMA_VERSION = 1
 PROFILE = ".conclave/unattended.json"
 AGENTS = ("claude", "codex", "agy")
-# Each agent's own effort values: Claude Code `--effort`, Codex `model_reasoning_effort`, Antigravity `--effort`
-# (`agy --help`, 1.5.5: low|medium|high|xhigh|max; D02 T02 §6).
+# Each agent's own effort values: Claude Code `--effort`, Codex `model_reasoning_effort`, and Antigravity's model-name
+# suffix `-<effort>` (`agy models`, 1.5.20: agy rejects `--effort` for suffixed models; D02 T02 §6).
 EFFORTS = {"claude": ("low", "medium", "high", "xhigh", "max"), "codex": ("minimal", "low", "medium", "high", "xhigh"),
            "agy": ("low", "medium", "high", "xhigh", "max")}
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{1,40}")
@@ -28,8 +29,10 @@ WHOLE = ("min_disk_gb", "min_ram_gb", "tick_seconds", "idle_minutes", "stall_hou
 KEYS = {"schema_version", "name", "agent", "model", "effort", "prompt_file", "branch", "skip_permissions", "tools",
         "preflight", *WHOLE}
 MUST_SET = ("name", "model", "effort")
-# Optional: the other agents this profile can start the run on (`start --agent`), each with its own model and effort.
-OPTIONAL = ("runners",)
+# Optional: the other agents this profile can start the run on (`start --agent`), each with its own model and effort,
+# and `stall_minutes` (default 8) for a live `agy` dirty-tree stall nudge.
+OPTIONAL = ("runners", "stall_minutes")
+DEFAULT_STALL_MINUTES = 8
 RUNNER_KEYS = {"model", "effort"}
 
 
@@ -43,6 +46,15 @@ class ProfileError(ValueError):
     """A run profile the launcher cannot run, named with the file and the key."""
 
 
+MODEL_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:/@+\[\]-]{0,127}\Z")
+MODEL_CONTEXT_SUFFIX = re.compile(r"\[[0-9]+[kKmM]\]\Z")
+MODEL_ALIASES = frozenset({
+    "opus", "sonnet", "haiku", "claude", "gemini", "agy", "codex",
+    "gpt", "o1", "o3", "o4", "default", "auto", "latest",
+})
+MODEL_MOVING_SUFFIXES = ("-latest", ":latest", "/latest", "-current", "-default", "-auto")
+
+
 def is_agy_orchestrator(model: object) -> bool:
     """Antigravity Orchestrator models manage effort internally across phases and reject `--effort`."""
     return (isinstance(model, str) and not any(c.isspace() for c in model) and "\0" not in model
@@ -50,8 +62,9 @@ def is_agy_orchestrator(model: object) -> bool:
                  or (model.startswith("gemini-pro-orchestrator-") and model != "gemini-pro-orchestrator-")))
 
 
-def load_profile(root) -> dict:
-    """The run profile, every key checked: a fault names `.conclave/unattended.json` and the key, never a default."""
+def load_profile(root, *, strict_model: bool = True) -> dict:
+    """The run profile, every key checked: a fault names `.conclave/unattended.json` and the key, never a default.
+    `strict_model=False` allows supervising or stopping an already-marked pre-upgrade run whose profile used an alias."""
     root = Path(root)
     path = root / PROFILE
 
@@ -67,6 +80,15 @@ def load_profile(root) -> dict:
             raise fault(where, "must not contain whitespace")
         if model == "gemini-pro-orchestrator-":
             raise fault(where, "gemini-pro-orchestrator- needs a non-empty suffix")
+        if strict_model:
+            if not MODEL_ID_RE.fullmatch(model):
+                raise fault(where, f"must be an ASCII model id of at most 128 characters (got {model!r})")
+            base = MODEL_CONTEXT_SUFFIX.sub("", model)
+            low = base.lower()
+            if (not base or "[" in base or "]" in base or low in MODEL_ALIASES
+                    or any(low.endswith(sfx) for sfx in MODEL_MOVING_SUFFIXES)
+                    or not ("-" in base or any(c.isdigit() for c in base))):
+                raise fault(where, f"must be an exact non-moving model id, not alias/selector {model!r}")
         return model
 
     def check_effort(where: str, agent: str, model: str, effort: object) -> None:
@@ -82,6 +104,11 @@ def load_profile(root) -> dict:
                 if effort is not None:
                     raise fault(where, "must be a non-empty string")
             raise fault(where, f"must be one of {', '.join(efforts)} for {agent}")
+        if agent == "agy" and not (model.endswith(f"-{effort}") and len(model) > len(effort) + 1):
+            raise fault(
+                where,
+                f"does not match model {model!r} (Antigravity carries the effort in the model name, e.g. ...-{effort})",
+            )
 
     try:
         data = json.loads(path.read_bytes().decode("utf-8"))
@@ -106,7 +133,7 @@ def load_profile(root) -> dict:
     must_set = ("name", "model") if orchestrator_intent else MUST_SET
     unset = [key for key in must_set if data[key] is None]
     if unset:
-        raise fault(unset[0], f"is null in the template; set {', '.join(unset)} for this project")
+        raise fault(unset[0], f"is null in the profile; set {', '.join(unset)} for this project")
     # A NUL cannot reach a program's arguments or a file name: refuse it here, not as a ValueError at launch.
     for key in ("model", "effort", "branch", "prompt_file"):
         if isinstance(data[key], str) and "\0" in data[key]:
@@ -125,6 +152,10 @@ def load_profile(root) -> dict:
         value = data[key]
         if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
             raise fault(key, "must be a whole number above 0")
+    if "stall_minutes" in data:
+        stall_val = data["stall_minutes"]
+        if isinstance(stall_val, bool) or not isinstance(stall_val, int) or stall_val <= 0:
+            raise fault("stall_minutes", "must be a whole number above 0")
     tools = data["tools"]
     if not isinstance(tools, list) or not all(isinstance(t, str) and t and "\0" not in t for t in tools):
         raise fault("tools", "must be a list of command names")
@@ -406,26 +437,138 @@ def write_atomic(path: Path, text: str) -> None:
 
 def write_claim(root, session: str, pid: int, agent: str, tmux_session: str, started: str | None = None) -> dict:
     """Write `build/unattended-launch.json` naming the run this launch started (the agent's session id, the tmux
-    session the launcher started it in, `<name>-run` in §5, the pid, the agent and the UTC start), through a
-    temporary file and os.replace, and return it. A launch writes it while holding `launch_lock`."""
+    session the launcher started it in, `<name>-run` in §5, the pid, the agent, the UTC start and the tmux socket),
+    through a temporary file and os.replace, and return it. A launch writes it while holding `launch_lock`."""
     claim = {"session": session, "tmux_session": tmux_session, "pid": pid, "agent": agent,
-             "started": started or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+             "started": started or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+             "tmux_socket": tmux_socket_path()}
     write_atomic(Path(root) / CLAIM, json.dumps(claim, indent=2) + "\n")
     return claim
 
 
-def tmux_session_exists(name: str) -> bool | None:
-    """True when tmux has a session called exactly `name`, False when tmux says it has none, and None when tmux
-    could not be asked (not installed, timed out, a server it cannot reach): an unknown is never an absence."""
+# Every run lives on this named tmux server (`tmux -L`), never the operator's default one: another project's test
+# removed the default socket file under a live server on 2026-11-30, and a default server is also what any stray
+# `tmux kill-server` or a server started on a vacated path reaches. A label of its own keeps the run out of all three.
+TMUX_SOCKET = "conclave-unattended"
+
+
+def tmux_command(*args: str) -> list[str]:
+    """The argv of a tmux command on the runs' own server."""
+    return ["tmux", "-L", TMUX_SOCKET, *args]
+
+
+def _has_session(name: str) -> bool | None:
     try:
-        done = subprocess.run(["tmux", "has-session", "-t", f"={name}"], capture_output=True, text=True, timeout=30,
-                              creationflags=windowless())
+        done = subprocess.run(tmux_command("has-session", "-t", f"={name}"), capture_output=True, text=True,
+                              timeout=30, creationflags=windowless())
     except (OSError, subprocess.SubprocessError):
         return None
     if done.returncode == 0:
         return True
     said = (done.stderr or "").lower()
     return False if any(phrase in said for phrase in TMUX_ABSENT) else None
+
+
+def tmux_socket_path(environ=None) -> str:
+    """The socket `tmux -L TMUX_SOCKET` uses, resolved as tmux resolves it: the real path of $TMUX_TMPDIR (or /tmp),
+    then tmux-<uid>/<label>. $TMUX does not apply to a server named with -L."""
+    environ = os.environ if environ is None else environ
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    return os.path.join(os.path.realpath(environ.get("TMUX_TMPDIR") or "/tmp"), f"tmux-{uid}", TMUX_SOCKET)
+
+
+def tmux_session_exists(name: str) -> bool | None:
+    """True when tmux has a session called exactly `name`, False when tmux says it has none, and None when tmux
+    could not be asked (not installed, timed out, a server it cannot reach): an unknown is never an absence.
+
+    The session is looked up on the runs' own server (TMUX_SOCKET). An absence is believed only when at most one
+    server of this user listens on its socket path. A socket file removed under a live server (a /tmp cleaner, or a
+    test, as on 2026-11-30, when a heartbeat then killed a healthy agent) is recreated by telling that server
+    (SIGUSR1) and asked again; a path two servers claim, or a /proc that cannot say, is an unknown."""
+    live = _has_session(name)
+    if live is not False or os.name == "nt":
+        return live
+    socket = tmux_socket_path()
+    servers = _listening_servers(socket)
+    if servers is None or len(servers) > 1:
+        return None
+    if servers:
+        # The one server on the path; its socket restored if it was gone (or by another caller meanwhile). The first
+        # answer may predate that repair, so the session is asked again.
+        if not os.path.exists(socket) and not restore_tmux_socket(socket, servers):
+            return None
+        live = _has_session(name)
+    return live
+
+
+def _listening_servers(socket: str) -> list[int] | None:
+    """The pids of this user's tmux servers listening on `socket`, found even after its file was removed: the kernel
+    keeps a bound path in /proc/net/unix while a server holds the socket open. None when /proc cannot say: the
+    socket table cannot be read, or a listener on that path cannot be matched to a process."""
+    try:
+        rows = Path("/proc/net/unix").read_bytes().splitlines()[1:]
+    except OSError:
+        return None
+    wanted = os.fsencode(socket)
+    inodes = set()
+    for row in rows:
+        fields = row.split(None, 7)  # the path is the last field and may hold spaces
+        if len(fields) == 8 and fields[7] == wanted and fields[3] == b"00010000":  # __SO_ACCEPTCON: listening
+            inodes.add(f"socket:[{int(fields[6])}]")
+    found: dict[str, int] = {}
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return None
+    for entry in entries:
+        if not inodes - set(found):
+            break
+        if not entry.isdigit():
+            continue
+        try:
+            if os.stat(f"/proc/{entry}").st_uid != os.getuid():
+                continue
+            if not Path(f"/proc/{entry}/comm").read_bytes().startswith(b"tmux"):
+                continue
+            fds = os.listdir(f"/proc/{entry}/fd")
+        except OSError:
+            continue  # ended while being read: not a server that listens now
+        for fd in fds:
+            try:
+                target = os.readlink(f"/proc/{entry}/fd/{fd}")
+            except OSError:
+                continue  # that descriptor closed meanwhile; the others are still read
+            if target in inodes:
+                found[target] = int(entry)
+    if inodes - set(found):
+        return None  # a listener on this path whose process could not be found
+    return sorted(set(found.values()))
+
+
+def restore_tmux_socket(socket: str, servers: list[int], wait: float = 3.0) -> bool:
+    """Tell the one tmux server listening on `socket`, whose file is gone, to recreate it (SIGUSR1), and wait up to
+    `wait` seconds for the file. The server is held by a pidfd and checked to be that listener again before the
+    signal, so a pid reused meanwhile is never signalled. True when the socket is back."""
+    if len(servers) != 1:
+        return False
+    try:
+        handle = os.pidfd_open(servers[0])
+    except OSError:
+        return False
+    try:
+        if _listening_servers(socket) != servers:
+            return False
+        signal.pidfd_send_signal(handle, signal.SIGUSR1)
+    except OSError:
+        return False
+    finally:
+        os.close(handle)
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        if os.path.exists(socket):
+            return True
+        time.sleep(0.1)
+    return False
 
 
 def read_claim(root, session_exists=tmux_session_exists) -> tuple[dict | None, bool | None, str]:
@@ -450,6 +593,10 @@ def read_claim(root, session_exists=tmux_session_exists) -> tuple[dict | None, b
         return claim, False, f"{CLAIM} lacks {', '.join(missing)}: stale"
     if not isinstance(claim["tmux_session"], str) or not claim["tmux_session"]:
         return claim, False, f"{CLAIM} names no tmux session: stale"
+    if claim.get("tmux_socket") != tmux_socket_path():
+        return claim, None, (f"session {claim['session']} in tmux session {claim['tmux_session']} lives on another "
+                             f"tmux server ({claim.get('tmux_socket') or 'the default one, from an older kit'}): "
+                             "whether it is live cannot be told")
     exists = session_exists(claim["tmux_session"])
     if exists is None:
         return claim, None, (f"whether tmux session {claim['tmux_session']} of session {claim['session']} is live "
@@ -476,7 +623,7 @@ def clear_claim(root, session: str, session_exists=tmux_session_exists, lock_hel
         raise LaunchError(f"{CLAIM} is left in place: it cannot be read ({exc.strerror or exc})") from None
     claim, live, reason = read_claim(root, session_exists)
     owner = claim.get("session") if isinstance(claim, dict) else None
-    if live is None:
+    if live is None and owner != session:  # the stopping run's own claim is its to clear, whatever tmux can say
         raise LaunchError(f"{CLAIM} is left in place: {reason}")
     if live and owner != session:
         raise LaunchError(f"{CLAIM} belongs to live session {owner} (tmux session {claim.get('tmux_session')}); "

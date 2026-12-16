@@ -4,11 +4,13 @@ from __future__ import annotations
 import importlib.util
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 import unittest.mock
+import zlib
 
 SCRIPT = Path(__file__).resolve().parents[1] / "campaign-icon.py"
 _spec = importlib.util.spec_from_file_location("campaign_icon", SCRIPT)
@@ -20,7 +22,7 @@ TILE = (16, 34, 26)  # a dark green tile, like the SDK's own
 
 def windowless():
     """No console window of its own for any process a test starts on Windows (a console child of a parent with
-    none opens one over the owner's work: 2026-11-12, Office's launcher tests flashed 5 to 10); 0 elsewhere."""
+    none opens one over the owner's work: 2026-11-12, launcher tests flashed 5 to 10); 0 elsewhere."""
     return subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
 
@@ -57,6 +59,88 @@ class PngAndIcoTest(unittest.TestCase):
         half = bytearray(bytes((255, 255, 255, 255)) * 32 + bytes((0, 0, 0, 0)) * 32) * 64  # white left, clear right
         edge = pixel(icon.resize(64, 64, half, 16), 16, 7, 8)
         self.assertEqual(edge[:3], (255, 255, 255), "a transparent neighbour darkened the edge")
+
+    @staticmethod
+    def _png_chunk(kind: bytes, body: bytes) -> bytes:
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body) & 0xFFFFFFFF)
+
+    def _raw_png(self, width: int, height: int, colour: int, raw_scanlines: bytes, extra_chunks: bytes = b"") -> bytes:
+        ihdr = self._png_chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, colour, 0, 0, 0))
+        idat = self._png_chunk(b"IDAT", zlib.compress(raw_scanlines, 9))
+        return b"\x89PNG\r\n\x1a\n" + ihdr + extra_chunks + idat + self._png_chunk(b"IEND", b"")
+
+    def test_read_png_rejects_decompressed_data_exceeding_declared_dimensions(self):
+        bomb_png = self._raw_png(1, 1, 2, b"\x00" * 65536)
+        real_decompressobj = zlib.decompressobj
+        observed_bounds = []
+
+        class BoundSpy:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def decompress(self, data, max_length=0):
+                observed_bounds.append(max_length)
+                return self._inner.decompress(data, max_length)
+
+            def flush(self, length=0):
+                return self._inner.flush(length) if length else self._inner.flush()
+
+            @property
+            def unconsumed_tail(self):
+                return self._inner.unconsumed_tail
+
+            @property
+            def eof(self):
+                return self._inner.eof
+
+        with unittest.mock.patch.object(icon.zlib, "decompressobj", side_effect=lambda: BoundSpy(real_decompressobj())):
+            with self.assertRaisesRegex(ValueError, "exceeds declared dimensions"):
+                icon.read_png(bomb_png)
+        self.assertEqual(observed_bounds, [5], "read_png must pass max_length=expected+1 to decomp.decompress")
+        bomb_ico = icon.pack_ico([(16, bomb_png)])
+        with self.assertRaisesRegex(ValueError, "exceeds declared dimensions"):
+            icon.read_ico(bomb_ico)
+        oversized_png = self._raw_png(5000, 1, 2, b"\x00")
+        with self.assertRaisesRegex(ValueError, "dimensions"):
+            icon.read_png(oversized_png)
+
+    def test_read_png_rejects_truncated_png_missing_iend(self):
+        truncated = icon.write_png(1, 1, bytes(4))[:-12]
+        with self.assertRaisesRegex(ValueError, "missing IEND"):
+            icon.read_png(truncated)
+
+    def test_read_ico_enforces_aggregate_pixel_budget_before_allocating(self):
+        # Craft a 64x64 PNG once, then pack 5 directory entries pointing to the same blob while lowering MAX_ICO_PIXELS.
+        blob = icon.write_png(64, 64, solid(64))
+        count = 5
+        head = struct.pack("<HHH", 0, 1, count)
+        offset = 6 + 16 * count
+        entries = b"".join(struct.pack("<BBBBHHII", 64, 64, 0, 0, 1, 32, len(blob), offset) for _ in range(count))
+        with unittest.mock.patch.object(icon, "MAX_ICO_PIXELS", 64 * 64 * 4):
+            with self.assertRaisesRegex(ValueError, "pixel budget exceeded"):
+                icon.read_ico(head + entries + blob)
+
+    def test_read_png_honours_trns_transparency_for_rgb_and_greyscale(self):
+        rgb_trns = self._png_chunk(b"tRNS", struct.pack(">HHH", 0, 0, 0))
+        rgb_png = self._raw_png(2, 1, 2, b"\x00\x00\x00\x00\x0a\x14\x1e", extra_chunks=rgb_trns)
+        w, h, rgba = icon.read_png(rgb_png)
+        self.assertEqual((w, h), (2, 1))
+        self.assertEqual(bytes(rgba), bytes((0, 0, 0, 0, 10, 20, 30, 255)))
+
+        gray_trns = self._png_chunk(b"tRNS", struct.pack(">H", 0))
+        gray_png = self._raw_png(2, 1, 0, b"\x00\x00\x80", extra_chunks=gray_trns)
+        w, h, rgba = icon.read_png(gray_png)
+        self.assertEqual((w, h), (2, 1))
+        self.assertEqual(bytes(rgba), bytes((0, 0, 0, 0, 128, 128, 128, 255)))
+
+    def test_frame_at_resizes_rectangular_ico_frame_to_square(self):
+        rect_rgba = bytearray(bytes((*TILE, 255)) * (16 * 8))
+        rect_png = icon.write_png(16, 8, rect_rgba)
+        frames = icon.read_ico(icon.pack_ico([(16, rect_png)]))
+        square = icon.frame_at(frames, 16)
+        self.assertEqual(len(square), 16 * 16 * 4)
+        badged = icon.badge_frame(16, square, "#D97757", "claude")
+        self.assertEqual(len(badged), 16 * 16 * 4)
 
 
 class PathTest(unittest.TestCase):

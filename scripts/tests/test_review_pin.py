@@ -1025,5 +1025,83 @@ class CommandLine(unittest.TestCase):
                 self.assertIn("audit_rate needs a finite number from 0 to 1", done.stderr)
 
 
+class SameFamily(Cases):
+    """`same_family = ["codex"]`: Codex may review a Codex runner's work; no other writer may opt in."""
+    CODEX = THREE_PASS.replace("schema_version = 1\n", 'schema_version = 1\nsame_family = ["codex"]\n', 1) \
+        .replace('claude = ["astra"]\n', 'claude = ["astra"]\ncodex = ["astra"]\n', 1)
+
+    def test_a_codex_writer_routes_to_a_codex_reviewer_with_the_opt_in(self):
+        self.assertEqual(load(self.CODEX)["routes"]["codex"], ["astra"])
+        self.assertEqual(review_pin.faults(data=self.CODEX.encode("utf-8")), [])
+
+    def test_without_the_opt_in_a_codex_route_to_codex_is_refused(self):
+        self.refuses(self.CODEX.replace('same_family = ["codex"]\n', ""), "route 'codex' names astra",
+                     'same_family = ["codex"]')
+
+    def test_no_writer_but_codex_may_be_named(self):
+        for bad in ('["claude"]', '["agy"]', '["codex", "codex"]', "[]", '"codex"', '["codex", "claude"]'):
+            with self.subTest(same_family=bad):
+                text = self.CODEX.replace('same_family = ["codex"]', f"same_family = {bad}")
+                self.refuses(text, "same_family may only list codex")
+                self.assertIn("same_family may only list codex, once: no other writer is reviewed by its own family",
+                              review_pin.faults(data=text.encode("utf-8")))
+
+    def test_the_opt_in_does_not_let_another_writer_review_itself(self):
+        text = self.CODEX.replace("[reviewers.astra]", '[reviewers.opus]\ncli = "claude"\nmodel = "claude-opus-5-5"\n'
+                                  'effort = "high"\n\n[reviewers.astra]', 1) \
+            .replace('claude = ["astra"]\n', 'claude = ["opus"]\n', 1)
+        self.refuses(text, "route 'claude' names opus, of the writer's own family")
+
+    def test_only_codex_reviewing_codex_counts_as_a_same_family_review(self):
+        count = review_pin.counts_as_review
+        self.assertTrue(count("codex", "codex", ["codex"]))
+        self.assertFalse(count("codex", "codex", ()))
+        self.assertTrue(count("claude", "codex", ()))
+        self.assertTrue(count("codex", "agy", ()))
+        for writer, cli in (("claude", "claude"), ("agy", "agy"), ("gemini", "agy"), ("codex", None),
+                            (None, "codex"), ("codex", "other")):
+            with self.subTest(writer=writer, cli=cli):
+                self.assertFalse(count(writer, cli, ["codex", "claude", "agy", "gemini"]))
+
+    def test_a_codex_self_review_counts_only_while_the_project_pin_opts_in(self):
+        entry = {"reviewer": "astra", "writer": "codex", "cli": "codex", "review": "ok\nOVERALL: approve"}
+        with tempfile.TemporaryDirectory() as tmp:
+            pin = Path(tmp) / "reviewers.toml"
+            saved = review_pin.PIN
+            review_pin.PIN = pin
+            try:
+                self.assertFalse(review_pin.returned_review(entry), "no pin: no opt-in")
+                pin.write_text(self.CODEX, encoding="utf-8")
+                self.assertTrue(review_pin.returned_review(entry))
+                self.assertFalse(review_pin.returned_review({**entry, "writer": "claude", "cli": "claude"}))
+                # A pin that only routes Claude (the rotation replay the opt-in must govern) counts no self-review.
+                pin.write_text(ROTATION + "\n", encoding="utf-8")
+                self.assertFalse(review_pin.returned_review(entry))
+                self.assertEqual(review_pin.scheduled(load(ROTATION)["schedule"], "round", [entry], True),
+                                 review_pin.scheduled(load(ROTATION)["schedule"], "round", [], True))
+            finally:
+                review_pin.PIN = saved
+
+    def test_the_governing_pin_wins_over_the_working_tree_in_both_directions(self):
+        entry = {"reviewer": "astra", "writer": "codex", "cli": "codex", "review": "ok\nOVERALL: approve"}
+        with tempfile.TemporaryDirectory() as tmp:
+            pin = Path(tmp) / "reviewers.toml"
+            saved = review_pin.PIN
+            review_pin.PIN = pin
+            try:
+                pin.write_text(self.CODEX, encoding="utf-8")  # the working tree opts in ...
+                with review_pin.governed_by(()):  # ... but the section ran under a pin that did not
+                    self.assertFalse(review_pin.returned_review(entry))
+                pin.write_text(ROTATION + "\n", encoding="utf-8")  # the working tree dropped the opt-in ...
+                with review_pin.governed_by(["codex"]):  # ... after the section ran under one that had it
+                    self.assertTrue(review_pin.returned_review(entry))
+                    with review_pin.governed_by(()):
+                        self.assertFalse(review_pin.returned_review(entry), "the innermost governing pin wins")
+                    self.assertTrue(review_pin.returned_review(entry))
+                self.assertFalse(review_pin.returned_review(entry))
+            finally:
+                review_pin.PIN = saved
+
+
 if __name__ == "__main__":
     unittest.main()
