@@ -20,7 +20,7 @@ When `git status` at your start shows changes under `docs/phase-runs/` only, a r
 
 ## Requests from other projects
 
-**A request becomes work at once, or a row.** A small one (a few files, no section of its own) is done when you read it and closed with its commit. A larger one, or one that waits on an open section, becomes a section or an item in the roadmap file that owns it, with the line `**Requested-by:** <sender> <message id>`, and every detail it asks for. Then close the request, `helio done <id> "planned as <row>"`, so an open request always means nobody has dealt with it. When that row ships, tell the sender with `helio answer <message id>` and the commit. On call you build such a row yourself before you end.
+**A request becomes work at once, or a row.** A small one (a few files, no section of its own) is done when you read it and closed with its commit. A larger one, or one that waits on an open section, becomes a section or an item in the roadmap file that owns it, with the line `**Requested-by:** <sender> <message id>`, and every detail it asks for. Then close the request, `helio done <id> "planned as <row>"`, so an open request always means nobody has dealt with it. When it ships, tell the sender with `helio answer <message id>` and the commit, and when the sender has to do something with it, also send `helio ask <sender> "<what> is ready: adopt <commit>"`: an open request wakes a stopped session, an answer does not. On call you build such a row yourself before you end.
 
 ## On call
 
