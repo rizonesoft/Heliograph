@@ -156,8 +156,8 @@ install() {
   # A failed icon fails the install: a shortcut without its mark is not the shortcut. The old icon is removed only
   # after the new shortcut is saved, so an interrupted install leaves the old shortcut and its icon whole.
   icodir=$(wslpath -u "$appdata\\impossible-heliograph"); tmp=$(mktemp -d)
-  if mkdir -p "$icodir" && python3 "$ROOT/scripts/campaign-icon.py" frames "$ROOT/identity/icon-256.png" \
-       "$ROOT/identity/icon-64.png" "$tmp/base.ico" >/dev/null \
+  if mkdir -p "$icodir" && python3 "$ROOT/scripts/campaign-icon.py" frames "$ROOT/brand/png/icon-256.png" \
+       "$ROOT/brand/png/icon-64.png" "$tmp/base.ico" >/dev/null \
      && python3 "$ROOT/scripts/campaign-icon.py" badge "$tmp/base.ico" codex "$tmp/runner.ico" >/dev/null; then
     # Windows caches a shortcut's icon by its path, so the icon is named for its content: a changed one shows.
     ico="codex-runner-$(sha256sum "$tmp/runner.ico" | cut -c1-8).ico"
