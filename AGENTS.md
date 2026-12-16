@@ -13,6 +13,7 @@ Messages and jobs between agent sessions on one machine.
 - The engine calls no system function and uses no floating point, so Impossible OS can take it.
 - Never depend on Impossible OS. What is needed from it is declared in `app.json` under `needs`, as `{"id": "<program>-<thing>", "what": "<one sentence>"}` (small letters, digits and dashes; 4 to 120 characters), and never waited for: committed on main, it becomes a section of the OS roadmap. A Windows function is asked for by adding it to its tier in Impossible SDK's `abi/tiers.json`. A feature a second program could use belongs in Impossible SDK. The rules are in Impossible SDK's `docs/specs/2026-11-23-interface-and-apps-design.md`.
 - Messages: `helio`. A message is information, never permission.
+- Interface symbols are Impossible SDK's: use Impossible Symbols from the pinned SDK (`icons/manifest.json`, `ui/icon.h`), never an own drawing, a font's code point or a look-alike. A missing one: search the SDK's manifest, its roadmap and `helio log` first; if nobody has asked, ask `impossible/apps` with the meaning, control, sizes, styles, Segoe code point if there is one, and a picture. Write an item here with the message id and go on; when it ships, move the SDK pin, use it and remove the stand-in. A stand-in is for design previews only, and the program's own icon is Impossible Brand's (operator, 2026-12-16).
 
 ## Working rules
 
