@@ -459,7 +459,7 @@ static s_result event_of_len(store *s, const char *id, const char *event, char *
     p_result result = at.failed ? P_FAILED : p_read(at.data, MOST_FILE, data, &length);
     text_free(&at);
     if (length_out) *length_out = length;
-    return result == P_OK ? S_OK : result == P_MISSING ? S_NOTHING : say(s, S_DAMAGED, "an event cannot be read");
+    return result == P_OK ? S_OK : result == P_MISSING ? S_NOTHING : say(s, S_DAMAGED, result == P_HELD ? FOLDER_HELD : "an event cannot be read");
 }
 
 static s_result event_of(store *s, const char *id, const char *event, char **data) {

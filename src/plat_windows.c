@@ -110,6 +110,8 @@ typedef struct {
 } p_wait;
 
 static bool held_refusal(DWORD error);
+static unsigned long holds_held = 0, holds_at_call = 0; /* one call at a time: Heliograph runs no threads */
+static bool call_held(void) { return holds_held != holds_at_call; } /* this call has met a held file or folder already */
 
 static bool passing_win(p_wait *wait, DWORD error) {
     if (error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED && error != ERROR_LOCK_VIOLATION) return false;
@@ -135,7 +137,12 @@ static p_result read_handle_ex(HANDLE h, p_wait *wait, size_t most, bool head_on
         if (!ReadFile(h, part, ask, &got, NULL)) {
             DWORD error = GetLastError();
             if (error == ERROR_BROKEN_PIPE) break;
-            if (error == ERROR_LOCK_VIOLATION && passing_win(wait, error)) continue;
+            if (error == ERROR_LOCK_VIOLATION) {
+                if (passing_win(wait, error)) continue;
+                holds_held++;
+                r = P_HELD;
+                break;
+            }
             r = P_FAILED;
             break;
         }
@@ -208,7 +215,7 @@ static p_result read_path_win(const char *path, size_t most, bool head_only, cha
     if (!wide) return P_FAILED;
     HANDLE file;
     DWORD error = 0;
-    p_wait wait = {0};
+    p_wait wait = {.once = call_held()};
     for (;;) {
         file = CreateFileW(wide, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
         if (file != INVALID_HANDLE_VALUE) break;
@@ -220,7 +227,9 @@ static p_result read_path_win(const char *path, size_t most, bool head_only, cha
 #ifdef HELIO_TEST_HOOKS
         log_read_name_win(path, 0);
 #endif
-        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? P_MISSING : P_FAILED;
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return P_MISSING;
+        if (held_refusal(error)) return holds_held++, P_HELD;
+        return P_FAILED;
     }
     p_result r = read_handle_ex(file, &wait, most, head_only, data, length);
     CloseHandle(file);
@@ -237,10 +246,8 @@ p_result p_read_head(const char *path, size_t most, char **data, size_t *length)
 /* A refusal that means another program holds the name (not a permission, which refuses as access denied too). */
 static bool held_refusal(DWORD error) { return error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION; }
 
-static unsigned long holds_held = 0, holds_at_call = 0; /* one call at a time: Heliograph runs no threads */
 unsigned long p_holds_held(void) { return holds_held; }
 void p_holds_call(void) { holds_at_call = holds_held; }
-static bool call_held(void) { return holds_held != holds_at_call; } /* this call has met a held folder already */
 #ifdef HELIO_TEST_HOOKS
 void p_test_note_hold(void) { holds_held++; }
 #endif

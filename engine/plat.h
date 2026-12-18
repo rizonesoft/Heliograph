@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* P_HELD: a folder another program held (a sharing or lock refusal) for the whole wait of a hold; nothing is damaged,
+/* P_HELD: a file or folder another program held (a sharing or lock refusal) for the whole wait; nothing is damaged,
    and a later call may succeed. Only Windows has it. */
 typedef enum { P_OK, P_EXISTS, P_MISSING, P_TOO_LARGE, P_FAILED, P_UNFLUSHED, P_HELD, P_EXPIRED } p_result;
 
@@ -57,8 +57,8 @@ p_result p_dir_sync(p_dir *dir, const char *name);
 p_result p_dir_folder(p_dir *dir, const char *name);
 p_result p_dir_list(p_dir *dir, bool (*each)(void *user, const char *name), void *user);
 p_result p_dir_list_times(p_dir *dir, bool (*each)(void *user, const char *name, uint64_t mtime_us), void *user);
-/* How many holds of this process ended P_HELD (p_dir_open and p_dir_folder), so a caller can tell a failure a held
-   folder caused from damage: read it before and after a call. Always 0 on Linux. */
+/* How many holds or reads of this process ended P_HELD (p_read, p_read_head, p_dir_open, p_dir_folder, p_dir_read),
+   so a caller can tell a failure a held file or folder caused from damage: read it before and after a call. Always 0 on Linux. */
 unsigned long p_holds_held(void);
 /* Starts a call: until one of its holds ends P_HELD, a hold waits out a refusal; after that, the call's later holds try
    once, so a listing of many jobs under one held folder fails in one wait, not one per job. */

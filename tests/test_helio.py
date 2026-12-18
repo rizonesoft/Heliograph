@@ -17518,30 +17518,63 @@ class InboxOrdering(Base):
         self.assertEqual(r_mix_j.returncode, 3)
         j_mix = json.loads(r_mix_j.stdout.decode())
         self.assertEqual([m["id"] for m in j_mix["messages"]], expected_mix)
-        # Under a controlled 800-byte budget, Tier 0 still emits in full, lower tiers are held with exact counts,
-        # and --all WITH THE SAME 800-byte budget recovers all 14 rows.
+        # Under a controlled 800-byte budget, Tier 0 still emits in full, lower tiers are held with exact per-kind
+        # counts derived from fixture metadata, and --all WITH THE SAME 800-byte budget recovers all 14 rows.
+        mix_meta = {
+            t0_open: ("job", True),
+            t0_bad_land: ("job", False),
+            t0_taken_due: ("job", False),
+            t1_fresh_ans: ("answer", False),
+            t1_tie_lo: ("note", False),
+            t1_tie_hi: ("note", False),
+            t1_taken: ("job", False),
+            t1_alert: ("note", False),
+            t2_note: ("note", False),
+            t2_stale_ans: ("answer", False),
+            t2_alert: ("note", False),
+            t2_taken: ("job", False),
+            t3_bcast: ("job", False),
+            t3_sent_due: ("job", True),
+        }
         r_mix_cap = subprocess.run(
             [str(RACER), "--now", str(t_now), "--inbox-budget-cli", "800", "inbox", "--as", "os/owner", "--store", str(st_mix)],
             capture_output=True, timeout=30,
         )
         self.assertEqual(r_mix_cap.returncode, 3)
         cap_rows, cap_tr = unframe(self, r_mix_cap.stdout.decode())
-        self.assertEqual([r.split()[0] for r in cap_rows[:3]], [t0_open, t0_bad_land, t0_taken_due])
-        self.assertIsNotNone(cap_tr)
-        self.assertLess(len(cap_rows), len(expected_mix))
+        cap_ids = [r.split()[0] for r in cap_rows]
+        self.assertEqual(cap_ids[:3], [t0_open, t0_bad_land, t0_taken_due])
+        self.assertEqual(cap_ids, expected_mix[:len(cap_ids)])
+        self.assertLess(len(cap_ids), len(expected_mix))
+        held_ids = expected_mix[len(cap_ids):]
+        exp_jobs = sum(1 for mid in held_ids if mix_meta[mid][0] == "job")
+        exp_open = sum(1 for mid in held_ids if mix_meta[mid][0] == "job" and mix_meta[mid][1])
+        exp_ans = sum(1 for mid in held_ids if mix_meta[mid][0] == "answer")
+        exp_notes = sum(1 for mid in held_ids if mix_meta[mid][0] == "note")
+        self.assertTrue(exp_jobs > 0 and exp_open == 1 and exp_ans > 0 and exp_notes > 0, (exp_jobs, exp_open, exp_ans, exp_notes))
+        parts = []
+        if exp_jobs:
+            jp = f"{exp_jobs} {'job' if exp_jobs == 1 else 'jobs'}"
+            if exp_open:
+                jp += f" ({exp_open} open)"
+            parts.append(jp)
+        if exp_ans:
+            parts.append(f"{exp_ans} {'answer' if exp_ans == 1 else 'answers'}")
+        if exp_notes:
+            parts.append(f"{exp_notes} {'note' if exp_notes == 1 else 'notes'}")
+        exp_tr = f"and {len(held_ids)} more ({', '.join(parts)}): helio --all"
+        self.assertEqual(cap_tr, exp_tr)
         r_mix_cap_j = subprocess.run(
             [str(RACER), "--now", str(t_now), "--inbox-budget-cli", "800", "inbox", "--json", "--as", "os/owner", "--store", str(st_mix)],
             capture_output=True, timeout=30,
         )
         self.assertEqual(r_mix_cap_j.returncode, 3)
         j_cap = json.loads(r_mix_cap_j.stdout.decode())
-        self.assertEqual(len(j_cap["messages"]), len(cap_rows))
-        self.assertEqual(j_cap["held"], len(expected_mix) - len(cap_rows))
-        self.assertEqual(j_cap["held"], j_cap["held_jobs"] + j_cap["held_answers"] + j_cap["held_notes"])
-        self.assertEqual(j_cap["held_open_jobs"], 1)  # t3_sent_due is open and held in Tier 3
-        self.assertTrue(j_cap["more"])
-        self.assertIn(f"and {j_cap['held']} more (", cap_tr)
-        self.assertIn("(1 open)", cap_tr)
+        self.assertEqual([m["id"] for m in j_cap["messages"]], cap_ids)
+        self.assertEqual(
+            (j_cap["held"], j_cap["held_jobs"], j_cap["held_open_jobs"], j_cap["held_answers"], j_cap["held_notes"], j_cap["more"]),
+            (len(held_ids), exp_jobs, exp_open, exp_ans, exp_notes, True),
+        )
         r_mix_all = subprocess.run(
             [str(RACER), "--now", str(t_now), "--inbox-budget-cli", "800", "inbox", "--all", "--as", "os/owner", "--store", str(st_mix)],
             capture_output=True, timeout=30,
@@ -17871,7 +17904,17 @@ class InboxOrdering(Base):
                 self.assertEqual(p_hold.returncode, 3, (p_hold.returncode, out_h, err_h))
                 j_hv = json.loads(out_h.decode())
                 self.assertEqual([m for m in j_hv.get("messages", []) if m.get("silent")], [])
-                self.assertTrue(j_hv.get("error"), j_hv)
+                self.assertEqual(j_hv.get("error"), "a store folder is held by another program; try again", j_hv)
+                self.assertEqual(j_hv.get("code"), 3, j_hv)
+                self.assertFalse(j_hv.get("damaged", False), j_hv)
+                # Hook under the same exclusive file lock prints HOOK_HELD (never HOOK_DAMAGE) and exits 0.
+                r_hhk = subprocess.run(
+                    [str(RACER), "--now", str(t_next_day + 2000), "hook", "claude", "--as", "os/main", "--store", str(st_hold)],
+                    capture_output=True, timeout=30, cwd=st_hold, env=clean_env,
+                )
+                self.assertEqual(r_hhk.returncode, 0, r_hhk.stderr)
+                self.assertIn(b"Heliograph: a store folder is held by another program.\n", r_hhk.stdout)
+                self.assertNotIn(HOOK_DAMAGE.encode(), r_hhk.stdout)
             finally:
                 if handle is not None and handle != ctypes.c_void_p(-1).value:
                     k32.CloseHandle(ctypes.c_void_p(handle))
