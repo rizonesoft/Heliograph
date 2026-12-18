@@ -553,22 +553,6 @@ static size_t every(store *s, bool (*each)(store *s, const message *m, void *use
 
 enum { SHOW_MESSAGES = 99, SHOW_BYTES = 70000, HOOK_BYTES = 1800, JSON_BODY_BYTES = 2000 };
 
-static size_t json_escaped_len(const char *s, size_t n) {
-    const unsigned char *p = (const unsigned char *)s;
-    size_t out = 0;
-    for (size_t i = 0; i < n;) {
-        unsigned char c = p[i];
-        if (c == '"' || c == '\\') out += 2, i++;
-        else if (c < 0x20 || c == 0x7f) out += 6, i++;
-        else {
-            size_t k = json_utf8_length(p + i, n - i);
-            if (k) out += k, i += k;
-            else out += 3, i += json_utf8_bad_run(p + i, n - i);
-        }
-    }
-    return out;
-}
-
 #ifdef HELIO_TEST_HOOKS
 size_t helio_inbox_budget_override;
 size_t helio_fail_inbox_append_at;
@@ -2053,7 +2037,10 @@ static int hook(store *s, options *o, actor me) {
     size_t budget = 0;
     if (reply.on) {
         size_t env_bytes = sizeof("{\"context\":\"\",\"damaged\":true}\n") - 1;
-        size_t fixed_json = env_bytes
+        size_t warn_bytes = reply.warnings.length ? (sizeof(",\"warnings\":[]") - 1 + reply.warnings.length) : 0;
+        size_t prob_bytes = (reply.problems.length && (reply.force_problems || reply.problem_count > 1))
+            ? (sizeof(",\"problems\":[]") - 1 + reply.problems.length) : 0;
+        size_t fixed_json = env_bytes + warn_bytes + prob_bytes
             + json_escaped_len(hdr.data ? hdr.data : "", hdr.length)
             + json_escaped_len(MARK_BEGIN, sizeof(MARK_BEGIN) - 1)
             + json_escaped_len(MARK_END, sizeof(MARK_END) - 1)
@@ -2252,7 +2239,8 @@ static int summary_command(options *o, void (*pause)(void *user, const char *sta
             if (reply.on) {
                 json_list *f = fields();
                 json_put_text(f, "day", day), json_put_bool(f, "deferred", true);
-                if (held_now()) fail(why, 0); /* a held folder deferred it: its reason is a warning beside the value */
+                if (held_now() || (why && same(why, "the summary was deferred: a landed mark is damaged")))
+                    fail(why, 0); /* held folder or damaged landed mark deferred it: preserve its specific reason */
             } else fail(why, 0);
             return 1;
         }

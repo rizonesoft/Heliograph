@@ -721,6 +721,7 @@ s_result watch_summary(store *s, const place *here, uint64_t now, char day_out[1
         unsigned counts[PARTS] = {0}, damaged = 0;
         session_cache sc = {0};
         bool liveness_err = false, held_err = false;
+        const char *liveness_why = NULL;
         unsigned long holds_before = p_holds_held(); /* a folder held by another program during the scan defers the day */
         archive_posts *archived = NULL;
         for (size_t i = 0; i < s->count; i++) {
@@ -743,8 +744,11 @@ s_result watch_summary(store *s, const place *here, uint64_t now, char day_out[1
             if (jr != S_OK) damaged++;
             else if (is_job(&m)) {
                 bool ov = false, si = false;
-                if (!watch_classify_job(s, here, &m, &j, now, &sc, &ov, &si))
+                s->why = NULL;
+                if (!watch_classify_job(s, here, &m, &j, now, &sc, &ov, &si)) {
                     liveness_err = true;
+                    if (!liveness_why && s->why && *s->why) liveness_why = s->why;
+                }
                 if (ov) add_summary_item(&parts[0], &counts[0], &m, &j);
                 if (si) add_summary_item(&parts[1], &counts[1], &m, &j);
                 if (!ov && !si) {
@@ -783,7 +787,9 @@ s_result watch_summary(store *s, const place *here, uint64_t now, char day_out[1
                call once the transient fault clears, and lets the caller's own inbox decide its exit code. */
             for (int i = 0; i < PARTS; i++) text_free(&parts[i]);
             s->why = folder_held  ? "the summary was deferred: " FOLDER_HELD
-                     : liveness_err ? "the summary was deferred: session, threshold, or landed mark could not be read"
+                     : liveness_err ? (liveness_why && (same(liveness_why, "a landed mark is damaged") || same(liveness_why, "an archived landed mark is damaged"))
+                                       ? "the summary was deferred: a landed mark is damaged"
+                                       : "the summary was deferred: session or threshold could not be read")
                      : held_err   ? "the summary was deferred: a seen mark or the sessions could not be read for a held message"
                                   : "the summary was deferred: what a lane is working on could not be read";
             p_free(there), text_free(&day), text_free(&folder), text_free(&path), text_free(&unique);

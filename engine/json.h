@@ -5,6 +5,8 @@
 
 /* A JSON string of the n bytes at s (s may hold any bytes). */
 void json_string(text *out, const char *s, size_t n);
+/* Exact byte count of json_string's content (excluding the outer quotes). */
+size_t json_escaped_len(const char *s, size_t n);
 /* Length of a well-formed UTF-8 sequence at s (n bytes left), or 0 if ill-formed. */
 size_t json_utf8_length(const unsigned char *s, size_t n);
 /* Length of one maximal ill-formed UTF-8 subpart at s (n bytes left) to replace with a single U+FFFD. */

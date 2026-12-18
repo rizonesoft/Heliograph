@@ -61,6 +61,22 @@ void json_string(text *out, const char *s, size_t n) {
     add_bytes(out, "\"", 1);
 }
 
+size_t json_escaped_len(const char *s, size_t n) {
+    const unsigned char *p = (const unsigned char *)s;
+    size_t out = 0;
+    for (size_t i = 0; i < n;) {
+        unsigned char c = p[i];
+        if (c == '"' || c == '\\') out += 2, i++;
+        else if (c < 0x20 || c == 0x7f) out += 6, i++;
+        else {
+            size_t k = json_utf8_length(p + i, n - i);
+            if (k) out += k, i += k;
+            else out += 3, i += json_utf8_bad_run(p + i, n - i);
+        }
+    }
+    return out;
+}
+
 void json_text(text *out, const char *s) {
     if (s) json_string(out, s, len(s));
     else add(out, "null");

@@ -483,9 +483,12 @@ class Messages(Base):
         root_p = run_at(st_prod, t_now - 2000, "tell", src, "root", me=dest, body=b"b").stdout.decode().strip()
         run_at(st_prod, t_now - 1500, "show", root_p, me=src)
         prod_open = []
-        for i in range(125):
+        for i in range(140):
             mid = f"{t0 + i * 1000}-{i:06x}"
             put_post(st_prod, mid, f"{i:03d}{subj[3:]}", sender=src, to=dest, kind="request", urgency="now", for_session=sess)
+            c1, c2 = f"{i:064x}", f"{i + 1000:064x}"
+            put_landed(st_prod, mid, c1, by=src, session=sess)
+            put_landed(st_prod, mid, c2, by=src, session=sess)
             prod_open.append(mid)
         fresh_ans = run_at(st_prod, t_now - 500, "answer", root_p, "fresh ans", me=src, body=b"b").stdout.decode().strip()
         for cmd in (["inbox"], ["inbox", "--json"], ["hook", "claude"]):
@@ -502,6 +505,7 @@ class Messages(Base):
                 self.assertIsNotNone(tr_e)
                 self.assertIn("open)", tr_e)
             else:
+                self.assertGreater(len(r_e.stdout), 70000, (cmd, len(r_e.stdout)))
                 out_e = r_e.stdout.decode()
                 rows_e, tr_e = unframe(self, out_e)
                 self.assertEqual([r.split()[0] for r in rows_e], list(reversed(prod_open)))
@@ -12596,7 +12600,7 @@ class DaySummary(Base):
         self.assertEqual((r.returncode, json.loads(r.stdout)), (1, {"day": self.stamp(now)[:10], "deferred": True}), r.stderr)
         r = self.summary(now)
         self.assertEqual((r.returncode, r.stdout), (1, b""))
-        self.assertIn(b"the summary was deferred: session, threshold, or landed mark could not be read", r.stderr)
+        self.assertIn(b"the summary was deferred: session or threshold could not be read", r.stderr)
         self.assertFalse(self.file(now).exists())
         record.write_bytes(good)
         self.assertEqual(self.values(now + 1)["taken"] + self.values(now + 1)["silent"], 1)
@@ -17531,6 +17535,23 @@ class InboxOrdering(Base):
         self.assertIn("and ", j_whk["context"])
         self.assertIn("open)", j_whk["context"])
 
+        # 4. First-call deferred-summary warning + 10 84-byte fresh requests in hook claude --json stays <= 1800 stdout bytes.
+        st_warn = self.store / "warn_hook_json"
+        st_warn.mkdir()
+        self.assertEqual(run(st_warn, "init", me=None).returncode, 0)
+        j_warn_sil = run_at(st_warn, t0 + 1000, "ask", "os/apps", "silent job", me="os/main", body=b"b").stdout.decode().strip()
+        run_at(st_warn, t0 + 2000, "take", j_warn_sil, "--session", "s-apps", me="os/apps")
+        put(st_warn / f"messages/{j_warn_sil}.landed.{'c' * 40}", "corrupt\n")
+        for i in range(10):
+            mid = f"{t_now - (20 - i) * 1000}-{i:06x}"
+            put_post(st_warn, mid, f"{i:02d}{'A' * 82}", sender="os/apps", to="os/main", kind="request")
+        r_warn_hk = run_at(st_warn, t_now, "hook", "claude", "--json", me="os/main")
+        self.assertEqual(r_warn_hk.returncode, 0)
+        self.assertLessEqual(len(r_warn_hk.stdout), 1800, len(r_warn_hk.stdout))
+        j_warn = json.loads(r_warn_hk.stdout.decode())
+        self.assertTrue(j_warn.get("warnings"), j_warn)
+        self.assertIn("a landed mark is damaged", j_warn["warnings"][0])
+
     def test_held_notice_comes_first_and_names_open_jobs(self):
         day = 86_400_000_000
         t0 = 1_800_000_000_000_000
@@ -17684,6 +17705,38 @@ class InboxOrdering(Base):
         j_dmg_lanes = json.loads(r_dmg_lanes.stdout.decode())
         self.assertTrue(j_dmg_lanes.get("damaged"))
         self.assertNotIn("the sessions cannot be read", j_dmg_lanes.get("error", ""))
+
+        # Fresh UTC-day summary --json on damaged landed mark preserves the specific landed-mark diagnostic.
+        st_dmg_sum = self.store / "damaged_landed_summary"
+        st_dmg_sum.mkdir()
+        self.assertEqual(run(st_dmg_sum, "init", me=None).returncode, 0)
+        j_ds = run_at(st_dmg_sum, t0 + 1000, "ask", "os/apps", "damaged landed sum", me="os/main", body=b"b").stdout.decode().strip()
+        run_at(st_dmg_sum, t0 + 2000, "take", j_ds, "--session", "s-apps", me="os/apps")
+        put(st_dmg_sum / f"messages/{j_ds}.landed.{'d' * 40}", "corrupt\n")
+        r_ds_json = run_at(st_dmg_sum, t_next_day, "summary", "--json", me=None)
+        self.assertEqual(r_ds_json.returncode, 1)
+        j_ds_val = json.loads(r_ds_json.stdout.decode())
+        self.assertTrue(j_ds_val.get("deferred"))
+        self.assertTrue(any("a landed mark is damaged" in w for w in j_ds_val.get("warnings", [])), j_ds_val)
+
+        # Allocation failure during silence-classification read does not publish SILENT and exits 3 cleanly.
+        r_oom = subprocess.run(
+            [str(RACER), "--now", str(t_next_day), "--fail-seen-oom-cli", "inbox", "--json", "--as", "os/main", "--store", str(st)],
+            capture_output=True, timeout=30,
+        )
+        self.assertEqual(r_oom.returncode, 3, r_oom.stderr)
+
+        # Concurrent archival (post archived before inbox reads it) leaves no phantom SILENT row and exits cleanly.
+        st_arch = self.store / "concurrent_arch_silent"
+        st_arch.mkdir()
+        self.assertEqual(run(st_arch, "init", me=None).returncode, 0)
+        j_arch = run_at(st_arch, t0 + 1000, "ask", "os/apps", "arch job", me="os/main", body=b"b").stdout.decode().strip()
+        run_at(st_arch, t0 + 2000, "take", j_arch, "--session", "s-apps", me="os/apps")
+        run_at(st_arch, t0 + 3000, "done", j_arch, "finished", "--session", "s-apps", me="os/apps")
+        self.assertEqual(run_at(st_arch, t0 + 35 * day, "archive", me=None).returncode, 0)
+        r_arch_in = run_at(st_arch, t0 + 35 * day + 1000, "inbox", "--json", me="os/main")
+        self.assertEqual(r_arch_in.returncode, 1, r_arch_in.stderr)
+        self.assertEqual(json.loads(r_arch_in.stdout.decode())["messages"], [])
 
 
 if __name__ == "__main__":
