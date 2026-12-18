@@ -17518,7 +17518,8 @@ class InboxOrdering(Base):
         self.assertEqual(r_mix_j.returncode, 3)
         j_mix = json.loads(r_mix_j.stdout.decode())
         self.assertEqual([m["id"] for m in j_mix["messages"]], expected_mix)
-        # Under a controlled byte budget, Tier 0 still emits in full, lower tiers are held, and --all recovers all 14 rows.
+        # Under a controlled 800-byte budget, Tier 0 still emits in full, lower tiers are held with exact counts,
+        # and --all WITH THE SAME 800-byte budget recovers all 14 rows.
         r_mix_cap = subprocess.run(
             [str(RACER), "--now", str(t_now), "--inbox-budget-cli", "800", "inbox", "--as", "os/owner", "--store", str(st_mix)],
             capture_output=True, timeout=30,
@@ -17528,7 +17529,23 @@ class InboxOrdering(Base):
         self.assertEqual([r.split()[0] for r in cap_rows[:3]], [t0_open, t0_bad_land, t0_taken_due])
         self.assertIsNotNone(cap_tr)
         self.assertLess(len(cap_rows), len(expected_mix))
-        r_mix_all = run_at(st_mix, t_now, "inbox", "--all", me="os/owner")
+        r_mix_cap_j = subprocess.run(
+            [str(RACER), "--now", str(t_now), "--inbox-budget-cli", "800", "inbox", "--json", "--as", "os/owner", "--store", str(st_mix)],
+            capture_output=True, timeout=30,
+        )
+        self.assertEqual(r_mix_cap_j.returncode, 3)
+        j_cap = json.loads(r_mix_cap_j.stdout.decode())
+        self.assertEqual(len(j_cap["messages"]), len(cap_rows))
+        self.assertEqual(j_cap["held"], len(expected_mix) - len(cap_rows))
+        self.assertEqual(j_cap["held"], j_cap["held_jobs"] + j_cap["held_answers"] + j_cap["held_notes"])
+        self.assertEqual(j_cap["held_open_jobs"], 1)  # t3_sent_due is open and held in Tier 3
+        self.assertTrue(j_cap["more"])
+        self.assertIn(f"and {j_cap['held']} more (", cap_tr)
+        self.assertIn("(1 open)", cap_tr)
+        r_mix_all = subprocess.run(
+            [str(RACER), "--now", str(t_now), "--inbox-budget-cli", "800", "inbox", "--all", "--as", "os/owner", "--store", str(st_mix)],
+            capture_output=True, timeout=30,
+        )
         self.assertEqual(r_mix_all.returncode, 3)
         all_mix_rows, all_mix_tr = unframe(self, r_mix_all.stdout.decode())
         self.assertIsNone(all_mix_tr)
@@ -17819,6 +17836,51 @@ class InboxOrdering(Base):
             for s in (p_arch.stdout, p_arch.stderr):
                 if s:
                     s.close()
+
+        # Windows folder/file hold during landed-commit silence classification: returns exit 3 with held error, no SILENT.
+        if ON_WINDOWS:
+            import ctypes
+            st_hold = self.store / "held_landed_silent"
+            st_hold.mkdir()
+            self.assertEqual(run(st_hold, "init", me=None).returncode, 0)
+            j_h = run_at(st_hold, t0 + 1000, "ask", "os/apps", "held landed job", me="os/main", body=b"b").stdout.decode().strip()
+            run_at(st_hold, t0 + 2000, "take", j_h, "--session", "s-apps", me="os/apps")
+            run_at(st_hold, t0 + 2500, "landed", j_h, "abcdef1", "--session", "s-apps", me="os/apps")
+            self.assertEqual(run_at(st_hold, t_next_day, "summary", me=None).returncode, 0)
+            landed_files = list((st_hold / "messages").glob(f"{j_h}.landed.*"))
+            self.assertEqual(len(landed_files), 1)
+            k32 = ctypes.windll.kernel32
+            k32.CreateFileW.restype = ctypes.c_void_p
+            p_hold = subprocess.Popen(
+                [str(RACER), "--now", str(t_next_day + 1000), "--pause-cli", "before-silent-landed", str(st_hold),
+                 "inbox", "--json", "--as", "os/main", "--store", str(st_hold)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=st_hold, env=clean_env,
+            )
+            handle = None
+            try:
+                for _ in range(200):
+                    if (st_hold / "paused.before-silent-landed").exists():
+                        break
+                    time.sleep(0.02)
+                self.assertTrue((st_hold / "paused.before-silent-landed").exists())
+                # Exclusive lock (dwShareMode=0) on the landed file so store_landed_commits hits sharing violation.
+                handle = k32.CreateFileW(str(landed_files[0]), 0x80000000, 0, None, 3, 0x80, None)
+                self.assertNotEqual(handle, ctypes.c_void_p(-1).value)
+                put(st_hold / "resume.before-silent-landed", "x")
+                out_h, err_h = p_hold.communicate(timeout=30)
+                self.assertEqual(p_hold.returncode, 3, (p_hold.returncode, out_h, err_h))
+                j_hv = json.loads(out_h.decode())
+                self.assertEqual([m for m in j_hv.get("messages", []) if m.get("silent")], [])
+                self.assertTrue(j_hv.get("error"), j_hv)
+            finally:
+                if handle is not None and handle != ctypes.c_void_p(-1).value:
+                    k32.CloseHandle(ctypes.c_void_p(handle))
+                if p_hold.poll() is None:
+                    p_hold.kill()
+                    p_hold.wait(timeout=10)
+                for s in (p_hold.stdout, p_hold.stderr):
+                    if s:
+                        s.close()
 
 
 if __name__ == "__main__":

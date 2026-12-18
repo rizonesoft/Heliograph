@@ -6,6 +6,7 @@
 #ifdef HELIO_TEST_HOOKS
 size_t store_max_names = MOST_NAMES;
 bool store_fail_seen_oom;
+bool store_fail_landed_oom;
 #else
 #define store_max_names MOST_NAMES
 #endif
@@ -1791,6 +1792,9 @@ static s_result landed_collect(store *s, const message *m, const job *now, bool 
         }
         text_free(&prefix), text_free(&bare);
     }
+#ifdef HELIO_TEST_HOOKS
+    if (store_fail_landed_oom) v.failed = true;
+#endif
     if (v.failed) res = say(s, S_DAMAGED, "out of memory");
     if (res == S_OK && array) {
         add(out, "[");

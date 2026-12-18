@@ -6,7 +6,6 @@ enum { MOST_PATHS = 2000 };
 
 #ifdef HELIO_TEST_HOOKS
 bool watch_fail_session_oom;
-bool watch_fail_landed_oom;
 #endif
 
 bool is_overdue(const message *m, const job *now) {
@@ -197,10 +196,6 @@ bool watch_classify_job(store *s, const place *here, const message *m, const job
     if (!is_silent(sc->items, sc->count, now, clock_now, silent_us)) return true;
 #ifdef HELIO_TEST_HOOKS
     if (s->pause) s->pause(s->pause_user, "before-silent-landed");
-    if (watch_fail_landed_oom) {
-        s->why = "out of memory";
-        return false;
-    }
 #endif
     text landed = {0};
     s_result lr = store_landed_commits(s, m, now, true, &landed);
