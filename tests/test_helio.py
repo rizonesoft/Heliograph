@@ -17826,7 +17826,10 @@ class InboxOrdering(Base):
         self.assertEqual(sum_j["taken"], 1)  # j_landed is healthy taken (not silent, not overdue)
 
         # Existing snapshot stays unchanged if another job is landed later the same UTC day.
-        run_at(st, t_next_day + 1000, "landed", j_silent, "fedcba9", "--session", "s-apps", me="os/apps")
+        r_land_snap = run_at(st, t_next_day + 1000, "landed", j_silent, "fedcba9", "--session", "s-apps", me="os/apps")
+        self.assertEqual(r_land_snap.returncode, 0, r_land_snap.stderr)
+        j_live_after = json.loads(run_at(st, t_next_day + 1500, "inbox", "--json", me="os/main").stdout.decode())
+        self.assertEqual([m["id"] for m in j_live_after["messages"] if m.get("silent")], [])
         sum_j2 = json.loads(run_at(st, t_next_day + 2000, "summary", "--json", me=None).stdout.decode())
         self.assertEqual(sum_j2["silent"], 1)
 
@@ -17851,6 +17854,7 @@ class InboxOrdering(Base):
         self.assertEqual(r_dmg_lanes.returncode, 3)
         j_dmg_lanes = json.loads(r_dmg_lanes.stdout.decode())
         self.assertTrue(j_dmg_lanes.get("damaged"))
+        self.assertIn("a landed mark is damaged", j_dmg_lanes.get("error", ""), j_dmg_lanes)
         self.assertNotIn("the sessions cannot be read", j_dmg_lanes.get("error", ""))
         r_dmg_show_j = run_at(st_dmg, t_next_day, "show", j_dmg, "--json", me="os/main")
         self.assertEqual(r_dmg_show_j.returncode, 3)
