@@ -193,7 +193,17 @@ bool watch_classify_job(store *s, const place *here, const message *m, const job
     uint64_t silent_us = 0;
     if (cached_silent_us(s, here, sc, proj, &silent_us) != P_OK) return false;
     if (!ensure_session_loaded(s, sc, now->by, now->session, now->repository)) return false;
-    *silent_out = is_silent(sc->items, sc->count, now, clock_now, silent_us);
+    if (!is_silent(sc->items, sc->count, now, clock_now, silent_us)) return true;
+    text landed = {0};
+    s_result lr = store_landed_commits(s, m, now, true, &landed);
+    bool failed = landed.failed || (lr != S_OK && lr != S_REFUSED);
+    bool has_landed = (lr == S_OK && landed.length > 0);
+    text_free(&landed);
+    if (failed) {
+        if (!s->why || !*s->why) s->why = "out of memory";
+        return false;
+    }
+    if (lr == S_OK && !has_landed) *silent_out = true;
     return true;
 }
 
@@ -773,7 +783,7 @@ s_result watch_summary(store *s, const place *here, uint64_t now, char day_out[1
                call once the transient fault clears, and lets the caller's own inbox decide its exit code. */
             for (int i = 0; i < PARTS; i++) text_free(&parts[i]);
             s->why = folder_held  ? "the summary was deferred: " FOLDER_HELD
-                     : liveness_err ? "the summary was deferred: session or threshold could not be read"
+                     : liveness_err ? "the summary was deferred: session, threshold, or landed mark could not be read"
                      : held_err   ? "the summary was deferred: a seen mark or the sessions could not be read for a held message"
                                   : "the summary was deferred: what a lane is working on could not be read";
             p_free(there), text_free(&day), text_free(&folder), text_free(&path), text_free(&unique);

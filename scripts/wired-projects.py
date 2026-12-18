@@ -442,7 +442,7 @@ def verify_hook_output(stdout: str, fresh1: str, stale: str, fresh2: str) -> str
         status_part = rest.split(":", 1)[0]
         status_fields.append(status_part.lower())
 
-    expected_ids = [stale, fresh1, fresh2]
+    expected_ids = [stale, fresh2, fresh1]
     if row_ids != expected_ids:
         return f"wrong order or ids (got {row_ids}, expected {expected_ids})"
     if "stale" not in status_fields[0]:

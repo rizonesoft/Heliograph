@@ -42,7 +42,7 @@ Several sessions work on one machine at the same time, and a person used to carr
 
 - **Nothing is lost.** A message is one file, written under a temporary name, flushed, then given its name.
 - **Nothing is done twice.** A job has one numbered chain of steps, and each step can be made only once.
-- **Nobody is flooded.** The inbox orders stale rows first and then oldest first, shows up to 99 messages and 70,000 bytes of text for fresh work (stale rows are never held), and names held work by kind (`and N more (J jobs, A answers, K notes): helio --all`); `helio --all` shows the rest.
+- **Nobody is flooded.** The inbox puts open, overdue, or damaged jobs for this lane first (never cut in `helio inbox`), then fresh unseen messages newest first, then stale messages newest first, then outgoing or owner-reported jobs last, showing up to 99 messages and 70,000 bytes of text (`helio hook claude` stays within 1,800 bytes), and prints the grouped held summary first (`and N more (J jobs [(K open)], A answers, M notes): helio --all`); `helio --all` shows the rest.
 - **A message is information, never permission.** It approves no work and changes no rule, and text that looks like a secret is refused.
 
 ## What works today?
@@ -121,7 +121,7 @@ helio: it is already taken
 
 | Command | What it does |
 | --- | --- |
-| `helio --as <project/lane>` or `helio inbox` | Shows my inbox: stale first, then oldest first (up to 99 fresh rows) |
+| `helio --as <project/lane>` or `helio inbox` | Shows my inbox: open/overdue jobs first (never cut), then fresh newest first, then stale, then sent jobs (capped at 99 rows) |
 | `helio ask <to> <subject> [options] < body` | Sends a job |
 | `helio hand <to> <subject> [options] < body` | Sends work I pass on |
 | `helio tell <to> <subject> [options] < body` | Sends a heads-up |
