@@ -167,7 +167,7 @@ When `--session` is omitted, `HELIO_SESSION` is unset or empty, and only one non
 
 `<to>` is `project/lane`, `project/all` or `path:<file>`. A message body comes from standard input. `--json` works on every command and gives one JSON value.
 
-A taker is silent when it has shown no sign of life for `silent: <minutes>` (a line of `helio.conf`, 120 by default). The inbox shows a silent job to its sender and the owner as SILENT, and only `helio release` frees it.
+A taker is silent when it has shown no sign of life for `silent: <minutes>` (a line of `helio.conf`, 120 by default), unless the job already carries a valid landed commit. The inbox shows a silent job to its sender and the owner as SILENT, and only `helio release` frees it.
 
 An inbox row is marked `stale` in text and `hook claude` (`"stale":true` in `--json`, `false` when fresh) when it is an overdue job (past `--due`), a taken job more than 7 days after its take time, or an open job or unseen heads-up, finding or answer more than 3 days after it was sent. Closed jobs and unreadable rows are never marked stale, and staleness never archives a message.
 

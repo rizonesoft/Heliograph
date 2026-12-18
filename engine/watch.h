@@ -61,8 +61,9 @@ bool is_session_silent(const session_info *sessions, size_t session_count, const
                        uint64_t since_us, uint64_t clock_now, uint64_t silent_us);
 
 /* Shared overdue + silence classifier using one captured clock_now and lazy
-   session + per-project threshold caching. Returns false when liveness or threshold
-   could not be read (leaving *silent_out false). */
+   session + per-project threshold caching. Returns false when liveness, threshold,
+   or landed-commit marks could not be read or allocated (leaving *silent_out false
+   and preserving s->why). */
 bool watch_classify_job(store *s, const place *here, const message *m, const job *now, uint64_t clock_now,
                         session_cache *sc, bool *overdue_out, bool *silent_out);
 

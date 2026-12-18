@@ -390,8 +390,6 @@ static s_result line_silent_ex(text *out, store *s, const message *m, const plac
                 if (info) info->landed_bad = true;
                 if (sess_err) *sess_err = true;
                 else jr = lr;
-            } else if (landed.length > 0 && now.state == TAKEN) {
-                silent = false;
             }
         }
     }
@@ -488,8 +486,6 @@ static s_result row_landed(store *s, row *r, text *landed) {
     if (lr == S_REFUSED) return lr;
     if (lr != S_OK || landed->failed) return r->damaged = true, S_DAMAGED;
     r->landed = landed->data;
-    if (r->now->state == TAKEN && r->silent && !r->silent_target && r->landed && r->landed[0] == '[' && r->landed[1] != ']')
-        r->silent = false;
     return S_OK;
 }
 
@@ -1382,12 +1378,6 @@ static bool into_inbox(store *s, const message *m, void *user) {
         if (lr != S_OK) {
             landed_err = true;
             l->damaged = true;
-        } else if (landed.length > 0 && now.state == TAKEN && silent && !show_owner_alert) {
-            silent = false;
-            if (!(report_to && (overdue || silent)) && !(mine && (now.state == OPEN || is_taker))) {
-                text_free(&landed);
-                return true;
-            }
         }
     }
     /* Resolve owner-alert seen lookup once before staleness so text, hook, and JSON never disagree. */
@@ -1717,6 +1707,7 @@ static int show(store *s, const char *id, actor me, const place *here, const opt
         message_free(&m);
         return fail(s->why, S_REFUSED);
     }
+    const char *line_why = (lr != S_OK && s->why && *s->why) ? s->why : NULL;
     if (*m.about) add(&out, "| about: "), clean(&out, m.about, true), add(&out, "\n");
     if (*m.re) add(&out, "| answers: "), clean(&out, m.re, true), add(&out, "\n");
     add(&out, "| \n| "), clean(&body, m.body, false);
@@ -1813,7 +1804,7 @@ static int show(store *s, const char *id, actor me, const place *here, const opt
     if (reply.on) text_free(&out);
     else if (!print(&out)) return fail("the output cannot be written", 3);
     if (reply.fields.failed) return fail("the output cannot be written", 3);
-    int known = lr != S_OK ? fail("a step of this job is damaged", 3) : late_why ? fail(late_why, 3) : 0; /* known before the reply: inside it */
+    int known = lr != S_OK ? fail(line_why ? line_why : (info.landed_bad ? "a landed mark of this job is damaged" : "a step of this job is damaged"), 3) : late_why ? fail(late_why, 3) : 0; /* known before the reply: inside it */
     if (alert_err && reply.on) fail("the alert state cannot be read", 3); /* known too; the seen mark still follows */
     /* The reply goes before the seen mark, so a message is never marked seen when its reply was not written; a seen
        mark that then fails shows in the exit code alone. */
@@ -2048,7 +2039,7 @@ static int hook(store *s, options *o, actor me) {
     if (reply.on) {
         size_t env_bytes = sizeof("{\"context\":\"\",\"damaged\":true}\n") - 1;
         size_t warn_bytes = reply.warnings.length ? (sizeof(",\"warnings\":[]") - 1 + reply.warnings.length) : 0;
-        size_t prob_bytes = (reply.problems.length && (reply.force_problems || reply.problem_count > 1))
+        size_t prob_bytes = (reply.problems.length && reply.problem_count)
             ? (sizeof(",\"problems\":[]") - 1 + reply.problems.length) : 0;
         size_t fixed_json = env_bytes + warn_bytes + prob_bytes
             + json_escaped_len(hdr.data ? hdr.data : "", hdr.length)

@@ -59,7 +59,7 @@ At most 99 messages and 70,000 bytes of text are shown at once in `helio inbox` 
 
 ## How does it watch?
 
-There is no service. Each call looks, so a reminder appears when someone next works: a request unanswered past its due time goes back to its sender and to the owner, two sessions that said `helio working <paths>` about the same paths are both told, and the first call of the day writes the day's snapshot, `summary/<date>.md` in the store (a generated file): open, taken, overdue, silent, done, refused, held unseen, overlaps. `helio summary` reads it. A taker with no sign of life for `silent: <minutes>` (a line of `helio.conf`, 120 by default) is reported as SILENT to the sender and the owner. **Corrected 2026-11-28:** the file is `summary/<date>.md`, and the snapshot and the silent report are as shipped.
+There is no service. Each call looks, so a reminder appears when someone next works: a request unanswered past its due time goes back to its sender and to the owner, two sessions that said `helio working <paths>` about the same paths are both told, and the first call of the day writes the day's snapshot, `summary/<date>.md` in the store (a generated file): open, taken, overdue, silent, done, refused, held unseen, overlaps. `helio summary` reads it. A taker with no sign of life for `silent: <minutes>` (a line of `helio.conf`, 120 by default) is reported as SILENT to the sender and the owner unless the job already carries a valid landed commit. **Corrected 2026-11-28:** the file is `summary/<date>.md`, and the snapshot and the silent report are as shipped. **Corrected 2026-12-18:** a taken job carrying a valid landed commit stops being listed as SILENT (`D01 T02 §15`).
 
 ## Commands
 
