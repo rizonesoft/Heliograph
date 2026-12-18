@@ -6,6 +6,7 @@ enum { MOST_PATHS = 2000 };
 
 #ifdef HELIO_TEST_HOOKS
 bool watch_fail_session_oom;
+bool watch_fail_landed_oom;
 #endif
 
 bool is_overdue(const message *m, const job *now) {
@@ -194,6 +195,13 @@ bool watch_classify_job(store *s, const place *here, const message *m, const job
     if (cached_silent_us(s, here, sc, proj, &silent_us) != P_OK) return false;
     if (!ensure_session_loaded(s, sc, now->by, now->session, now->repository)) return false;
     if (!is_silent(sc->items, sc->count, now, clock_now, silent_us)) return true;
+#ifdef HELIO_TEST_HOOKS
+    if (s->pause) s->pause(s->pause_user, "before-silent-landed");
+    if (watch_fail_landed_oom) {
+        s->why = "out of memory";
+        return false;
+    }
+#endif
     text landed = {0};
     s_result lr = store_landed_commits(s, m, now, true, &landed);
     bool failed = landed.failed || (lr != S_OK && lr != S_REFUSED);
@@ -789,6 +797,8 @@ s_result watch_summary(store *s, const place *here, uint64_t now, char day_out[1
             s->why = folder_held  ? "the summary was deferred: " FOLDER_HELD
                      : liveness_err ? (liveness_why && (same(liveness_why, "a landed mark is damaged") || same(liveness_why, "an archived landed mark is damaged"))
                                        ? "the summary was deferred: a landed mark is damaged"
+                                       : liveness_why && same(liveness_why, "out of memory")
+                                       ? "the summary was deferred: out of memory"
                                        : "the summary was deferred: session or threshold could not be read")
                      : held_err   ? "the summary was deferred: a seen mark or the sessions could not be read for a held message"
                                   : "the summary was deferred: what a lane is working on could not be read";

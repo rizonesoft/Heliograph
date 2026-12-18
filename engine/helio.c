@@ -2239,8 +2239,9 @@ static int summary_command(options *o, void (*pause)(void *user, const char *sta
             if (reply.on) {
                 json_list *f = fields();
                 json_put_text(f, "day", day), json_put_bool(f, "deferred", true);
-                if (held_now() || (why && same(why, "the summary was deferred: a landed mark is damaged")))
-                    fail(why, 0); /* held folder or damaged landed mark deferred it: preserve its specific reason */
+                if (held_now() || (why && (same(why, "the summary was deferred: a landed mark is damaged")
+                                           || same(why, "the summary was deferred: out of memory"))))
+                    fail(why, 0); /* held folder, damaged landed mark, or OOM deferred it: preserve its specific reason */
             } else fail(why, 0);
             return 1;
         }

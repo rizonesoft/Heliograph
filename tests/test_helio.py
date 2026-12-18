@@ -17463,17 +17463,26 @@ class InboxOrdering(Base):
         self.assertEqual(len(hk_rows) + int(hk_tr.split()[1]), 131)
 
         # 2. Full 4-tier mixed ordering for os/owner (including broadcast project/all silent report,
-        #    taken-by-me fresh & stale, silent-session owner alerts fresh & stale, damaged landed mark in Tier 0,
-        #    equal-timestamp tie-break, outgoing overdue sent report).
+        #    incoming overdue taken-by-me job, fresh & stale answers, taken-by-me fresh & stale,
+        #    silent-session owner alerts fresh & stale, damaged landed mark in Tier 0,
+        #    equal-timestamp tie-break, outgoing overdue sent report, and capped + --all recovery).
         st_mix = self.store / "mixed_tiers"
         st_mix.mkdir()
         self.assertEqual(run(st_mix, "init", me=None).returncode, 0)
-        # Tier 0: open incoming job + taken-by-me job with damaged landed mark
+        # Root messages for fresh and stale answers to os/owner:
+        r_mix_old = run_at(st_mix, t0, "tell", "os/apps", "root old", me="os/owner", body=b"b").stdout.decode().strip()
+        run_at(st_mix, t0 + 100, "show", r_mix_old, me="os/apps")
+        r_mix_new = run_at(st_mix, t_now - day, "tell", "os/apps", "root new", me="os/owner", body=b"b").stdout.decode().strip()
+        run_at(st_mix, t_now - day + 100, "show", r_mix_new, me="os/apps")
+        # Tier 0: open incoming job + incoming overdue taken-by-me job + taken-by-me job with damaged landed mark
         t0_open = run_at(st_mix, t_now - 5000, "ask", "os/owner", "tier0 open", me="os/apps", body=b"b").stdout.decode().strip()
         t0_bad_land = run_at(st_mix, t_now - 6000, "ask", "os/owner", "tier0 bad landed", me="os/apps", body=b"b").stdout.decode().strip()
         run_at(st_mix, t_now - 5900, "take", t0_bad_land, me="os/owner")
         put(st_mix / f"messages/{t0_bad_land}.landed.{'a' * 40}", "corrupt\n")
-        # Tier 1: fresh note, equal-timestamp tie pair, fresh taken-by-me job, fresh silent-session owner alert
+        t0_taken_due = run_at(st_mix, t_now - 2 * 3600_000_000, "ask", "os/owner", "tier0 taken overdue", "--due", "60", me="os/apps", body=b"b").stdout.decode().strip()
+        run_at(st_mix, t_now - 2 * 3600_000_000 + 1000, "take", t0_taken_due, me="os/owner")
+        # Tier 1: fresh answer, equal-timestamp tie pair, fresh taken-by-me job, fresh silent-session owner alert
+        t1_fresh_ans = run_at(st_mix, t_now - 1000, "answer", r_mix_new, "tier1 fresh answer", me="os/apps", body=b"b").stdout.decode().strip()
         t1_taken = run_at(st_mix, t_now - 4000, "ask", "os/owner", "tier1 taken fresh", me="os/apps", body=b"b").stdout.decode().strip()
         run_at(st_mix, t_now - 3900, "take", t1_taken, me="os/owner")
         t1_alert = run_at(st_mix, t_now - 8 * 3600_000_000, "tell", "os/apps", "tier1 fresh owner alert", "--for-session", "s-gone-fresh", me="os/main", body=b"b").stdout.decode().strip()
@@ -17482,8 +17491,9 @@ class InboxOrdering(Base):
         t1_tie_lo = f"{t_tie}-000001"
         put_post(st_mix, t1_tie_hi, "tie hi", to="os/owner", urgency="now")
         put_post(st_mix, t1_tie_lo, "tie lo", to="os/owner", urgency="whenever")
-        # Tier 2: stale note, stale taken-by-me job, stale silent-session owner alert
+        # Tier 2: stale note, stale answer, stale silent-session owner alert, stale taken-by-me job
         t2_note = run_at(st_mix, t0 + 2 * day, "tell", "os/owner", "tier2 stale note", me="os/apps", body=b"b").stdout.decode().strip()
+        t2_stale_ans = run_at(st_mix, t0 + day + 10_000, "answer", r_mix_old, "tier2 stale answer", me="os/apps", body=b"b").stdout.decode().strip()
         t2_taken = run_at(st_mix, t0 + day, "ask", "os/owner", "tier2 stale taken", me="os/apps", body=b"b").stdout.decode().strip()
         run_at(st_mix, t0 + day + 1000, "take", t2_taken, me="os/owner")
         t2_alert = run_at(st_mix, t0 + day + 5000, "tell", "os/apps", "tier2 stale owner alert", "--for-session", "s-gone-stale", me="os/main", body=b"b").stdout.decode().strip()
@@ -17494,9 +17504,9 @@ class InboxOrdering(Base):
         t3_sent_due = run_at(st_mix, t0 + day, "ask", "os/apps", "tier3 sent overdue", "--due", "60", me="os/owner", body=b"b").stdout.decode().strip()
 
         expected_mix = [
-            t0_open, t0_bad_land,
-            t1_tie_lo, t1_tie_hi, t1_taken, t1_alert,
-            t2_note, t2_alert, t2_taken,
+            t0_open, t0_bad_land, t0_taken_due,
+            t1_fresh_ans, t1_tie_lo, t1_tie_hi, t1_taken, t1_alert,
+            t2_note, t2_stale_ans, t2_alert, t2_taken,
             t3_bcast, t3_sent_due,
         ]
         r_mix = run_at(st_mix, t_now, "inbox", me="os/owner")
@@ -17508,6 +17518,21 @@ class InboxOrdering(Base):
         self.assertEqual(r_mix_j.returncode, 3)
         j_mix = json.loads(r_mix_j.stdout.decode())
         self.assertEqual([m["id"] for m in j_mix["messages"]], expected_mix)
+        # Under a controlled byte budget, Tier 0 still emits in full, lower tiers are held, and --all recovers all 14 rows.
+        r_mix_cap = subprocess.run(
+            [str(RACER), "--now", str(t_now), "--inbox-budget-cli", "800", "inbox", "--as", "os/owner", "--store", str(st_mix)],
+            capture_output=True, timeout=30,
+        )
+        self.assertEqual(r_mix_cap.returncode, 3)
+        cap_rows, cap_tr = unframe(self, r_mix_cap.stdout.decode())
+        self.assertEqual([r.split()[0] for r in cap_rows[:3]], [t0_open, t0_bad_land, t0_taken_due])
+        self.assertIsNotNone(cap_tr)
+        self.assertLess(len(cap_rows), len(expected_mix))
+        r_mix_all = run_at(st_mix, t_now, "inbox", "--all", me="os/owner")
+        self.assertEqual(r_mix_all.returncode, 3)
+        all_mix_rows, all_mix_tr = unframe(self, r_mix_all.stdout.decode())
+        self.assertIsNone(all_mix_tr)
+        self.assertEqual([r.split()[0] for r in all_mix_rows], expected_mix)
 
         # 3. Wide + quote/backslash-heavy open requests in hook claude & hook claude --json stay <= 1800 actual stdout bytes.
         st_wide = self.store / "wide_hook_json"
@@ -17719,24 +17744,81 @@ class InboxOrdering(Base):
         self.assertTrue(j_ds_val.get("deferred"))
         self.assertTrue(any("a landed mark is damaged" in w for w in j_ds_val.get("warnings", [])), j_ds_val)
 
-        # Allocation failure during silence-classification read does not publish SILENT and exits 3 cleanly.
-        r_oom = subprocess.run(
-            [str(RACER), "--now", str(t_next_day), "--fail-seen-oom-cli", "inbox", "--json", "--as", "os/main", "--store", str(st)],
-            capture_output=True, timeout=30,
-        )
-        self.assertEqual(r_oom.returncode, 3, r_oom.stderr)
+        # Allocation failure during landed-commit silence classification does not publish SILENT and preserves "out of memory".
+        st_oom = self.store / "landed_oom_silent"
+        st_oom.mkdir()
+        self.assertEqual(run(st_oom, "init", me=None).returncode, 0)
+        j_oom = run_at(st_oom, t0 + 1000, "ask", "os/apps", "oom landed job", me="os/main", body=b"b").stdout.decode().strip()
+        run_at(st_oom, t0 + 2000, "take", j_oom, "--session", "s-apps", me="os/apps")
 
-        # Concurrent archival (post archived before inbox reads it) leaves no phantom SILENT row and exits cleanly.
+        clean_env = {k: v for k, v in os.environ.items() if k not in ("HELIO_AS", "HELIO_STORE", "HELIO_SESSION")}
+        r_oom_sum_j = subprocess.run(
+            [str(RACER), "--now", str(t_next_day), "--fail-landed-oom-cli", "summary", "--json", "--store", str(st_oom)],
+            capture_output=True, timeout=30, cwd=st_oom, env=clean_env,
+        )
+        self.assertEqual(r_oom_sum_j.returncode, 1, r_oom_sum_j.stdout + r_oom_sum_j.stderr)
+        j_oom_sum = json.loads(r_oom_sum_j.stdout.decode())
+        self.assertTrue(j_oom_sum.get("deferred"))
+        self.assertTrue(any("out of memory" in w for w in j_oom_sum.get("warnings", [])), j_oom_sum)
+
+        r_oom_sum_t = subprocess.run(
+            [str(RACER), "--now", str(t_next_day), "--fail-landed-oom-cli", "summary", "--store", str(st_oom)],
+            capture_output=True, timeout=30, cwd=st_oom, env=clean_env,
+        )
+        self.assertEqual(r_oom_sum_t.returncode, 1, r_oom_sum_t.stderr)
+        self.assertIn(b"the summary was deferred: out of memory", r_oom_sum_t.stderr)
+
+        r_oom_lanes = subprocess.run(
+            [str(RACER), "--now", str(t_next_day), "--fail-landed-oom-cli", "lanes", "--json", "--store", str(st_oom)],
+            capture_output=True, timeout=30, cwd=st_oom, env=clean_env,
+        )
+        self.assertEqual(r_oom_lanes.returncode, 3, r_oom_lanes.stdout + r_oom_lanes.stderr)
+        j_oom_lanes = json.loads(r_oom_lanes.stdout.decode())
+        self.assertIn("out of memory", j_oom_lanes.get("error", ""))
+
+        r_oom_in = subprocess.run(
+            [str(RACER), "--now", str(t_next_day), "--fail-landed-oom-cli", "inbox", "--json", "--as", "os/main", "--store", str(st_oom)],
+            capture_output=True, timeout=30, cwd=st_oom, env=clean_env,
+        )
+        self.assertEqual(r_oom_in.returncode, 3, r_oom_in.stderr)
+        self.assertEqual([m for m in json.loads(r_oom_in.stdout.decode()).get("messages", []) if m.get("silent")], [])
+
+        # Concurrent archival during watch_classify_job (S_REFUSED on landed read): no SILENT row, no damage.
         st_arch = self.store / "concurrent_arch_silent"
         st_arch.mkdir()
         self.assertEqual(run(st_arch, "init", me=None).returncode, 0)
         j_arch = run_at(st_arch, t0 + 1000, "ask", "os/apps", "arch job", me="os/main", body=b"b").stdout.decode().strip()
         run_at(st_arch, t0 + 2000, "take", j_arch, "--session", "s-apps", me="os/apps")
-        run_at(st_arch, t0 + 3000, "done", j_arch, "finished", "--session", "s-apps", me="os/apps")
-        self.assertEqual(run_at(st_arch, t0 + 35 * day, "archive", me=None).returncode, 0)
-        r_arch_in = run_at(st_arch, t0 + 35 * day + 1000, "inbox", "--json", me="os/main")
-        self.assertEqual(r_arch_in.returncode, 1, r_arch_in.stderr)
-        self.assertEqual(json.loads(r_arch_in.stdout.decode())["messages"], [])
+        # Pre-create a landed mark so store_landed_commits enters the per-file read loop when paused.
+        run_at(st_arch, t0 + 2500, "landed", j_arch, "abcdef1", "--session", "s-apps", me="os/apps")
+        # Save the day's snapshot first so inbox proceeds straight to into_inbox.
+        self.assertEqual(run_at(st_arch, t_next_day, "summary", me=None).returncode, 0)
+        p_arch = subprocess.Popen(
+            [str(RACER), "--now", str(t_next_day + 1000), "--pause-cli", "before-silent-landed", str(st_arch),
+             "inbox", "--json", "--as", "os/main", "--store", str(st_arch)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        try:
+            for _ in range(200):
+                if (st_arch / "paused.before-silent-landed").exists():
+                    break
+                time.sleep(0.02)
+            self.assertTrue((st_arch / "paused.before-silent-landed").exists())
+            for f in (st_arch / "messages").glob(f"{j_arch}.*"):
+                f.unlink()
+            put(st_arch / "resume.before-silent-landed", "x")
+            out_a, err_a = p_arch.communicate(timeout=30)
+            self.assertEqual(p_arch.returncode, 1, (p_arch.returncode, out_a, err_a))
+            j_a = json.loads(out_a.decode())
+            self.assertEqual(j_a["messages"], [])
+            self.assertFalse(j_a.get("damaged", False))
+        finally:
+            if p_arch.poll() is None:
+                p_arch.kill()
+                p_arch.wait(timeout=10)
+            for s in (p_arch.stdout, p_arch.stderr):
+                if s:
+                    s.close()
 
 
 if __name__ == "__main__":

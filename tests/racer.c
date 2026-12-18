@@ -50,6 +50,7 @@ extern size_t archive_emitted_cmps;
 extern size_t archive_month_cache_cmps;
 extern bool helio_fail_snapshot_hold;
 extern bool watch_fail_session_oom;
+extern bool watch_fail_landed_oom;
 extern size_t plat_fail_alloc_after;
 extern bool plat_fail_alloc_fired;
 extern bool plat_fail_alloc_in_reply;
@@ -518,6 +519,10 @@ int racer(int count, char **args) {
     }
     if (count >= 3 && same(args[1], "--fail-session-oom-cli")) {
         watch_fail_session_oom = true;
+        return helio(count - 1, args + 1);
+    }
+    if (count >= 3 && same(args[1], "--fail-landed-oom-cli")) {
+        watch_fail_landed_oom = true;
         return helio(count - 1, args + 1);
     }
     if (count >= 3 && same(args[1], "--fail-archive-oom-cli")) {
