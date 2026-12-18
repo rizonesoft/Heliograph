@@ -55,6 +55,7 @@ title: "TODO-02 -- Console feeds and setup in the engine"
 | 12 | §12 | Setup upgrade of old wiring | §11 | [ ] |
 | 13 | §13 | Feeds and setup docs reconciled | §4, §6, §12 | [ ] |
 | 14 | §14 | Unbounded zero-padded wiring token | §2 | [ ] |
+| 15 | §15 | Inbox and hook: open requests first | -- | [ ] |
 
 ## 1. Program and wiring version command
 
@@ -402,6 +403,33 @@ Completion review of `D01 T02 §2` (`docs/reviews/01-heliograph/D01-T02-s2.md`) 
 - [ ] Commit: `place: parse wiring without 31-digit token cap`
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0, and `Places.test_wiring_line_is_read` fails when `wiring:` goes back through the 32-byte `take_word` buffer.
+
+## 15. Inbox and hook: open requests first
+
+> **Started:** 2026-12-18T18:36:00Z
+
+Heliograph: 1797605234843359-4a4c0a
+
+In `impossible/main`, 130 stale notes filled the 99-row inbox cap and the 2 KB Claude Code hook preview so a new open request stayed unseen for nearly three hours. Open and overdue jobs addressed to the lane must always print first and never be cut by the row limit, followed by fresh unseen messages newest first, stale unseen messages newest first in the remaining room, and our own sent jobs last; the `and N more` notice must come first and name any open jobs held; `helio hook claude` must stay within 1,800 bytes; and a sent job that carries a landed commit must stop being listed as `SILENT`.
+
+**Phase:** 4
+**Needs:** none
+**Surface:** no
+**Threat model:** Platforms: Linux/WSL and Windows native `helio` (`engine/helio.c`, `engine/watch.c`) tested under Python 3 on both hosts. Concurrent writers: read-only `inbox` and `hook claude` may observe concurrent archives (`S_REFUSED`), damaged posts or landed marks (`S_DAMAGED`, exit 3 on `inbox` and `HOOK_DAMAGE` on `hook`, never failing a Claude session), or Windows folder holds (`FOLDER_HELD` / `HOOK_HELD`). Hostile or special filesystem objects: existing held-directory store reads and UTF-8 truncation guards remain unchanged. Input origin: untrusted messages, large inboxes (130+ stale notes, wide subjects, mixed jobs/answers/notes), and landed commits from any lane.
+
+**Build order:**
+
+1. Reorder and cap `inbox` and `hook claude` in `engine/helio.c`. Done when: Tier 0 (open/overdue/damaged jobs to this lane, never cut), Tier 1 (fresh unseen messages newest first), Tier 2 (stale unseen messages newest first), and Tier 3 (our own sent/owned job reports) order both outputs, `hook claude` stays within 1,800 bytes, and the `and N more` notice prints first and names held open jobs.
+2. Suppress `SILENT` on landed jobs in `engine/watch.c`. Done when: `watch_classify_job` clears `silent` when a taken job has a valid landed commit, so `inbox`, `hook`, `lanes`, and `summary` all agree.
+3. Update docs and tests. Done when: `DocsMatchProgram` and full WSL + Windows test suites pass.
+
+- [ ] Reorder `inbox_item` sorting and capping in `engine/helio.c` (`into_inbox`, `inbox_item_before`, `sort_inbox_items`, `fill_inbox`): assign `tier = 0` for open, overdue, or damaged jobs addressed to this lane (`is_job && mine && (now.state == OPEN || overdue || !good)`), `tier = 1` for fresh (`!stale`) unseen messages for this lane, `tier = 2` for stale (`stale`) unseen messages for this lane, and `tier = 3` for our own sent/owned job reports (`!mine && report_to && !show_owner_alert`, fresh before stale); sort newest first (`when` descending, tie-break `id` ascending) within each tier; never cut Tier 0 rows by `SHOW_MESSAGES` or `l->budget` (`l->all || it->tier == 0`), while capping Tier 1, Tier 2, and Tier 3 rows under `SHOW_MESSAGES` (99) and `l->budget` (`SHOW_BYTES = 70000` for `inbox`, `HOOK_BYTES = 1800` for `hook claude` unless `helio_inbox_budget_override` is set). Done when: `InboxOrdering.test_open_request_beats_130_stale_notes` seeds 130 stale notes and one fresh open request and proves the open request is the first row in `helio inbox`, `helio inbox --json`, and `helio hook claude`, lies within the first 1,800 bytes (< 2 KB) of `helio hook claude`, and fails if `stale` bypasses the limit or sorts ahead of open jobs. Cheaper substitute: changing only `hook claude` and leaving `inbox` stale-first, or keeping `it->stale` uncapped. (Source: `1797605234843359-4a4c0a`, `1797605094228640-72089d`, `1797605111872134-50e0e7`.)
+- [ ] Emit the held-rows summary line (`and <N> more (...): helio --all`) FIRST before `MARK_BEGIN` whenever `l->held > 0` in `fill_inbox` (`engine/helio.c`), tracking `held_open_jobs` alongside `held_jobs`, `held_answers`, and `held_notes` so `add_held_trailer` names open jobs among the held rows (`<J> job(s) (<K> open)` when `K > 0`, else `<J> job(s)`) and `finish()` emits `held_open_jobs` in JSON beside `held`, `held_jobs`, `held_answers`, `held_notes`, and `more`, while keeping `hook claude` total output (header + notice + framing + capped rows) `<= 1800` bytes (and emitting the notice when `l->held > 0` even if 0 non-Tier-0 rows fit). Done when: `InboxOrdering.test_held_notice_comes_first_and_names_open_jobs` proves the `and N more (...): helio --all` line precedes `MARK_BEGIN` in both `inbox` and `hook claude`, names open jobs when an overdue sent open job is held, keeps `hook claude` total output `<= 1800` bytes on 130 stale notes + 1 open request, and matches JSON `held`/`held_jobs`/`held_open_jobs`/`held_answers`/`held_notes`/`more`. Cheaper substitute: keeping the `and N more` line after `MARK_END`, where a 2 KB hook preview truncates it. (Source: `1797605234843359-4a4c0a` item 3.)
+- [ ] Suppress `SILENT` on any taken job that carries a valid landed commit in `watch_classify_job` (`engine/watch.c`): when `is_silent(...)` is true, call `store_landed_commits(s, m, now, true, &landed)` and set `*silent_out = false` whenever `lr == S_OK && landed.length > 0` (returning `false` on `landed.failed` or damaged/OOM error so damage is never hidden). Done when: `InboxOrdering.test_landed_sent_job_is_not_silent` sends a job from lane A to lane B, has lane B take it and mark a commit landed, advances the clock past the silence threshold, and proves lane A's `inbox`, `inbox --json`, `hook claude`, `lanes --json`, and `summary --json` do not list the job as `SILENT` (while an identical taken job without a landed commit is listed as `SILENT`), and fails if the landed check is removed. Cheaper substitute: stripping `SILENT` only in `format_line` after `into_inbox` already admitted the sent job. (Source: `1797605234843359-4a4c0a` item 4.)
+- [ ] Update the `inbox` help text in `engine/helio.c`, `README.md`, and `docs/specs/2026-11-23-heliograph-design.md`, and update the legacy stale-first tests in `tests/test_helio.py` (`unframe`, `test_stale_rows_first_then_oldest_first`, `test_a_stale_row_is_never_held`, and held-notice assertions) to match the new tier ordering, `HOOK_BYTES` cap, and leading `and N more` notice. Done when: `DocsMatchProgram`, `python3 ../SDK/tools/app_build.py .`, and `python3 ../SDK/tools/prove.py .` exit 0. Cheaper substitute: deleting or skipping existing inbox/hook tests instead of updating their contract assertions.
+- [ ] Commit: `inbox: open requests first, hook under 1800 bytes, landed jobs not silent`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0, `python3 ../SDK/tools/prove.py .` exits 0, and `InboxOrdering.test_open_request_beats_130_stale_notes` fails if stale notes sort ahead of open requests or exceed 1,800 bytes in `hook claude`.
 
 ## Verification
 
