@@ -390,6 +390,8 @@ static s_result line_silent_ex(text *out, store *s, const message *m, const plac
                 if (info) info->landed_bad = true;
                 if (sess_err) *sess_err = true;
                 else jr = lr;
+            } else if (landed.length > 0 && now.state == TAKEN) {
+                silent = false;
             }
         }
     }
@@ -486,6 +488,8 @@ static s_result row_landed(store *s, row *r, text *landed) {
     if (lr == S_REFUSED) return lr;
     if (lr != S_OK || landed->failed) return r->damaged = true, S_DAMAGED;
     r->landed = landed->data;
+    if (r->now->state == TAKEN && r->silent && !r->silent_target && r->landed && r->landed[0] == '[' && r->landed[1] != ']')
+        r->silent = false;
     return S_OK;
 }
 
@@ -1378,6 +1382,12 @@ static bool into_inbox(store *s, const message *m, void *user) {
         if (lr != S_OK) {
             landed_err = true;
             l->damaged = true;
+        } else if (landed.length > 0 && now.state == TAKEN && silent && !show_owner_alert) {
+            silent = false;
+            if (!(report_to && (overdue || silent)) && !(mine && (now.state == OPEN || is_taker))) {
+                text_free(&landed);
+                return true;
+            }
         }
     }
     /* Resolve owner-alert seen lookup once before staleness so text, hook, and JSON never disagree. */

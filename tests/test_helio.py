@@ -17543,10 +17543,19 @@ class InboxOrdering(Base):
         self.assertEqual(r_mix_cap.returncode, 3)
         cap_rows, cap_tr = unframe(self, r_mix_cap.stdout.decode())
         cap_ids = [r.split()[0] for r in cap_rows]
-        self.assertEqual(cap_ids[:3], [t0_open, t0_bad_land, t0_taken_due])
-        self.assertEqual(cap_ids, expected_mix[:len(cap_ids)])
-        self.assertLess(len(cap_ids), len(expected_mix))
-        held_ids = expected_mix[len(cap_ids):]
+        # Independently compute expected admitted count from formatted row lengths + framing/trailer reserve.
+        fixed_overhead = len(MARK_BEGIN.encode("utf-8")) + 1 + len(MARK_END.encode("utf-8")) + 1 + 102
+        used_bytes = 0
+        exp_admitted = 0
+        for idx, row_line in enumerate(mix_rows):
+            rb = len(row_line.encode("utf-8")) + 3  # "| " + row + "\n"
+            if idx < 3 or (fixed_overhead <= 800 and rb <= 800 - fixed_overhead and used_bytes <= 800 - fixed_overhead - rb):
+                used_bytes += rb
+                exp_admitted += 1
+        self.assertGreater(exp_admitted, 3, "budget must admit at least one lower-tier row beyond Tier 0")
+        self.assertLess(exp_admitted, len(expected_mix))
+        self.assertEqual(cap_ids, expected_mix[:exp_admitted])
+        held_ids = expected_mix[exp_admitted:]
         exp_jobs = sum(1 for mid in held_ids if mix_meta[mid][0] == "job")
         exp_open = sum(1 for mid in held_ids if mix_meta[mid][0] == "job" and mix_meta[mid][1])
         exp_ans = sum(1 for mid in held_ids if mix_meta[mid][0] == "answer")
@@ -17570,7 +17579,7 @@ class InboxOrdering(Base):
         )
         self.assertEqual(r_mix_cap_j.returncode, 3)
         j_cap = json.loads(r_mix_cap_j.stdout.decode())
-        self.assertEqual([m["id"] for m in j_cap["messages"]], cap_ids)
+        self.assertEqual([m["id"] for m in j_cap["messages"]], expected_mix[:exp_admitted])
         self.assertEqual(
             (j_cap["held"], j_cap["held_jobs"], j_cap["held_open_jobs"], j_cap["held_answers"], j_cap["held_notes"], j_cap["more"]),
             (len(held_ids), exp_jobs, exp_open, exp_ans, exp_notes, True),
@@ -17584,14 +17593,41 @@ class InboxOrdering(Base):
         self.assertIsNone(all_mix_tr)
         self.assertEqual([r.split()[0] for r in all_mix_rows], expected_mix)
 
-        # 3. Wide + quote/backslash-heavy open requests in hook claude & hook claude --json stay <= 1800 actual stdout bytes.
+        # 2b. Over 99 incoming open jobs exceeding 70,000 bytes are NEVER cut in inbox or inbox --json.
+        st_many = self.store / "many_open_jobs"
+        st_many.mkdir()
+        self.assertEqual(run(st_many, "init", me=None).returncode, 0)
+        many_ids = []
+        wide_open_subj = "O" * 700
+        for i in range(105):
+            mid = f"{t_now - (200 - i) * 1000}-{i:06x}"
+            put_post(st_many, mid, f"{i:03d}-{wide_open_subj}", to="os/main", kind="request")
+            many_ids.append(mid)
+        many_ids.reverse()  # newest first
+        r_many = run_at(st_many, t_now, "inbox", me="os/main")
+        self.assertEqual(r_many.returncode, 0, r_many.stderr)
+        self.assertGreater(len(r_many.stdout), 70_000, len(r_many.stdout))
+        many_rows, many_tr = unframe(self, r_many.stdout.decode())
+        self.assertIsNone(many_tr)
+        self.assertEqual([r.split()[0] for r in many_rows], many_ids)
+        r_many_j = run_at(st_many, t_now, "inbox", "--json", me="os/main")
+        self.assertEqual(r_many_j.returncode, 0, r_many_j.stderr)
+        j_many = json.loads(r_many_j.stdout.decode())
+        self.assertEqual([m["id"] for m in j_many["messages"]], many_ids)
+        self.assertEqual((j_many["held"], j_many["held_open_jobs"], j_many["more"]), (0, 0, False))
+
+        # 3. Wide + quote/backslash-heavy open requests in hook claude & hook claude --json stay <= 1800 actual stdout bytes
+        #    with exact admitted IDs and exact omitted open-job counts in both formats.
         st_wide = self.store / "wide_hook_json"
         st_wide.mkdir()
         self.assertEqual(run(st_wide, "init", me=None).returncode, 0)
         esc_subj = ('"\\' * 55) + "end"
+        wide_ids = []
         for i in range(15):
             mid = f"{t_now - (20 - i) * 1000}-{i:06x}"
             put_post(st_wide, mid, f"{i:02d}{esc_subj}", to="os/main", kind="request")
+            wide_ids.append(mid)
+        wide_ids.reverse()  # newest first
         put(st_wide / "messages/0000000000000001-bad000.post", "corrupt\n")
         r_whk = run_at(st_wide, t_now, "hook", "claude", me="os/main")
         self.assertEqual(r_whk.returncode, 0)
@@ -17599,16 +17635,26 @@ class InboxOrdering(Base):
         whk_lines = r_whk.stdout.decode().splitlines()
         self.assertEqual(whk_lines[-1], HOOK_DAMAGE)
         whk_rows, whk_tr = unframe(self, "\n".join(whk_lines[1:-1]) + "\n")
-        self.assertIsNotNone(whk_tr)
-        self.assertIn("open)", whk_tr)
+        whk_ids = [r.split()[0] for r in whk_rows]
+        self.assertGreater(len(whk_ids), 0)
+        self.assertLess(len(whk_ids), len(wide_ids))
+        self.assertEqual(whk_ids, wide_ids[:len(whk_ids)])
+        omitted_txt = len(wide_ids) - len(whk_ids)
+        self.assertEqual(whk_tr, f"and {omitted_txt} more ({omitted_txt} {'job' if omitted_txt == 1 else 'jobs'} ({omitted_txt} open)): helio --all")
 
         r_whkj = run_at(st_wide, t_now, "hook", "claude", "--json", me="os/main")
         self.assertEqual(r_whkj.returncode, 0)
         self.assertLessEqual(len(r_whkj.stdout), 1800, len(r_whkj.stdout))
         j_whk = json.loads(r_whkj.stdout.decode())
         self.assertTrue(j_whk.get("damaged"))
-        self.assertIn("and ", j_whk["context"])
-        self.assertIn("open)", j_whk["context"])
+        whkj_lines = j_whk["context"].splitlines()
+        whkj_rows, whkj_tr = unframe(self, "\n".join(whkj_lines[1:]) + "\n")
+        whkj_ids = [r.split()[0] for r in whkj_rows]
+        self.assertGreater(len(whkj_ids), 0)
+        self.assertLess(len(whkj_ids), len(wide_ids))
+        self.assertEqual(whkj_ids, wide_ids[:len(whkj_ids)])
+        omitted_j = len(wide_ids) - len(whkj_ids)
+        self.assertEqual(whkj_tr, f"and {omitted_j} more ({omitted_j} {'job' if omitted_j == 1 else 'jobs'} ({omitted_j} open)): helio --all")
 
         # 4. First-call deferred-summary warning + 10 84-byte fresh requests in hook claude --json stays <= 1800 stdout bytes.
         st_warn = self.store / "warn_hook_json"
@@ -17867,6 +17913,51 @@ class InboxOrdering(Base):
                 p_arch.kill()
                 p_arch.wait(timeout=10)
             for s in (p_arch.stdout, p_arch.stderr):
+                if s:
+                    s.close()
+
+        # Concurrent landing between watch_classify_job (urgent pass) and JSON row emission must NEVER emit silent=True alongside landed:
+        # store_open snapshots s->names[] once so the in-flight inbox sees a consistent pre-land snapshot (silent=True, landed=[]),
+        # and the next call sees silent=False, landed=["1234567"].
+        st_race = self.store / "land_race_due"
+        st_race.mkdir()
+        self.assertEqual(run(st_race, "init", me=None).returncode, 0)
+        j_race = run_at(st_race, t0 + 1000, "ask", "os/apps", "race land job", "--now", "--due", "60", me="os/main", body=b"b").stdout.decode().strip()
+        run_at(st_race, t0 + 2000, "take", j_race, "--session", "s-apps", me="os/apps")
+        self.assertEqual(run_at(st_race, t_next_day, "summary", me=None).returncode, 0)
+        p_race = subprocess.Popen(
+            [str(RACER), "--now", str(t_next_day + 1000), "--pause-cli", "after-urgent-pass", str(st_race),
+             "inbox", "--json", "--as", "os/main", "--store", str(st_race)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=st_race, env=clean_env,
+        )
+        try:
+            for _ in range(200):
+                if (st_race / "paused.after-urgent-pass").exists():
+                    break
+                time.sleep(0.02)
+            self.assertTrue((st_race / "paused.after-urgent-pass").exists())
+            self.assertEqual(run_at(st_race, t_next_day + 500, "landed", j_race, "1234567", "--session", "s-apps", me="os/apps").returncode, 0)
+            put(st_race / "resume.after-urgent-pass", "x")
+            out_rc, err_rc = p_race.communicate(timeout=30)
+            self.assertEqual(p_race.returncode, 0, (p_race.returncode, out_rc, err_rc))
+            j_rc = json.loads(out_rc.decode())
+            self.assertEqual(len(j_rc["messages"]), 1, j_rc)
+            msg_rc = j_rc["messages"][0]
+            self.assertTrue(msg_rc["overdue"])
+            self.assertFalse(msg_rc["silent"] and bool(msg_rc["landed"]), msg_rc)
+            self.assertEqual((msg_rc["silent"], msg_rc["landed"]), (True, []))
+            r_after = run_at(st_race, t_next_day + 2000, "inbox", "--json", me="os/main")
+            self.assertEqual(r_after.returncode, 0, r_after.stderr)
+            j_after = json.loads(r_after.stdout.decode())
+            self.assertEqual(len(j_after["messages"]), 1, j_after)
+            self.assertTrue(j_after["messages"][0]["overdue"])
+            self.assertFalse(j_after["messages"][0]["silent"])
+            self.assertEqual(j_after["messages"][0]["landed"], ["1234567"])
+        finally:
+            if p_race.poll() is None:
+                p_race.kill()
+                p_race.wait(timeout=10)
+            for s in (p_race.stdout, p_race.stderr):
                 if s:
                     s.close()
 
