@@ -55,6 +55,7 @@ Legend: ✅ works · 📋 planned
 | One taker for each job | ✅ | [Raced](tests/test_helio.py) from Windows and Linux at once, when tested in WSL |
 | Routing by path | ✅ | [`helio.conf`](engine/place.h) says who owns which path |
 | Claude Code hook | ✅ | New messages at the start of a session and with each prompt |
+| Claude Code mod | ✅ | [Wakes an open window](mods/heliograph/README.md) for new work alone, and a message pane |
 | Codex and Antigravity | ✅ | They run `helio` between sections of an unattended run |
 | Due times, overlap warnings | ✅ | Shown by the inbox and by `helio working` |
 | Daily summary | ✅ | Saved by the first call of the day; `helio summary` reads it |
@@ -195,6 +196,10 @@ Exit 3 can follow a change that is already stored: a job step is written, then a
 
 The `--lane` form needs a repository with a `helio.conf`, because `--lane` names a lane of its project (without `--lane`, the caller is `--as` or `HELIO_AS`, else the `lane:` of the checkout's `helio.conf`). `helio take --kind request --lane neon-a --json` exits 0 with the job it took, exits 1 with `null` when no open job of that kind is one this caller may take (other jobs may be open), and exits 2 when the call is refused (for example, `--lane` with no `helio.conf`).
 
+### How does an open Claude window hear of new work?
+
+The Claude Code mod in [`mods/heliograph`](mods/heliograph/README.md) waits with `helio wait`, prompts the window once for what arrived and records it with `helio given`. `/heliograph` opens a pane with the lane's jobs and messages. Install it on each host with `claude plugin marketplace add <path to this checkout>` and `claude plugin install heliograph@heliograph --scope user`; `HELIO_MOD_NO_WAKE=1` turns the waking off in a window. Nothing else depends on it.
+
 ## How does a job get only one taker?
 
 ```mermaid
@@ -228,6 +233,7 @@ An optional `wiring: <n>` line in `helio.conf` accepts a whole number from 1 to 
 | `engine/` | The store, the jobs, routing and the commands. It calls no system function |
 | `src/` | Windows and Linux, each in one file, and the program's entry |
 | `tests/` | What must stay true, with a racer for both systems |
+| `mods/` | The [Claude Code mod](mods/heliograph/README.md); nothing else depends on it |
 | `brand/`, `tools/` | The [identity](brand/README.md) and the script that renders it |
 | `todo/`, `docs/` | The work list, the design, and how it is worked on |
 

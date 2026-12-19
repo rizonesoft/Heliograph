@@ -1,0 +1,7 @@
+{
+  "name": "heliograph",
+  "version": "0.1.0",
+  "description": "Wakes an open Claude Code window only when new Heliograph work arrives for it, and shows the lane's jobs and messages in a pane.",
+  "author": { "name": "Derick Payne" },
+  "types": "./types/index.d.ts"
+}

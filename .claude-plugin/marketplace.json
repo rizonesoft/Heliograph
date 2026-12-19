@@ -1,0 +1,12 @@
+{
+  "name": "heliograph",
+  "description": "Heliograph's Claude Code mod: wakes a window for new work and shows the lane's messages.",
+  "owner": { "name": "Derick Payne" },
+  "plugins": [
+    {
+      "name": "heliograph",
+      "source": "./mods/heliograph",
+      "description": "Wakes an open Claude Code window only when new Heliograph work arrives for it, and shows the lane's jobs and messages in a pane."
+    }
+  ]
+}
