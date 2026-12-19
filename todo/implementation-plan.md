@@ -105,7 +105,7 @@ Sections: 8 | Checklist items: 57
 | [ ]    | D01 T02 §12 | Setup upgrade of old wiring                           | none         | 5     |
 | [ ]    | D01 T02 §13 | Feeds and setup docs reconciled                       | none         | 3     |
 | [x]    | D01 T02 §16 | Blocking inbox wait and session delivery ack          | none         | 12    |
-| [ ]    | D01 T02 §17 | Claude Code mod: wake on new work and message pane    | none         | 14    |
+| [x]    | D01 T02 §17 | Claude Code mod: wake on new work and message pane    | none         | 14    |
 | [ ]    | D01 T02 §18 | Job taken over from an ended session of the same lane | none         | 8     |
 | [ ]    | D01 T02 §19 | Windows launcher that does not run its arguments      | windows-host | 5     |
 
@@ -176,6 +176,6 @@ Sections: 1 | Checklist items: 3
 | ------ | ----------- | ------------------------------------- | -------- | ----- |
 | [ ]    | D02 T01 §15 | Operator check of drag, snap and tray | operator | 3     |
 
-Progress: 56/107 verified sections, 5 ready to run now.
+Progress: 57/107 verified sections, 4 ready to run now.
 
-Checklist: 366/597 items completed (includes Commit items).
+Checklist: 367/597 items completed (includes Commit items).

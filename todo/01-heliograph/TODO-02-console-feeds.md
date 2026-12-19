@@ -57,7 +57,7 @@ title: "TODO-02 -- Console feeds and setup in the engine"
 | 14 | §14 | Unbounded zero-padded wiring token | §2 | [x] |
 | 15 | §15 | Inbox and hook: open requests first | -- | [x] |
 | 16 | §16 | Blocking inbox wait and session delivery ack | §15 | [x] |
-| 17 | §17 | Claude Code mod: wake on new work and message pane | §16 | [ ] |
+| 17 | §17 | Claude Code mod: wake on new work and message pane | §16 | [x] |
 | 18 | §18 | Job taken over from an ended session of the same lane | -- | [ ] |
 | 19 | §19 | Windows launcher that does not run its arguments | -- | [ ] |
 
@@ -559,9 +559,12 @@ A small Claude Code plugin in `mods/heliograph/` (`claude --plugin-dir mods/heli
 - [x] Write `mods/heliograph/README.md`, the repository's `.claude-plugin/marketplace.json`, and a paragraph in `README.md`. Done when: `claude plugin validate .` passes for the marketplace and `DocsMatchProgram` still passes. Cheaper substitute: none.
 - [x] Run the mod in a real Claude window in WSL with a scratch store and the project's hook. Done when: the run file quotes the calls of two wakes, Take, Done with an answer, Refuse and Answer, a job released and told again as `open@2`, `/clear`, the store's state after each, a folder without a lane, an unattended window, and no wait left after the window closed. Cheaper substitute: the test kit alone.
 - [x] Run it in a real Claude window on Windows with the installed `helio`. Done when: the run file quotes a wake, its record, a Take, an answer read back whole with `" & whoami & "` in it, and no `helio.exe wait` left after the window closed. Cheaper substitute: the WSL run alone.
-- [ ] Commit: `mod: Claude Code waking and message pane plugin`
+- [x] Commit: `mod: Claude Code waking and message pane plugin`
 
 **Test checkpoint:** `claude plugin validate mods/heliograph`, `claude plugin validate .`, `claude plugin test mods/heliograph`, `tsc -p mods/heliograph --noEmit` and `python3 ../SDK/tools/app_build.py .` exit 0, the run file holds both real-window runs, and nothing in `helio`, Codex or Antigravity depends on the mod.
+
+> **Verified:** 2026-12-19 | §17 | 93aaf8966cf7d5c9f51c0c2a7ebb5a20f5eb7312
+> **Review:** `docs/reviews/d01-t02-s17.json`
 
 ## 18. Job taken over from an ended session of the same lane
 
