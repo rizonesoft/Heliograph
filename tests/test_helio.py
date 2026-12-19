@@ -1634,12 +1634,21 @@ class Places(Base):
             self.assertEqual(r.returncode, 0, r.stderr.decode())
             return dict(part.split("=", 1) for part in r.stdout.decode().strip().split())
 
-        # Direct place_open field inspection: absent is 0, wiring: 1 is 1, wiring: 2 and zero-padded wiring: 02 are 2.
+        # Direct place_open field inspection: absent is 0, wiring: 1 is 1, wiring: 2, 02, 32-digit zero-padded 2, and a 65,536-byte config filled with zero-padded 2 are 2.
         self.conf("project: os\nlane: apps\n")
         self.assertEqual(probe_place(self.repo)["wiring"], "0")
         self.conf("project: os\nlane: apps\nwiring: 1\n")
         self.assertEqual(probe_place(self.repo)["wiring"], "1")
         self.conf("project: os\nlane: apps\nwiring: 02\n")
+        self.assertEqual(probe_place(self.repo)["wiring"], "2")
+        padded32_2 = ("0" * 31) + "2"
+        self.conf(f"project: os\nlane: apps\nwiring: {padded32_2}\n")
+        self.assertEqual(probe_place(self.repo)["wiring"], "2")
+        max_prefix = "project: os\nlane: apps\nwiring: "
+        max_padded_2 = ("0" * (65536 - len(max_prefix) - 2)) + "2"
+        max_conf = f"{max_prefix}{max_padded_2}\n"
+        self.assertEqual(len(max_conf), 65536)
+        self.conf(max_conf)
         self.assertEqual(probe_place(self.repo)["wiring"], "2")
         self.conf("project: os\nlane: apps\nwiring: 2\n")
         self.assertEqual(probe_place(self.repo)["wiring"], "2")
@@ -1648,19 +1657,31 @@ class Places(Base):
         empty = self.helio("inbox", me=None, cwd=self.repo)
         self.assertEqual(empty.returncode, 1, empty.stderr.decode())
 
-        # Seeded message: helio inbox exits 0 and names its ID for wiring: 1, wiring: 02, and wiring: 2.
+        # Seeded message: helio inbox exits 0 and names its ID for wiring: 1, 02, 2, 32-digit padded 2, and 65,536-byte padded 2.
         msg_id = self.send("tell", to="os/apps", subject="Wired")
-        for ver in ("1", "02", "2"):
+        for ver in ("1", "02", "2", padded32_2, max_padded_2):
             self.conf(f"project: os\nlane: apps\nwiring: {ver}\n")
             res = self.helio("inbox", me=None, cwd=self.repo)
-            self.assertEqual(res.returncode, 0, (ver, res.stderr.decode()))
-            self.assertIn(msg_id, res.stdout.decode(), ver)
+            self.assertEqual(res.returncode, 0, (len(ver), res.stderr.decode()))
+            self.assertIn(msg_id, res.stdout.decode(), len(ver))
 
-        # Invalid wiring lines refuse with exit 2 and exact line + range diagnostic in text and JSON.
+        # Invalid wiring lines (including 32+ digit out-of-range, all-zero, malformed, and overflowing tokens) refuse with exit 2.
         expected = "helio.conf line 3: wiring must be a whole number from 1 to 2"
-        for bad in ("wiring:", "wiring: 0", "wiring: 00", "wiring: x", "wiring: 3", "wiring: 18446744073709551617", "wiring: 2 extra"):
+        for bad in (
+            "wiring:",
+            "wiring: 0",
+            "wiring: 00",
+            "wiring: x",
+            "wiring: 3",
+            "wiring: 18446744073709551617",
+            "wiring: 2 extra",
+            f"wiring: {'0' * 31}3",
+            f"wiring: {'0' * 32}",
+            f"wiring: {'0' * 100}2x",
+            f"wiring: {'0' * 100}18446744073709551617",
+        ):
             self.conf(f"project: os\nlane: apps\n{bad}\n")
-            with self.subTest(bad=bad):
+            with self.subTest(bad=bad[:40]):
                 text_res = self.helio("inbox", me=None, cwd=self.repo)
                 self.assertEqual(text_res.returncode, 2)
                 self.assertEqual(text_res.stderr.decode().strip(), f"helio: {expected}")
@@ -1669,6 +1690,54 @@ class Places(Base):
                 payload = json.loads(json_res.stdout.decode())
                 self.assertEqual(payload["error"], expected)
                 self.assertEqual(payload["code"], 2)
+
+        # setup --check classifier contract on unbounded zero-padded tokens (exits 0 with old/current/edited).
+        setup_repo = self.store / "padded_setup_repo"
+        (setup_repo / ".git").mkdir(parents=True)
+        (setup_repo / ".claude").mkdir(parents=True)
+        put(setup_repo / ".claude/settings.json", json.dumps({
+            "hooks": {
+                "SessionStart": [{"hooks": [{"type": "command", "command": Setup.HOOK_CMD, "timeout": 5}]}],
+                "UserPromptSubmit": [{"hooks": [{"type": "command", "command": Setup.HOOK_CMD, "timeout": 5}]}],
+            }
+        }) + "\n")
+        put(setup_repo / "AGENTS.md", Setup.AGENTS_RULE + "\n")
+
+        padded32_1 = ("0" * 31) + "1"
+        put(setup_repo / "helio.conf", f"project: os\nlane: apps\nwiring: {padded32_1}\n")
+        r_old = self.helio("setup", "--check", str(setup_repo), "--json", me=None)
+        self.assertEqual(r_old.returncode, 0, r_old.stderr.decode())
+        j_old = json.loads(r_old.stdout.decode())
+        self.assertEqual(j_old["status"], "old")
+        self.assertEqual(j_old["wiring"], 1)
+        self.assertEqual(j_old["upgrade"], [{"file": "helio.conf", "plus": 1, "minus": 1}])
+        self.assertEqual(j_old["diff"], f"--- helio.conf\n+++ helio.conf\n project: os\n lane: apps\n-wiring: {padded32_1}\n+wiring: 2\n")
+
+        put(setup_repo / "helio.conf", max_conf)
+        r_cur = self.helio("setup", "--check", str(setup_repo), "--json", me=None)
+        self.assertEqual(r_cur.returncode, 0, r_cur.stderr.decode())
+        j_cur = json.loads(r_cur.stdout.decode())
+        self.assertEqual(j_cur["status"], "current")
+        self.assertEqual(j_cur["wiring"], 2)
+
+        put(setup_repo / "helio.conf", f"project: os\nlane: apps\nwiring: {'0' * 31}3\n")
+        r_inv = self.helio("setup", "--check", str(setup_repo), "--json", me=None)
+        self.assertEqual(r_inv.returncode, 0, r_inv.stderr.decode())
+        j_inv = json.loads(r_inv.stdout.decode())
+        self.assertEqual(j_inv["status"], "edited")
+        self.assertIsNone(j_inv["identity"])
+        self.assertIsNone(j_inv["wiring"])
+        self.assertEqual(j_inv["points"][0]["state"], "edited")
+        self.assertEqual(j_inv["points"][0]["what"], expected)
+
+        put(setup_repo / "helio.conf", f"project: os\nlane: apps\nwiring: {padded32_1}\nwiring: {padded32_2}\n")
+        r_cfl = self.helio("setup", "--check", str(setup_repo), "--json", me=None)
+        self.assertEqual(r_cfl.returncode, 0, r_cfl.stderr.decode())
+        j_cfl = json.loads(r_cfl.stdout.decode())
+        self.assertEqual(j_cfl["status"], "edited")
+        self.assertEqual(j_cfl["identity"], {"project": "os", "lane": "apps", "repository": ""})
+        self.assertIsNone(j_cfl["wiring"])
+        self.assertEqual(j_cfl["points"][0]["what"], "conflicting wiring lines")
 
         # Embedded NUL after a valid wiring line refuses with exit 2 and never silently drops later rules.
         (self.repo / "helio.conf").write_bytes(b"project: os\nlane: apps\nwiring: 2\x00\npath: ui/ userland\n")

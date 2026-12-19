@@ -58,9 +58,9 @@ static bool parse_u64(const char *s, size_t n, uint64_t *out) {
     return true;
 }
 
-static bool parse_wiring(const char *word, uint64_t *out) {
+static bool parse_wiring(const char *s, size_t n, uint64_t *out) {
     uint64_t v = 0;
-    if (!word || !parse_u64(word, len(word), &v) || v < 1 || v > (uint64_t)HELIO_WIRING) return false;
+    if (!s || !parse_u64(s, n, &v) || v < 1 || v > (uint64_t)HELIO_WIRING) return false;
     *out = v;
     return true;
 }
@@ -206,8 +206,12 @@ s_result place_parse_conf(place *p, const char *data, size_t file_len, const cha
         }
         else if (starts(line, "wiring:")) {
             value += 7;
+            while (*value == ' ') value++;
+            const char *tok = value;
+            while (*value && *value != ' ' && *value != '\n' && *value != '\r') value++;
+            size_t tok_len = (size_t)(value - tok);
             uint64_t wiring = 0;
-            if (!take_word(word, sizeof word, &value) || !parse_wiring(word, &wiring) || !line_end(value)) {
+            if (!parse_wiring(tok, tok_len, &wiring) || !line_end(value)) {
                 p_free(buf);
                 text detail = {0};
                 add(&detail, "wiring must be a whole number from 1 to "), add_number(&detail, (uint64_t)HELIO_WIRING, 0);
