@@ -2616,7 +2616,7 @@ class TestWindowsInstaller(unittest.TestCase):
                     foreign.write_bytes(b"not the installer's")
                     code, lines = self.win_mod.win_status(win_to=win_to, reg_key=reg_key)
                     self.assertEqual(code, 3)
-                    self.assertTrue(any("unexpected file" in ln and str(foreign) in ln for ln in lines), lines)
+                    self.assertTrue(any("unexpected file" in ln and str(foreign.resolve()) in ln for ln in lines), lines)
                     with self.assertRaises(self.win_mod.WinInstallError) as ctx:
                         self.win_mod.win_install(source_exe=exe_b, source_sha256=sha_b, store_path=str(s2), commit="b" * 40, win_to=win_to, reg_key=reg_key)
                     self.assertEqual(ctx.exception.code, 2)
