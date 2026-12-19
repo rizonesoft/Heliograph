@@ -65,12 +65,16 @@ def put_landed(store, mid, commit, *, by="os/main", session="", time_iso="2027-0
         f"by: {by}\ntime: {time_iso}\nsession: {session}\ncommit: {commit}\nend: yes\n")
 
 
-def run(folder, *arguments, me="os/main", body="", cwd=None, extra_env=None):
+ARCHIVE_GUARD = 240  # seconds: a daily inbox moves 200 jobs, flushing each file, which takes a slow Windows disk over 60
+
+
+def run(folder, *arguments, me="os/main", body="", cwd=None, extra_env=None, timeout=60):
+    """One call of the program. timeout only ends a call that hangs: no test reads it as a bound on speed."""
     command = [str(PROGRAM), *arguments, "--store", str(folder), *(["--as", me] if me else [])]
     clean = {k: v for k, v in os.environ.items() if k not in ("HELIO_AS", "HELIO_STORE", "HELIO_SESSION", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID")}
     if extra_env:
         clean.update(extra_env)
-    return subprocess.run(command, input=body.encode(), capture_output=True, timeout=60, cwd=cwd or folder, env=clean)
+    return subprocess.run(command, input=body.encode(), capture_output=True, timeout=timeout, cwd=cwd or folder, env=clean)
 
 
 def _snap_store_mtimes(folder):
@@ -2993,7 +2997,7 @@ class Archive(Base):
                     p_int.kill()
             # Two simultaneous recovering inboxes race for remaining slots: total moved across ALL runs MUST be <= 200!
             with ThreadPoolExecutor(2) as pool:
-                rec_codes = list(pool.map(lambda _: run(st, "inbox", me="os/userland").returncode, range(2)))
+                rec_codes = list(pool.map(lambda _: run(st, "inbox", me="os/userland", timeout=ARCHIVE_GUARD).returncode, range(2)))
             for rc in rec_codes:
                 self.assertIn(rc, (0, 1))
             moved_total = len(list((st / "archive/2025-02").glob("*.post")))
@@ -3036,7 +3040,7 @@ class Archive(Base):
                 put(st / f"messages/{j}.post", f"id: {j}\ntime: 2025-02-15T00:00:00Z\nfrom: os/main\nto: os/userland\nkind: request\nabout: \nurgency: next\nre: \ndue: \nlength: 4\nsubject: f\n\nbody")
                 put(st / f"messages/{j}.link.0000", "by: os/userland\ntime: 2025-04-15T12:00:00Z\nsession: \nstate: taken\nnote: \nend: yes\n")
                 put(st / f"messages/{j}.link.0001", "by: os/userland\ntime: 2025-04-15T12:00:00Z\nsession: \nstate: done\nnote: ok\nend: yes\n")
-            self.assertIn(run(st, "inbox", me="os/userland").returncode, (0, 1))
+            self.assertIn(run(st, "inbox", me="os/userland", timeout=ARCHIVE_GUARD).returncode, (0, 1))
             self.assertEqual(len(list((st / "archive/2025-02").glob("*.post"))), 100)
             self.assertTrue((st / f"summary/{today_iso}.archived").exists())
 
@@ -3053,7 +3057,7 @@ class Archive(Base):
             put(st / f"messages/{j}.post", f"id: {j}\ntime: 2025-02-15T00:00:00Z\nfrom: os/main\nto: os/userland\nkind: request\nabout: \nurgency: next\nre: \ndue: \nlength: 4\nsubject: s9\n\nbody")
             put(st / f"messages/{j}.link.0000", "by: os/userland\ntime: 2025-04-15T12:00:00Z\nsession: \nstate: taken\nnote: \nend: yes\n")
             put(st / f"messages/{j}.link.0001", "by: os/userland\ntime: 2025-04-15T12:00:00Z\nsession: \nstate: done\nnote: ok\nend: yes\n")
-            self.assertIn(run(st, "inbox", me="os/userland").returncode, (0, 1))
+            self.assertIn(run(st, "inbox", me="os/userland", timeout=ARCHIVE_GUARD).returncode, (0, 1))
             self.assertTrue((st / f"messages/{j}.post").exists())
             self.assertTrue((st / f"summary/{today_iso}.archived").exists())
             # Empty 0-byte slot (interrupted create before timestamp write): fresh mtime MUST NOT publish .archived,
@@ -3063,11 +3067,11 @@ class Archive(Base):
                 put(st / f"summary/{today_iso}.done.{s_idx}", "done\n")
             s9 = st / f"summary/{today_iso}.slot.9"
             put(s9, "")
-            self.assertIn(run(st, "inbox", me="os/userland").returncode, (0, 1))
+            self.assertIn(run(st, "inbox", me="os/userland", timeout=ARCHIVE_GUARD).returncode, (0, 1))
             self.assertFalse((st / f"summary/{today_iso}.archived").exists(), "fresh 0-byte slot must not publish .archived prematurely")
             old_t = time.time() - 120
             os.utime(s9, (old_t, old_t))
-            self.assertIn(run(st, "inbox", me="os/userland").returncode, (0, 1))
+            self.assertIn(run(st, "inbox", me="os/userland", timeout=ARCHIVE_GUARD).returncode, (0, 1))
             self.assertTrue((st / f"summary/{today_iso}.archived").exists(), "stale 0-byte slot must expire and publish .archived")
 
         # Recovery day cap: 1 interrupted job (complete archive chain + surviving live post) ahead of 200 fresh
@@ -3093,7 +3097,7 @@ class Archive(Base):
                 put(st / f"messages/{j}.post", f"id: {j}\ntime: 2025-02-15T00:00:00Z\nfrom: os/main\nto: os/userland\nkind: request\nabout: \nurgency: next\nre: \ndue: \nlength: 4\nsubject: rf-{i}\n\nbody")
                 put(st / f"messages/{j}.link.0000", rec_l0)
                 put(st / f"messages/{j}.link.0001", rec_l1)
-            self.assertIn(run(st, "inbox", me="os/userland").returncode, (0, 1))
+            self.assertIn(run(st, "inbox", me="os/userland", timeout=ARCHIVE_GUARD).returncode, (0, 1))
             self.assertFalse((st / f"messages/{rec}.post").exists(), "recovered live post should be removed")
             remaining_posts = list((st / "messages").glob("*.post"))
             self.assertEqual(len(remaining_posts), 1, f"expected 1 fresh post to remain live after 200-cap recovery day, got {len(remaining_posts)}")
@@ -3126,7 +3130,7 @@ class Archive(Base):
             try:
                 self.wait_for(st / "paused.before-copy-post")
                 # Slot 9 is now actively owned; concurrent inbox sees all 10 slots occupied and MUST NOT publish .archived!
-                self.assertIn(run(st, "inbox", me="os/userland").returncode, (0, 1))
+                self.assertIn(run(st, "inbox", me="os/userland", timeout=ARCHIVE_GUARD).returncode, (0, 1))
                 self.assertFalse((st / f"summary/{today_iso}.archived").exists(), "concurrent inbox published .archived while slot 9 was still active")
                 put(st / "resume.before-copy-post", "go")
                 _, err_own = p_owner.communicate(timeout=30)
@@ -3143,7 +3147,7 @@ class Archive(Base):
                 d0 = st / f"summary/{today_iso}.done.0"
                 d0.chmod(0)
                 try:
-                    self.assertEqual(run(st, "inbox", me="os/userland").returncode, 3)
+                    self.assertEqual(run(st, "inbox", me="os/userland", timeout=ARCHIVE_GUARD).returncode, 3)
                 finally:
                     d0.chmod(0o600)
 
@@ -3162,13 +3166,13 @@ class Archive(Base):
                 today_iso = time.strftime("%Y-%m-%d", time.gmtime())
                 (st / f"summary/{today_iso}.md").unlink(missing_ok=True)  # the ask above was the day's first call and saved one: the inbox below is to be the first again
                 (st / f"summary/{today_iso}.md").mkdir()  # directory at .md path forces watch_summary read error
-                r_fail = run(st, "inbox", me="os/userland")
+                r_fail = run(st, "inbox", me="os/userland", timeout=ARCHIVE_GUARD)
                 self.assertEqual(r_fail.returncode, 3)
                 self.assertIn(live_msg.encode(), r_fail.stdout)
                 self.assertTrue((st / f"messages/{j}.post").exists(), "daily archive must remain pending when summary fails")
                 self.assertFalse((st / f"summary/{today_iso}.archived").exists())
                 (st / f"summary/{today_iso}.md").rmdir()
-                r_ok = run(st, "inbox", me="os/userland")
+                r_ok = run(st, "inbox", me="os/userland", timeout=ARCHIVE_GUARD)
                 self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
                 self.assertFalse((st / f"messages/{j}.post").exists())
                 self.assertTrue((st / f"archive/2025-02/{j}.post").exists())
