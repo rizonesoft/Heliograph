@@ -387,7 +387,8 @@ _Static_assert(sizeof HOOK_HELD <= sizeof HOOK_DAMAGE, "the hook's byte budget r
 enum { TRAILER_RESERVE = sizeof(MAX_TRAILER) - 1 };
 _Static_assert(TRAILER_RESERVE == 102, "TRAILER_RESERVE must match the worst-case grouped trailer");
 
-static void format_line(text *out, const message *m, const job *now, bool good, bool overdue, bool silent, bool stale, const char *landed) {
+/* opening names which opening of a released job a row is ("open@2"), for a reader that records what it was given; 0 says nothing. */
+static void format_line(text *out, const message *m, const job *now, bool good, bool overdue, bool silent, bool stale, const char *landed, unsigned opening) {
     add(out, "| "), add(out, m->id), add(out, "  "), add(out, m->time), add(out, "  "), add(out, m->from), add(out, " to "), add(out, m->to);
     if (m->for_session && *m->for_session) add(out, " (for "), add(out, m->for_session), add(out, ")");
     if (m->repository && *m->repository) add(out, " (in "), add(out, m->repository), add(out, ")");
@@ -396,6 +397,7 @@ static void format_line(text *out, const message *m, const job *now, bool good, 
         static const char *const names[] = {" open", " taken by ", " done by ", " refused by "};
         if (good) add(out, names[now->state]), add(out, now->by);
         else add(out, held_now() ? " unread (archive folder held)" : " damaged"); /* a job's steps are read from archive/ */
+        if (good && now->state == OPEN && opening) add(out, "@"), add_number(out, opening, 0);
         if (good && overdue) add(out, " OVERDUE");
     }
     if (good && silent) add(out, " SILENT");
@@ -436,7 +438,7 @@ static s_result line_silent_ex(text *out, store *s, const message *m, const plac
         }
     }
     if (info) info->now = now, info->overdue = overdue, info->silent = silent;
-    format_line(out, m, &now, jr == S_OK, overdue, silent, false, landed.data);
+    format_line(out, m, &now, jr == S_OK, overdue, silent, false, landed.data, 0);
     text_free(&landed);
     return jr;
 }
@@ -1312,7 +1314,7 @@ static bool into_log_archived(store *s, const message *m, const job *known, cons
     s_result r = S_OK;
     line_info info = {0};
     if (is_job(m) && known) {
-        format_line(&one, m, known, true, false, false, false, landed);
+        format_line(&one, m, known, true, false, false, false, landed, 0);
         info.now = *known;
     } else {
         r = line_silent_ex(&one, s, m, l->here, l->clock_now, NULL, NULL, &info);
@@ -1475,7 +1477,7 @@ static bool into_inbox(store *s, const message *m, void *user) {
         .opening = opening,
         .tier = tier,
     };
-    format_line(&item.line, m, &now, good, overdue, silent, stale, landed.data);
+    format_line(&item.line, m, &now, good, overdue, silent, stale, landed.data, l->hook_mode ? opening : 0);
     text_free(&landed);
     item.id = copy(m->id, len(m->id));
     if (silent && alert_for && *alert_for) item.alert_for = copy(alert_for, len(alert_for));

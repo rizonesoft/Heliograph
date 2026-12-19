@@ -20242,7 +20242,7 @@ class InboxWait(Base):
 
     def test_given_write_failure(self):
         note = self.send("tell", to=self.ME)
-        for flag in ("--fail-write-flush-cli", "--fail-flush-cli"):
+        for flag in ("--fail-write-flush-cli", "--fail-sync-cli"):  # after the record has its name, and before
             failed = run_at(self.store, int(time.time() * 1e6), flag, "given", note, "--session", "s1", me=self.ME)
             self.assertEqual(failed.returncode, 3, (flag, failed.stdout, failed.stderr))
             self.assertIn("what was given cannot be recorded", failed.stderr.decode())
@@ -20263,7 +20263,9 @@ class InboxWait(Base):
         self.assertEqual(self.helio("take", job, "--session", "s1", me=self.ME).returncode, 0)
         self.assertEqual(self.hook(), "")
         self.assertEqual(self.helio("release", job, "--session", "s1", me=self.ME).returncode, 0)
-        self.assertEqual([row.split()[0] for row in unframe(self, self.hook().split("\n", 1)[1])[0]], [job])
+        again = unframe(self, self.hook().split("\n", 1)[1])[0]
+        self.assertEqual([(row.split()[0], "  request open@2: " in row) for row in again], [(job, True)])  # its exact receipt is <id>@2
+        self.assertNotIn("open@", self.helio("inbox", me=self.ME).stdout.decode() + self.hook(session="s3").replace("open@2", ""))
         self.given(job)
         # Held counts leave out what was given too.
         more = [self.send("tell", to=self.ME, subject="a subject long enough to fill the hook " + "x" * 60) for _ in range(60)]
