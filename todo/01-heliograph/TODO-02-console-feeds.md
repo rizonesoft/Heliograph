@@ -66,6 +66,7 @@ The console shows the program version and compares each folder's wiring with the
 **Phase:** 4
 **Needs:** none
 **Surface:** no
+**Threat model:** untrusted `helio.conf` bytes up to 64 KiB (leading zeros, huge digit runs, non-digits, trailing words, CRLF, NUL bytes) parsed in-place with zero fixed-width token buffer, no heap growth, and overflow-safe `parse_u64`; any invalid token or overflow refuses with `S_DAMAGED` and exit 2.
 
 **Build order:**
 
@@ -95,6 +96,7 @@ The console shows the program version and compares each folder's wiring with the
 **Phase:** 4
 **Needs:** none
 **Surface:** no
+**Threat model:** untrusted `helio.conf` bytes up to 64 KiB (leading zeros, huge digit runs, non-digits, trailing words, CRLF, NUL bytes) parsed in-place with zero fixed-width token buffer, no heap growth, and overflow-safe `parse_u64`; any invalid token or overflow refuses with `S_DAMAGED` and exit 2.
 
 **Build order:**
 
@@ -123,6 +125,7 @@ The signal map puts each lane on the Windows or the WSL side by where its sessio
 **Phase:** 4
 **Needs:** none
 **Surface:** no
+**Threat model:** untrusted `helio.conf` bytes up to 64 KiB (leading zeros, huge digit runs, non-digits, trailing words, CRLF, NUL bytes) parsed in-place with zero fixed-width token buffer, no heap growth, and overflow-safe `parse_u64`; any invalid token or overflow refuses with `S_DAMAGED` and exit 2.
 
 **Build order:**
 
@@ -149,6 +152,7 @@ The console's badges, SILENT marks, sessions lines and map positions come from o
 **Phase:** 4
 **Needs:** none
 **Surface:** no
+**Threat model:** untrusted `helio.conf` bytes up to 64 KiB (leading zeros, huge digit runs, non-digits, trailing words, CRLF, NUL bytes) parsed in-place with zero fixed-width token buffer, no heap growth, and overflow-safe `parse_u64`; any invalid token or overflow refuses with `S_DAMAGED` and exit 2.
 
 **Build order:**
 
@@ -176,6 +180,7 @@ The reader shows a job's whole chain, and Mark seen needs to know exactly which 
 **Phase:** 4
 **Needs:** none
 **Surface:** no
+**Threat model:** untrusted `helio.conf` bytes up to 64 KiB (leading zeros, huge digit runs, non-digits, trailing words, CRLF, NUL bytes) parsed in-place with zero fixed-width token buffer, no heap growth, and overflow-safe `parse_u64`; any invalid token or overflow refuses with `S_DAMAGED` and exit 2.
 
 **Build order:**
 
@@ -207,6 +212,7 @@ The console polls every 2 s. A message id cannot be the cursor (steps and seen m
 **Phase:** 4
 **Needs:** none
 **Surface:** no
+**Threat model:** untrusted `helio.conf` bytes up to 64 KiB (leading zeros, huge digit runs, non-digits, trailing words, CRLF, NUL bytes) parsed in-place with zero fixed-width token buffer, no heap growth, and overflow-safe `parse_u64`; any invalid token or overflow refuses with `S_DAMAGED` and exit 2.
 
 **Build order:**
 
@@ -234,6 +240,7 @@ The console polls every 2 s. A message id cannot be the cursor (steps and seen m
 **Phase:** 4
 **Needs:** none
 **Surface:** no
+**Threat model:** untrusted `helio.conf` bytes up to 64 KiB (leading zeros, huge digit runs, non-digits, trailing words, CRLF, NUL bytes) parsed in-place with zero fixed-width token buffer, no heap growth, and overflow-safe `parse_u64`; any invalid token or overflow refuses with `S_DAMAGED` and exit 2.
 
 **Build order:**
 
@@ -262,6 +269,7 @@ Every wiring point has an exact text per wiring version; a point's version is th
 **Phase:** 4
 **Needs:** none
 **Surface:** no
+**Threat model:** untrusted `helio.conf` bytes up to 64 KiB (leading zeros, huge digit runs, non-digits, trailing words, CRLF, NUL bytes) parsed in-place with zero fixed-width token buffer, no heap growth, and overflow-safe `parse_u64`; any invalid token or overflow refuses with `S_DAMAGED` and exit 2.
 
 **Build order:**
 
@@ -290,6 +298,7 @@ The scanner asks each folder how it is wired; this is the one call that answers,
 **Phase:** 4
 **Needs:** none
 **Surface:** no
+**Threat model:** untrusted `helio.conf` bytes up to 64 KiB (leading zeros, huge digit runs, non-digits, trailing words, CRLF, NUL bytes) parsed in-place with zero fixed-width token buffer, no heap growth, and overflow-safe `parse_u64`; any invalid token or overflow refuses with `S_DAMAGED` and exit 2.
 **Threat model:** Platforms: Linux/WSL and Windows native `helio` (`src/plat_linux.c`, `src/plat_windows.c`, `engine/wiring.c`, `engine/helio.c`) tested under Python 3 on both hosts (including Windows drive paths and `\\wsl.localhost\` UNC paths). Concurrent writers and operational failures: read-only `setup --check` may observe concurrent edits, replacements, or deletions of `helio.conf`, persistent Windows sharing violations (`ERROR_SHARING_VIOLATION`/`ERROR_LOCK_VIOLATION`), access denial, or read failures while opening the root, inspecting `.git`, reading individual wiring files (`helio.conf`, `.claude/settings.json`, `AGENTS.md`), or traversing reference trees; every such operational failure must return exit 3 (with `held: true` on `P_HELD`), emit no successful classification, and perform zero writes. Hostile or special filesystem objects: symlinks, Windows junctions/reparse points, and non-regular files at the root, `.git`, `helio.conf`, `.claude`, `.claude/settings.json`, `AGENTS.md`, or reference trees are never followed (`p_dir_open_root`, `p_dir_open_child`, `p_dir_entry_kind`). Input origin: untrusted folder arguments, repository files, CLI options, and environment variables (`HELIO_AS`, `HELIO_STORE`, CWD `helio.conf`).
 
 **Build order:**
@@ -399,6 +408,7 @@ Completion review of `D01 T02 §2` (`docs/reviews/01-heliograph/D01-T02-s2.md`) 
 **Phase:** 4
 **Needs:** none
 **Surface:** no
+**Threat model:** untrusted `helio.conf` bytes up to 64 KiB (leading zeros, huge digit runs, non-digits, trailing words, CRLF, NUL bytes) parsed in-place with zero fixed-width token buffer, no heap growth, and overflow-safe `parse_u64`; any invalid token or overflow refuses with `S_DAMAGED` and exit 2.
 
 **Build order:**
 
@@ -426,6 +436,7 @@ In `impossible/main`, 130 stale notes filled the 99-row inbox cap and the 2 KB C
 **Phase:** 4
 **Needs:** none
 **Surface:** no
+**Threat model:** untrusted `helio.conf` bytes up to 64 KiB (leading zeros, huge digit runs, non-digits, trailing words, CRLF, NUL bytes) parsed in-place with zero fixed-width token buffer, no heap growth, and overflow-safe `parse_u64`; any invalid token or overflow refuses with `S_DAMAGED` and exit 2.
 **Threat model:** Platforms: Linux/WSL and Windows native `helio` (`engine/helio.c`, `engine/watch.c`) tested under Python 3 on both hosts. Concurrent writers and existing command side effects: `inbox` and `hook claude` perform existing command bookkeeping (recording `silent` thresholds, best-effort session announcements, first-call daily snapshots, and daily archival on `inbox`) while listing; full disks, interrupted snapshot writes, concurrent archives (`S_REFUSED`), damaged posts or landed marks (`S_DAMAGED`, exit 3 on `inbox` and nonfatal `HOOK_DAMAGE` on `hook`), and Windows folder holds (`FOLDER_HELD` / `HOOK_HELD`) must preserve existing error handling and bounded hook output without failing a Claude session. Hostile or special filesystem objects: existing held-directory store reads and UTF-8 truncation guards remain unchanged. Input origin: untrusted messages, large inboxes (130+ stale notes, wide subjects, >99 open jobs, mixed jobs/answers/notes), and landed commits from any lane.
 
 **Build order:**
