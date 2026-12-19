@@ -95,8 +95,35 @@ bool wiring_hash_bytes(const char *data, size_t length, char out_hex[65]);
 s_result wiring_replace(const char *folder, const char *file, const char *expected_hash,
                         const char *data, size_t length, char *err_buf, size_t err_cap, const char **why);
 
+typedef struct {
+    char file[64];
+    char how[16]; /* "new" or "merged" */
+} wiring_setup_written;
+
+typedef struct {
+    char file[64];
+    char why[192];
+} wiring_setup_left;
+
+typedef struct {
+    wiring_setup_written written[WIRING_POINT_COUNT];
+    size_t written_count;
+    wiring_setup_left left[WIRING_POINT_COUNT];
+    size_t left_count;
+    bool published_unflushed;
+    char err[256];
+} wiring_setup_result;
+
+/* Adds missing wiring to folder for the selected agents (WIRING_AGENT_* bitmask), checking every refusal
+   and building every proposed output before creating any directory or writing any file, writing helio.conf
+   last through wiring_replace with cross-file pre-publish revalidation. */
+s_result wiring_setup_add(const char *folder, const char *project, const char *lane, const char *repository,
+                          uint8_t agents, wiring_setup_result *out, const char **why);
+
 #ifdef HELIO_TEST_HOOKS
 extern void (*wiring_pause_fn)(void *user, const char *stage);
 extern void *wiring_pause_user;
 extern int wiring_fail_ref_list;
+extern int wiring_stop_after_writes;
+extern int wiring_fail_flush_on_write;
 #endif

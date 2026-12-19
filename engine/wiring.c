@@ -7,9 +7,12 @@
 #endif
 
 #ifdef HELIO_TEST_HOOKS
+extern bool plat_fail_write_flush;
 void (*wiring_pause_fn)(void *user, const char *stage) = NULL;
 void *wiring_pause_user = NULL;
 int wiring_fail_ref_list = 0;
+int wiring_stop_after_writes = 0;
+int wiring_fail_flush_on_write = 0;
 #endif
 
 static const char HOOK_TYPE_V12[] = "command";
@@ -3115,39 +3118,7 @@ static void finish_agents_paragraph(text *para, bool para_operative, bool para_i
     if (para->data) para->data[0] = '\0';
 }
 
-static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char **why) {
-    wiring_point *pt = &out->points[3];
-    p_entry_kind kind = P_ENTRY_MISSING;
-    if (p_dir_entry_kind(root, "AGENTS.md", &kind) != P_OK) {
-        *why = "cannot inspect AGENTS.md";
-        return S_DAMAGED;
-    }
-    if (kind == P_ENTRY_MISSING) {
-        pt->state = WIRING_MISSING;
-        copy_str(pt->what, sizeof pt->what, "missing");
-        return S_OK;
-    }
-    if (kind != P_ENTRY_FILE) {
-        *why = "AGENTS.md is not a regular file";
-        return S_DAMAGED;
-    }
-    char *data = NULL;
-    size_t length = 0;
-    p_result r = p_dir_read(root, "AGENTS.md", JSON_MAX_BYTES, &data, &length);
-    if (r == P_MISSING) {
-        *why = "AGENTS.md changed while being read";
-        return S_DAMAGED;
-    }
-    if (r == P_TOO_LARGE) {
-        pt->exists = true;
-        pt->state = WIRING_EDITED;
-        copy_str(pt->what, sizeof pt->what, "AGENTS.md is too large");
-        return S_OK;
-    }
-    if (r != P_OK) {
-        *why = r == P_HELD ? "AGENTS.md is held by another program" : "cannot read AGENTS.md";
-        return S_DAMAGED;
-    }
+static s_result classify_agents_bytes(const char *data, size_t length, wiring_point *pt, const char **why) {
     pt->exists = true;
     unsigned best_version = 0;
     size_t canon_matches = 0;
@@ -3456,7 +3427,6 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
     p_free(stack);
     text_free(&para);
     text_free(&active);
-    p_free(data);
     if (oom) {
         *why = "out of memory while reading AGENTS.md";
         return S_DAMAGED;
@@ -3483,6 +3453,44 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
         copy_str(pt->what, sizeof pt->what, "missing");
     }
     return S_OK;
+}
+
+static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char **why) {
+    wiring_point *pt = &out->points[3];
+    p_entry_kind kind = P_ENTRY_MISSING;
+    if (p_dir_entry_kind(root, "AGENTS.md", &kind) != P_OK) {
+        *why = "cannot inspect AGENTS.md";
+        return S_DAMAGED;
+    }
+    if (kind == P_ENTRY_MISSING) {
+        pt->state = WIRING_MISSING;
+        copy_str(pt->what, sizeof pt->what, "missing");
+        return S_OK;
+    }
+    if (kind != P_ENTRY_FILE) {
+        *why = "AGENTS.md is not a regular file";
+        return S_DAMAGED;
+    }
+    char *data = NULL;
+    size_t length = 0;
+    p_result r = p_dir_read(root, "AGENTS.md", JSON_MAX_BYTES, &data, &length);
+    if (r == P_MISSING) {
+        *why = "AGENTS.md changed while being read";
+        return S_DAMAGED;
+    }
+    if (r == P_TOO_LARGE) {
+        pt->exists = true;
+        pt->state = WIRING_EDITED;
+        copy_str(pt->what, sizeof pt->what, "AGENTS.md is too large");
+        return S_OK;
+    }
+    if (r != P_OK) {
+        *why = r == P_HELD ? "AGENTS.md is held by another program" : "cannot read AGENTS.md";
+        return S_DAMAGED;
+    }
+    s_result res = classify_agents_bytes(data, length, pt, why);
+    p_free(data);
+    return res;
 }
 
 typedef struct {
@@ -3986,6 +3994,8 @@ typedef struct {
     size_t max_bytes;
     p_dir *root;
     p_dir *parent;
+    bool (*extra_verify)(void *user, s_result *st_out, char *msg_out, size_t msg_cap);
+    void *extra_user;
     bool failed;
     s_result status;
     char msg[256];
@@ -4061,11 +4071,24 @@ static bool wiring_verify_before_publish(void *user) {
 #ifdef HELIO_TEST_HOOKS
     if (wiring_pause_fn) wiring_pause_fn(wiring_pause_user, "before-publish");
 #endif
-    return verify_target_state(v, true);
+    if (!verify_target_state(v, true)) return false;
+    if (v->extra_verify) {
+        s_result est = S_REFUSED;
+        char emsg[256] = {0};
+        if (!v->extra_verify(v->extra_user, &est, emsg, sizeof emsg)) {
+            vctx_fail(v, est, NULL, emsg[0] ? emsg : "required wiring changed while setup was running");
+            return false;
+        }
+    }
+    return true;
 }
 
-s_result wiring_replace(const char *folder, const char *file, const char *expected_hash,
-                        const char *data, size_t length, char *err_buf, size_t err_cap, const char **why) {
+static s_result wiring_replace_ex(const char *folder, const char *file, const char *expected_hash,
+                                  const char *data, size_t length,
+                                  bool (*extra_verify)(void *user, s_result *st_out, char *msg_out, size_t msg_cap),
+                                  void *extra_user, bool *published_out,
+                                  char *err_buf, size_t err_cap, const char **why) {
+    if (published_out) *published_out = false;
     const char *fallback = NULL;
     if (!why) why = &fallback;
     *why = NULL;
@@ -4205,6 +4228,8 @@ s_result wiring_replace(const char *folder, const char *file, const char *expect
         .max_bytes = max_bytes,
         .root = root,
         .parent = parent,
+        .extra_verify = extra_verify,
+        .extra_user = extra_user,
     };
 
     if (res == S_OK) {
@@ -4229,6 +4254,7 @@ s_result wiring_replace(const char *folder, const char *file, const char *expect
                                               expect_existing, uniq.data, wiring_verify_before_publish, &vctx);
             text_free(&uniq);
             if (wr == P_OK) {
+                if (published_out) *published_out = true;
                 res = S_OK;
             } else if (wr == P_EXISTS) {
                 if (vctx.failed) {
@@ -4239,6 +4265,7 @@ s_result wiring_replace(const char *folder, const char *file, const char *expect
                     res = S_REFUSED;
                 }
             } else if (wr == P_UNFLUSHED) {
+                if (published_out) *published_out = true;
                 set_replace_err(err_buf, err_cap, why, NULL, "the file was written, but flushing it to disk failed");
                 res = S_DAMAGED;
             } else if (wr == P_HELD) {
@@ -4255,5 +4282,885 @@ s_result wiring_replace(const char *folder, const char *file, const char *expect
     p_dir_close(root);
     p_free(rel_parent);
     text_free(&full);
+    return res;
+}
+
+s_result wiring_replace(const char *folder, const char *file, const char *expected_hash,
+                        const char *data, size_t length, char *err_buf, size_t err_cap, const char **why) {
+    return wiring_replace_ex(folder, file, expected_hash, data, length, NULL, NULL, NULL, err_buf, err_cap, why);
+}
+
+/* ---- D01 T02 §11: helio setup <folder> (add missing wiring) ---- */
+
+static void setup_add_written(wiring_setup_result *out, const char *file, const char *how) {
+    if (!out || out->written_count >= WIRING_POINT_COUNT) return;
+    copy_str(out->written[out->written_count].file, sizeof out->written[out->written_count].file, file);
+    copy_str(out->written[out->written_count].how, sizeof out->written[out->written_count].how, how);
+    out->written_count++;
+}
+
+static void setup_add_left(wiring_setup_result *out, const char *file, const char *why) {
+    if (!out || out->left_count >= WIRING_POINT_COUNT) return;
+    copy_str(out->left[out->left_count].file, sizeof out->left[out->left_count].file, file);
+    copy_str(out->left[out->left_count].why, sizeof out->left[out->left_count].why, why);
+    out->left_count++;
+}
+
+static s_result setup_fail(wiring_setup_result *out, const char **why, s_result st, const char *prefix, const char *suffix) {
+    set_replace_err(out ? out->err : NULL, out ? sizeof out->err : 0, why, prefix, suffix);
+    return st;
+}
+
+static bool join_folder_rel(const char *folder, const char *rel, text *out) {
+    *out = (text){0};
+    add(out, folder);
+    size_t flen = len(folder);
+    if (flen > 0 && folder[flen - 1] != '/' && folder[flen - 1] != '\\') add(out, "/");
+    add(out, rel);
+    return !out->failed && out->data != NULL;
+}
+
+static bool bytes_eq_n(const char *a, const char *b, size_t n) {
+    for (size_t i = 0; i < n; i++) if (a[i] != b[i]) return false;
+    return true;
+}
+
+static bool conf_has_conflicting_identity_keys(const char *data, size_t length) {
+    size_t proj_n = 0, lane_n = 0, repo_n = 0, wiring_n = 0;
+    size_t i = 0;
+    while (i < length) {
+        size_t start = i;
+        while (i < length && data[i] != '\n') i++;
+        size_t end = i;
+        if (i < length && data[i] == '\n') i++;
+        while (end > start && (data[end - 1] == '\r' || data[end - 1] == ' ')) end--;
+        size_t s = start;
+        while (s < end && data[s] == ' ') s++;
+        if (s == end || data[s] == '#') continue;
+        size_t n = end - s;
+        if (n >= 8 && bytes_eq_n(data + s, "project:", 8)) proj_n++;
+        else if (n >= 5 && bytes_eq_n(data + s, "lane:", 5)) lane_n++;
+        else if (n >= 11 && bytes_eq_n(data + s, "repository:", 11)) repo_n++;
+        else if (n >= 7 && bytes_eq_n(data + s, "wiring:", 7)) wiring_n++;
+    }
+    return proj_n > 1 || lane_n > 1 || repo_n > 1 || wiring_n > 1;
+}
+
+static char *dup_cstr_n(const char *s, size_t n) {
+    char *copy = p_alloc(n + 1);
+    if (!copy) return NULL;
+    if (n > 0) memcpy(copy, s, n);
+    copy[n] = '\0';
+    return copy;
+}
+
+static json_node *jnode_new(json_kind kind) {
+    json_node *n = p_alloc(sizeof *n);
+    if (!n) return NULL;
+    *n = (json_node){ .kind = kind };
+    return n;
+}
+
+static json_node *jnode_text(json_kind kind, const char *s) {
+    json_node *n = jnode_new(kind);
+    if (!n) return NULL;
+    size_t slen = len(s);
+    n->text = dup_cstr_n(s, slen);
+    if (!n->text) { json_tree_free(n); return NULL; }
+    n->text_len = slen;
+    return n;
+}
+
+static bool jobj_append(json_node *obj, const char *key, json_node *val) {
+    if (!obj || obj->kind != JSON_OBJECT || !val) return false;
+    if (obj->count == obj->capacity) {
+        size_t ncap = obj->capacity ? obj->capacity * 2 : 4;
+        json_member *nm = p_alloc(ncap * sizeof *nm);
+        if (!nm) return false;
+        if (obj->count > 0) memcpy(nm, obj->members, obj->count * sizeof *nm);
+        p_free(obj->members);
+        obj->members = nm;
+        obj->capacity = ncap;
+    }
+    size_t klen = len(key);
+    char *kcopy = dup_cstr_n(key, klen);
+    if (!kcopy) return false;
+    obj->members[obj->count].key = kcopy;
+    obj->members[obj->count].key_len = klen;
+    obj->members[obj->count].value = val;
+    obj->count++;
+    return true;
+}
+
+static bool jarr_append(json_node *arr, json_node *item) {
+    if (!arr || arr->kind != JSON_ARRAY || !item) return false;
+    if (arr->count == arr->capacity) {
+        size_t ncap = arr->capacity ? arr->capacity * 2 : 4;
+        json_node **ni = p_alloc(ncap * sizeof *ni);
+        if (!ni) return false;
+        if (arr->count > 0) memcpy(ni, arr->items, arr->count * sizeof *ni);
+        p_free(arr->items);
+        arr->items = ni;
+        arr->capacity = ncap;
+    }
+    arr->items[arr->count++] = item;
+    return true;
+}
+
+static json_node *build_canonical_hook_wrapper(void) {
+    json_node *entry = jnode_new(JSON_OBJECT);
+    json_node *t_val = jnode_text(JSON_STRING, HOOK_TYPE_V12);
+    json_node *c_val = jnode_text(JSON_STRING, HOOK_CMD_V12);
+    json_node *to_val = jnode_text(JSON_NUMBER, HOOK_TIMEOUT_V12);
+    json_node *inner = jnode_new(JSON_ARRAY);
+    json_node *wrap = jnode_new(JSON_OBJECT);
+    if (!entry || !t_val || !c_val || !to_val || !inner || !wrap) {
+        json_tree_free(entry); json_tree_free(t_val); json_tree_free(c_val);
+        json_tree_free(to_val); json_tree_free(inner); json_tree_free(wrap);
+        return NULL;
+    }
+    if (!jobj_append(entry, "type", t_val)) { json_tree_free(t_val); goto fail; }
+    t_val = NULL;
+    if (!jobj_append(entry, "command", c_val)) { json_tree_free(c_val); goto fail; }
+    c_val = NULL;
+    if (!jobj_append(entry, "timeout", to_val)) { json_tree_free(to_val); goto fail; }
+    to_val = NULL;
+    if (!jarr_append(inner, entry)) goto fail;
+    entry = NULL;
+    if (!jobj_append(wrap, "hooks", inner)) goto fail;
+    inner = NULL;
+    return wrap;
+fail:
+    json_tree_free(entry); json_tree_free(t_val); json_tree_free(c_val);
+    json_tree_free(to_val); json_tree_free(inner); json_tree_free(wrap);
+    return NULL;
+}
+
+static bool validate_settings_shape(const json_node *root, char *err, size_t err_cap) {
+    if (!root || root->kind != JSON_OBJECT) {
+        copy_str(err, err_cap, ".claude/settings.json root is not a JSON object");
+        return false;
+    }
+    size_t hooks_count = 0;
+    const json_node *hooks_obj = NULL;
+    for (size_t i = 0; i < root->count; i++) {
+        if (member_key_eq(&root->members[i], "hooks")) {
+            hooks_count++;
+            hooks_obj = root->members[i].value;
+        }
+    }
+    if (hooks_count > 1) {
+        copy_str(err, err_cap, ".claude/settings.json has duplicate hooks keys");
+        return false;
+    }
+    if (!hooks_obj) return true;
+    if (hooks_obj->kind != JSON_OBJECT) {
+        copy_str(err, err_cap, ".claude/settings.json hooks must be a JSON object");
+        return false;
+    }
+    static const char *const events[2] = { "SessionStart", "UserPromptSubmit" };
+    for (int e = 0; e < 2; e++) {
+        size_t ev_count = 0;
+        const json_node *ev_arr = NULL;
+        for (size_t i = 0; i < hooks_obj->count; i++) {
+            if (member_key_eq(&hooks_obj->members[i], events[e])) {
+                ev_count++;
+                ev_arr = hooks_obj->members[i].value;
+            }
+        }
+        if (ev_count > 1) {
+            set_replace_err(err, err_cap, NULL, ".claude/settings.json has duplicate ", events[e]);
+            return false;
+        }
+        if (!ev_arr) continue;
+        if (ev_arr->kind != JSON_ARRAY) {
+            set_replace_err(err, err_cap, NULL, ".claude/settings.json hooks.", events[e]);
+            /* append suffix cleanly */
+            text t = {0};
+            add(&t, ".claude/settings.json hooks."), add(&t, events[e]), add(&t, " must be a JSON array");
+            copy_str(err, err_cap, !t.failed && t.data ? t.data : ".claude/settings.json hook event must be a JSON array");
+            text_free(&t);
+            return false;
+        }
+        for (size_t j = 0; j < ev_arr->count; j++) {
+            const json_node *item = ev_arr->items[j];
+            if (!item || item->kind != JSON_OBJECT) {
+                text t = {0};
+                add(&t, ".claude/settings.json hooks."), add(&t, events[e]), add(&t, " entries must be JSON objects");
+                copy_str(err, err_cap, !t.failed && t.data ? t.data : ".claude/settings.json hook entries must be JSON objects");
+                text_free(&t);
+                return false;
+            }
+            size_t inner_hooks_n = 0;
+            for (size_t k = 0; k < item->count; k++) {
+                if (member_key_eq(&item->members[k], "hooks")) {
+                    inner_hooks_n++;
+                    const json_node *ih = item->members[k].value;
+                    if (!ih || ih->kind != JSON_ARRAY) {
+                        text t = {0};
+                        add(&t, ".claude/settings.json hooks."), add(&t, events[e]), add(&t, " nested hooks must be a JSON array");
+                        copy_str(err, err_cap, !t.failed && t.data ? t.data : ".claude/settings.json nested hooks must be a JSON array");
+                        text_free(&t);
+                        return false;
+                    }
+                    for (size_t m = 0; m < ih->count; m++) {
+                        if (!ih->items[m] || ih->items[m]->kind != JSON_OBJECT) {
+                            text t = {0};
+                            add(&t, ".claude/settings.json hooks."), add(&t, events[e]), add(&t, " nested hook items must be JSON objects");
+                            copy_str(err, err_cap, !t.failed && t.data ? t.data : ".claude/settings.json nested hook items must be JSON objects");
+                            text_free(&t);
+                            return false;
+                        }
+                    }
+                }
+            }
+            if (inner_hooks_n > 1) {
+                text t = {0};
+                add(&t, ".claude/settings.json hooks."), add(&t, events[e]), add(&t, " entry has duplicate hooks keys");
+                copy_str(err, err_cap, !t.failed && t.data ? t.data : ".claude/settings.json entry has duplicate hooks keys");
+                text_free(&t);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool is_operative_h2_heading(const char *line, size_t n) {
+    size_t i = 0;
+    while (i < n && i < 3 && line[i] == ' ') i++;
+    if (i + 2 > n || line[i] != '#' || line[i + 1] != '#') return false;
+    if (i + 2 < n && line[i + 2] == '#') return false;
+    return i + 2 == n || line[i + 2] == ' ' || line[i + 2] == '\t';
+}
+
+/* Inserts AGENTS_RULE_V12 into existing AGENTS.md under the first operative ## heading (outside
+   fenced code blocks and HTML comments), or appends a ## Messages section when no operative ## heading exists. */
+static bool merge_agents_md(const char *data, size_t length, text *out) {
+    *out = (text){0};
+    bool use_crlf = false;
+    for (size_t i = 0; i + 1 < length; i++) {
+        if (data[i] == '\r' && data[i + 1] == '\n') { use_crlf = true; break; }
+    }
+    const char *nl = use_crlf ? "\r\n" : "\n";
+    size_t insert_pos = SIZE_MAX;
+    char fence_ch = 0;
+    size_t fence_len = 0;
+    int html_kind = 0;
+    size_t pos = 0;
+    while (pos < length) {
+        size_t line_start = pos;
+        while (pos < length && data[pos] != '\n') pos++;
+        size_t line_end = pos;
+        if (pos < length && data[pos] == '\n') pos++;
+        size_t clean_end = line_end;
+        if (clean_end > line_start && data[clean_end - 1] == '\r') clean_end--;
+        const char *line = data + line_start;
+        size_t n = clean_end - line_start;
+        if (fence_ch) {
+            char ch = 0; size_t flen = 0; bool trailing = false;
+            if (md_fence_marker(line, n, &ch, &flen, &trailing) && ch == fence_ch && flen >= fence_len && !trailing) {
+                fence_ch = 0; fence_len = 0;
+            }
+            continue;
+        }
+        if (html_kind) {
+            if (md_html_block_ends(line, n, html_kind)) html_kind = 0;
+            continue;
+        }
+        char ch = 0; size_t flen = 0; bool trailing = false;
+        if (md_fence_marker(line, n, &ch, &flen, &trailing)) {
+            fence_ch = ch; fence_len = flen;
+            continue;
+        }
+        int hk = md_html_block_start(line, n, false);
+        if (hk) {
+            if (!md_html_block_ends(line, n, hk)) html_kind = hk;
+            continue;
+        }
+        if (is_operative_h2_heading(line, n)) {
+            insert_pos = pos;
+            break;
+        }
+    }
+    if (insert_pos != SIZE_MAX) {
+        add_bytes(out, data, insert_pos);
+        bool had_nl = insert_pos > 0 && data[insert_pos - 1] == '\n';
+        if (!had_nl) add(out, nl);
+        /* Keep one blank line after the ## heading if the next line isn't already blank. */
+        size_t next_pos = insert_pos;
+        bool next_is_blank = (next_pos < length && (data[next_pos] == '\n' ||
+                              (data[next_pos] == '\r' && next_pos + 1 < length && data[next_pos + 1] == '\n')));
+        if (!next_is_blank) add(out, nl);
+        else {
+            /* Consume the existing blank line so the rule sits right below it. */
+            if (data[next_pos] == '\r') next_pos++;
+            if (next_pos < length && data[next_pos] == '\n') next_pos++;
+            add(out, nl);
+        }
+        add(out, AGENTS_RULE_V12), add(out, nl);
+        if (next_pos < length) add_bytes(out, data + next_pos, length - next_pos);
+    } else {
+        add_bytes(out, data, length);
+        if (length > 0 && data[length - 1] != '\n') add(out, nl);
+        if (length > 0) add(out, nl);
+        add(out, "## Messages"), add(out, nl), add(out, nl);
+        add(out, AGENTS_RULE_V12), add(out, nl);
+    }
+    return !out->failed && out->data != NULL;
+}
+
+typedef struct {
+    const char *folder;
+    bool check_settings;
+    char settings_expected_hash[65];
+    bool check_agents;
+    char agents_expected_hash[65];
+} stamp_prepublish_ctx;
+
+static bool verify_file_matches_hash(const char *folder, const char *rel, const char expected[65],
+                                     s_result *st_out, char *msg_out, size_t msg_cap) {
+    text full = {0};
+    if (!join_folder_rel(folder, rel, &full)) {
+        *st_out = S_DAMAGED;
+        copy_str(msg_out, msg_cap, "out of memory");
+        return false;
+    }
+    if (!p_contained(folder, full.data)) {
+        text_free(&full);
+        *st_out = S_REFUSED;
+        set_replace_err(msg_out, msg_cap, NULL, rel, " is outside the folder; helio.conf was not written");
+        return false;
+    }
+    text_free(&full);
+    p_dir *root = NULL;
+    if (p_dir_open_root(folder, &root) != P_OK) {
+        *st_out = S_REFUSED;
+        copy_str(msg_out, msg_cap, "folder is no longer accessible; helio.conf was not written");
+        return false;
+    }
+    p_dir *parent = root;
+    bool owns_parent = false;
+    const char *leaf = rel;
+    if (starts(rel, ".claude/")) {
+        p_dir *sub = NULL;
+        if (p_dir_open_child(root, ".claude", &sub) != P_OK) {
+            p_dir_close(root);
+            *st_out = S_REFUSED;
+            set_replace_err(msg_out, msg_cap, NULL, rel, " changed while setup was running; helio.conf was not written");
+            return false;
+        }
+        parent = sub;
+        owns_parent = true;
+        leaf = rel + 8;
+    }
+    p_entry_kind k = P_ENTRY_MISSING;
+    p_result kr = p_dir_entry_kind(parent, leaf, &k);
+    if (kr != P_OK || k != P_ENTRY_FILE) {
+        if (owns_parent) p_dir_close(parent);
+        p_dir_close(root);
+        *st_out = (kr != P_OK) ? S_DAMAGED : S_REFUSED;
+        set_replace_err(msg_out, msg_cap, NULL, rel, " changed while setup was running; helio.conf was not written");
+        return false;
+    }
+    char *buf = NULL;
+    size_t blen = 0;
+    p_result rr = p_dir_read(parent, leaf, WIRING_REF_MAX_BYTES, &buf, &blen);
+    if (owns_parent) p_dir_close(parent);
+    p_dir_close(root);
+    if (rr != P_OK) {
+        *st_out = (rr == P_MISSING || rr == P_TOO_LARGE) ? S_REFUSED : S_DAMAGED;
+        set_replace_err(msg_out, msg_cap, NULL, rel, " changed while setup was running; helio.conf was not written");
+        return false;
+    }
+    char actual[65];
+    bool hashed = wiring_hash_bytes(buf, blen, actual);
+    p_free(buf);
+    if (!hashed || !same(actual, expected)) {
+        *st_out = hashed ? S_REFUSED : S_DAMAGED;
+        set_replace_err(msg_out, msg_cap, NULL, rel, " changed while setup was running; helio.conf was not written");
+        return false;
+    }
+    return true;
+}
+
+static bool verify_required_wiring_before_stamp(void *user, s_result *st_out, char *msg_out, size_t msg_cap) {
+    stamp_prepublish_ctx *ctx = (stamp_prepublish_ctx *)user;
+    if (ctx->check_settings && !verify_file_matches_hash(ctx->folder, ".claude/settings.json", ctx->settings_expected_hash, st_out, msg_out, msg_cap))
+        return false;
+    if (ctx->check_agents && !verify_file_matches_hash(ctx->folder, "AGENTS.md", ctx->agents_expected_hash, st_out, msg_out, msg_cap))
+        return false;
+    return true;
+}
+
+s_result wiring_setup_add(const char *folder, const char *project, const char *lane, const char *repository,
+                          uint8_t agents, wiring_setup_result *out, const char **why) {
+    const char *fallback = NULL;
+    if (!why) why = &fallback;
+    *why = NULL;
+    if (out) *out = (wiring_setup_result){0};
+    if (!folder || !*folder) return setup_fail(out, why, S_REFUSED, NULL, "setup needs a folder");
+    if (!project || !*project || !lane || !*lane || !place_pair_ok(project, lane))
+        return setup_fail(out, why, S_REFUSED, NULL, "invalid project or lane name");
+    if (repository && *repository && !repo_ok(repository))
+        return setup_fail(out, why, S_REFUSED, NULL, "invalid repository name");
+    if (agents == 0 || (agents & ~(uint8_t)(WIRING_AGENT_CLAUDE | WIRING_AGENT_CODEX | WIRING_AGENT_ANTIGRAVITY)) != 0)
+        return setup_fail(out, why, S_REFUSED, NULL, "--agents takes a comma-separated list of claude, codex, antigravity");
+
+    /* ---- Preflight: inspect everything and build every proposed output BEFORE any write ---- */
+    p_dir *root = NULL;
+    p_result ro = p_dir_open_root(folder, &root);
+    if (ro == P_MISSING) return setup_fail(out, why, S_REFUSED, NULL, "that folder does not exist");
+    if (ro != P_OK) return setup_fail(out, why, S_REFUSED, folder, " is outside the folder or cannot be opened");
+    if (!p_contained(folder, folder)) {
+        p_dir_close(root);
+        return setup_fail(out, why, S_REFUSED, folder, " is a link; nothing was written");
+    }
+
+    bool want_claude = (agents & WIRING_AGENT_CLAUDE) != 0;
+    bool want_agents_md = (agents & (WIRING_AGENT_CODEX | WIRING_AGENT_ANTIGRAVITY)) != 0;
+
+    text full_conf = {0}, full_settings = {0}, full_agents = {0};
+    text settings_new = {0}, agents_new = {0}, conf_new = {0};
+    bool write_settings = false, settings_existed = false;
+    bool write_agents = false, agents_existed = false;
+    bool write_conf = false;
+    char settings_orig_hash[65] = {0}, settings_expected_hash[65] = {0};
+    char agents_orig_hash[65] = {0}, agents_expected_hash[65] = {0};
+    bool has_settings_expected = false, has_agents_expected = false;
+    s_result res = S_OK;
+
+    /* 1. Containment checks for all targeted paths before any read/write. */
+    if (!join_folder_rel(folder, "helio.conf", &full_conf) || !p_contained(folder, full_conf.data)) {
+        res = setup_fail(out, why, S_REFUSED, "helio.conf", " is outside the folder; nothing was written");
+        goto cleanup_preflight;
+    }
+    if (want_claude) {
+        if (!join_folder_rel(folder, ".claude/settings.json", &full_settings) || !p_contained(folder, full_settings.data)) {
+            res = setup_fail(out, why, S_REFUSED, ".claude/settings.json", " is outside the folder; nothing was written");
+            goto cleanup_preflight;
+        }
+    }
+    if (want_agents_md) {
+        if (!join_folder_rel(folder, "AGENTS.md", &full_agents) || !p_contained(folder, full_agents.data)) {
+            res = setup_fail(out, why, S_REFUSED, "AGENTS.md", " is outside the folder; nothing was written");
+            goto cleanup_preflight;
+        }
+    }
+
+    /* 2. Inspect existing helio.conf (identity, conflicts, version). */
+    {
+        p_entry_kind ck = P_ENTRY_MISSING;
+        if (p_dir_entry_kind(root, "helio.conf", &ck) != P_OK) {
+            res = setup_fail(out, why, S_DAMAGED, NULL, "cannot inspect helio.conf");
+            goto cleanup_preflight;
+        }
+        if (ck == P_ENTRY_LINK) {
+            res = setup_fail(out, why, S_REFUSED, "helio.conf", " is outside the folder; nothing was written");
+            goto cleanup_preflight;
+        }
+        if (ck != P_ENTRY_MISSING && ck != P_ENTRY_FILE) {
+            res = setup_fail(out, why, S_REFUSED, NULL, "helio.conf is not a regular file");
+            goto cleanup_preflight;
+        }
+        if (ck == P_ENTRY_FILE) {
+            char *cdata = NULL; size_t clen = 0;
+            p_result cr = p_dir_read(root, "helio.conf", 65536, &cdata, &clen);
+            if (cr != P_OK) {
+                res = setup_fail(out, why, cr == P_TOO_LARGE ? S_REFUSED : S_DAMAGED, NULL,
+                                 cr == P_TOO_LARGE ? "helio.conf is too large" : "cannot read helio.conf");
+                goto cleanup_preflight;
+            }
+            if (conf_has_conflicting_identity_keys(cdata, clen)) {
+                p_free(cdata);
+                res = setup_fail(out, why, S_REFUSED, NULL, "helio.conf has conflicting identity or wiring fields");
+                goto cleanup_preflight;
+            }
+            place pl = {0};
+            const char *pwhy = NULL;
+            s_result pr = place_parse_conf(&pl, cdata, clen, &pwhy);
+            p_free(cdata);
+            if (pr != S_OK || pl.wiring_conflict) {
+                place_close(&pl);
+                res = setup_fail(out, why, S_REFUSED, NULL, pwhy ? pwhy : "helio.conf is invalid");
+                goto cleanup_preflight;
+            }
+            if (!same(pl.project, project) || !same(pl.lane, lane)) {
+                text em = {0};
+                add(&em, "helio.conf names "), add(&em, pl.project);
+                if (*pl.lane) add(&em, "/"), add(&em, pl.lane);
+                place_close(&pl);
+                res = setup_fail(out, why, S_REFUSED, NULL, (!em.failed && em.data) ? em.data : "helio.conf names another project or lane");
+                text_free(&em);
+                goto cleanup_preflight;
+            }
+            if (repository && *repository && *pl.repository && !same(pl.repository, repository)) {
+                text em = {0};
+                add(&em, "helio.conf names repository "), add(&em, pl.repository);
+                place_close(&pl);
+                res = setup_fail(out, why, S_REFUSED, NULL, (!em.failed && em.data) ? em.data : "helio.conf names another repository");
+                text_free(&em);
+                goto cleanup_preflight;
+            }
+            if (pl.wiring < (uint64_t)HELIO_WIRING) {
+                setup_add_left(out, "helio.conf", "existing helio.conf is old wiring; run setup --upgrade");
+            }
+            place_close(&pl);
+        } else {
+            add(&conf_new, "project: "), add(&conf_new, project), add(&conf_new, "\n");
+            add(&conf_new, "lane: "), add(&conf_new, lane), add(&conf_new, "\n");
+            if (repository && *repository) add(&conf_new, "repository: "), add(&conf_new, repository), add(&conf_new, "\n");
+            add(&conf_new, "wiring: "), add_number(&conf_new, (uint64_t)HELIO_WIRING, 0), add(&conf_new, "\n");
+            if (conf_new.failed || !conf_new.data || conf_new.length > 65536) {
+                res = setup_fail(out, why, S_DAMAGED, NULL, "cannot prepare helio.conf");
+                goto cleanup_preflight;
+            }
+            write_conf = true;
+        }
+    }
+
+    /* 3. Inspect and prepare .claude/settings.json (when claude is selected). */
+    if (want_claude) {
+        p_entry_kind dk = P_ENTRY_MISSING;
+        if (p_dir_entry_kind(root, ".claude", &dk) != P_OK) {
+            res = setup_fail(out, why, S_DAMAGED, NULL, "cannot inspect .claude");
+            goto cleanup_preflight;
+        }
+        if (dk == P_ENTRY_LINK) {
+            res = setup_fail(out, why, S_REFUSED, ".claude/settings.json", " is outside the folder; nothing was written");
+            goto cleanup_preflight;
+        }
+        if (dk != P_ENTRY_MISSING && dk != P_ENTRY_DIR) {
+            res = setup_fail(out, why, S_REFUSED, NULL, ".claude is not a folder");
+            goto cleanup_preflight;
+        }
+        json_node *jroot = NULL;
+        if (dk == P_ENTRY_DIR) {
+            p_dir *cdir = NULL;
+            if (p_dir_open_child(root, ".claude", &cdir) != P_OK) {
+                res = setup_fail(out, why, S_REFUSED, ".claude/settings.json", " is outside the folder; nothing was written");
+                goto cleanup_preflight;
+            }
+            p_entry_kind sk = P_ENTRY_MISSING;
+            if (p_dir_entry_kind(cdir, "settings.json", &sk) != P_OK) {
+                p_dir_close(cdir);
+                res = setup_fail(out, why, S_DAMAGED, NULL, "cannot inspect .claude/settings.json");
+                goto cleanup_preflight;
+            }
+            if (sk == P_ENTRY_LINK) {
+                p_dir_close(cdir);
+                res = setup_fail(out, why, S_REFUSED, ".claude/settings.json", " is outside the folder; nothing was written");
+                goto cleanup_preflight;
+            }
+            if (sk != P_ENTRY_MISSING && sk != P_ENTRY_FILE) {
+                p_dir_close(cdir);
+                res = setup_fail(out, why, S_REFUSED, NULL, ".claude/settings.json is not a regular file");
+                goto cleanup_preflight;
+            }
+            if (sk == P_ENTRY_FILE) {
+                char *sdata = NULL; size_t slen = 0;
+                p_result sr = p_dir_read(cdir, "settings.json", WIRING_REF_MAX_BYTES, &sdata, &slen);
+                p_dir_close(cdir);
+                if (sr != P_OK) {
+                    res = setup_fail(out, why, sr == P_TOO_LARGE ? S_REFUSED : S_DAMAGED, NULL,
+                                     sr == P_TOO_LARGE ? ".claude/settings.json exceeds size limit" : "cannot read .claude/settings.json");
+                    goto cleanup_preflight;
+                }
+                settings_existed = true;
+                if (!wiring_hash_bytes(sdata, slen, settings_orig_hash)) {
+                    p_free(sdata);
+                    res = setup_fail(out, why, S_DAMAGED, NULL, "out of memory");
+                    goto cleanup_preflight;
+                }
+                text jerr = {0};
+                jroot = json_read(sdata, slen, &jerr);
+                p_free(sdata);
+                if (!jroot) {
+                    text em = {0};
+                    add(&em, ".claude/settings.json is "), add(&em, (!jerr.failed && jerr.data) ? jerr.data : "not JSON");
+                    text_free(&jerr);
+                    res = setup_fail(out, why, S_REFUSED, NULL, (!em.failed && em.data) ? em.data : ".claude/settings.json is not JSON");
+                    text_free(&em);
+                    goto cleanup_preflight;
+                }
+                text_free(&jerr);
+                char shape_err[256] = {0};
+                if (!validate_settings_shape(jroot, shape_err, sizeof shape_err)) {
+                    json_tree_free(jroot);
+                    res = setup_fail(out, why, S_REFUSED, NULL, shape_err);
+                    goto cleanup_preflight;
+                }
+            } else {
+                p_dir_close(cdir);
+            }
+        }
+        if (!jroot) {
+            jroot = jnode_new(JSON_OBJECT);
+            if (!jroot) {
+                res = setup_fail(out, why, S_DAMAGED, NULL, "out of memory");
+                goto cleanup_preflight;
+            }
+        }
+        json_node *hooks_obj = NULL;
+        for (size_t i = 0; i < jroot->count; i++) {
+            if (member_key_eq(&jroot->members[i], "hooks")) { hooks_obj = jroot->members[i].value; break; }
+        }
+        wiring_point p_ss = {0}, p_up = {0};
+        if (hooks_obj) {
+            classify_hook_event(hooks_obj, "SessionStart", &p_ss);
+            classify_hook_event(hooks_obj, "UserPromptSubmit", &p_up);
+        } else {
+            p_ss.state = WIRING_MISSING;
+            p_up.state = WIRING_MISSING;
+        }
+        bool add_ss = (p_ss.state == WIRING_MISSING);
+        bool add_up = (p_up.state == WIRING_MISSING);
+        bool ed_ss = (p_ss.state == WIRING_EDITED);
+        bool ed_up = (p_up.state == WIRING_EDITED);
+        if (ed_ss && ed_up) {
+            setup_add_left(out, ".claude/settings.json", "edited SessionStart and UserPromptSubmit hooks");
+        } else if (ed_ss) {
+            setup_add_left(out, ".claude/settings.json", "edited SessionStart hook");
+        } else if (ed_up) {
+            setup_add_left(out, ".claude/settings.json", "edited UserPromptSubmit hook");
+        }
+        if (add_ss || add_up) {
+            if (!hooks_obj) {
+                hooks_obj = jnode_new(JSON_OBJECT);
+                if (!hooks_obj || !jobj_append(jroot, "hooks", hooks_obj)) {
+                    if (hooks_obj && !jroot->count) json_tree_free(hooks_obj);
+                    json_tree_free(jroot);
+                    res = setup_fail(out, why, S_DAMAGED, NULL, "out of memory");
+                    goto cleanup_preflight;
+                }
+            }
+            static const char *const ev_names[2] = { "SessionStart", "UserPromptSubmit" };
+            bool ev_add[2] = { add_ss, add_up };
+            for (int e = 0; e < 2; e++) {
+                if (!ev_add[e]) continue;
+                json_node *ev_arr = NULL;
+                for (size_t i = 0; i < hooks_obj->count; i++) {
+                    if (member_key_eq(&hooks_obj->members[i], ev_names[e])) { ev_arr = hooks_obj->members[i].value; break; }
+                }
+                if (!ev_arr) {
+                    ev_arr = jnode_new(JSON_ARRAY);
+                    if (!ev_arr || !jobj_append(hooks_obj, ev_names[e], ev_arr)) {
+                        json_tree_free(jroot);
+                        res = setup_fail(out, why, S_DAMAGED, NULL, "out of memory");
+                        goto cleanup_preflight;
+                    }
+                }
+                json_node *wrap = build_canonical_hook_wrapper();
+                if (!wrap || !jarr_append(ev_arr, wrap)) {
+                    json_tree_free(wrap);
+                    json_tree_free(jroot);
+                    res = setup_fail(out, why, S_DAMAGED, NULL, "out of memory");
+                    goto cleanup_preflight;
+                }
+            }
+            json_tree_write(&settings_new, jroot);
+            json_tree_free(jroot);
+            if (settings_new.failed || !settings_new.data || settings_new.length > WIRING_REF_MAX_BYTES) {
+                res = setup_fail(out, why, S_REFUSED, NULL, ".claude/settings.json merged output exceeds size limit");
+                goto cleanup_preflight;
+            }
+            if (!wiring_hash_bytes(settings_new.data, settings_new.length, settings_expected_hash)) {
+                res = setup_fail(out, why, S_DAMAGED, NULL, "out of memory");
+                goto cleanup_preflight;
+            }
+            write_settings = true;
+            has_settings_expected = true;
+        } else {
+            json_tree_free(jroot);
+            if (settings_existed) {
+                memcpy(settings_expected_hash, settings_orig_hash, 65);
+                has_settings_expected = true;
+            }
+        }
+    }
+
+    /* 4. Inspect and prepare AGENTS.md (when codex or antigravity is selected). */
+    if (want_agents_md) {
+        p_entry_kind ak = P_ENTRY_MISSING;
+        if (p_dir_entry_kind(root, "AGENTS.md", &ak) != P_OK) {
+            res = setup_fail(out, why, S_DAMAGED, NULL, "cannot inspect AGENTS.md");
+            goto cleanup_preflight;
+        }
+        if (ak == P_ENTRY_LINK) {
+            res = setup_fail(out, why, S_REFUSED, "AGENTS.md", " is outside the folder; nothing was written");
+            goto cleanup_preflight;
+        }
+        if (ak != P_ENTRY_MISSING && ak != P_ENTRY_FILE) {
+            res = setup_fail(out, why, S_REFUSED, NULL, "AGENTS.md is not a regular file");
+            goto cleanup_preflight;
+        }
+        if (ak == P_ENTRY_FILE) {
+            char *adata = NULL; size_t alen = 0;
+            p_result ar = p_dir_read(root, "AGENTS.md", WIRING_REF_MAX_BYTES, &adata, &alen);
+            if (ar != P_OK) {
+                res = setup_fail(out, why, ar == P_TOO_LARGE ? S_REFUSED : S_DAMAGED, NULL,
+                                 ar == P_TOO_LARGE ? "AGENTS.md exceeds size limit" : "cannot read AGENTS.md");
+                goto cleanup_preflight;
+            }
+            agents_existed = true;
+            if (!wiring_hash_bytes(adata, alen, agents_orig_hash)) {
+                p_free(adata);
+                res = setup_fail(out, why, S_DAMAGED, NULL, "out of memory");
+                goto cleanup_preflight;
+            }
+            wiring_point apt = {0};
+            const char *awhy = NULL;
+            s_result acr = classify_agents_bytes(adata, alen, &apt, &awhy);
+            if (acr != S_OK) {
+                p_free(adata);
+                res = setup_fail(out, why, acr, NULL, awhy ? awhy : "cannot inspect AGENTS.md");
+                goto cleanup_preflight;
+            }
+            if (apt.state == WIRING_EDITED) {
+                p_free(adata);
+                setup_add_left(out, "AGENTS.md", apt.what[0] ? apt.what : "edited rule");
+                memcpy(agents_expected_hash, agents_orig_hash, 65);
+                has_agents_expected = true;
+            } else if (apt.state == WIRING_MISSING) {
+                bool merged_ok = merge_agents_md(adata, alen, &agents_new);
+                p_free(adata);
+                if (!merged_ok || agents_new.length > WIRING_REF_MAX_BYTES) {
+                    res = setup_fail(out, why, S_REFUSED, NULL, "AGENTS.md merged output exceeds size limit");
+                    goto cleanup_preflight;
+                }
+                if (!wiring_hash_bytes(agents_new.data, agents_new.length, agents_expected_hash)) {
+                    res = setup_fail(out, why, S_DAMAGED, NULL, "out of memory");
+                    goto cleanup_preflight;
+                }
+                write_agents = true;
+                has_agents_expected = true;
+            } else {
+                p_free(adata);
+                memcpy(agents_expected_hash, agents_orig_hash, 65);
+                has_agents_expected = true;
+            }
+        } else {
+            add(&agents_new, "# AGENTS.md\n\n## Messages\n\n");
+            add(&agents_new, AGENTS_RULE_V12), add(&agents_new, "\n");
+            if (agents_new.failed || !agents_new.data || agents_new.length > WIRING_REF_MAX_BYTES) {
+                res = setup_fail(out, why, S_DAMAGED, NULL, "cannot prepare AGENTS.md");
+                goto cleanup_preflight;
+            }
+            if (!wiring_hash_bytes(agents_new.data, agents_new.length, agents_expected_hash)) {
+                res = setup_fail(out, why, S_DAMAGED, NULL, "out of memory");
+                goto cleanup_preflight;
+            }
+            write_agents = true;
+            has_agents_expected = true;
+        }
+    }
+
+cleanup_preflight:
+    p_dir_close(root);
+    text_free(&full_conf);
+    text_free(&full_settings);
+    text_free(&full_agents);
+    if (res != S_OK) {
+        text_free(&settings_new);
+        text_free(&agents_new);
+        text_free(&conf_new);
+        return res;
+    }
+
+    /* ---- Safe write order: hooks -> AGENTS.md -> helio.conf LAST ---- */
+#ifdef HELIO_TEST_HOOKS
+    int writes_done = 0;
+#endif
+
+    if (write_settings) {
+        bool published = false;
+#ifdef HELIO_TEST_HOOKS
+        if (wiring_fail_flush_on_write == writes_done + 1) plat_fail_write_flush = 1;
+#endif
+        s_result wr = wiring_replace_ex(folder, ".claude/settings.json",
+                                        settings_existed ? settings_orig_hash : NULL,
+                                        settings_new.data, settings_new.length,
+                                        NULL, NULL, &published,
+                                        out ? out->err : NULL, out ? sizeof out->err : 0, why);
+#ifdef HELIO_TEST_HOOKS
+        if (wiring_fail_flush_on_write == writes_done + 1) plat_fail_write_flush = 0;
+#endif
+        if (published) setup_add_written(out, ".claude/settings.json", settings_existed ? "merged" : "new");
+        if (wr != S_OK) {
+            if (published && out) out->published_unflushed = true;
+            res = wr;
+            goto cleanup_writes;
+        }
+#ifdef HELIO_TEST_HOOKS
+        writes_done++;
+        if (wiring_stop_after_writes > 0 && writes_done >= wiring_stop_after_writes) {
+            res = setup_fail(out, why, S_DAMAGED, NULL, "interrupted by test hook");
+            goto cleanup_writes;
+        }
+#endif
+    }
+
+    if (write_agents) {
+        bool published = false;
+#ifdef HELIO_TEST_HOOKS
+        if (wiring_fail_flush_on_write == writes_done + 1) plat_fail_write_flush = 1;
+#endif
+        s_result wr = wiring_replace_ex(folder, "AGENTS.md",
+                                        agents_existed ? agents_orig_hash : NULL,
+                                        agents_new.data, agents_new.length,
+                                        NULL, NULL, &published,
+                                        out ? out->err : NULL, out ? sizeof out->err : 0, why);
+#ifdef HELIO_TEST_HOOKS
+        if (wiring_fail_flush_on_write == writes_done + 1) plat_fail_write_flush = 0;
+#endif
+        if (published) setup_add_written(out, "AGENTS.md", agents_existed ? "merged" : "new");
+        if (wr != S_OK) {
+            if (published && out) out->published_unflushed = true;
+            res = wr;
+            goto cleanup_writes;
+        }
+#ifdef HELIO_TEST_HOOKS
+        writes_done++;
+        if (wiring_stop_after_writes > 0 && writes_done >= wiring_stop_after_writes) {
+            res = setup_fail(out, why, S_DAMAGED, NULL, "interrupted by test hook");
+            goto cleanup_writes;
+        }
+#endif
+    }
+
+    if (write_conf) {
+        stamp_prepublish_ctx sctx = {
+            .folder = folder,
+            .check_settings = has_settings_expected,
+            .check_agents = has_agents_expected,
+        };
+        if (has_settings_expected) memcpy(sctx.settings_expected_hash, settings_expected_hash, 65);
+        if (has_agents_expected) memcpy(sctx.agents_expected_hash, agents_expected_hash, 65);
+        bool published = false;
+#ifdef HELIO_TEST_HOOKS
+        if (wiring_fail_flush_on_write == writes_done + 1) plat_fail_write_flush = 1;
+#endif
+        s_result wr = wiring_replace_ex(folder, "helio.conf", NULL,
+                                        conf_new.data, conf_new.length,
+                                        verify_required_wiring_before_stamp, &sctx, &published,
+                                        out ? out->err : NULL, out ? sizeof out->err : 0, why);
+#ifdef HELIO_TEST_HOOKS
+        if (wiring_fail_flush_on_write == writes_done + 1) plat_fail_write_flush = 0;
+#endif
+        if (published) setup_add_written(out, "helio.conf", "new");
+        if (wr != S_OK) {
+            if (published && out) out->published_unflushed = true;
+            res = wr;
+            goto cleanup_writes;
+        }
+#ifdef HELIO_TEST_HOOKS
+        writes_done++;
+#endif
+    }
+
+cleanup_writes:
+    text_free(&settings_new);
+    text_free(&agents_new);
+    text_free(&conf_new);
     return res;
 }

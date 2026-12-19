@@ -37,7 +37,7 @@ static const command_spec commands[] = {
     {"lanes", 1, 1, {"helio lanes"}, {"the operator's lane list (no lane): every lane with its sessions and counts"}},
     {"feed", 1, 1, {"helio feed [--since <us>]"}, {"the operator's change feed (no lane): every change since a microsecond cursor"}},
     {"version", 1, 1, {"helio version"}, {"the program's version and the wiring version it writes"}},
-    {"setup", 2, 2, {"helio setup --check <folder>"}, {"check how a folder is wired (read-only)"}},
+    {"setup", 2, 2, {"helio setup --check <folder>", "helio setup <folder> --project <project> --lane <lane>"}, {"check how a folder is wired (read-only)", "add missing Heliograph wiring to a folder"}},
     {"help", 1, 1, {"helio help"}, {"this text"}},
     {"init", 1, 1, {"helio init"}, {"make the store (once)"}},
     {"archive", 1, 1, {"helio archive"}, {"move closed jobs and expired notes to archive/<YYYY-MM>"}},
@@ -56,7 +56,7 @@ static const command_spec *command_named(const char *name) {
 }
 
 static const char help_tail[] =
-    "Options: --as <project/lane>, --about <paths>, --now or --whenever, --store <folder>,\n--key <text> (sending the same key again sends nothing new), --session <my-session> (who is calling),\n--for-session <target-session> (limit a sent message to one session; show <id> opens visible ids), --all,\n--due <minutes> (an overdue job goes back to its sender and the owner),\n--json (any command gives one JSON value),\n--kind <request|handoff> and --lane <lane> (take only: the next job, as the lane of this project),\n--since <us> (feed only: changes strictly newer than this Unix microsecond cursor),\n--check (setup only: read-only check of a folder's wiring),\n-- (end of options).\n"
+    "Options: --as <project/lane>, --about <paths>, --now or --whenever, --store <folder>,\n--key <text> (sending the same key again sends nothing new), --session <my-session> (who is calling),\n--for-session <target-session> (limit a sent message to one session; show <id> opens visible ids), --all,\n--due <minutes> (an overdue job goes back to its sender and the owner),\n--json (any command gives one JSON value),\n--kind <request|handoff> (take only) and --lane <lane> (take or setup),\n--since <us> (feed only: changes strictly newer than this Unix microsecond cursor),\n--check, --project <project>, --repository <name>, --agents <list> (setup only: check or add wiring),\n-- (end of options).\n"
     "HELIO_AS and HELIO_STORE give two of them. <to> is project/lane, project/all or path:<file>.\n"
     "helio summary [--json] is the operator's: it holds every project, so it runs with no lane and any lane is refused. --json gives\n{\"day\", \"at\", \"format\", \"overdue\", \"silent\", \"open\", \"taken\", \"done\", \"refused\", \"held_unseen\", \"overlaps\", \"damaged\"}.\n"
     "helio lanes [--json] is the operator's: it runs with no lane and lists every lane with its sessions and counts.\n"
@@ -81,7 +81,9 @@ static void help_text(text *out) {
 
 typedef struct options {
     const char *me, *about, *urgency, *folder, *session, *found_agent, *for_session, *key, *due, *kind, *lane_word, *since_word;
+    const char *project_word, *repository_word, *agents_word;
     bool all, from_default, me_flag, session_flag, for_session_flag, kind_flag, lane_flag, due_flag, since_flag, check_flag;
+    bool project_flag, repository_flag, agents_flag, dup_setup_opt, unknown_opt, about_flag, key_flag, urgency_flag;
     uint64_t since;
     bool optioned; /* any option but --json was given */
     bool other_optioned; /* any option other than --check, --store, --json was given */
@@ -229,7 +231,7 @@ static p_result env_nonempty(const char *name, char **out) {
 }
 
 static bool parse(options *o, int count, char **args) {
-    *o = (options){.about = "", .urgency = "next", .found_agent = "", .for_session = "", .key = "", .due = "", .kind = "", .lane_word = "", .since_word = "", .why = NULL};
+    *o = (options){.about = "", .urgency = "next", .found_agent = "", .for_session = "", .key = "", .due = "", .kind = "", .lane_word = "", .since_word = "", .project_word = "", .repository_word = "", .agents_word = "", .why = NULL};
     if (p_env_checked("HELIO_AS", &o->me_env) == P_FAILED) return o->why = "out of memory", false;
     o->folder_env = p_env("HELIO_STORE"), o->default_env = p_env("HELIO_DEFAULT_STORE");
     if (!o->default_env || !*o->default_env) {
@@ -256,6 +258,9 @@ static bool parse(options *o, int count, char **args) {
                                : same(args[i], "--kind") ? &o->kind
                                : same(args[i], "--lane") ? &o->lane_word
                                : same(args[i], "--since") ? &o->since_word
+                               : same(args[i], "--project") ? &o->project_word
+                               : same(args[i], "--repository") ? &o->repository_word
+                               : same(args[i], "--agents") ? &o->agents_word
                                : NULL;
             if (value) {
                 o->optioned = true;
@@ -264,6 +269,11 @@ static bool parse(options *o, int count, char **args) {
                     if (unknown_opt && !(o->count && same(o->words[0], "setup"))) return o->why = "there is no such option: see helio help", false;
                     return o->why = (value == &o->since_word) ? "--since must be a time in microseconds" : "an option has no value", false;
                 }
+                if ((value == &o->project_word && o->project_flag) ||
+                    (value == &o->lane_word && o->lane_flag) ||
+                    (value == &o->repository_word && o->repository_flag) ||
+                    (value == &o->agents_word && o->agents_flag))
+                    o->dup_setup_opt = true;
                 *value = args[i];
                 if (value == &o->folder) o->from_default = false;
                 if (value == &o->me) o->me_flag = true;
@@ -273,17 +283,23 @@ static bool parse(options *o, int count, char **args) {
                 if (value == &o->lane_word) o->lane_flag = true;
                 if (value == &o->due) o->due_flag = true;
                 if (value == &o->since_word) o->since_flag = true;
+                if (value == &o->project_word) o->project_flag = true;
+                if (value == &o->repository_word) o->repository_flag = true;
+                if (value == &o->agents_word) o->agents_flag = true;
+                if (value == &o->about) o->about_flag = true;
+                if (value == &o->key) o->key_flag = true;
                 continue;
             }
             if (same(args[i], "--check")) { o->check_flag = o->optioned = true; continue; }
             if (same(args[i], "--all")) { o->all = o->optioned = o->other_optioned = true; continue; }
-            if (same(args[i], "--now")) { o->urgency = "now", o->optioned = o->other_optioned = true; continue; }
-            if (same(args[i], "--whenever")) { o->urgency = "whenever", o->optioned = o->other_optioned = true; continue; }
+            if (same(args[i], "--now")) { o->urgency = "now", o->urgency_flag = o->optioned = o->other_optioned = true; continue; }
+            if (same(args[i], "--whenever")) { o->urgency = "whenever", o->urgency_flag = o->optioned = o->other_optioned = true; continue; }
             if (same(args[i], "--json")) continue; /* found for the whole call by json_flag */
             if (same(args[i], "--")) { end_opts = true; continue; }
             if (starts(args[i], "--")) {
                 if (o->count && !same(o->words[0], "setup")) return o->why = "there is no such option: see helio help", false;
                 unknown_opt = true;
+                o->unknown_opt = true;
                 o->optioned = o->other_optioned = true;
                 continue;
             }
@@ -3046,6 +3062,92 @@ static int setup_check_command(const char *folder) {
     return good ? 0 : fail(OUTPUT_FAILED, 3);
 }
 
+static bool slice_eq(const char *s, size_t n, const char *lit) {
+    size_t l = len(lit);
+    if (n != l) return false;
+    for (size_t i = 0; i < n; i++) if (s[i] != lit[i]) return false;
+    return true;
+}
+
+static bool parse_agents_list(const char *s, uint8_t *out_mask) {
+    *out_mask = 0;
+    if (!s || !*s) return false;
+    const char *p = s;
+    while (true) {
+        const char *start = p;
+        while (*p && *p != ',') p++;
+        size_t n = (size_t)(p - start);
+        if (n == 0) return false;
+        if (slice_eq(start, n, "claude")) *out_mask |= WIRING_AGENT_CLAUDE;
+        else if (slice_eq(start, n, "codex")) *out_mask |= WIRING_AGENT_CODEX;
+        else if (slice_eq(start, n, "antigravity")) *out_mask |= WIRING_AGENT_ANTIGRAVITY;
+        else return false;
+        if (!*p) break;
+        p++;
+    }
+    return *out_mask != 0;
+}
+
+static void emit_setup_add_json_fields(const wiring_setup_result *r) {
+    json_list *f = fields();
+    json_key(f, "written");
+    add(f->out, "[");
+    for (size_t i = 0; i < r->written_count; i++) {
+        if (i) add(f->out, ",");
+        json_list wo = json_object(f->out);
+        json_put_text(&wo, "file", r->written[i].file);
+        json_put_text(&wo, "how", r->written[i].how);
+        json_object_end(&wo);
+    }
+    add(f->out, "]");
+    json_key(f, "left");
+    add(f->out, "[");
+    for (size_t i = 0; i < r->left_count; i++) {
+        if (i) add(f->out, ",");
+        json_list lo = json_object(f->out);
+        json_put_text(&lo, "file", r->left[i].file);
+        json_put_text(&lo, "why", r->left[i].why);
+        json_object_end(&lo);
+    }
+    add(f->out, "]");
+}
+
+static int setup_add_command(const options *o) {
+    uint8_t agents = WIRING_AGENT_CLAUDE | WIRING_AGENT_CODEX | WIRING_AGENT_ANTIGRAVITY;
+    if (o->agents_flag && !parse_agents_list(o->agents_word, &agents))
+        return fail("--agents takes a comma-separated list of claude, codex, antigravity", 2);
+    if (!place_pair_ok(o->project_word, o->lane_word))
+        return fail("invalid project or lane name", 2);
+    if (o->repository_flag && (!*o->repository_word || !repo_ok(o->repository_word)))
+        return fail("invalid repository name", 2);
+
+    wiring_setup_result r = {0};
+    const char *why = NULL;
+    s_result sr = wiring_setup_add(o->words[1], o->project_word, o->lane_word,
+                                   o->repository_flag ? o->repository_word : NULL,
+                                   agents, &r, &why);
+    if (sr != S_OK) {
+        if (reply.on && (r.written_count > 0 || r.left_count > 0)) emit_setup_add_json_fields(&r);
+        if (sr == S_REFUSED) return fail(why ? why : "setup refused", 2);
+        if (held_now() || r.published_unflushed) reply.damaged = true;
+        return fail(why ? why : "setup failed", 3);
+    }
+    if (reply.on) {
+        emit_setup_add_json_fields(&r);
+        return fields()->out->failed ? fail(OUTPUT_FAILED, 3) : 0;
+    }
+    text out = {0};
+    for (size_t i = 0; i < r.written_count; i++) {
+        add(&out, "written: "), add(&out, r.written[i].file), add(&out, " ("), add(&out, r.written[i].how), add(&out, ")\n");
+    }
+    for (size_t i = 0; i < r.left_count; i++) {
+        add(&out, "left: "), add(&out, r.left[i].file), add(&out, " ("), add(&out, r.left[i].why), add(&out, ")\n");
+    }
+    if (r.written_count == 0 && r.left_count == 0) add(&out, "nothing to add\n");
+    bool good = print(&out);
+    return good ? 0 : fail(OUTPUT_FAILED, 3);
+}
+
 static int run(options *o, void (*pause)(void *user, const char *stage), void *pause_user) {
     archive_pauses(pause, pause_user);
 #ifdef HELIO_TEST_HOOKS
@@ -3054,12 +3156,23 @@ static int run(options *o, void (*pause)(void *user, const char *stage), void *p
     wiring_pause_user = pause_user;
 #endif
     const char *command = o->count ? o->words[0] : "inbox";
-    if (same(command, "setup")) { /* read-only folder wiring check: reads no store and announces nothing */
-        if (!o->check_flag) return fail("setup requires --check", 2);
-        if (o->other_optioned) return fail("setup --check takes no option but --check, --store and --json", 2);
-        if (o->count != 2 || o->extra_words) return fail("setup --check needs one folder", 2);
-        return setup_check_command(o->words[1]);
+    if (same(command, "setup")) { /* setup reads no store and announces nothing */
+        reply.key = NULL;
+        if (o->check_flag) {
+            if (o->other_optioned) return fail("setup --check takes no option but --check, --store and --json", 2);
+            if (o->count != 2 || o->extra_words) return fail("setup --check needs one folder", 2);
+            return setup_check_command(o->words[1]);
+        }
+        if (o->unknown_opt || o->me_flag || o->session_flag || o->for_session_flag || o->kind_flag ||
+            o->due_flag || o->since_flag || o->all || o->about_flag || o->key_flag || o->urgency_flag)
+            return fail("setup takes only --project, --lane, --repository, --agents, --store and --json", 2);
+        if (o->dup_setup_opt) return fail("duplicate setup option", 2);
+        if (o->count != 2 || o->extra_words) return fail("setup needs one folder", 2);
+        if (!o->project_flag || !o->lane_flag) return fail("setup needs --project and --lane", 2);
+        return setup_add_command(o);
     }
+    if (o->project_flag || o->repository_flag || o->agents_flag)
+        return fail("--project, --repository and --agents are only for setup", 2);
     if (o->since_flag && !same(command, "feed")) return fail("--since is only for feed", 2);
     if (o->check_flag && !same(command, "setup")) return fail("--check is only for setup", 2);
     if (same(command, "version")) { /* first: a version reads no folder and no store, and announces nothing */

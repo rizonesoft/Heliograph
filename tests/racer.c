@@ -300,6 +300,27 @@ static void add_hold_counts(text *t) {
     if (plat_holds_given_up) add(t, " (last given up: "), add_hold_of(t, plat_given_up_error, plat_given_up_tries, plat_given_up_ms), add(t, ")");
 }
 
+typedef struct {
+    pause_ctx base;
+    const char *stage;
+    int target_hit;
+    int seen;
+} setup_pause_ctx;
+
+static void on_setup_pause_nth(void *user, const char *stage) {
+    setup_pause_ctx *ctx = (setup_pause_ctx *)user;
+    if (!ctx->stage || !same(stage, ctx->stage)) return;
+    ctx->seen++;
+    if (ctx->target_hit <= 1 || ctx->seen == ctx->target_hit) on_pause(&ctx->base, stage);
+}
+
+static int parse_small_int(const char *s) {
+    int v = 0;
+    if (!s) return 0;
+    while (*s >= '0' && *s <= '9') v = v * 10 + (*s++ - '0');
+    return v;
+}
+
 int racer(int count, char **args) {
     if (count >= 3 && same(args[1], "--remove")) return (int)p_remove(args[2]);
     /* --hold-probe <root> <rel>...: one p_dir_open of each <rel> under <root>, in one process; prints
@@ -1230,6 +1251,35 @@ int racer(int count, char **args) {
         pause_ctx ctx = {args[3], args[2], false};
         int code = helio_paused(count - 3, args + 3, on_pause, &ctx);
         if (ctx.timed_out) return p_error("racer: a pause timed out before the test resumed it\n"), PAUSE_TIMED_OUT;
+        return code;
+    }
+    /* --setup-cli [--stop-after N] [--fail-flush-write N] [--pause STAGE DIR N] -- <helio args...> */
+    if (count >= 3 && same(args[1], "--setup-cli")) {
+        int i = 2;
+        int stop_after = 0, fail_flush = 0, pause_hit = 0;
+        const char *pstage = NULL, *pdir = NULL;
+        while (i < count && !same(args[i], "--")) {
+            if (same(args[i], "--stop-after") && i + 1 < count) {
+                stop_after = parse_small_int(args[++i]); i++;
+            } else if (same(args[i], "--fail-flush-write") && i + 1 < count) {
+                fail_flush = parse_small_int(args[++i]); i++;
+            } else if (same(args[i], "--pause") && i + 3 < count) {
+                pstage = args[++i]; pdir = args[++i];
+                pause_hit = parse_small_int(args[++i]); i++;
+            } else return 2;
+        }
+        if (i >= count || !same(args[i], "--") || i + 1 >= count) return 2;
+        int cli_start = i + 1;
+        wiring_stop_after_writes = stop_after;
+        wiring_fail_flush_on_write = fail_flush;
+        setup_pause_ctx sctx = { { pdir, pstage, false }, pstage, pause_hit, 0 };
+        int code = (pstage && pdir)
+            ? helio_paused(count - cli_start, args + cli_start, on_setup_pause_nth, &sctx)
+            : helio_paused(count - cli_start, args + cli_start, NULL, NULL);
+        wiring_stop_after_writes = 0;
+        wiring_fail_flush_on_write = 0;
+        plat_fail_write_flush = 0;
+        if (sctx.base.timed_out) return p_error("racer: a pause timed out before the test resumed it\n"), PAUSE_TIMED_OUT;
         return code;
     }
     char *data = NULL;

@@ -23,12 +23,17 @@ static const char *next_line(const char *at) {
     return *at ? at + 1 : at;
 }
 
-static bool pair_ok(const char *project, const char *lane) {
+bool place_pair_ok(const char *project, const char *lane) {
+    if (!project || !*project || !lane || !*lane) return false;
     text whole = {0};
     add(&whole, project), add(&whole, "/"), add(&whole, lane);
     bool good = !whole.failed && address_ok(whole.data, false);
     text_free(&whole);
     return good;
+}
+
+static bool pair_ok(const char *project, const char *lane) {
+    return place_pair_ok(project, lane);
 }
 
 static void copy_str(char *to, size_t room, const char *from) {

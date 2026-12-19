@@ -90,6 +90,7 @@ helio lanes                                             the operator's lane list
 helio feed [--since <us>]                               the operator's change feed since a cursor
 helio version                                           the program's version and wiring version
 helio setup --check <folder>                            check how a folder is wired (read-only)
+helio setup <folder> --project <project> --lane <lane>   add missing Heliograph wiring to a folder
 helio help                                              the command list
 ```
 
@@ -105,9 +106,9 @@ Options:
 --session <my-session>                    which session is calling
 --for-session <target-session>            limits a sent message to one session
 --all                                     everything, not only what is new
---kind <request|handoff> --lane <lane>    for take without an id only: the next job, as that lane
+--kind <request|handoff> --lane <lane>    for take without an id (and --lane for setup)
 --since <us>                              for feed only: changes newer than this microsecond cursor
---check                                   for setup only: read-only check of a folder's wiring
+--check --project <project> --repository <name> --agents <list>  for setup only: check or add wiring
 --json                                    one JSON value
 --                                        end of options
 ```
