@@ -60,6 +60,7 @@ title: "TODO-02 -- Console feeds and setup in the engine"
 | 17 | §17 | Claude Code mod: wake on new work and message pane | §16 | [x] |
 | 18 | §18 | Job taken over from an ended session of the same lane | -- | [ ] |
 | 19 | §19 | Windows launcher that does not run its arguments | -- | [x] |
+| 20 | §20 | Windows reads of a large store under WSL in seconds | -- | [ ] |
 
 ## 1. Program and wiring version command
 
@@ -637,6 +638,34 @@ Found 2026-12-19 while building §17. On Windows a session reaches Heliograph th
 
 > **Verified:** 2026-12-20 | §19 | 7dbbf7d5675a94367f8c9235e246b41ad2a1c6eb
 > **Review:** `docs/reviews/d01-t02-s19.json`
+
+## 20. Windows reads of a large store under WSL in seconds
+
+Found 2026-12-20 while enabling the mod of §17 on Windows. The default store is reached from Windows over `\\wsl.localhost`, and `fill_inbox` in `engine/helio.c` opens the messages one by one. Measured on the live store (5,029 files in `messages/`, 1,809 messages) with WSL busy with other work (load about 6): `helio inbox` took 34 to 64 s on Windows and 0.035 s in WSL; the program before §19 took 25 s, so §19 did not cause it; listing the folder took 40 ms and reading 200 files 1,291 ms, about 6.5 ms each. A window opened on Windows with the mod was not woken within 35 s, and `helio wait --timeout 45` was still running when it was stopped after 70 s, because one read outlasts the limit. §16 measured a read of the live store at 37 ms in WSL only. Until this ships the mod stays off for Windows sessions.
+
+A message, once posted, is never changed, so a Windows reader needs each one over the share once: the design is a cache of the files that are written once, in the user's local folder, checked against the folder listing. Which files qualify is settled from `engine/store.c` before the plan review; a file that can change is read every time.
+
+**Phase:** 5
+**Needs:** windows-host
+**Surface:** no
+**Threat model:** Platforms: Windows 11 native `helio` on a store under `\\wsl.localhost`; WSL and stores on a local disk keep their present reads. Concurrent writers: several Windows sessions filling one cache at once while WSL sessions post, take, finish and archive. Hostile or special filesystem objects: a cache folder that is a link or junction, and a cached file that is cut short, edited or of another store; the store stays the truth and a doubtful entry is read again from it. Input origin: message text from other agents, kept as bytes and never started.
+
+**Build order:**
+
+1. Measure where the time goes, file kind by file kind. Done when: the section quotes the count and the time of each kind on a copy of the live store over the share.
+2. Read each unchanging file once. Done when: the second `helio inbox` on Windows over that copy takes under 2 s.
+3. Turn the mod on for Windows. Done when: an ordinary Windows window on the live store is woken for a new message within 10 s.
+
+- [ ] List the kinds of file in `messages/` with the calls in `engine/store.c` that write, replace or remove each. Done when: this section names every kind as written once or changeable, with `file:line` for each. Cheaper substitute: assuming that every file is written once.
+- [ ] Keep the files that are written once in a cache under `%LOCALAPPDATA%\Heliograph`, keyed by the store's path, the file's name and its size, behind `engine/plat.h` and `src/plat_windows.c`. Done when: `ShareCache.test_second_read` finds no open of a cached message on the second `helio inbox`, and the same output with the cache on, off and deleted. Cheaper substitute: keeping whole inbox answers, which go stale.
+- [ ] Write a cache entry to a temporary file and rename it into place, and treat every cache failure as no cache. Done when: `ShareCache.test_failures` proves the right inbox with a full disk, a read-only folder, a junction in its place, a cut short entry, an entry of another store and two programs filling it at once. Cheaper substitute: none.
+- [ ] Drop entries whose file left the store. Done when: `ShareCache.test_archived` archives a job and finds its entries gone after the next read. Cheaper substitute: a cache that only grows.
+- [ ] Hold `helio wait` to its limit in `wait_for_work`: a read in progress ends at `--timeout`. Done when: `ShareCache.test_wait_limit` finds a wait with a 1 s limit over a slow store back within 3 s with exit 1. Cheaper substitute: checking the time only between reads, as now.
+- [ ] Measure again on the live store from Windows with an empty and a full cache, and state both in `README.md` and `docs/specs/2026-11-23-heliograph-design.md`. Done when: a second `helio inbox` takes under 2 s and `DocsMatchProgram` passes. Cheaper substitute: a measurement on a local disk.
+- [ ] Enable the mod on Windows with `claude plugin enable heliograph@heliograph` and wake one ordinary window on the live store. Done when: `docs/phase-runs/` holds the times of the message and of its receipt in `given/`, at most 10 s apart. Cheaper substitute: a window on a scratch store, which hid this fault in §17.
+- [ ] Commit: `store: a Windows reader takes each unchanging message over the WSL share once`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` and `python3 ../SDK/tools/prove.py .` exit 0, `ShareCache` fails when a cached file is trusted without its size and store, and a second `helio inbox` from Windows on the live store takes under 2 s.
 
 ## Verification
 
