@@ -1,0 +1,117 @@
+{
+  "ref": "D01 T02 \u00a710",
+  "title": "Contained, conflict-safe wiring writes",
+  "implementation_sha": "2454d5fdd3c46cab1f6f61bb93422534e4defd10",
+  "date": "2026-12-19",
+  "reviews": [
+    {
+      "round": 1,
+      "report": "docs/reviews/01-heliograph/D01-T02-s10.md",
+      "verdict": "fixed",
+      "writer_model": "gemini-4-neon-medium"
+    }
+  ],
+  "checks": [
+    "app_build.py + prove.py (WSL 409/409, Windows 409/409 on 8b06153) + SetupWrites (WSL 3 ok/1 skip, Windows 4/4 on a396bea)"
+  ],
+  "completion": {
+    "report": "docs/reviews/01-heliograph/D01-T02-s10.md",
+    "verdict": "reconciled",
+    "candidate": "2454d5fdd3c46cab1f6f61bb93422534e4defd10",
+    "reviewer": "astra",
+    "model": "gpt-6.3-astra",
+    "filed": [],
+    "writer_model": "gemini-4-neon-medium"
+  },
+  "rounds_spent": 1,
+  "round_cap": 33,
+  "plan": {
+    "report": "docs/reviews/01-heliograph/D01-T02-s10.md",
+    "candidate": "8a02235d7d4912cccb928daf7eb95c304dd50951",
+    "reviewer": "astra",
+    "model": "gpt-6.3-astra",
+    "effort": "medium",
+    "lenses": [
+      "plan"
+    ],
+    "writer_model": "gemini-4-neon-medium"
+  },
+  "schedule_sha": "8a02235d7d4912cccb928daf7eb95c304dd50951",
+  "schedule": {
+    "policy": "three-pass",
+    "pass_cap": 33,
+    "blocking": [
+      "P1",
+      "P2"
+    ],
+    "finding_classes": true,
+    "recurrence_cap": 3,
+    "replan_cap": 2,
+    "threat_model": true,
+    "plan": {
+      "effort": "medium",
+      "lenses": [
+        "plan"
+      ]
+    },
+    "rounds": [
+      {
+        "effort": "medium",
+        "lenses": [
+          "adversarial",
+          "integration",
+          "source-defect",
+          "consistency",
+          "quality",
+          "optimization",
+          "design"
+        ]
+      }
+    ],
+    "completion": {
+      "effort": "low",
+      "lenses": [
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "reconciliation": {
+      "effort": "low",
+      "lenses": [
+        "adversarial",
+        "integration",
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "lenses": {
+      "thread-safety": "Which state is reached from two threads (UI, worker, callback, timer) without one lock or atomic owning it, and which lock order, wait, cancellation or teardown can deadlock or run after its owner is gone?",
+      "memory-safety": "Which pointer, reference, view, handle or iterator can outlive what it refers to, and which size, index or cast is trusted unchecked?"
+    }
+  },
+  "passes_spent": 7,
+  "pass_cap": 33,
+  "writer_model": "gemini-4-neon-medium",
+  "reconciliations": [
+    {
+      "run": "2026-12-19T07:48:47Z",
+      "candidate": "01ec46d9b77990ce0a580ef47c6e5caf9ed7c8e2",
+      "writer_model": "gemini-4-neon-medium"
+    },
+    {
+      "run": "2026-12-19T07:51:22Z",
+      "candidate": "f795967c91db262271325d2ba2af48e14e68cb2c",
+      "writer_model": "gemini-4-neon-medium"
+    },
+    {
+      "run": "2026-12-19T07:55:17Z",
+      "candidate": "74d2063e0eb45a8fa7319e7389acb9dae5107bae",
+      "writer_model": "gemini-4-neon-medium"
+    },
+    {
+      "run": "2026-12-19T07:57:21Z",
+      "candidate": "2454d5fdd3c46cab1f6f61bb93422534e4defd10",
+      "writer_model": "gemini-4-neon-medium"
+    }
+  ]
+}

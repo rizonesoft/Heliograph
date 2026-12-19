@@ -50,7 +50,7 @@ title: "TODO-02 -- Console feeds and setup in the engine"
 | 7 | §7 | JSON reader with its own check program | -- | [x] |
 | 8 | §8 | Wiring templates and point classifier | §1, §2, §7 | [x] |
 | 9 | §9 | Setup check of a folder | §8 | [x] |
-| 10 | §10 | Contained, conflict-safe wiring writes | §9 | [ ] |
+| 10 | §10 | Contained, conflict-safe wiring writes | §9 | [x] |
 | 11 | §11 | Setup that adds missing wiring | §10 | [ ] |
 | 12 | §12 | Setup upgrade of old wiring | §11 | [ ] |
 | 13 | §13 | Feeds and setup docs reconciled | §4, §6, §12 | [ ] |
@@ -330,9 +330,12 @@ Every file setup writes stays inside the folder and is never written over a chan
 
 - [x] Add `p_contained(const char *folder, const char *path)`, `p_dir_same_child(p_dir *root, const char *rel_dir, p_dir *held)`, and `p_dir_write_checked(...)` to `engine/plat.h`, `src/plat_linux.c`, and `src/plat_windows.c`. Done when: `SetupWrites.test_link_out_of_the_folder_is_refused` exercises both `racer --p-contained` and `racer --wiring-replace` across linked root, linked intermediate (`.claude` pointing outside with existing AND missing leaf, plus link pointing inside the folder), leaf symlink/junction, broken symlink, non-regular target (directory/FIFO), `..` traversal, sibling-prefix directory (`repo2` vs `repo`), Linux held-directory relocation during `before-publish`, and Windows cross-drive/UNC mismatch, comparing complete recursive outside directory inventories before and after on WSL and Windows, and confirms `p_contained` returns true for a missing tail beneath a real parent. Cheaper substitute: checking the path text for `..` or checking only existing-file hashes without full directory inventory.
 - [x] Add `wiring_hash_bytes` (SHA-256 hex via `add_sha256_hex`) and `wiring_replace` in `engine/wiring.h` and `engine/wiring.c` (using held `p_dir_*`, `p_dir_folder` + `p_dir_open_child` for missing `.claude` creation when `expected_hash == NULL`, and `p_dir_write_checked` with `before-publish` pause hook), plus `racer` subcommands (`--p-contained`, `--wiring-hash`, `--wiring-replace`). Done when: `SetupWrites.test_contained_writes_succeed` proves contained creation (including a folder initially lacking `.claude`), unchanged replacement, independent `hashlib.sha256` match, exact byte read-back, and zero temp files; and `SetupWrites.test_concurrent_edit_is_kept` proves concurrent edit during `before-publish` (after temp flush, right before publication), concurrent deletion, late creation against `expected_hash == NULL` (competing bytes survive, `S_REFUSED`, temp cleaned), pre-publication `S_DAMAGED` (`P_TOO_LARGE` > 256 KiB and native Windows `dwShareMode=0` `P_HELD` with `held: true`), and post-publication `P_UNFLUSHED` (`plat_fail_write_flush`, `S_DAMAGED` with persisted bytes verified). Cheaper substitute: atomic replace alone, checking hash only before temp write, or failing every write.
-- [ ] Commit: `wiring: writes stay in the folder and never overwrite a concurrent edit`
+- [x] Commit: `wiring: writes stay in the folder and never overwrite a concurrent edit`
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` and `python3 ../SDK/tools/prove.py .` exit 0, and `SetupWrites.test_concurrent_edit_is_kept` fails when the pre-publish hash verification is removed.
+
+> **Verified:** 2026-12-19 | §10 | 2454d5fdd3c46cab1f6f61bb93422534e4defd10
+> **Review:** `docs/reviews/d01-t02-s10.json`
 
 ## 11. Setup that adds missing wiring
 
