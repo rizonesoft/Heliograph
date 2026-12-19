@@ -59,6 +59,7 @@ title: "TODO-02 -- Console feeds and setup in the engine"
 | 16 | §16 | Blocking inbox wait and session delivery ack | §15 | [ ] |
 | 17 | §17 | Claude Code mod: wake on new work and message pane | §16 | [ ] |
 | 18 | §18 | Job taken over from an ended session of the same lane | -- | [ ] |
+| 19 | §19 | Windows launcher that does not run its arguments | -- | [ ] |
 
 ## 1. Program and wiring version command
 
@@ -513,23 +514,38 @@ Today waking an open Claude window on new Heliograph work requires a 20-second P
 
 Heliograph: 1797643410410305-dfd3b8
 
-Build a small Claude Code plugin in `mods/heliograph/` (`claude --plugin-dir mods/heliograph`) that wakes an open Claude window only when new Heliograph work arrives (via the blocking `helio` wait/ack command from §16, with an environment off-switch so Cadence's existing waking never double-wakes) and provides a message pane showing open jobs first then messages in `helio inbox` order with Take, Done, Refuse, and typed Answer on a person's press, a status line count, and clear damaged/unreadable source reporting without any model calls. Opening a message in the pane is the operator reading it, not the session, so pane inspection never marks an item seen or given for the session.
+A small Claude Code plugin in `mods/heliograph/` (`claude --plugin-dir mods/heliograph`) wakes an open Claude window only when new Heliograph work arrives for it, through `helio wait` and `helio given` of §16, and gives the lane's jobs and messages in a pane with Take, Done, Refuse and a typed Answer. No model calls, and no logic that belongs in `helio`.
+
+**Corrected 2026-12-19:** the section now carries the operator's order of 2026-12-19 (the pane opens only on request, nothing is refreshed while it is closed, nothing at all happens in an unattended or headless session, and a folder without a lane stays quiet) and what was measured on Claude Code 2.1.353: a mod reads what a settings hook put before the model in `prompt.attachment`, and not in `classic.UserPromptSubmit`; `CLAUDE_CODE_SESSION_ATTENDED` is `1` inside this project's own unattended run, so `CONCLAVE_UNATTENDED_RUN` is checked as well; and on Windows `helio` is the launcher `helio.cmd`, whose `%*` ran a command hidden in a message subject, so no text a person or another agent wrote may be an argument.
+
+**Design.** The wake prompt names the new IDs and never the messages: the project's `helio hook claude` brings those with that same prompt, so each is told once. After the prompt is in, the mod records exactly those receipts. IDs the hook brought with any other prompt are recorded too, so the hook does not repeat them and they wake nothing. Work that arrives during a turn waits for its end and is checked again. Reading in the pane is the person reading: it marks nothing seen or given. The pane has no refresh timer, because every read of the inbox is a sign of life of the session and an idle window must not pass for a live taker.
 
 **Phase:** 5
 **Needs:** none
 **Surface:** no
-**Threat model:** Platforms: Claude Code 2.1.351+ plugin runtime (`mods/heliograph/.claude-plugin/plugin.json`, `mods/heliograph/hooks/hooks.json`, `mods/heliograph/hooks/register.tsx`). Untrusted message text from other sessions is rendered strictly as plain text, never as an instruction or approval; actions (`take`, `done`, `refuse`, `answer`) run only on an explicit user press; child `helio` processes and timers terminate cleanly when the window closes so nothing leaks with time or open windows; unreadable or missing lane/store state is surfaced in the pane and never shown as "all clear"; and Codex and Antigravity never depend on the mod.
+**Threat model:** Platforms: Claude Code 2.1.351 and later in a terminal on Linux/WSL and Windows (`mods/heliograph/.claude-plugin/plugin.json`, `hooks/hooks.json`, `hooks/register.tsx`, `types/index.d.ts`), with the installed `helio` or one that is missing or too old. Concurrent activity: several windows of one lane, a turn running when work arrives, the hook and the wait telling the same message, `/clear`, a reload of the mod and a window closed at any point. Hostile input: subjects, bodies, senders and errors written by other agents are drawn as text without control characters, never reach a command line and are never an approval; IDs are checked before use. Processes: one `helio wait` per window, ended by the window, a reload or its own timeout; no timer. Actions (`take`, `done`, `refuse`, `answer`) run on a press alone.
 
 **Build order:**
 
-1. Load the `plugin-authoring` skill and inspect `/home/derickpayne/cadence/mods/cadence` (structure and review lessons only, no Cadence-specific code), then implement `mods/heliograph/` using `helio` JSON output and §16's wait/ack command. Done when: `claude plugin validate` and `claude plugin test` pass.
-2. Verify waking off-switch, ack-after-submit, pane actions, unreadable-source display, and child-process cleanup in `mods/heliograph/*.test.tsx`, plus one real attended window trial. Done when: all plugin tests pass and the attended trial is recorded before answering `cadence/oliver-grant` with the shipping commit.
+1. Build `mods/heliograph/` and its tests. Done when: `claude plugin validate` and `claude plugin test` pass.
+2. Run it in a real window against a scratch store. Done when: a wake, the pane and each press are seen working and no `helio wait` is left after the window closes.
+3. Offer it from this repository and document it. Done when: the marketplace file validates and the README says what it does, where it does nothing and how to turn the waking off.
 
-- [ ] Create `mods/heliograph/` (`.claude-plugin/plugin.json`, `hooks/hooks.json`, `hooks/register.tsx`, `tsconfig.json`, and `heliograph.test.tsx`) that resolves the lane via `helio` (`HELIO_AS` else `helio.conf`, reporting cleanly and doing nothing when neither is set), wakes an open window only on new work using §16's blocking wait and ack-after-submit (disabled when `HELIO_MOD_NO_WAKE=1` so Cadence never double-wakes), renders the lane's open jobs first then messages in `helio inbox` order with a status-line count, shows full message text on press without marking it seen for the session, supports Take, Done, Refuse, and typed Answer on press only, surfaces unreadable/damaged sources in the pane, and tears down all timers and child processes on window close. Done when: `claude plugin validate mods/heliograph` and `claude plugin test mods/heliograph` pass with tests covering ack-after-submit, off-switch, pane actions, read-without-marking-seen, unreadable source display, and child teardown. Cheaper substitute: polling `helio inbox` on a timer in JavaScript instead of §16's blocking wait, or swallowing errors into an empty "all clear" pane.
-- [ ] Run one real attended Claude Code window trial (`claude --plugin-dir mods/heliograph`), record the result and any design adjustments made, and answer `cadence/oliver-grant` (`1797643410410305-dfd3b8`) with the commit and note that pane inspection does not mark items seen for the session. Done when: the attended trial passes and `1797643410410305-dfd3b8` is closed with `helio done`. Cheaper substitute: none.
+- [ ] Add `mods/heliograph/.claude-plugin/plugin.json`, `hooks/hooks.json`, `types/index.d.ts` and `tsconfig.json`. Done when: `claude plugin validate mods/heliograph` exits 0 and `tsc -p mods/heliograph` with the engine's types finds nothing. Cheaper substitute: none.
+- [ ] Start nothing in a session no person opened, in `session.start` of `hooks/register.tsx`: no interactive surface, `CLAUDE_CODE_SESSION_ATTENDED=0`, attendance that cannot be read, or `CONCLAVE_UNATTENDED_RUN`. Done when: three tests in `heliograph.test.tsx` find no command, process, status line or pane. Cheaper substitute: hiding the pane while the wait runs.
+- [ ] Wake the window with `watch` and `hand` in `hooks/register.tsx`: `helio wait --json --since <window start>`, one prompt naming the IDs once no turn runs, then `helio given` with the receipts; a prompt that did not enter or a record that failed is tried again after 5 minutes. Done when: tests prove the order prompt then record, no record for a refused prompt, the same work coming back, work that arrives during a turn held until its end, and a released job told again. Cheaper substitute: recording before the prompt, or polling `helio inbox` on a timer.
+- [ ] Record what the hook told in `prompt.attachment` of `hooks/register.tsx`, for the main conversation and a settings hook's own text alone. Done when: tests prove the ID recorded once, no wake for it, and nothing taken from a subagent's reading or the engine's text. Cheaper substitute: filtering the hook's text.
+- [ ] Turn the waking off with `HELIO_MOD_NO_WAKE=1` and keep the pane. Done when: a test finds no `helio wait` and the pane says that waking is off. Cheaper substitute: none.
+- [ ] Open and close the pane with `/heliograph` alone, and read the inbox only when it opens, on a press, after a turn and when work arrives while it is open. Done when: tests find a new window with no pane and no read, and no read after the pane closes. Cheaper substitute: a refresh timer.
+- [ ] Draw the list in `helio inbox` order with a status line count, and a message in full on a press, its long body through `helio inbox --all --json`. Done when: a test on the terminal and desktop surfaces reads the order and the whole body and finds neither `helio show` nor `helio given` called. Cheaper substitute: `helio show`, which marks it seen.
+- [ ] Run Take, Done, Refuse and Answer on a press, with typed text on standard input alone, an answer sent before Done or Refuse when something was typed and never twice, and a refusal of `helio` shown beside the message. Done when: a test presses each with the text `" & whoami & "` in the subject and the field and finds it in no argument. Cheaper substitute: passing the text as the note or subject.
+- [ ] Say why in the pane when there is no lane, no `helio`, one too old, or a store that cannot be read, and never draw an empty inbox for it; stay silent outside the pane. Done when: tests cover each. Cheaper substitute: an empty list.
+- [ ] Start over at `/clear` and keep the window's start time over a reload. Done when: a test sees the old wait ended, the new one ask from the time of `/clear`, and the same ID recorded for the new session. Cheaper substitute: none.
+- [ ] Write `mods/heliograph/README.md`, the repository's `.claude-plugin/marketplace.json`, and a paragraph in `README.md`. Done when: `claude plugin validate .` passes for the marketplace and `DocsMatchProgram` still passes. Cheaper substitute: none.
+- [ ] Run the mod in a real Claude window in tmux with a scratch store and the project's hook. Done when: the run file quotes the calls of a wake, a second wake, Take, Done with an answer, and no wait left after the window closed. Cheaper substitute: the test kit alone.
 - [ ] Commit: `mod: Claude Code waking and message pane plugin`
 
-**Test checkpoint:** `claude plugin validate mods/heliograph` and `claude plugin test mods/heliograph` exit 0, and `python3 ../SDK/tools/app_build.py .` exits 0 with zero dependency on the mod from Codex or Antigravity.
+**Test checkpoint:** `claude plugin validate mods/heliograph`, `claude plugin test mods/heliograph` and `python3 ../SDK/tools/app_build.py .` exit 0, with no dependency on the mod from Codex, Antigravity or `helio`.
 
 ## 18. Job taken over from an ended session of the same lane
 
@@ -560,6 +576,28 @@ A session of the same lane may take over a job whose taker is gone, as an explic
 - [ ] Commit: `jobs: take over a job whose taker session has ended`
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` and `python3 ../SDK/tools/prove.py .` exit 0, and `TakeOver` fails if a live taker's job can be taken over or if two takeovers of one job both succeed.
+
+## 19. Windows launcher that does not run its arguments
+
+Found 2026-12-19 while building §17. On Windows a session reaches Heliograph through `helio.cmd` (written by `tools/win_install.py`), which passes its words on with `%*`. cmd.exe reads them a second time there: `helio ask x/b --as x/a -- '" & whoami & "'`, started without a shell by a program that quotes for cmd.exe, ran `whoami`. Any Windows program that puts text another agent wrote (a subject, a note) on a `helio` command line can be made to run a command by it. The Claude Code mod is safe, because it puts no such text in an argument; other callers are not.
+
+**Phase:** 5
+**Needs:** windows-host
+**Surface:** no
+**Threat model:** Platforms: Windows 11 with cmd.exe, PowerShell 7, Git Bash and programs that start `helio` without a shell (Python, Node), installed from WSL. Hostile input: any argument, with quotes, `&`, `|`, `%NAME%`, `!`, `^` and a trailing backslash. Concurrent writers: an install while a caller runs. Files outside the repository: the program folder under `%LOCALAPPDATA%` and the user's Path, with the installer's existing lock, ownership check, restart record and `--back`. Input origin: messages of other agents.
+
+**Build order:**
+
+1. Let `helio.exe` find its default store without a launcher. Done when: `helio.exe inbox` run from the program folder reads the installed store.
+2. Put the folder of `helio.exe` on the Path and stop writing `helio.cmd`. Done when: every way of starting `helio` runs the program itself.
+
+- [ ] Read the default store from a file the installer writes beside `helio.exe` when neither `--store`, `HELIO_STORE` nor `HELIO_DEFAULT_STORE` names one, in `engine/helio.c` and `src/plat_windows.c`. Done when: a test on Windows runs the program with no variable set and reads the store the file names, and a missing or damaged file says so. Cheaper substitute: a fixed path in the program.
+- [ ] Install `helio.exe` where the Path finds it before any launcher, and remove the installer's own `helio.cmd`, in `tools/win_install.py`, with `--back`, `--remove` and `--status` covering the new layout. Done when: `tests/test_install.py` installs over the present layout, rolls back to it and removes it. Cheaper substitute: escaping inside `helio.cmd`, which cmd.exe undoes when it expands `%*`.
+- [ ] Prove every caller with hostile arguments. Done when: a Windows test starts `helio` from Python without a shell, from cmd.exe, PowerShell and Git Bash with the five patterns above and reads each subject back unchanged, with no other process started. Cheaper substitute: testing ordinary subjects.
+- [ ] Update `README.md` and `docs/specs/2026-11-23-heliograph-design.md` for the new layout. Done when: `DocsMatchProgram` passes. Cheaper substitute: none.
+- [ ] Commit: `install: helio.exe itself on the Windows Path, no command launcher`
+
+**Test checkpoint:** `python3 ../SDK/tools/prove.py .` exits 0, and the hostile-argument test fails with the present `helio.cmd`.
 
 ## Verification
 
