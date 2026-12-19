@@ -165,7 +165,8 @@ async function look($: EngineInterface) {
     const at = new Date(await $.clock.now()).toTimeString().slice(0, 5)
     await update($, view, () => ({ at, reply, all }))
     await update($, trouble, () => (ran.exitCode > 1 ? problem(ran.stdout, ran.stderr, ran.exitCode) : ''))
-    if (run.paneUp) $.ui.status(`${count(reply.messages) || 'nothing waits'}`)
+    const waits = count(reply.messages)
+    if (run.paneUp) $.ui.status(ran.exitCode > 1 ? ['the inbox cannot be read in full', waits].filter(Boolean).join(', ') : waits || 'nothing waits')
   } catch (error) {
     if (asked !== run.asked) return
     // Never an empty list: what was read before is dropped, and the pane says why.
@@ -241,7 +242,6 @@ async function hand($: EngineInterface, all: readonly HelioMessage[], turn: numb
     if (run.busy) {
       // By the end of the turn the hook may have told it, or another session taken it: helio wait is asked again.
       await idle()
-      if (!run.paneUp) $.ui.status(undefined)
       return true
     }
     for (const m of rows) run.handing.add(receipt(m))
@@ -252,13 +252,13 @@ async function hand($: EngineInterface, all: readonly HelioMessage[], turn: numb
     for (const m of in_) run.told.add(receipt(m))
     if (in_.length > 0 && !(await given($, in_.map(receipt), env))) throw new Error('helio could not record what this window was given')
     if (in_.length < rows.length) throw new Error('the prompt was changed on its way in, and did not name all of them')
-    if (!run.paneUp) $.ui.status(undefined)
     return true
   } catch (error) {
     await update($, waking, () => `Waking: ${failed(error)}. Trying again every 5 minutes.`)
     return false
   } finally {
     run.handing.clear()
+    if (!run.paneUp) $.ui.status(undefined) // told, or said in the pane why not: an arrival is never left standing
   }
 }
 

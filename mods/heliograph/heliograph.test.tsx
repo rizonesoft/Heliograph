@@ -303,6 +303,7 @@ test('a window that cannot take the prompt records nothing, and the work comes b
   await $.session.start(START)
   await clock.settle()
   expect([w.order, calls(w, 'given').length]).toEqual([[], 0])
+  expect(w.lines.slice(-2)).toEqual(['1 message arrived', undefined]) // no arrival is left standing
   refuse = false
   await clock.advance(300_000)
   expect(w.order).toEqual(['prompt', `given ${NOTE}@0`])
@@ -363,6 +364,7 @@ test('work the hook told already only needs its record; a job released since is 
   await $.session.start(START)
   await clock.settle()
   expect(w.prompts.length).toBe(1) // told, but not recorded
+  expect(w.lines.at(-1)).toBeUndefined()
   fail = false
   await clock.advance(300_000)
   // NOTE came back: no second prompt. Then the job, and the job again after another session released it.
@@ -412,6 +414,7 @@ test('a store that cannot be read is said and tried again, never shown as empty'
   await $.command.run({ command: 'heliograph', args: '' } as never)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await ui.find({ type: 'Text', text: /cannot be read/ }))?.text).toContain('something here is damaged')
+  expect(w.lines.at(-1)).toBe('the inbox cannot be read in full') // and not that nothing waits
   expect(await ui.find({ type: 'Text', text: /Nothing waits/ })).toBeUndefined()
   await ui.unmount()
 })
