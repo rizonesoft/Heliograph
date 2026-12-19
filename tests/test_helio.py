@@ -18921,29 +18921,32 @@ class SetupWrites(Base):
         put(outside_settings, '{"secret":"keep"}\n')
         outside_agents = outside / "AGENTS.md"
         put(outside_agents, "# Outside\n")
-        snap_outside = self._inventory(outside)
 
         repo = self.store / "repo"
         repo.mkdir()
         sibling = self.store / "repo2"
         sibling.mkdir()
         put(sibling / "AGENTS.md", "# Sibling\n")
-        snap_sibling = self._inventory(sibling)
 
-        # Sibling prefix and .. traversal refused by both p_contained and wiring_replace.
-        self.assertFalse(self._contained(repo, sibling / "AGENTS.md"))
-        self.assertFalse(self._contained(repo, repo / ".." / "outside_dir" / "settings.json"))
-        self.assertFalse(self._contained(repo, repo / ".claude" / ".." / ".." / "outside_dir" / "settings.json"))
-        for bad_rel in ("../outside_dir/settings.json", "../repo2/AGENTS.md", ".claude/../../outside_dir/settings.json", "/etc/passwd"):
-            rc, res = self._replace(repo, bad_rel, None, b"bad\n")
-            self.assertEqual(rc, 2, (bad_rel, res))
-            self.assertEqual(res["status"], "refused")
-
-        # Internal link (.claude -> internal_target inside repo) refused with internal target unchanged.
         internal_target = repo / "internal_target"
         internal_target.mkdir()
         put(internal_target / "settings.json", '{"internal":true}\n')
-        snap_internal = self._inventory(internal_target)
+
+        def assert_refused_outside(root_dir, target_path, replace_arg, expected_hash, *extra_watched):
+            watched = (outside, sibling, *extra_watched)
+            before = [(d, self._inventory(d)) for d in watched]
+            self.assertFalse(self._contained(root_dir, target_path), (root_dir, target_path))
+            rc, res = self._replace(root_dir, replace_arg, expected_hash, b"pwn\n")
+            self.assertEqual(rc, 2, (replace_arg, res))
+            self.assertEqual(res["status"], "refused", (replace_arg, res))
+            for d, snap in before:
+                self.assertEqual(self._inventory(d), snap, (replace_arg, d))
+
+        # Sibling prefix, .. traversal, and absolute outside path refused with unchanged inventories.
+        assert_refused_outside(repo, sibling / "AGENTS.md", "../repo2/AGENTS.md", None)
+        assert_refused_outside(repo, repo / ".." / "outside_dir" / "settings.json", "../outside_dir/settings.json", None)
+        assert_refused_outside(repo, repo / ".claude" / ".." / ".." / "outside_dir" / "settings.json", ".claude/../../outside_dir/settings.json", None)
+        assert_refused_outside(repo, outside_settings, "/etc/passwd", None)
 
         # Non-regular target: directory in place of settings.json.
         dir_repo = self.store / "dir_target_repo"
@@ -18956,39 +18959,26 @@ class SetupWrites(Base):
             # Linked root refused.
             root_link = self.store / "root_link"
             root_link.symlink_to(outside)
-            self.assertFalse(self._contained(root_link, root_link / "settings.json"))
-            rc, res = self._replace(root_link, "new.json", None, b"{}\n")
-            self.assertEqual(rc, 2, res)
+            assert_refused_outside(root_link, root_link / "settings.json", "new.json", None)
 
             # .claude symlink pointing outside: both existing and missing destination refused.
             (repo / ".claude").symlink_to(outside)
-            self.assertFalse(self._contained(repo, repo / ".claude" / "settings.json"))
-            self.assertFalse(self._contained(repo, repo / ".claude" / "missing.json"))
-            rc, res = self._replace(repo, ".claude/settings.json", self._sha256(outside_settings.read_bytes()), b"pwn\n")
-            self.assertEqual(rc, 2, res)
-            rc, res = self._replace(repo, ".claude/missing.json", None, b"pwn\n")
-            self.assertEqual(rc, 2, res)
+            assert_refused_outside(repo, repo / ".claude" / "settings.json", ".claude/settings.json", self._sha256(outside_settings.read_bytes()))
+            assert_refused_outside(repo, repo / ".claude" / "missing.json", ".claude/missing.json", None)
             (repo / ".claude").unlink()
 
             # .claude symlink pointing inside repo refused; internal target unchanged.
             (repo / ".claude").symlink_to(internal_target)
-            self.assertFalse(self._contained(repo, repo / ".claude" / "settings.json"))
-            rc, res = self._replace(repo, ".claude/settings.json", self._sha256((internal_target / "settings.json").read_bytes()), b"pwn\n")
-            self.assertEqual(rc, 2, res)
-            self.assertEqual(self._inventory(internal_target), snap_internal)
+            assert_refused_outside(repo, repo / ".claude" / "settings.json", ".claude/settings.json", self._sha256((internal_target / "settings.json").read_bytes()), internal_target)
             (repo / ".claude").unlink()
 
             # Leaf symlink and broken symlink refused.
             (repo / "AGENTS.md").symlink_to(outside_agents)
-            self.assertFalse(self._contained(repo, repo / "AGENTS.md"))
-            rc, res = self._replace(repo, "AGENTS.md", self._sha256(outside_agents.read_bytes()), b"pwn\n")
-            self.assertEqual(rc, 2, res)
+            assert_refused_outside(repo, repo / "AGENTS.md", "AGENTS.md", self._sha256(outside_agents.read_bytes()))
             (repo / "AGENTS.md").unlink()
 
             (repo / "broken.md").symlink_to(outside / "does_not_exist.md")
-            self.assertFalse(self._contained(repo, repo / "broken.md"))
-            rc, res = self._replace(repo, "broken.md", None, b"pwn\n")
-            self.assertEqual(rc, 2, res)
+            assert_refused_outside(repo, repo / "broken.md", "broken.md", None)
             (repo / "broken.md").unlink()
 
             # FIFO target refused immediately without blocking.
@@ -19038,53 +19028,39 @@ class SetupWrites(Base):
                         (self.store / fn).unlink(missing_ok=True)
                     shutil.rmtree(moved_dest, ignore_errors=True)
         else:
-            # Windows junctions: root junction, .claude junction outside (existing & missing), .claude junction inside.
+            # Windows junctions: root, intermediate outside (existing & missing), intermediate inside, leaf, broken leaf.
             root_junc = self.store / "win_root_junc"
             subprocess.run(["cmd", "/c", "mklink", "/J", str(root_junc), str(outside)], check=True, capture_output=True)
             try:
-                self.assertFalse(self._contained(root_junc, root_junc / "settings.json"))
-                rc, res = self._replace(root_junc, "new.json", None, b"{}\n")
-                self.assertEqual(rc, 2, res)
+                assert_refused_outside(root_junc, root_junc / "settings.json", "new.json", None)
             finally:
                 subprocess.run(["cmd", "/c", "rmdir", str(root_junc)], capture_output=True)
 
             cl_junc = repo / ".claude"
             subprocess.run(["cmd", "/c", "mklink", "/J", str(cl_junc), str(outside)], check=True, capture_output=True)
             try:
-                self.assertFalse(self._contained(repo, cl_junc / "settings.json"))
-                self.assertFalse(self._contained(repo, cl_junc / "missing.json"))
-                rc, res = self._replace(repo, ".claude/settings.json", self._sha256(outside_settings.read_bytes()), b"pwn\n")
-                self.assertEqual(rc, 2, res)
-                rc, res = self._replace(repo, ".claude/missing.json", None, b"pwn\n")
-                self.assertEqual(rc, 2, res)
+                assert_refused_outside(repo, cl_junc / "settings.json", ".claude/settings.json", self._sha256(outside_settings.read_bytes()))
+                assert_refused_outside(repo, cl_junc / "missing.json", ".claude/missing.json", None)
             finally:
                 subprocess.run(["cmd", "/c", "rmdir", str(cl_junc)], capture_output=True)
 
             subprocess.run(["cmd", "/c", "mklink", "/J", str(cl_junc), str(internal_target)], check=True, capture_output=True)
             try:
-                self.assertFalse(self._contained(repo, cl_junc / "settings.json"))
-                rc, res = self._replace(repo, ".claude/settings.json", self._sha256((internal_target / "settings.json").read_bytes()), b"pwn\n")
-                self.assertEqual(rc, 2, res)
-                self.assertEqual(self._inventory(internal_target), snap_internal)
+                assert_refused_outside(repo, cl_junc / "settings.json", ".claude/settings.json", self._sha256((internal_target / "settings.json").read_bytes()), internal_target)
             finally:
                 subprocess.run(["cmd", "/c", "rmdir", str(cl_junc)], capture_output=True)
 
-            # Leaf junction and broken junction refused unconditionally on Windows.
             agents_junc = repo / "AGENTS.md"
             subprocess.run(["cmd", "/c", "mklink", "/J", str(agents_junc), str(outside)], check=True, capture_output=True)
             try:
-                self.assertFalse(self._contained(repo, agents_junc))
-                rc, res = self._replace(repo, "AGENTS.md", None, b"pwn\n")
-                self.assertEqual(rc, 2, res)
+                assert_refused_outside(repo, agents_junc, "AGENTS.md", None)
             finally:
                 subprocess.run(["cmd", "/c", "rmdir", str(agents_junc)], capture_output=True)
 
             broken_junc = repo / "broken.md"
             subprocess.run(["cmd", "/c", "mklink", "/J", str(broken_junc), str(outside / "does_not_exist")], check=True, capture_output=True)
             try:
-                self.assertFalse(self._contained(repo, broken_junc))
-                rc, res = self._replace(repo, "broken.md", None, b"pwn\n")
-                self.assertEqual(rc, 2, res)
+                assert_refused_outside(repo, broken_junc, "broken.md", None)
             finally:
                 subprocess.run(["cmd", "/c", "rmdir", str(broken_junc)], capture_output=True)
 
@@ -19101,28 +19077,46 @@ class SetupWrites(Base):
                         raise
                     break
                 try:
-                    self.assertFalse(self._contained(repo, link_path))
-                    rc, res = self._replace(repo, link_name, exp_hash, b"pwn\n")
-                    self.assertEqual(rc, 2, res)
+                    assert_refused_outside(repo, link_path, link_name, exp_hash)
                 finally:
                     link_path.unlink(missing_ok=True)
 
-            # Cross-drive check on Windows (unconditional lexical root mismatch) and UNC mismatch: both p_contained and wiring_replace.
-            other_drive = "Z:\\outside" if not str(repo).upper().startswith("Z:") else "Y:\\outside"
-            other_drive_file = str(Path(other_drive) / "file.txt")
-            unc_file = "\\\\wsl.localhost\\Ubuntu\\tmp\\file.txt"
-            self.assertFalse(self._contained(repo, other_drive_file))
-            rc, res = self._replace(repo, other_drive_file, None, b"pwn\n")
-            self.assertEqual(rc, 2, res)
-            self.assertEqual(res["status"], "refused")
-            self.assertFalse(self._contained(repo, unc_file))
-            rc, res = self._replace(repo, unc_file, None, b"pwn\n")
-            self.assertEqual(rc, 2, res)
-            self.assertEqual(res["status"], "refused")
+            # Cross-drive target backed by a real subst drive with complete recursive inventory before and after.
+            outside_drive_dir = self.store / "outside_drive"
+            outside_drive_dir.mkdir()
+            put(outside_drive_dir / "keep.txt", "drive-outside\n")
+            repo_drive = str(repo)[0].upper()
+            drive_letter = next(
+                (ch for ch in "ZYXWVUTSRQPONMLKJIHGFE" if ch != repo_drive and not Path(f"{ch}:\\").exists()),
+                None,
+            )
+            self.assertIsNotNone(drive_letter, "no free Windows drive letter for subst cross-drive proof")
+            subprocess.run(["subst", f"{drive_letter}:", str(outside_drive_dir)], check=True, capture_output=True)
+            try:
+                drive_existing = f"{drive_letter}:\\keep.txt"
+                drive_missing = f"{drive_letter}:\\new.txt"
+                assert_refused_outside(repo, drive_existing, drive_existing, None, outside_drive_dir)
+                assert_refused_outside(repo, drive_missing, drive_missing, None, outside_drive_dir)
+            finally:
+                subprocess.run(["subst", f"{drive_letter}:", "/D"], capture_output=True)
 
-        # Complete outside and sibling directory inventories must be unchanged (zero edits, zero new files).
-        self.assertEqual(self._inventory(outside), snap_outside)
-        self.assertEqual(self._inventory(sibling), snap_sibling)
+            # UNC target: on local Windows backed by a real WSL UNC directory with complete recursive inventory; on CI fallback to loopback UNC.
+            if not os.environ.get("GITHUB_ACTIONS"):
+                distros = subprocess.run(["wsl.exe", "-l", "-q"], capture_output=True, timeout=15)
+                self.assertEqual(distros.returncode, 0, distros.stderr)
+                names = [line.strip() for line in distros.stdout.decode("utf-16le", errors="ignore").splitlines() if line.strip()]
+                self.assertTrue(names, "no WSL distro returned by wsl.exe -l -q")
+                unc_outside = Path(f"\\\\wsl.localhost\\{names[0]}\\tmp\\helio_unc_out_{os.getpid()}_{time.time_ns()}")
+                unc_outside.mkdir(parents=True, exist_ok=True)
+                try:
+                    put(unc_outside / "keep.txt", "unc-outside\n")
+                    assert_refused_outside(repo, unc_outside / "keep.txt", str(unc_outside / "keep.txt"), None, unc_outside)
+                    assert_refused_outside(repo, unc_outside / "new.txt", str(unc_outside / "new.txt"), None, unc_outside)
+                finally:
+                    shutil.rmtree(unc_outside, ignore_errors=True)
+            else:
+                unc_file = "\\\\localhost\\nonexistent\\file.txt"
+                assert_refused_outside(repo, unc_file, unc_file, None)
 
     def test_concurrent_edit_is_kept(self):
         repo = self.store / "race_repo"
