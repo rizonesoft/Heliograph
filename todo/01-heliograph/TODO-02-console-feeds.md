@@ -512,6 +512,8 @@ Today waking an open Claude window on new Heliograph work requires a 20-second P
 
 ## 17. Claude Code mod: wake on new work and message pane
 
+> **Started:** 2026-12-19T12:12Z
+
 Heliograph: 1797643410410305-dfd3b8
 
 A small Claude Code plugin in `mods/heliograph/` (`claude --plugin-dir mods/heliograph`) wakes an open Claude window only when new Heliograph work arrives for it, through `helio wait` and `helio given` of §16, and gives the lane's jobs and messages in a pane with Take, Done, Refuse and a typed Answer. No model calls, and no logic that belongs in `helio`.
