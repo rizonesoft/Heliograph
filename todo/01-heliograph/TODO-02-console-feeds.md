@@ -643,6 +643,8 @@ Found 2026-12-19 while building §17. On Windows a session reaches Heliograph th
 
 > **Started:** 2026-12-19T23:06Z
 
+**Corrected 2026-12-20:** re-planned with `todo-graph.py replan`; the build first began at 2026-12-19T23:06Z; its review chain is kept as `docs/reviews/01-heliograph/D01-T02-s20-chain1.md`.
+
 Found 2026-12-20 while enabling the mod of §17 on Windows; the operator ordered the fix the same night. The default store is reached from Windows over `\\wsl.localhost`, and `fill_inbox` in `engine/helio.c` goes through every message once for each of the three urgencies, opening its `.post` each time. Measured on the live store (5,029 files in `messages/`, 1,809 of them posts, 1.8 MB together) with WSL busy with other work (load about 6): one inbox opens 5,437 posts and about 100 other files; `helio inbox` took 34 to 64 s on Windows and 0.035 s in WSL; the program before §19 took 25 s, so §19 did not cause it; listing the folder took 40 ms and reading 200 files 1,291 ms, about 6.5 ms each. A window opened on Windows with the mod was not woken within 35 s, and `helio wait --timeout 45` was still running when it was stopped after 70 s, because one read outlasts the limit. §16 measured a read of the live store at 37 ms in WSL only. Until this ships the mod stays off for Windows sessions.
 
 **Corrected 2026-12-20 (before the build):** the design below replaces a cache of one file per message, which would open as many local files. After the first plan review it compares length as well as time, deletes only files of its own name, keeps a cache refusal apart from a store refusal, bounds the cache, says what a wait cut off by its limit answers, and leaves mapped network drives to `HELIO_CACHE`.
