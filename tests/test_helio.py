@@ -93,14 +93,14 @@ def _snap_store_mtimes(folder):
     return snap
 
 
-def run_at(folder, now_us, *arguments, me=None, body=b"", cwd=None, racer=(), extra_env=None):
+def run_at(folder, now_us, *arguments, me=None, body=b"", cwd=None, racer=(), extra_env=None, timeout=60):
     """One call under a fixed clock: [RACER, "--now", <us>, *racer options, <helio args>, "--store", folder]."""
     command = [str(RACER), "--now", str(now_us), *racer, *arguments, "--store", str(folder), *(["--as", me] if me else [])]
     clean = {k: v for k, v in os.environ.items() if k not in ("HELIO_AS", "HELIO_STORE", "HELIO_SESSION", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID")}
     if extra_env:
         clean.update(extra_env)
     before = _snap_store_mtimes(folder) if ON_WINDOWS and arguments and arguments[0] != "feed" else None
-    res = subprocess.run(command, input=body, capture_output=True, timeout=60, cwd=cwd or folder, env=clean)
+    res = subprocess.run(command, input=body, capture_output=True, timeout=timeout, cwd=cwd or folder, env=clean)
     if before is not None:
         ns = int(now_us) * 1000
         for sp, mt in _snap_store_mtimes(folder).items():
@@ -4330,7 +4330,7 @@ class Archive(Base):
                 put(st / f"messages/{jid}.post", f"id: {jid}\ntime: {old_iso}\nfrom: os/main\nto: os/userland\nkind: request\nabout: \nurgency: next\nre: \ndue: \nlength: 4\nsubject: s{idx}\n\nbody")
                 put(st / f"messages/{jid}.link.0000", l0)
                 put(st / f"messages/{jid}.link.0001", l1)
-            r_spill = run_at(st, day_us + 1, "inbox", me="os/userland")
+            r_spill = run_at(st, day_us + 1, "inbox", me="os/userland", timeout=ARCHIVE_GUARD)
             self.assertIn(r_spill.returncode, (0, 1), r_spill.stderr)
             remaining = len(list((st / "messages").glob("*.post")))
             self.assertEqual(205 - remaining, 198, f"expected 200 - 2 = 198 archived with 2 incomplete yesterday slots, got {205 - remaining}")
