@@ -18921,12 +18921,14 @@ class SetupWrites(Base):
         put(outside_settings, '{"secret":"keep"}\n')
         outside_agents = outside / "AGENTS.md"
         put(outside_agents, "# Outside\n")
+        snap_outside = self._inventory(outside)
 
         repo = self.store / "repo"
         repo.mkdir()
         sibling = self.store / "repo2"
         sibling.mkdir()
         put(sibling / "AGENTS.md", "# Sibling\n")
+        snap_sibling = self._inventory(sibling)
 
         internal_target = repo / "internal_target"
         internal_target.mkdir()
@@ -19017,6 +19019,7 @@ class SetupWrites(Base):
                     self.assertIn("outside the folder", j["error"])
                     self.assertFalse((moved_dest / "settings.json").exists())
                     self.assertEqual(self._part_files(moved_dest), [])
+                    self.assertEqual(self._inventory(moved_dest), {})
                 finally:
                     if p.poll() is None:
                         p.kill()
@@ -19117,6 +19120,10 @@ class SetupWrites(Base):
             else:
                 unc_file = "\\\\localhost\\nonexistent\\file.txt"
                 assert_refused_outside(repo, unc_file, unc_file, None)
+
+        # Complete outside and sibling directory inventories must remain unchanged across all cases (including directory, FIFO, and relocation).
+        self.assertEqual(self._inventory(outside), snap_outside)
+        self.assertEqual(self._inventory(sibling), snap_sibling)
 
     def test_concurrent_edit_is_kept(self):
         repo = self.store / "race_repo"
