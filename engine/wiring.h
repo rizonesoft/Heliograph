@@ -82,6 +82,19 @@ s_result wiring_classify(const char *folder, wiring_report *out, const char **wh
 
 void wiring_report_free(wiring_report *report);
 
+/* Computes the lowercase 64-char SHA-256 hex digest of data[0..length) into out_hex[65]. */
+bool wiring_hash_bytes(const char *data, size_t length, char out_hex[65]);
+
+/* Contained, conflict-safe write of a wiring file inside folder.
+   - file is a relative path inside folder (e.g. "helio.conf", ".claude/settings.json", "AGENTS.md").
+   - expected_hash is the 64-char lowercase SHA-256 hex digest of the existing file when replacing,
+     or NULL / "" when creating a file expected not to exist yet.
+   - On failure, formats the diagnostic into err_buf (if non-NULL and err_cap > 0) and sets *why.
+   - Returns S_OK on verified write, S_REFUSED on containment/link or concurrent-change conflict,
+     or S_DAMAGED on operational failure (P_HELD, P_TOO_LARGE, I/O error, or post-publish P_UNFLUSHED). */
+s_result wiring_replace(const char *folder, const char *file, const char *expected_hash,
+                        const char *data, size_t length, char *err_buf, size_t err_cap, const char **why);
+
 #ifdef HELIO_TEST_HOOKS
 extern void (*wiring_pause_fn)(void *user, const char *stage);
 extern void *wiring_pause_user;

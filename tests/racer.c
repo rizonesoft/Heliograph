@@ -1039,6 +1039,81 @@ int racer(int count, char **args) {
         text_free(&out);
         return ok ? 0 : 3;
     }
+    if (count >= 4 && same(args[1], "--p-contained")) {
+        bool ok = p_contained(args[2], args[3]);
+        p_print(ok ? "contained=1\n" : "contained=0\n");
+        return ok ? 0 : 1;
+    }
+    if (count >= 2 && same(args[1], "--wiring-hash")) {
+        char *buf = NULL;
+        size_t blen = 0;
+        p_result ir = p_input(2u * 1024u * 1024u, &buf, &blen);
+        if (ir != P_OK) return 3;
+        char hex[65];
+        bool ok = wiring_hash_bytes(buf ? buf : "", blen, hex);
+        p_free(buf);
+        if (!ok) return 3;
+        text out = {0};
+        add(&out, hex), add(&out, "\n");
+        bool printed = !out.failed && p_print(out.data);
+        text_free(&out);
+        return printed ? 0 : 3;
+    }
+    if (count >= 5 && same(args[1], "--wiring-replace")) {
+        int idx = 2;
+        const char *p_stages = NULL, *p_dir_sig = NULL;
+        while (idx < count) {
+            if (same(args[idx], "--pause") && idx + 2 < count) {
+                p_stages = args[idx + 1];
+                p_dir_sig = args[idx + 2];
+                idx += 3;
+            } else if (same(args[idx], "--fail-sync")) {
+                plat_fail_sync = true;
+                idx++;
+            } else if (same(args[idx], "--fail-write-flush")) {
+                plat_fail_write_flush = true;
+                idx++;
+            } else {
+                break;
+            }
+        }
+        if (idx + 3 > count) return 104;
+        const char *folder = args[idx], *file = args[idx + 1], *exp = args[idx + 2];
+        if (same(exp, "-")) exp = NULL;
+        char *buf = NULL;
+        size_t blen = 0;
+        p_result ir = p_input(2u * 1024u * 1024u, &buf, &blen);
+        if (ir != P_OK) return 3;
+        p_holds_call();
+        unsigned long held_before = p_holds_held();
+        pause_ctx pctx = {p_dir_sig ? p_dir_sig : "", p_stages ? p_stages : "", false};
+        if (p_stages && p_dir_sig) {
+            wiring_pause_fn = on_pause;
+            wiring_pause_user = &pctx;
+        }
+        char err_buf[256] = {0};
+        const char *why = NULL;
+        s_result sr = wiring_replace(folder, file, exp, buf ? buf : "", blen, err_buf, sizeof err_buf, &why);
+        wiring_pause_fn = NULL;
+        wiring_pause_user = NULL;
+        p_free(buf);
+        if (pctx.timed_out) return PAUSE_TIMED_OUT;
+        bool held = p_holds_held() > held_before;
+        text out = {0};
+        json_list root = json_object(&out);
+        json_put_bool(&root, "ok", sr == S_OK);
+        if (sr != S_OK) {
+            json_put_text(&root, "status", sr == S_REFUSED ? "refused" : "damaged");
+            json_put_bool(&root, "held", held);
+            json_put_text(&root, "error", why ? why : "wiring replace failed");
+        }
+        json_object_end(&root);
+        add(&out, "\n");
+        bool printed = !out.failed && p_print(out.data);
+        text_free(&out);
+        if (!printed) return 3;
+        return sr == S_OK ? 0 : (sr == S_REFUSED ? 2 : 3);
+    }
     if (count >= 3 && same(args[1], "--wiring-classify")) {
         wiring_report rep = {0};
         const char *why = NULL;

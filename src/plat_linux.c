@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -662,6 +663,180 @@ p_result p_dir_read_head(p_dir *dir, const char *name, size_t most, char **data,
 }
 p_result p_dir_write(p_dir *dir, const char *name, const char *data, size_t length, bool replace, const char *unique) {
     return plain_name(name) ? write_at(dir->fd, name, data, length, replace, unique) : P_FAILED;
+}
+
+static void safe_unlink_temp(int dir_fd, const char *temp, const struct stat *expected) {
+    struct stat cur;
+    if (fstatat(dir_fd, temp, &cur, AT_SYMLINK_NOFOLLOW) == 0 &&
+        cur.st_dev == expected->st_dev && cur.st_ino == expected->st_ino) {
+        unlinkat(dir_fd, temp, 0);
+    }
+}
+
+p_result p_dir_write_checked(p_dir *dir, const char *name, const char *data, size_t length,
+                             bool replace, const char *unique, p_verify_fn verify, void *user) {
+    if (!dir || !name || !plain_name(name) || !unique || !*unique) return P_FAILED;
+    char temp[4096];
+    if ((size_t)snprintf(temp, sizeof temp, "%s.%s.part", name, unique) >= sizeof temp) return P_FAILED;
+    int file = openat(dir->fd, temp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (file < 0) return errno == ENOENT ? P_MISSING : P_FAILED;
+    struct stat st_tmp;
+    bool have_st = (fstat(file, &st_tmp) == 0);
+    size_t done = 0;
+    bool good = have_st;
+    while (good && done < length) {
+        ssize_t wrote = write(file, data + done, length - done);
+        if (wrote < 0 && errno == EINTR) continue;
+        good = wrote > 0;
+        if (good) done += (size_t)wrote;
+    }
+#ifdef HELIO_TEST_HOOKS
+    if (plat_fail_sync) good = false;
+#endif
+    good = good && !fsync(file);
+    good = !close(file) && good;
+    if (!good) {
+        if (have_st) safe_unlink_temp(dir->fd, temp, &st_tmp);
+        return P_FAILED;
+    }
+    int locked = -1;
+    do {
+        locked = flock(dir->fd, LOCK_EX);
+    } while (locked < 0 && errno == EINTR);
+    if (verify && !verify(user)) {
+        if (locked == 0) flock(dir->fd, LOCK_UN);
+        safe_unlink_temp(dir->fd, temp, &st_tmp);
+        return P_EXISTS;
+    }
+    struct stat st_now;
+    if (fstatat(dir->fd, temp, &st_now, AT_SYMLINK_NOFOLLOW) != 0 ||
+        st_now.st_dev != st_tmp.st_dev || st_now.st_ino != st_tmp.st_ino) {
+        if (locked == 0) flock(dir->fd, LOCK_UN);
+        return P_FAILED;
+    }
+    p_result result = P_FAILED;
+    if (replace) result = renameat(dir->fd, temp, dir->fd, name) ? why() : P_OK;
+    else result = linkat(dir->fd, temp, dir->fd, name, 0) ? why() : P_OK;
+    if (locked == 0) flock(dir->fd, LOCK_UN);
+    if (!replace || result != P_OK) safe_unlink_temp(dir->fd, temp, &st_tmp);
+#ifdef HELIO_TEST_HOOKS
+    if (result == P_OK && plat_fail_write_flush) return P_UNFLUSHED;
+#endif
+    if (result == P_OK && !settle_at(dir->fd, name)) result = P_UNFLUSHED;
+    return result;
+}
+
+bool p_dir_same_child(p_dir *root, const char *rel_dir, p_dir *held) {
+    if (!root || !held) return false;
+    struct stat st_held;
+    if (fstat(held->fd, &st_held) != 0) return false;
+    if (!rel_dir || !*rel_dir) {
+        struct stat st_root;
+        return fstat(root->fd, &st_root) == 0 &&
+               st_root.st_dev == st_held.st_dev && st_root.st_ino == st_held.st_ino;
+    }
+    int cur = dup(root->fd);
+    if (cur < 0) return false;
+    const char *p = rel_dir;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *slash = strchr(p, '/');
+        size_t n = slash ? (size_t)(slash - p) : strlen(p);
+        if (n == 0 || n >= 256) { close(cur); return false; }
+        char seg[256];
+        memcpy(seg, p, n);
+        seg[n] = '\0';
+        if (!plain_name(seg)) { close(cur); return false; }
+        int next = openat(cur, seg, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        close(cur);
+        if (next < 0) return false;
+        cur = next;
+        p = slash ? slash + 1 : p + n;
+    }
+    struct stat st_cur;
+    bool ok = (fstat(cur, &st_cur) == 0 &&
+               st_cur.st_dev == st_held.st_dev && st_cur.st_ino == st_held.st_ino);
+    close(cur);
+    return ok;
+}
+
+static bool linux_prefix_has_symlink(const char *path) {
+    size_t n = strlen(path);
+    char *buf = p_alloc(n + 1);
+    if (!buf) return true;
+    memcpy(buf, path, n + 1);
+    size_t i = (buf[0] == '/') ? 1 : 0;
+    while (i < n) {
+        while (i < n && buf[i] == '/') i++;
+        if (i >= n) break;
+        size_t start = i;
+        while (i < n && buf[i] != '/') i++;
+        size_t seg_len = i - start;
+        if (seg_len == 2 && buf[start] == '.' && buf[start + 1] == '.') continue;
+        char saved = buf[i];
+        buf[i] = '\0';
+        struct stat st;
+        if (lstat(buf, &st) == 0 && S_ISLNK(st.st_mode)) {
+            p_free(buf);
+            return true;
+        }
+        buf[i] = saved;
+    }
+    p_free(buf);
+    return false;
+}
+
+bool p_contained(const char *folder, const char *path) {
+    if (!folder || !*folder || !path || !*path) return false;
+    p_dir *root = NULL;
+    if (p_dir_open_root(folder, &root) != P_OK) return false;
+    p_dir_close(root);
+    char *rf = realpath(folder, NULL);
+    if (!rf) return false;
+
+    size_t plen = strlen(path);
+    while (plen > 1 && path[plen - 1] == '/') plen--;
+    char *probe = p_alloc(plen + 1);
+    if (!probe) { free(rf); return false; }
+    memcpy(probe, path, plen);
+    probe[plen] = '\0';
+
+    /* Walk up to the deepest existing ancestor; reject any ".." in non-existent tail components
+       and reject any symlink (including broken symlinks) at or above the deepest existing ancestor. */
+    bool ok = false;
+    for (;;) {
+        struct stat st;
+        if (lstat(probe, &st) == 0) {
+            if (S_ISLNK(st.st_mode)) break;
+            if (linux_prefix_has_symlink(probe)) break;
+            char *ra = realpath(probe, NULL);
+            if (ra) {
+                size_t flen = strlen(rf);
+                ok = (strcmp(ra, rf) == 0) ||
+                     (strncmp(ra, rf, flen) == 0 && (rf[flen - 1] == '/' || ra[flen] == '/'));
+                free(ra);
+            }
+            break;
+        }
+        if (errno != ENOENT && errno != ENOTDIR) break;
+        char *slash = strrchr(probe, '/');
+        const char *seg = slash ? slash + 1 : probe;
+        if (strcmp(seg, "..") == 0) break;
+        if (!slash) {
+            /* Relative path with no remaining slash: deepest existing ancestor is ".". */
+            probe[0] = '.';
+            probe[1] = '\0';
+        } else if (slash == probe) {
+            probe[1] = '\0';
+        } else {
+            while (slash > probe && *slash == '/') slash--;
+            slash[1] = '\0';
+        }
+    }
+    p_free(probe);
+    free(rf);
+    return ok;
 }
 p_result p_dir_remove(p_dir *dir, const char *name) { return plain_name(name) ? remove_at(dir->fd, name) : P_FAILED; }
 p_result p_dir_mtime(p_dir *dir, const char *name, uint64_t *mtime_us) {

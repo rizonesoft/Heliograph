@@ -18822,5 +18822,439 @@ class Setup(Base):
             self.assertEqual(json.loads(r_unc_miss.stdout.decode()), {"error": "that folder does not exist", "code": 2})
 
 
+class SetupWrites(Base):
+    def _sha256(self, data: bytes) -> str:
+        return hashlib.sha256(data).hexdigest()
+
+    def _contained(self, folder, path) -> bool:
+        r = run_group([str(RACER), "--p-contained", str(folder), str(path)], timeout=30)
+        self.assertIn(r.returncode, (0, 1), (r.returncode, r.stdout, r.stderr))
+        return r.returncode == 0
+
+    def _wiring_hash(self, data: bytes) -> str:
+        r = run_group([str(RACER), "--wiring-hash"], input=data, timeout=30)
+        self.assertEqual(r.returncode, 0, (r.returncode, r.stdout, r.stderr))
+        return r.stdout.decode().strip()
+
+    def _replace(self, folder, rel_file, expected_hash, data: bytes, *, extra=()):
+        cmd = [str(RACER), "--wiring-replace", *extra, str(folder), rel_file, expected_hash or "-"]
+        r = run_group(cmd, input=data, timeout=30)
+        payload = json.loads(r.stdout.decode())
+        return r.returncode, payload
+
+    def _inventory(self, root: Path):
+        snap = {}
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            dirnames.sort()
+            filenames.sort()
+            rel_d = os.path.relpath(dirpath, root)
+            for name in dirnames:
+                p = Path(dirpath) / name
+                rel = name if rel_d == "." else f"{rel_d}/{name}"
+                snap[rel] = ("link" if p.is_symlink() else "dir", "")
+            for name in filenames:
+                p = Path(dirpath) / name
+                rel = name if rel_d == "." else f"{rel_d}/{name}"
+                if p.is_symlink():
+                    snap[rel] = ("link", os.readlink(p))
+                elif p.is_file():
+                    snap[rel] = ("file", self._sha256(p.read_bytes()))
+                else:
+                    snap[rel] = ("other", "")
+        return snap
+
+    def _part_files(self, root: Path):
+        found = []
+        for dirpath, _, filenames in os.walk(root, followlinks=False):
+            for name in filenames:
+                if name.endswith(".part"):
+                    found.append(os.path.join(dirpath, name))
+        return found
+
+    def test_contained_writes_succeed(self):
+        repo = self.store / "ok_repo"
+        repo.mkdir()
+        # p_contained accepts existing folder, existing file, and missing tail beneath a real parent.
+        self.assertTrue(self._contained(repo, repo))
+        self.assertTrue(self._contained(repo, repo / ".claude" / "settings.json"))
+        self.assertTrue(self._contained(repo, repo / "AGENTS.md"))
+
+        # Independent SHA-256 verification of wiring_hash_bytes.
+        for sample in (b"", b"project: os\nlane: apps\n", b"line1\r\nline2\x00bin"):
+            self.assertEqual(self._wiring_hash(sample), self._sha256(sample))
+
+        # Contained creation on root file and nested file (folder initially lacks .claude).
+        self.assertFalse((repo / ".claude").exists())
+        agents_v1 = b"# Rules\n\n## Heliograph\nUse helio.\n"
+        rc, res = self._replace(repo, "AGENTS.md", None, agents_v1)
+        self.assertEqual((rc, res), (0, {"ok": True}))
+        self.assertEqual((repo / "AGENTS.md").read_bytes(), agents_v1)
+
+        settings_v1 = b'{"hooks":{}}\n'
+        rc, res = self._replace(repo, ".claude/settings.json", None, settings_v1)
+        self.assertEqual((rc, res), (0, {"ok": True}))
+        self.assertTrue((repo / ".claude").is_dir())
+        self.assertEqual((repo / ".claude/settings.json").read_bytes(), settings_v1)
+
+        # Unchanged replacement up to exact reader ceilings (64 KiB helio.conf, 1 MiB settings.json).
+        conf_v1 = b"project: os\nlane: apps\n"
+        rc, res = self._replace(repo, "helio.conf", None, conf_v1)
+        self.assertEqual((rc, res), (0, {"ok": True}))
+        conf_max = b"project: os\nlane: apps\n# " + (b"a" * (65536 - 26)) + b"\n"
+        self.assertEqual(len(conf_max), 65536)
+        rc, res = self._replace(repo, "helio.conf", self._sha256(conf_v1), conf_max)
+        self.assertEqual((rc, res), (0, {"ok": True}))
+        self.assertEqual((repo / "helio.conf").read_bytes(), conf_max)
+
+        settings_max = b'{"pad":"' + (b"x" * (1048576 - 11)) + b'"}\n'
+        self.assertEqual(len(settings_max), 1048576)
+        rc, res = self._replace(repo, ".claude/settings.json", self._sha256(settings_v1), settings_max)
+        self.assertEqual((rc, res), (0, {"ok": True}))
+        self.assertEqual((repo / ".claude/settings.json").read_bytes(), settings_max)
+        self.assertEqual(self._part_files(repo), [])
+
+    def test_link_out_of_the_folder_is_refused(self):
+        outside = self.store / "outside_dir"
+        outside.mkdir()
+        outside_settings = outside / "settings.json"
+        put(outside_settings, '{"secret":"keep"}\n')
+        outside_agents = outside / "AGENTS.md"
+        put(outside_agents, "# Outside\n")
+        snap_outside = self._inventory(outside)
+
+        repo = self.store / "repo"
+        repo.mkdir()
+        sibling = self.store / "repo2"
+        sibling.mkdir()
+        put(sibling / "AGENTS.md", "# Sibling\n")
+        snap_sibling = self._inventory(sibling)
+
+        # Sibling prefix and .. traversal refused by both p_contained and wiring_replace.
+        self.assertFalse(self._contained(repo, sibling / "AGENTS.md"))
+        self.assertFalse(self._contained(repo, repo / ".." / "outside_dir" / "settings.json"))
+        self.assertFalse(self._contained(repo, repo / ".claude" / ".." / ".." / "outside_dir" / "settings.json"))
+        for bad_rel in ("../outside_dir/settings.json", ".claude/../../outside_dir/settings.json", "/etc/passwd"):
+            rc, res = self._replace(repo, bad_rel, None, b"bad\n")
+            self.assertEqual(rc, 2, (bad_rel, res))
+            self.assertEqual(res["status"], "refused")
+
+        # Internal link (.claude -> internal_target inside repo) refused with internal target unchanged.
+        internal_target = repo / "internal_target"
+        internal_target.mkdir()
+        put(internal_target / "settings.json", '{"internal":true}\n')
+        snap_internal = self._inventory(internal_target)
+
+        # Non-regular target: directory in place of settings.json.
+        dir_repo = self.store / "dir_target_repo"
+        (dir_repo / ".claude" / "settings.json").mkdir(parents=True)
+        rc, res = self._replace(dir_repo, ".claude/settings.json", None, b"{}\n")
+        self.assertEqual(rc, 3, res)
+        self.assertEqual(res["status"], "damaged")
+
+        if not ON_WINDOWS:
+            # Linked root refused.
+            root_link = self.store / "root_link"
+            root_link.symlink_to(outside)
+            self.assertFalse(self._contained(root_link, root_link / "settings.json"))
+            rc, res = self._replace(root_link, "new.json", None, b"{}\n")
+            self.assertEqual(rc, 2, res)
+
+            # .claude symlink pointing outside: both existing and missing destination refused.
+            (repo / ".claude").symlink_to(outside)
+            self.assertFalse(self._contained(repo, repo / ".claude" / "settings.json"))
+            self.assertFalse(self._contained(repo, repo / ".claude" / "missing.json"))
+            rc, res = self._replace(repo, ".claude/settings.json", self._sha256(outside_settings.read_bytes()), b"pwn\n")
+            self.assertEqual(rc, 2, res)
+            rc, res = self._replace(repo, ".claude/missing.json", None, b"pwn\n")
+            self.assertEqual(rc, 2, res)
+            (repo / ".claude").unlink()
+
+            # .claude symlink pointing inside repo refused; internal target unchanged.
+            (repo / ".claude").symlink_to(internal_target)
+            self.assertFalse(self._contained(repo, repo / ".claude" / "settings.json"))
+            rc, res = self._replace(repo, ".claude/settings.json", self._sha256((internal_target / "settings.json").read_bytes()), b"pwn\n")
+            self.assertEqual(rc, 2, res)
+            self.assertEqual(self._inventory(internal_target), snap_internal)
+            (repo / ".claude").unlink()
+
+            # Leaf symlink and broken symlink refused.
+            (repo / "AGENTS.md").symlink_to(outside_agents)
+            self.assertFalse(self._contained(repo, repo / "AGENTS.md"))
+            rc, res = self._replace(repo, "AGENTS.md", self._sha256(outside_agents.read_bytes()), b"pwn\n")
+            self.assertEqual(rc, 2, res)
+            (repo / "AGENTS.md").unlink()
+
+            (repo / "broken.md").symlink_to(outside / "does_not_exist.md")
+            self.assertFalse(self._contained(repo, repo / "broken.md"))
+            rc, res = self._replace(repo, "broken.md", None, b"pwn\n")
+            self.assertEqual(rc, 2, res)
+            (repo / "broken.md").unlink()
+
+            # FIFO target refused immediately without blocking.
+            fifo_path = repo / "fifo.conf"
+            os.mkfifo(fifo_path)
+            try:
+                rc, res = self._replace(repo, "fifo.conf", None, b"x\n")
+                self.assertEqual(rc, 3, res)
+                self.assertEqual(res["status"], "damaged")
+            finally:
+                fifo_path.unlink(missing_ok=True)
+
+            # Linux held-directory relocation during before-temp-write AND before-publish: zero outside writes.
+            for stage in ("before-temp-write", "before-publish"):
+                reloc_repo = self.store / f"reloc_{stage}"
+                (reloc_repo / ".claude").mkdir(parents=True)
+                moved_dest = outside / f"moved_{stage}"
+                p = subprocess.Popen(
+                    [str(RACER), "--wiring-replace", "--pause", stage, str(self.store), str(reloc_repo), ".claude/settings.json", "-"],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                try:
+                    p.stdin.write(b'{"moved":true}\n')
+                    p.stdin.close()
+                    for _ in range(200):
+                        if (self.store / f"paused.{stage}").exists():
+                            break
+                        time.sleep(0.02)
+                    self.assertTrue((self.store / f"paused.{stage}").exists(), stage)
+                    os.rename(reloc_repo / ".claude", moved_dest)
+                    put(self.store / f"resume.{stage}", "go")
+                    out, err = p.communicate(timeout=30)
+                    self.assertEqual(p.returncode, 2, (stage, p.returncode, out, err))
+                    j = json.loads(out.decode())
+                    self.assertEqual(j["status"], "refused")
+                    self.assertIn("outside the folder", j["error"])
+                    self.assertFalse((moved_dest / "settings.json").exists())
+                    self.assertEqual(self._part_files(moved_dest), [])
+                finally:
+                    if p.poll() is None:
+                        p.kill()
+                        p.wait(timeout=10)
+                    for s in (p.stdout, p.stderr):
+                        if s:
+                            s.close()
+                    for fn in (f"paused.{stage}", f"resume.{stage}"):
+                        (self.store / fn).unlink(missing_ok=True)
+                    shutil.rmtree(moved_dest, ignore_errors=True)
+        else:
+            # Windows junctions: root junction, .claude junction outside (existing & missing), .claude junction inside.
+            root_junc = self.store / "win_root_junc"
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(root_junc), str(outside)], check=True, capture_output=True)
+            try:
+                self.assertFalse(self._contained(root_junc, root_junc / "settings.json"))
+                rc, res = self._replace(root_junc, "new.json", None, b"{}\n")
+                self.assertEqual(rc, 2, res)
+            finally:
+                subprocess.run(["cmd", "/c", "rmdir", str(root_junc)], capture_output=True)
+
+            cl_junc = repo / ".claude"
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(cl_junc), str(outside)], check=True, capture_output=True)
+            try:
+                self.assertFalse(self._contained(repo, cl_junc / "settings.json"))
+                self.assertFalse(self._contained(repo, cl_junc / "missing.json"))
+                rc, res = self._replace(repo, ".claude/settings.json", self._sha256(outside_settings.read_bytes()), b"pwn\n")
+                self.assertEqual(rc, 2, res)
+                rc, res = self._replace(repo, ".claude/missing.json", None, b"pwn\n")
+                self.assertEqual(rc, 2, res)
+            finally:
+                subprocess.run(["cmd", "/c", "rmdir", str(cl_junc)], capture_output=True)
+
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(cl_junc), str(internal_target)], check=True, capture_output=True)
+            try:
+                self.assertFalse(self._contained(repo, cl_junc / "settings.json"))
+                rc, res = self._replace(repo, ".claude/settings.json", self._sha256((internal_target / "settings.json").read_bytes()), b"pwn\n")
+                self.assertEqual(rc, 2, res)
+                self.assertEqual(self._inventory(internal_target), snap_internal)
+            finally:
+                subprocess.run(["cmd", "/c", "rmdir", str(cl_junc)], capture_output=True)
+
+            # Cross-drive check on Windows (e.g. C:\ vs D:\) and UNC mismatch.
+            other_drive = "C:\\Windows" if str(repo).upper().startswith("D:") else "D:\\"
+            if Path(other_drive).exists():
+                self.assertFalse(self._contained(repo, Path(other_drive) / "file.txt"))
+            self.assertFalse(self._contained(repo, Path("\\\\wsl.localhost\\Ubuntu\\tmp\\file.txt")))
+
+        # Complete outside and sibling directory inventories must be unchanged (zero edits, zero new files).
+        self.assertEqual(self._inventory(outside), snap_outside)
+        self.assertEqual(self._inventory(sibling), snap_sibling)
+
+    def test_concurrent_edit_is_kept(self):
+        repo = self.store / "race_repo"
+        (repo / ".claude").mkdir(parents=True)
+        orig = b'{"hooks":{"orig":1}}\n'
+        edited = b'{"hooks":{"user_edit":2}}\n'
+        setup_new = b'{"hooks":{"setup":3}}\n'
+        put(repo / ".claude/settings.json", orig.decode())
+
+        def run_paused_replace(target_repo, rel, expected_hash, new_bytes, stage, on_paused):
+            p = subprocess.Popen(
+                [str(RACER), "--wiring-replace", "--pause", stage, str(self.store), str(target_repo), rel, expected_hash or "-"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            try:
+                p.stdin.write(new_bytes)
+                p.stdin.close()
+                for _ in range(200):
+                    if (self.store / f"paused.{stage}").exists():
+                        break
+                    time.sleep(0.02)
+                self.assertTrue((self.store / f"paused.{stage}").exists(), stage)
+                on_paused()
+                put(self.store / f"resume.{stage}", "go")
+                out, err = p.communicate(timeout=30)
+                return p.returncode, json.loads(out.decode())
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait(timeout=10)
+                for s in (p.stdout, p.stderr):
+                    if s:
+                        s.close()
+                for fn in (f"paused.{stage}", f"resume.{stage}"):
+                    (self.store / fn).unlink(missing_ok=True)
+
+        # 1. Concurrent edit during before-publish (after temp flush, right before publication) is kept.
+        rc, res = run_paused_replace(
+            repo, ".claude/settings.json", self._sha256(orig), setup_new, "before-publish",
+            lambda: put(repo / ".claude/settings.json", edited.decode()),
+        )
+        self.assertEqual(rc, 2, res)
+        self.assertEqual(res["status"], "refused")
+        self.assertEqual(res["error"], ".claude/settings.json changed while setup was running; nothing was written to it")
+        self.assertEqual((repo / ".claude/settings.json").read_bytes(), edited)
+        self.assertEqual(self._part_files(repo), [])
+
+        # 2. Concurrent deletion during before-publish is refused; file remains absent.
+        rc, res = run_paused_replace(
+            repo, ".claude/settings.json", self._sha256(edited), setup_new, "before-publish",
+            lambda: (repo / ".claude/settings.json").unlink(),
+        )
+        self.assertEqual(rc, 2, res)
+        self.assertEqual(res["status"], "refused")
+        self.assertEqual(res["error"], ".claude/settings.json changed while setup was running; nothing was written to it")
+        self.assertFalse((repo / ".claude/settings.json").exists())
+        self.assertEqual(self._part_files(repo), [])
+
+        # 3. Late creation against expected_hash == NULL during before-publish keeps competing bytes.
+        competing = b'{"competing":true}\n'
+        rc, res = run_paused_replace(
+            repo, ".claude/settings.json", None, setup_new, "before-publish",
+            lambda: put(repo / ".claude/settings.json", competing.decode()),
+        )
+        self.assertEqual(rc, 2, res)
+        self.assertEqual(res["status"], "refused")
+        self.assertEqual(res["error"], ".claude/settings.json changed while setup was running; nothing was written to it")
+        self.assertEqual((repo / ".claude/settings.json").read_bytes(), competing)
+        self.assertEqual(self._part_files(repo), [])
+
+        # 4. Missing .claude with non-NULL expected_hash refuses WITHOUT creating .claude.
+        no_claude = self.store / "no_claude_repo"
+        no_claude.mkdir()
+        rc, res = self._replace(no_claude, ".claude/settings.json", self._sha256(orig), setup_new)
+        self.assertEqual(rc, 2, res)
+        self.assertEqual(res["status"], "refused")
+        self.assertFalse((no_claude / ".claude").exists())
+
+        # 5. Pre-publication operational failures: --fail-sync on create and replace, oversized input.
+        rc, res = self._replace(no_claude, "AGENTS.md", None, b"# Rules\n", extra=("--fail-sync",))
+        self.assertEqual(rc, 3, res)
+        self.assertEqual(res["status"], "damaged")
+        self.assertFalse((no_claude / "AGENTS.md").exists())
+        self.assertEqual(self._part_files(no_claude), [])
+
+        rc, res = self._replace(repo, ".claude/settings.json", self._sha256(competing), setup_new, extra=("--fail-sync",))
+        self.assertEqual(rc, 3, res)
+        self.assertEqual(res["status"], "damaged")
+        self.assertEqual((repo / ".claude/settings.json").read_bytes(), competing)
+        self.assertEqual(self._part_files(repo), [])
+
+        rc, res = self._replace(repo, "helio.conf", None, b"x" * 65537)
+        self.assertEqual(rc, 3, res)
+        self.assertEqual(res["status"], "damaged")
+        self.assertIn("too large", res["error"])
+        self.assertFalse((repo / "helio.conf").exists())
+
+        # 6. Post-publication flush failure (--fail-write-flush) returns S_DAMAGED with distinct diagnostic and persisted bytes.
+        flushed_new = b'{"published":true}\n'
+        rc, res = self._replace(repo, ".claude/settings.json", self._sha256(competing), flushed_new, extra=("--fail-write-flush",))
+        self.assertEqual(rc, 3, res)
+        self.assertEqual(res["status"], "damaged")
+        self.assertIn("flushing it to disk failed", res["error"])
+        self.assertEqual((repo / ".claude/settings.json").read_bytes(), flushed_new)
+        self.assertEqual(self._part_files(repo), [])
+
+        # 7. Linux temp-file substitution during before-publish: competing entry not unlinked, target kept.
+        if not ON_WINDOWS:
+            sub_bytes = b"COMPETING_TEMP\n"
+            sub_holder = []
+
+            def substitute_part():
+                parts = self._part_files(repo)
+                self.assertEqual(len(parts), 1, parts)
+                p = Path(parts[0])
+                other = p.parent / "competing_inode"
+                other.write_bytes(sub_bytes)
+                os.replace(other, p)
+                sub_holder.append(p)
+
+            rc, res = run_paused_replace(
+                repo, ".claude/settings.json", self._sha256(flushed_new), setup_new, "before-publish",
+                substitute_part,
+            )
+            self.assertEqual(rc, 3, res)
+            self.assertEqual(res["status"], "damaged")
+            self.assertEqual((repo / ".claude/settings.json").read_bytes(), flushed_new)
+            self.assertTrue(sub_holder[0].exists())
+            self.assertEqual(sub_holder[0].read_bytes(), sub_bytes)
+            sub_holder[0].unlink()
+        else:
+            # Native Windows exclusive file hold (dwShareMode=0) -> S_DAMAGED with held: true (distinct from S_REFUSED).
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            k32.CreateFileW.restype = ctypes.c_void_p
+            target_f = repo / ".claude/settings.json"
+            h = k32.CreateFileW(str(target_f), 0x80000000, 0, None, 3, 0x80, None)
+            self.assertNotEqual(h, ctypes.c_void_p(-1).value)
+            try:
+                rc, res = self._replace(repo, ".claude/settings.json", self._sha256(flushed_new), setup_new)
+                self.assertEqual(rc, 3, res)
+                self.assertEqual(res["status"], "damaged")
+                self.assertTrue(res.get("held"), res)
+            finally:
+                k32.CloseHandle(ctypes.c_void_p(h))
+            self.assertEqual(target_f.read_bytes(), flushed_new)
+
+    def test_wsl_unc_contained_writes(self):
+        if not ON_WINDOWS:
+            self.skipTest("WSL UNC contained writes: Windows")
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            self.skipTest("WSL UNC contained writes: no WSL distro on GitHub Actions runner")
+        rw = run_group(["wsl.exe", "-l", "-q"], timeout=10)
+        self.assertEqual(rw.returncode, 0, f"wsl.exe -l -q failed: {rw.stdout!r} {rw.stderr!r}")
+        raw = rw.stdout
+        txt = raw.decode("utf-16-le", errors="ignore") if b"\x00" in raw else raw.decode("utf-8", errors="ignore")
+        distros = [line.strip().lstrip("\ufeff") for line in txt.splitlines() if line.strip()]
+        self.assertTrue(distros, "wsl.exe -l -q returned no WSL distros")
+        wsl_tmp = next((Path(f"\\\\wsl.localhost\\{d}\\tmp") for d in distros if Path(f"\\\\wsl.localhost\\{d}\\tmp").is_dir()), None)
+        self.assertIsNotNone(wsl_tmp, f"no reachable \\\\wsl.localhost\\<distro>\\tmp share for {distros}")
+        with tempfile.TemporaryDirectory(prefix="helio-unc-write-", dir=str(wsl_tmp)) as td:
+            unc_repo = Path(td) / "repo"
+            unc_repo.mkdir()
+            self.assertTrue(self._contained(unc_repo, unc_repo / ".claude" / "settings.json"))
+            self.assertFalse(self._contained(unc_repo, Path(td) / "outside.txt"))
+            v1 = b'{"unc":1}\n'
+            v2 = b'{"unc":2}\n'
+            rc, res = self._replace(unc_repo, ".claude/settings.json", None, v1)
+            self.assertEqual((rc, res), (0, {"ok": True}))
+            self.assertEqual((unc_repo / ".claude/settings.json").read_bytes(), v1)
+            rc, res = self._replace(unc_repo, ".claude/settings.json", self._sha256(v1), v2)
+            self.assertEqual((rc, res), (0, {"ok": True}))
+            self.assertEqual((unc_repo / ".claude/settings.json").read_bytes(), v2)
+            self.assertEqual(self._part_files(unc_repo), [])
+            rc, res = self._replace(unc_repo, "../outside.txt", None, b"escape\n")
+            self.assertEqual(rc, 2, res)
+            self.assertFalse((Path(td) / "outside.txt").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

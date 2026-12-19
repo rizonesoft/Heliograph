@@ -51,6 +51,20 @@ void p_dir_close(p_dir *dir);
 p_result p_dir_read(p_dir *dir, const char *name, size_t most, char **data, size_t *length);
 p_result p_dir_read_head(p_dir *dir, const char *name, size_t most, char **data, size_t *length);
 p_result p_dir_write(p_dir *dir, const char *name, const char *data, size_t length, bool replace, const char *unique);
+typedef bool (*p_verify_fn)(void *user);
+/* Writes data to a temporary file inside dir, flushes it, runs verify(user) immediately before publication
+   (if verify returns false, removes only our own temp file and returns P_EXISTS without publishing), then
+   publishes onto name (atomically replacing when replace is true, or failing with P_EXISTS when replace is
+   false and name exists). Returns P_UNFLUSHED only if publication succeeded and post-publish sync failed. */
+p_result p_dir_write_checked(p_dir *dir, const char *name, const char *data, size_t length,
+                             bool replace, const char *unique, p_verify_fn verify, void *user);
+/* Returns true if held still refers to the same real directory reached by walking rel_dir under root
+   without following symlinks or junctions (detects Linux directory relocation outside root). */
+bool p_dir_same_child(p_dir *root, const char *rel_dir, p_dir *held);
+/* Returns true if folder is an existing real directory (not a symlink or junction) and path resolves
+   inside folder (with links, junctions, and .. rejected; missing tails beneath a real ancestor inside
+   folder are allowed when no traversed component is a link or ..). */
+bool p_contained(const char *folder, const char *path);
 p_result p_dir_remove(p_dir *dir, const char *name);
 p_result p_dir_mtime(p_dir *dir, const char *name, uint64_t *mtime_us);
 p_result p_dir_sync(p_dir *dir, const char *name);

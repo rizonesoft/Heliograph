@@ -1355,6 +1355,286 @@ p_result p_dir_write(p_dir *dir, const char *name, const char *data, size_t leng
     return r;
 }
 
+static void win_dispose_and_close(HANDLE h, const wchar_t *wtemp) {
+    CloseHandle(h);
+    if (wtemp) DeleteFileW(wtemp);
+}
+
+p_result p_dir_write_checked(p_dir *dir, const char *name, const char *data, size_t length,
+                             bool replace, const char *unique, p_verify_fn verify, void *user) {
+    if (!dir || !name || !unique || !*unique) return P_FAILED;
+    char *target_path = inside(dir, name);
+    if (!target_path) return P_FAILED;
+    im_text temp_t = {0};
+    im_add(&temp_t, target_path), im_add(&temp_t, "."), im_add(&temp_t, unique), im_add(&temp_t, ".part");
+    wchar_t *wpath = wide_alloc(target_path);
+    wchar_t *wtemp = temp_t.failed ? NULL : wide_alloc(temp_t.data);
+    im_text_free(&temp_t);
+    if (!wpath || !wtemp) {
+        im_free(wpath), im_free(wtemp), im_free(target_path);
+        return P_FAILED;
+    }
+    HANDLE h = CreateFileW(wtemp, GENERIC_WRITE | DELETE, FILE_SHARE_READ, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        im_free(wpath), im_free(wtemp), im_free(target_path);
+        if (err == ERROR_PATH_NOT_FOUND || err == ERROR_FILE_NOT_FOUND) return P_MISSING;
+        if (held_refusal(err)) return holds_held++, P_HELD;
+        return P_FAILED;
+    }
+    size_t done = 0;
+    bool good = true;
+    while (good && done < length) {
+        DWORD chunk = (length - done) > 0x40000000u ? 0x40000000u : (DWORD)(length - done);
+        DWORD wrote = 0;
+        if (!WriteFile(h, data + done, chunk, &wrote, NULL) || wrote == 0) good = false;
+        else done += (size_t)wrote;
+    }
+#ifdef HELIO_TEST_HOOKS
+    if (plat_fail_sync) good = false;
+#endif
+    if (good && !FlushFileBuffers(h)) good = false;
+    if (!good) {
+        win_dispose_and_close(h, wtemp);
+        im_free(wpath), im_free(wtemp), im_free(target_path);
+        return P_FAILED;
+    }
+    /* Keep h open with FILE_SHARE_READ (no write/delete share) across verify(user) so no process
+       can modify or substitute wtemp before we publish it. */
+    if (verify && !verify(user)) {
+        win_dispose_and_close(h, wtemp);
+        im_free(wpath), im_free(wtemp), im_free(target_path);
+        return P_EXISTS;
+    }
+    CloseHandle(h);
+    DWORD move_flags = replace ? (MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) : MOVEFILE_WRITE_THROUGH;
+    p_result res = P_FAILED;
+    for (p_wait wait = {.once = call_held()};;) {
+        if (MoveFileExW(wtemp, wpath, move_flags)) {
+            res = P_OK;
+            break;
+        }
+        DWORD merr = GetLastError();
+        if (!replace && (merr == ERROR_ALREADY_EXISTS || merr == ERROR_FILE_EXISTS ||
+                         GetFileAttributesW(wpath) != INVALID_FILE_ATTRIBUTES)) {
+            res = P_EXISTS;
+            break;
+        }
+        if (merr == ERROR_PATH_NOT_FOUND || merr == ERROR_FILE_NOT_FOUND) {
+            res = P_MISSING;
+            break;
+        }
+        if (!passing_win(&wait, merr)) {
+            res = held_refusal(merr) ? (holds_held++, P_HELD) : P_FAILED;
+            break;
+        }
+    }
+    if (res != P_OK) {
+        DeleteFileW(wtemp);
+        im_free(wpath), im_free(wtemp), im_free(target_path);
+        return res;
+    }
+    im_free(wpath), im_free(wtemp);
+#ifdef HELIO_TEST_HOOKS
+    if (plat_fail_write_flush) {
+        im_free(target_path);
+        return P_UNFLUSHED;
+    }
+#endif
+    bool settled = settle_win(target_path);
+    im_free(target_path);
+    return settled ? P_OK : P_UNFLUSHED;
+}
+
+static size_t win_cstr_len(const char *s) {
+    size_t n = 0;
+    while (s && s[n]) n++;
+    return n;
+}
+
+static bool win_cstr_eq(const char *a, const char *b) {
+    size_t i = 0;
+    while (a[i] && b[i] && a[i] == b[i]) i++;
+    return a[i] == b[i];
+}
+
+static bool win_cstr_starts_n(const char *s, const char *prefix, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        if (s[i] != prefix[i]) return false;
+    return true;
+}
+
+static size_t win_wlen(const wchar_t *w) {
+    size_t n = 0;
+    while (w && w[n]) n++;
+    return n;
+}
+
+bool p_dir_same_child(p_dir *root, const char *rel_dir, p_dir *held) {
+    if (!root || !held || !root->path || !held->path) return false;
+    if (!rel_dir || !*rel_dir) return win_cstr_eq(root->path, held->path);
+    size_t rlen = win_cstr_len(root->path);
+    if (!win_cstr_starts_n(held->path, root->path, rlen)) return false;
+    return rlen > 0 && (root->path[rlen - 1] == '\\' || root->path[rlen - 1] == '/' ||
+                        held->path[rlen] == '\\' || held->path[rlen] == '/');
+}
+
+static size_t win_wide_root_len(const wchar_t *w) {
+    if (!w || !*w) return 0;
+    if (w[0] == L'\\' && w[1] == L'\\') {
+        size_t i = 2;
+        if ((w[2] == L'?' || w[2] == L'.') && w[3] == L'\\') {
+            i = 4;
+            if ((w[4] == L'U' || w[4] == L'u') && (w[5] == L'N' || w[5] == L'n') &&
+                (w[6] == L'C' || w[6] == L'c') && w[7] == L'\\') {
+                i = 8;
+                while (w[i] && w[i] != L'\\') i++;
+                if (w[i] == L'\\') { i++; while (w[i] && w[i] != L'\\') i++; }
+                return i;
+            }
+            if (((w[4] >= L'A' && w[4] <= L'Z') || (w[4] >= L'a' && w[4] <= L'z')) && w[5] == L':')
+                return w[6] == L'\\' ? 7 : 6;
+        }
+        while (w[i] && w[i] != L'\\' && w[i] != L'/') i++;
+        if (w[i] == L'\\' || w[i] == L'/') {
+            i++;
+            while (w[i] && w[i] != L'\\' && w[i] != L'/') i++;
+        }
+        return i;
+    }
+    if (((w[0] >= L'A' && w[0] <= L'Z') || (w[0] >= L'a' && w[0] <= L'z')) && w[1] == L':')
+        return (w[2] == L'\\' || w[2] == L'/') ? 3 : 2;
+    return (w[0] == L'\\' || w[0] == L'/') ? 1 : 0;
+}
+
+static wchar_t win_wlower(wchar_t c) {
+    return (c >= L'A' && c <= L'Z') ? (wchar_t)(c - L'A' + L'a') : c;
+}
+
+static bool win_weq_ci_n(const wchar_t *a, const wchar_t *b, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        if (win_wlower(a[i]) != win_wlower(b[i])) return false;
+    return true;
+}
+
+/* Normalizes a UTF-8 Windows path against CWD into a canonical absolute wide path (resolving . and ..,
+   converting / to \, rejecting .. past the drive/UNC root). Uses only Tier 0 Win32 APIs. */
+static bool win_norm_abs_wide(const char *path, wchar_t **out, size_t *root_len_out) {
+    *out = NULL;
+    if (root_len_out) *root_len_out = 0;
+    if (!path || !*path) return false;
+    im_text full = {0};
+    bool is_abs = (path[0] == '\\' || path[0] == '/' ||
+                   (((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) && path[1] == ':'));
+    if (!is_abs) {
+        char *cwd = NULL;
+        if (p_cwd(&cwd) != P_OK || !cwd) return false;
+        im_add(&full, cwd);
+        p_free(cwd);
+        if (full.length > 0 && full.data[full.length - 1] != '\\' && full.data[full.length - 1] != '/')
+            im_add(&full, "\\");
+        im_add(&full, path);
+    } else {
+        im_add(&full, path);
+    }
+    if (full.failed || !full.data) { im_text_free(&full); return false; }
+
+    /* Normalize slashes and resolve . and .. lexically. */
+    wchar_t *raw = wide_alloc(full.data);
+    im_text_free(&full);
+    if (!raw) return false;
+    size_t rlen = win_wide_root_len(raw);
+    if (rlen == 0) { im_free(raw); return false; }
+    size_t raw_len = win_wlen(raw);
+    wchar_t *norm = p_alloc((raw_len + 2) * sizeof(wchar_t));
+    if (!norm) { im_free(raw); return false; }
+    size_t out_len = 0;
+    for (size_t i = 0; i < rlen; i++) norm[out_len++] = (raw[i] == L'/') ? L'\\' : raw[i];
+    size_t scan = rlen;
+    bool ok = true;
+    while (scan < raw_len) {
+        while (scan < raw_len && (raw[scan] == L'\\' || raw[scan] == L'/')) scan++;
+        if (scan >= raw_len) break;
+        size_t start = scan;
+        while (scan < raw_len && raw[scan] != L'\\' && raw[scan] != L'/') scan++;
+        size_t n = scan - start;
+        if (n == 1 && raw[start] == L'.') continue;
+        if (n == 2 && raw[start] == L'.' && raw[start + 1] == L'.') {
+            if (out_len <= rlen) { ok = false; break; }
+            while (out_len > rlen && norm[out_len - 1] != L'\\') out_len--;
+            if (out_len > rlen && norm[out_len - 1] == L'\\') out_len--;
+            continue;
+        }
+        if (out_len > 0 && norm[out_len - 1] != L'\\') norm[out_len++] = L'\\';
+        for (size_t k = 0; k < n; k++) norm[out_len++] = raw[start + k];
+    }
+    im_free(raw);
+    if (!ok) { p_free(norm); return false; }
+    while (out_len > rlen && norm[out_len - 1] == L'\\') out_len--;
+    norm[out_len] = L'\0';
+    *out = norm;
+    if (root_len_out) *root_len_out = rlen;
+    return true;
+}
+
+static bool win_prefix_has_reparse(const wchar_t *wpath) {
+    size_t n = win_wlen(wpath);
+    wchar_t *buf = p_alloc((n + 1) * sizeof(wchar_t));
+    if (!buf) return true;
+    for (size_t k = 0; k <= n; k++) buf[k] = wpath[k];
+    size_t i = win_wide_root_len(buf);
+    while (i < n) {
+        while (i < n && (buf[i] == L'\\' || buf[i] == L'/')) i++;
+        if (i >= n) break;
+        size_t start = i;
+        while (i < n && buf[i] != L'\\' && buf[i] != L'/') i++;
+        size_t seg_len = i - start;
+        if (seg_len == 2 && buf[start] == L'.' && buf[start + 1] == L'.') continue;
+        wchar_t saved = buf[i];
+        buf[i] = L'\0';
+        DWORD attrs = GetFileAttributesW(buf);
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            p_free(buf);
+            return true;
+        }
+        buf[i] = saved;
+    }
+    p_free(buf);
+    return false;
+}
+
+bool p_contained(const char *folder, const char *path) {
+    if (!folder || !*folder || !path || !*path) return false;
+    p_dir *root = NULL;
+    if (p_dir_open_root(folder, &root) != P_OK) return false;
+    p_dir_close(root);
+    wchar_t *rf = NULL, *rp = NULL;
+    size_t rf_root = 0, rp_root = 0;
+    if (!win_norm_abs_wide(folder, &rf, &rf_root)) return false;
+    if (!win_norm_abs_wide(path, &rp, &rp_root)) { p_free(rf); return false; }
+
+    /* Reject any reparse point (junction/symlink) along folder or along path (including leaf). */
+    bool ok = false;
+    if (!win_prefix_has_reparse(rf) && !win_prefix_has_reparse(rp)) {
+        /* Also check the raw un-normalized path for any reparse point before .. could hide it. */
+        wchar_t *raw_p = wide_alloc(path);
+        bool raw_reparse = !raw_p || win_prefix_has_reparse(raw_p);
+        im_free(raw_p);
+        if (!raw_reparse) {
+            size_t flen = win_wlen(rf);
+            size_t plen = win_wlen(rp);
+            if (plen >= flen &&
+                win_weq_ci_n(rp, rf, flen) &&
+                (plen == flen || (flen > 0 && rf[flen - 1] == L'\\') || rp[flen] == L'\\')) {
+                ok = true;
+            }
+        }
+    }
+    p_free(rf);
+    p_free(rp);
+    return ok;
+}
+
 p_result p_dir_remove(p_dir *dir, const char *name) {
     char *path = inside(dir, name);
     if (!path) return P_FAILED;
