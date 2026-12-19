@@ -96,7 +96,7 @@ Sections: 11 | Checklist items: 59
 
 ### Phase 5: Setup writes in the engine
 
-Sections: 8 | Checklist items: 57
+Sections: 8 | Checklist items: 60
 
 | Status | Reference   | Deliverable                                           | Needs        | Items |
 | ------ | ----------- | ----------------------------------------------------- | ------------ | ----- |
@@ -107,7 +107,7 @@ Sections: 8 | Checklist items: 57
 | [x]    | D01 T02 §16 | Blocking inbox wait and session delivery ack          | none         | 12    |
 | [x]    | D01 T02 §17 | Claude Code mod: wake on new work and message pane    | none         | 14    |
 | [ ]    | D01 T02 §18 | Job taken over from an ended session of the same lane | none         | 8     |
-| [ ]    | D01 T02 §19 | Windows launcher that does not run its arguments      | windows-host | 5     |
+| [ ]    | D01 T02 §19 | Windows launcher that does not run its arguments      | windows-host | 8     |
 
 ### Phase 6: Console foundation
 
@@ -178,4 +178,4 @@ Sections: 1 | Checklist items: 3
 
 Progress: 57/107 verified sections, 4 ready to run now.
 
-Checklist: 367/597 items completed (includes Commit items).
+Checklist: 367/600 items completed (includes Commit items).
