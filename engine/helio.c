@@ -1361,7 +1361,7 @@ static bool into_inbox(store *s, const message *m, void *user) {
             else {
                 if (inbox_oom(s, l)) return false;
                 good = false, seen_err = true;
-                if (l->json) l->damaged = true;
+                if (l->json || l->wait) l->damaged = true;
             }
         } else {
             bool target_seen = false, alert_seen = false;
@@ -1421,7 +1421,9 @@ static bool into_inbox(store *s, const message *m, void *user) {
     unsigned opening = given_opening(is_job(m) && good ? &now : NULL);
     if (l->wait) {
         if (!mine || (is_job(m) && good && now.state != OPEN)) return true;
-        if ((is_job(m) && good && now.links ? now.when : message_time(m)) < l->since) return true;
+        /* A step is dated to the second, so a release counts from the second since falls in: told twice, never missed. */
+        bool step = is_job(m) && good && now.links;
+        if ((step ? now.when : message_time(m)) < (step ? l->since - l->since % 1000000 : l->since)) return true;
     }
     if (l->given && given_has(l->given, m->id, opening)) return true;
     text landed = {0};
@@ -1702,8 +1704,9 @@ static int wait_for_work(const char *folder, bool from_default, actor me, const 
                          .given = &given, .wait = true, .since = since};
             const char *why = NULL;
             size_t damaged = 0;
-            if (store_open(&s, folder) != S_OK || given_load(&s, me, p_now(), &given) != S_OK) why = s.why;
+            if (store_open(&s, folder) != S_OK) why = s.why;
             else {
+                if (given_load(&s, me, p_now(), &given) != S_OK) l.damaged = true; /* what a damaged record names comes back */
                 s.pause = pause, s.pause_user = pause_user;
                 damaged = fill_inbox(&s, &l);
             }
@@ -1739,7 +1742,7 @@ static int wait_for_work(const char *folder, bool from_default, actor me, const 
 /* Records what this session was given: receipts of helio wait, or ids as the store holds them now. Every word is
    checked before anything is written; an archived id needs no record. */
 static int given_command(store *s, const char *words, actor me) {
-    given_set had = {0}, fresh = {0};
+    given_set had = {0}, said_now = {0}, fresh = {0};
     text done = {0}, archived = {0};
     uint64_t now_us = p_now();
     size_t parts = 0;
@@ -1765,19 +1768,19 @@ static int given_command(store *s, const char *words, actor me) {
             bool known = r == S_OK && may_see(&m, me.lane), gone = known && m.archived;
             if (r == S_OK && !known) code = fail("there is no such message", 2);
             else if (r != S_OK) code = fail(s->why, r);
-            else if (!gone && is_job(&m)) {
+            else if (!gone && is_job(&m) && !(mark && !wanted)) { /* every job was open at 0, also one whose steps are damaged */
                 s_result jr = store_job(s, &m, &now);
                 if (jr == S_REFUSED) gone = true;
-                else if (jr != S_OK) now = (job){0}; /* shown as damaged under its id alone */
+                else if (jr != S_OK) code = fail(s->why, 3);
             }
             if (!code && !gone) {
                 unsigned opening = mark ? (unsigned)wanted : given_opening(&now);
-                if (opening > now.links) code = fail("that receipt names an opening it never had", 2);
-                else {
-                    bool ok = given_has(&had, id, opening) || given_has(&fresh, id, opening) || given_add(&fresh, id, opening);
+                if (mark && !given_was_open(&now, wanted)) code = fail("that receipt names an opening it never had", 2);
+                else if (!given_has(&said_now, id, opening)) { /* a repeat counts once */
                     if (done.length) add(&done, ",");
                     add(&done, "\""), add_receipt(&done, id, opening), add(&done, "\"");
-                    if (!ok) code = fail("out of memory", 3);
+                    if (!given_add(&said_now, id, opening) || (!given_has(&had, id, opening) && !given_add(&fresh, id, opening)))
+                        code = fail("out of memory", 3);
                 }
             } else if (!code) {
                 if (archived.length) add(&archived, ",");
@@ -1795,7 +1798,7 @@ static int given_command(store *s, const char *words, actor me) {
         json_key(f, "given"), add(f->out, "["), add(f->out, done.data ? done.data : ""), add(f->out, "]");
         json_key(f, "archived"), add(f->out, "["), add(f->out, archived.data ? archived.data : ""), add(f->out, "]");
     }
-    given_free(&had), given_free(&fresh), text_free(&done), text_free(&archived);
+    given_free(&had), given_free(&said_now), given_free(&fresh), text_free(&done), text_free(&archived);
     return code;
 }
 
@@ -2244,7 +2247,7 @@ static int hook(store *s, options *o, actor me) {
     }
     listing l = {.me = me, .here = &o->here, .budget = budget, .hook_mode = true, .hook_json = reply.on, .reader = me};
     given_set given = {0};
-    if (*me.session && given_load(s, me, p_now(), &given) != S_OK) l.damaged = true; /* then every row is shown */
+    if (*me.session && given_load(s, me, p_now(), &given) != S_OK) l.damaged = true; /* what a damaged record names is shown */
     l.given = &given;
     size_t damaged = fill_inbox(s, &l);
     given_free(&given);

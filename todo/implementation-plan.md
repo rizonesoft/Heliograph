@@ -96,7 +96,7 @@ Sections: 11 | Checklist items: 59
 
 ### Phase 5: Setup writes in the engine
 
-Sections: 7 | Checklist items: 40
+Sections: 7 | Checklist items: 41
 
 | Status | Reference   | Deliverable                                           | Needs | Items |
 | ------ | ----------- | ----------------------------------------------------- | ----- | ----- |
@@ -106,7 +106,7 @@ Sections: 7 | Checklist items: 40
 | [ ]    | D01 T02 §13 | Feeds and setup docs reconciled                       | none  | 3     |
 | [ ]    | D01 T02 §16 | Blocking inbox wait and session delivery ack          | none  | 12    |
 | [ ]    | D01 T02 §17 | Claude Code mod: wake on new work and message pane    | none  | 3     |
-| [ ]    | D01 T02 §18 | Job taken over from an ended session of the same lane | none  | 7     |
+| [ ]    | D01 T02 §18 | Job taken over from an ended session of the same lane | none  | 8     |
 
 ### Phase 6: Console foundation
 
@@ -177,4 +177,4 @@ Sections: 1 | Checklist items: 3
 
 Progress: 55/106 verified sections, 4 ready to run now.
 
-Checklist: 352/580 items completed (includes Commit items).
+Checklist: 352/581 items completed (includes Commit items).

@@ -43,6 +43,7 @@ typedef struct job {
     bool from_archive;                        /* true when replayed from archive/<YYYY-MM>/ */
 } job;
 
+bool store_id_ok(const char *id); /* 8..40 of 0-9, a-f and a dash that is not first */
 bool address_ok(const char *address, bool may_be_all); /* project/lane, or project/all */
 bool repo_ok(const char *repo);                        /* valid non-empty repository name (same grammar as lane, not "all") */
 bool session_ok(const char *session); /* empty, or 1..64 bytes unchanged by clean(..., true) */

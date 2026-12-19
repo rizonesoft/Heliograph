@@ -20,7 +20,11 @@ typedef struct {
     size_t count, capacity;
 } given_set;
 
-unsigned given_opening(const job *now); /* of a job as it stands; 0 for NULL (a message) */
+/* The number of steps a job had when it was last open; 0 for NULL (a message). A job alternates between a take and a
+   release, so it is open after an even number of steps and only then. */
+unsigned given_opening(const job *now);
+bool given_was_open(const job *now, uint64_t opening); /* whether opening is one the job has had */
+/* Every record that can be read; S_DAMAGED when one cannot, with the others in out. The caller frees out either way. */
 s_result given_load(store *s, actor me, uint64_t now, given_set *out);
 bool given_has(const given_set *set, const char *id, unsigned opening);
 bool given_add(given_set *set, const char *id, unsigned opening); /* false when out of memory */

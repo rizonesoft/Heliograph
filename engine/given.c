@@ -9,8 +9,10 @@ static s_result bad(store *s, const char *why) {
 
 unsigned given_opening(const job *now) {
     if (!now) return 0;
-    return now->state == OPEN || !now->links ? now->links : now->links - 1;
+    return now->state == OPEN || !now->links ? now->links : (now->links - 1) & ~1u;
 }
+
+bool given_was_open(const job *now, uint64_t opening) { return !(opening & 1) && opening <= given_opening(now); }
 
 bool given_has(const given_set *set, const char *id, unsigned opening) {
     for (size_t i = 0; i < set->count; i++)
@@ -120,13 +122,14 @@ static void names_free(name_list *l) {
     p_free(l->names);
 }
 
-/* Reads one record into set (or only checks it, when set is NULL). P_FAILED for anything but a whole record. */
+/* Reads one record into set (or only checks it, when set is NULL), all of it or nothing. P_FAILED for anything but a
+   whole record of ids and openings, GIVEN_MOST at most. */
 static p_result read_record(p_dir *dir, const char *name, given_set *set) {
     char *data = NULL;
     size_t length = 0;
     p_result r = p_dir_read(dir, name, MOST_FILE, &data, &length);
     if (r != P_OK) return r == P_TOO_LARGE ? P_FAILED : r;
-    size_t end = sizeof END - 1, at = 0;
+    size_t end = sizeof END - 1, at = 0, had = set ? set->count : 0, lines = 0;
     bool ok = length > end && same(data + length - end, END) && len(data) == length;
     while (ok && at < length - end) {
         size_t n = at, mark = 0;
@@ -135,13 +138,15 @@ static p_result read_record(p_dir *dir, const char *name, given_set *set) {
             n++;
         }
         uint64_t opening = 0;
-        ok = n <= length - end && mark > at && digits(data + mark + 1, n - mark - 1, &opening) && opening <= MOST_LINKS;
+        ok = n <= length - end && mark > at && digits(data + mark + 1, n - mark - 1, &opening) && opening <= MOST_LINKS && ++lines <= GIVEN_MOST;
         if (!ok) break;
         data[mark] = 0;
-        if (set && !given_add(set, data + at, (unsigned)opening)) ok = false;
+        if (!store_id_ok(data + at)) ok = false;
+        else if (set && !given_add(set, data + at, (unsigned)opening)) ok = false;
         at = n + 1;
     }
     p_free(data);
+    while (!ok && set && set->count > had) p_free(set->items[--set->count].id);
     return ok ? P_OK : P_FAILED;
 }
 
@@ -155,17 +160,14 @@ s_result given_load(store *s, actor me, uint64_t now, given_set *out) {
     name_list l = {.prefix = prefix.data};
     if (r == P_OK) r = p_dir_list(dir, gather, &l);
     if (r == P_OK && l.failed) r = P_FAILED;
-    for (size_t i = 0; r == P_OK && i < l.count; i++) {
+    for (size_t i = 0; i < l.count; i++) {
         uint64_t when;
-        if (!name_time(l.names[i] + prefix.length, &when)) r = P_FAILED;
-        else if (!expired(when, now)) {
-            r = read_record(dir, l.names[i], out);
-            if (r == P_MISSING) r = P_OK; /* removed by a peer since it was listed */
-        }
+        p_result one = P_FAILED;
+        if (name_time(l.names[i] + prefix.length, &when)) one = expired(when, now) ? P_OK : read_record(dir, l.names[i], out);
+        if (one != P_OK && one != P_MISSING) r = one; /* a missing one was removed by a peer since it was listed */
     }
     p_dir_close(dir), names_free(&l), text_free(&prefix);
     if (r == P_OK) return S_OK;
-    given_free(out);
     return bad(s, p_oom() ? "out of memory" : "a record of given messages is damaged");
 }
 

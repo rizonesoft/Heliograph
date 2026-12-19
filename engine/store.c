@@ -49,7 +49,7 @@ bool session_ok(const char *s) {
     return good;
 }
 
-static bool id_ok(const char *id) {
+bool store_id_ok(const char *id) {
     size_t n = len(id);
     if (n < 8 || n > 40) return false;
     for (size_t i = 0; i < n; i++)
@@ -200,7 +200,7 @@ s_result store_parse_post(char *data, size_t length, const char *id, message *ou
     if (!same(out->id, id) || !address_ok(out->from, false) || !address_ok(out->to, true)
         || !session_ok(out->for_session) || (*out->for_session && !address_ok(out->to, false))
         || (*out->repository && (!repo_ok(out->repository) || address_ok(out->to, false) || *out->for_session))
-        || !*out->subject || !due_ok || !time_ok(out->time) || (*out->re && !id_ok(out->re))
+        || !*out->subject || !due_ok || !time_ok(out->time) || (*out->re && !store_id_ok(out->re))
         || !one_of(out->kind, kinds) || !one_of(out->urgency, urgencies) || !*out->body || len(out->body) != body) {
         message_free(out);
         if (why) *why = "the message is not what its name says";
@@ -211,7 +211,7 @@ s_result store_parse_post(char *data, size_t length, const char *id, message *ou
 
 s_result store_message_live(store *s, const char *id, message *out) {
     *out = (message){0};
-    if (!id_ok(id)) return say(s, S_REFUSED, "that is not a message id");
+    if (!store_id_ok(id)) return say(s, S_REFUSED, "that is not a message id");
     text at = {0};
     path(s, &at, id, "post");
     char *data = NULL;
@@ -705,7 +705,7 @@ static s_result reserve(store *s, const message *m, const char *key, text *id) {
     else if ((result = make(s, "key", name.data, whole.data)) == S_NOTHING && (result = event_of(s, "key", name.data, &data)) == S_OK) {
         size_t n = 0;
         while (data[n] && data[n] != '\n') n++;
-        bool mine = data[n] && id_ok(data + n + 1);
+        bool mine = data[n] && store_id_ok(data + n + 1);
         for (size_t i = 0; mine && i <= n; i++) mine = data[i] == whole.data[i];
         if (mine) {
             text_free(id);
@@ -743,7 +743,7 @@ static s_result find_reserved(store *s, const message *m, const char *key, text 
     else if ((result = event_of(s, "key", name.data, &data)) == S_OK) {
         size_t n = 0;
         while (data[n] && data[n] != '\n') n++;
-        bool mine = data[n] && n == whole.length && id_ok(data + n + 1);
+        bool mine = data[n] && n == whole.length && store_id_ok(data + n + 1);
         for (size_t i = 0; mine && i < n; i++) mine = data[i] == whole.data[i];
         if (mine) {
             text_free(id);
@@ -2143,7 +2143,7 @@ static bool collect_seen_mark_cb(void *user, const char *event) {
 }
 
 s_result store_seen_marks(store *s, const char *id, text *marks) {
-    if (!id_ok(nz(id))) return say(s, S_DAMAGED, "that is not a message id");
+    if (!store_id_ok(nz(id))) return say(s, S_DAMAGED, "that is not a message id");
     commit_vec v = {0};
     text pfx = {0}, bare = {0};
     add(&pfx, id), add(&pfx, ".seen.");

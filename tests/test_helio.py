@@ -19995,6 +19995,8 @@ class InboxWait(Base):
         self.given(f"{job}@0")
         again = json.loads(self.wait("--json").stdout)["messages"]
         self.assertEqual([m["receipt"] for m in again], [f"{job}@2"])
+        for never in (1, 3, 4):  # a take is no opening, nor is a step the job has not had
+            self.given(f"{job}@{never}", code=2)
         self.given(again[0]["receipt"])
         self.assertEqual(self.wait().returncode, 1)
 
@@ -20021,6 +20023,32 @@ class InboxWait(Base):
         self.assertEqual(self.ids(self.wait("--json", "--since", str(us + 1)), code=1), [])
         self.assertEqual(self.helio("release", taken, "--session", "s1", me=self.ME).returncode, 0)
         self.assertEqual(self.ids(self.wait("--json", "--since", str(us + 1))), [taken])
+
+    def test_wait_counts_a_release_in_the_second_of_since(self):
+        """A step is dated to the second, so a release later in the cursor's own second must still count."""
+        t0 = (int(time.time()) - 3600) * 1_000_000
+        job = run_at(self.store, t0 - self.DAY, "ask", self.ME, "again", me="os/main", body=b"b").stdout.decode().strip()
+        self.assertEqual(run_at(self.store, t0 - 5_000_000, "take", job, "--session", "s2", me=self.ME).returncode, 0)
+        self.assertEqual(run_at(self.store, t0 + 800_000, "release", job, "--session", "s2", me=self.ME).returncode, 0)
+        self.assertEqual(self.ids(self.wait("--json", "--since", str(t0 + 100_000))), [job])
+        self.assertEqual(self.ids(self.wait("--json", "--since", str(t0 + 1_000_000)), code=1), [])
+
+    def test_given_and_wait_tell_damage(self):
+        """A job whose steps cannot be read has no known opening, and an unreadable seen mark is damage in text too."""
+        job, note = self.send(to=self.ME), self.send("tell", to=self.ME)
+        put(self.store / f"messages/{job}.link.0000", "damaged")
+        shown = json.loads(self.wait("--json").stdout)["messages"]
+        receipt = next(m["receipt"] for m in shown if m["id"] == job)
+        self.assertEqual(self.helio("given", f"{note},{job}", "--session", "s1", me=self.ME).returncode, 3)
+        self.assertEqual(self.records(), [])
+        self.assertEqual(self.given(receipt), {"given": [f"{job}@0"], "archived": []})
+        self.assertEqual(self.ids(self.wait("--json"), code=3), [note])
+        self.assertEqual(self.helio("show", note, "--session", "s1", me=self.ME).returncode, 0)
+        mark = next((self.store / "messages").glob(f"{note}.seen.*"))
+        put(mark, "damaged")
+        for more in ((), ("--json",)):
+            result = self.wait(*more)
+            self.assertEqual((result.returncode, note in result.stdout.decode()), (3, True), more)
 
     def test_wait_drains_a_full_inbox(self):
         t0 = int(time.time() * 1e6) - 3_600_000_000
@@ -20143,9 +20171,10 @@ class InboxWait(Base):
         self.assertEqual(self.wait().returncode, 1)
         self.assertEqual(self.helio("check", me=None).returncode, 0)
         whole = (folder / name).read_bytes()
-        for damage in (whole[:-4], b"", b"x" * 40000, b"no receipt\nend: yes\n", whole.replace(b"@0", b"@x"), whole.replace(b"\n", b"\0", 1)):
+        for damage in (whole[:-4], b"", b"x" * 40000, b"no receipt\nend: yes\n", whole.replace(b"@0", b"@x"), whole.replace(b"\n", b"\0", 1),
+                       b"invalid!@0\n" + whole, b"".join(b"%d-abcdef@0\n" % (10**15 + i) for i in range(501)) + b"end: yes\n"):
             (folder / name).write_bytes(damage)
-            self.assertEqual(self.wait().returncode, 3, damage[:40])
+            self.assertEqual(len(self.ids(self.wait("--json"), code=3)), 1, damage[:40])  # what it named, and not the other record's
             report = self.helio("check", me=None)
             self.assertEqual((report.returncode, name in report.stdout.decode()), (3, True), damage[:40])
             self.assertIn(name, " ".join(json.loads(self.helio("check", "--json", me=None).stdout)["problems"]))
@@ -20165,11 +20194,18 @@ class InboxWait(Base):
         left = self.records()
         self.assertEqual((len(left), f"{reader}.{now - 29 * self.DAY}-1" in left), (2, True))
         self.assertEqual(self.wait().returncode, 1)
-        if not ON_WINDOWS:  # a link in the folder's place is refused
-            folder.rename(self.store / "elsewhere")
+        # A link or a junction in the folder's place is refused.
+        folder.rename(self.store / "elsewhere")
+        if ON_WINDOWS:
+            import _winapi
+            _winapi.CreateJunction(str(self.store / "elsewhere"), str(folder))
+            self.addCleanup(lambda: os.rmdir(folder))
+        else:
             folder.symlink_to(self.store / "elsewhere")
-            self.assertEqual(self.wait().returncode, 3)
-            self.assertEqual(self.helio("given", job, "--session", "s3", me=self.ME).returncode, 3)
+        before = sorted(p.name for p in (self.store / "elsewhere").iterdir())
+        self.assertEqual(self.wait().returncode, 3)
+        self.assertEqual(self.helio("given", job, "--session", "s3", me=self.ME).returncode, 3)
+        self.assertEqual(sorted(p.name for p in (self.store / "elsewhere").iterdir()), before)
 
     def test_given_refusals_write_nothing(self):
         job, note = self.send(to=self.ME), self.send("tell", to=self.ME)
@@ -20191,7 +20227,7 @@ class InboxWait(Base):
         run_at(self.store, t0 + 2000, "done", old, "--session", "s2", me=self.ME)
         self.assertEqual(self.helio("archive", me=None).returncode, 0)
         inbox = [m["seen"] for m in json.loads(self.helio("inbox", "--json", "--session", "s1", me=self.ME).stdout)["messages"]]
-        want = {"given": [f"{job}@0", f"{note}@0", f"{note}@0"], "archived": [old]}
+        want = {"given": [f"{job}@0", f"{note}@0"], "archived": [old]}
         self.assertEqual(self.given(job, old, note, f"{note}@0"), want)
         self.assertEqual(len(self.records()), 1)
         self.assertEqual(self.given(job, old, note, note), want)
@@ -20236,11 +20272,14 @@ class InboxWait(Base):
         self.assertEqual(int(trailer.split()[1]) + len(rows), 40)
         self.assertRegex(trailer, r"^and \d+ more \(\d+ notes\)")
         self.assertFalse({row.split()[0] for row in rows} & {job, note, *more[:20]})
-        # Unreadable records hide nothing.
-        put(self.store / "given" / self.records()[0], "damaged")
+        # What an unreadable record names is shown again, and only that.
+        for name in self.records():
+            if f"{job}@2" in (self.store / "given" / name).read_text():
+                put(self.store / "given" / name, "damaged")
         shown = self.hook()
         self.assertIn(HOOK_DAMAGE, shown)
         self.assertIn(job, shown)
+        self.assertNotIn(note, shown)
 
 
 if __name__ == "__main__":
