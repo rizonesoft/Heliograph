@@ -392,7 +392,9 @@ Each command was documented in its own section; this one reads the whole set aga
 
 ## 14. Unbounded zero-padded wiring token
 
-> **Started:** 2026-12-19T03:52Z
+> **Started:** 2026-12-19T03:56Z
+
+**Corrected 2026-12-19:** re-planned with `todo-graph.py replan`; the build first began at 2026-12-19T03:52Z; its review chain is kept as `docs/reviews/01-heliograph/D01-T02-s14-chain1.md`.
 
 Completion review of `D01 T02 §2` (`docs/reviews/01-heliograph/D01-T02-s2.md`) noted a P3 width limit: `place_parse_conf` (called by `place_open` and `wiring_classify`) reads `wiring:` into a 32-byte `word` buffer via `take_word`, rejecting a valid zero-padded token of 32 or more digits (such as 31 zeros followed by `2`) before numeric validation.
 
