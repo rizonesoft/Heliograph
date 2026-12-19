@@ -1667,21 +1667,21 @@ class Places(Base):
 
         # Invalid wiring lines (including 32+ digit out-of-range, all-zero, malformed, and overflowing tokens) refuse with exit 2.
         expected = "helio.conf line 3: wiring must be a whole number from 1 to 2"
-        for bad in (
-            "wiring:",
-            "wiring: 0",
-            "wiring: 00",
-            "wiring: x",
-            "wiring: 3",
-            "wiring: 18446744073709551617",
-            "wiring: 2 extra",
-            f"wiring: {'0' * 31}3",
-            f"wiring: {'0' * 32}",
-            f"wiring: {'0' * 100}2x",
-            f"wiring: {'0' * 100}18446744073709551617",
+        for label, bad in (
+            ("empty", "wiring:"),
+            ("zero", "wiring: 0"),
+            ("double-zero", "wiring: 00"),
+            ("alpha", "wiring: x"),
+            ("above-current", "wiring: 3"),
+            ("u64-overflow", "wiring: 18446744073709551617"),
+            ("trailing-word", "wiring: 2 extra"),
+            ("padded32-above-current", f"wiring: {'0' * 31}3"),
+            ("padded32-zero", f"wiring: {'0' * 32}"),
+            ("padded100-malformed", f"wiring: {'0' * 100}2x"),
+            ("padded100-overflow", f"wiring: {'0' * 100}18446744073709551617"),
         ):
             self.conf(f"project: os\nlane: apps\n{bad}\n")
-            with self.subTest(bad=bad[:40]):
+            with self.subTest(case=label):
                 text_res = self.helio("inbox", me=None, cwd=self.repo)
                 self.assertEqual(text_res.returncode, 2)
                 self.assertEqual(text_res.stderr.decode().strip(), f"helio: {expected}")
