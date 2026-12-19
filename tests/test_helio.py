@@ -18934,7 +18934,7 @@ class SetupWrites(Base):
         self.assertFalse(self._contained(repo, sibling / "AGENTS.md"))
         self.assertFalse(self._contained(repo, repo / ".." / "outside_dir" / "settings.json"))
         self.assertFalse(self._contained(repo, repo / ".claude" / ".." / ".." / "outside_dir" / "settings.json"))
-        for bad_rel in ("../outside_dir/settings.json", ".claude/../../outside_dir/settings.json", "/etc/passwd"):
+        for bad_rel in ("../outside_dir/settings.json", "../repo2/AGENTS.md", ".claude/../../outside_dir/settings.json", "/etc/passwd"):
             rc, res = self._replace(repo, bad_rel, None, b"bad\n")
             self.assertEqual(rc, 2, (bad_rel, res))
             self.assertEqual(res["status"], "refused")
@@ -19107,10 +19107,18 @@ class SetupWrites(Base):
                 finally:
                     link_path.unlink(missing_ok=True)
 
-            # Cross-drive check on Windows (unconditional lexical root mismatch) and UNC mismatch.
+            # Cross-drive check on Windows (unconditional lexical root mismatch) and UNC mismatch: both p_contained and wiring_replace.
             other_drive = "Z:\\outside" if not str(repo).upper().startswith("Z:") else "Y:\\outside"
-            self.assertFalse(self._contained(repo, Path(other_drive) / "file.txt"))
-            self.assertFalse(self._contained(repo, Path("\\\\wsl.localhost\\Ubuntu\\tmp\\file.txt")))
+            other_drive_file = str(Path(other_drive) / "file.txt")
+            unc_file = "\\\\wsl.localhost\\Ubuntu\\tmp\\file.txt"
+            self.assertFalse(self._contained(repo, other_drive_file))
+            rc, res = self._replace(repo, other_drive_file, None, b"pwn\n")
+            self.assertEqual(rc, 2, res)
+            self.assertEqual(res["status"], "refused")
+            self.assertFalse(self._contained(repo, unc_file))
+            rc, res = self._replace(repo, unc_file, None, b"pwn\n")
+            self.assertEqual(rc, 2, res)
+            self.assertEqual(res["status"], "refused")
 
         # Complete outside and sibling directory inventories must be unchanged (zero edits, zero new files).
         self.assertEqual(self._inventory(outside), snap_outside)
