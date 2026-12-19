@@ -35,6 +35,7 @@ typedef struct {
     const char *agent;
     const char *file;
     const char *kind;
+    bool exists;
     wiring_state state;
     unsigned version;
     bool unversioned;
@@ -47,9 +48,13 @@ typedef struct {
 } wiring_ref;
 
 typedef struct {
+    bool is_git;
     bool has_identity;
     char project[36], lane[36], repository[36];
     unsigned conf_wiring;
+    size_t upgrade_conf_plus;
+    size_t upgrade_conf_minus;
+    char *upgrade_diff;
     wiring_point points[WIRING_POINT_COUNT];
     wiring_ref *refs;
     size_t ref_count;
@@ -76,3 +81,9 @@ const char *wiring_state_name(wiring_state s);
 s_result wiring_classify(const char *folder, wiring_report *out, const char **why);
 
 void wiring_report_free(wiring_report *report);
+
+#ifdef HELIO_TEST_HOOKS
+extern void (*wiring_pause_fn)(void *user, const char *stage);
+extern void *wiring_pause_user;
+extern int wiring_fail_ref_list;
+#endif

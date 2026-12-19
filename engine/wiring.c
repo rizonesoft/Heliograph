@@ -6,6 +6,12 @@
 #define HELIO_WIRING 2
 #endif
 
+#ifdef HELIO_TEST_HOOKS
+void (*wiring_pause_fn)(void *user, const char *stage) = NULL;
+void *wiring_pause_user = NULL;
+int wiring_fail_ref_list = 0;
+#endif
+
 static const char HOOK_TYPE_V12[] = "command";
 static const char HOOK_CMD_V12[] = "command -v helio >/dev/null 2>&1 && timeout 3 helio hook claude || true";
 static const char HOOK_TIMEOUT_V12[] = "5";
@@ -1354,14 +1360,67 @@ static void classify_hook_event(const json_node *hooks_obj, const char *event_na
     }
 }
 
+static bool line_is_wiring_key(const char *line, size_t n) {
+    size_t i = 0;
+    while (i < n && (line[i] == ' ' || line[i] == '\t')) i++;
+    return n - i >= 7 && line[i] == 'w' && line[i + 1] == 'i' && line[i + 2] == 'r' &&
+           line[i + 3] == 'i' && line[i + 4] == 'n' && line[i + 5] == 'g' && line[i + 6] == ':';
+}
+
+static bool build_conf_upgrade_preview(const char *data, size_t length, bool unversioned, wiring_report *out) {
+    const wiring_template *cur = wiring_template_for((unsigned)HELIO_WIRING);
+    if (!cur || !cur->conf_wiring_line) return true;
+    text diff = {0};
+    add(&diff, "--- helio.conf\n+++ helio.conf\n");
+    size_t pos = 0;
+    size_t plus = 0, minus = 0;
+    while (pos < length) {
+        size_t start = pos;
+        while (pos < length && data[pos] != '\n') pos++;
+        size_t end = pos;
+        if (end > start && data[end - 1] == '\r') end--;
+        if (pos < length && data[pos] == '\n') pos++;
+        size_t ln = end - start;
+        if (!unversioned && line_is_wiring_key(data + start, ln)) {
+            add(&diff, "-");
+            add_bytes(&diff, data + start, ln);
+            add(&diff, "\n+");
+            add(&diff, cur->conf_wiring_line);
+            add(&diff, "\n");
+            minus++;
+            plus++;
+        } else {
+            add(&diff, " ");
+            add_bytes(&diff, data + start, ln);
+            add(&diff, "\n");
+        }
+    }
+    if (unversioned) {
+        add(&diff, "+");
+        add(&diff, cur->conf_wiring_line);
+        add(&diff, "\n");
+        plus++;
+    }
+    if (diff.failed) {
+        text_free(&diff);
+        return false;
+    }
+    out->upgrade_conf_plus = plus;
+    out->upgrade_conf_minus = minus;
+    out->upgrade_diff = diff.data;
+    return true;
+}
+
 static s_result classify_conf(p_dir *root, wiring_report *out, const char **why) {
     wiring_point *pt = &out->points[0];
     p_entry_kind kind = P_ENTRY_MISSING;
-    if (p_dir_entry_kind(root, "helio.conf", &kind) != P_OK) {
-        *why = "cannot inspect helio.conf";
+    p_result kr = p_dir_entry_kind(root, "helio.conf", &kind);
+    if (kr != P_OK) {
+        *why = kr == P_HELD ? "helio.conf is held by another program" : "cannot inspect helio.conf";
         return S_DAMAGED;
     }
     if (kind == P_ENTRY_MISSING) {
+        pt->exists = false;
         pt->state = WIRING_MISSING;
         pt->version = 0;
         copy_str(pt->what, sizeof pt->what, "missing");
@@ -1371,16 +1430,18 @@ static s_result classify_conf(p_dir *root, wiring_report *out, const char **why)
         *why = "helio.conf is not a regular file";
         return S_DAMAGED;
     }
+#ifdef HELIO_TEST_HOOKS
+    if (wiring_pause_fn) wiring_pause_fn(wiring_pause_user, "before-conf-read");
+#endif
     char *data = NULL;
     size_t length = 0;
     p_result r = p_dir_read(root, "helio.conf", 65536, &data, &length);
     if (r == P_MISSING) {
-        pt->state = WIRING_MISSING;
-        pt->version = 0;
-        copy_str(pt->what, sizeof pt->what, "missing");
-        return S_OK;
+        *why = "helio.conf changed while being read";
+        return S_DAMAGED;
     }
     if (r == P_TOO_LARGE) {
+        pt->exists = true;
         pt->state = WIRING_EDITED;
         pt->version = 0;
         copy_str(pt->what, sizeof pt->what, "helio.conf is too large");
@@ -1390,11 +1451,12 @@ static s_result classify_conf(p_dir *root, wiring_report *out, const char **why)
         *why = r == P_HELD ? "helio.conf is held by another program" : "cannot read helio.conf";
         return S_DAMAGED;
     }
+    pt->exists = true;
     place pl = {0};
     const char *pwhy = NULL;
     s_result pr = place_parse_conf(&pl, data, length, &pwhy);
-    p_free(data);
     if (pr != S_OK) {
+        p_free(data);
         pt->state = WIRING_EDITED;
         pt->version = 0;
         copy_str(pt->what, sizeof pt->what, pwhy ? pwhy : "invalid helio.conf");
@@ -1405,6 +1467,7 @@ static s_result classify_conf(p_dir *root, wiring_report *out, const char **why)
     copy_str(out->lane, sizeof out->lane, pl.lane);
     copy_str(out->repository, sizeof out->repository, pl.repository);
     if (pl.wiring_conflict) {
+        p_free(data);
         out->conf_wiring = 0;
         pt->state = WIRING_EDITED;
         pt->version = 0;
@@ -1414,19 +1477,26 @@ static s_result classify_conf(p_dir *root, wiring_report *out, const char **why)
     }
     out->conf_wiring = (unsigned)pl.wiring;
     if (pl.wiring == (uint64_t)HELIO_WIRING) {
+        p_free(data);
         pt->state = WIRING_CURRENT;
         pt->version = (unsigned)HELIO_WIRING;
         copy_str(pt->what, sizeof pt->what, "current");
-    } else if (pl.wiring == 0) {
-        pt->state = WIRING_OLD;
-        pt->version = 1;
-        pt->unversioned = true;
-        copy_str(pt->what, sizeof pt->what, "unversioned");
     } else {
+        bool unversioned = (pl.wiring == 0);
+        bool built = build_conf_upgrade_preview(data, length, unversioned, out);
+        p_free(data);
+        if (!built) {
+            *why = "out of memory";
+            return S_DAMAGED;
+        }
         pt->state = WIRING_OLD;
-        pt->version = (unsigned)pl.wiring;
-        copy_str(pt->what, sizeof pt->what, "old");
+        pt->version = unversioned ? 1 : (unsigned)pl.wiring;
+        pt->unversioned = unversioned;
+        copy_str(pt->what, sizeof pt->what, unversioned ? "unversioned" : "old");
     }
+#ifdef HELIO_TEST_HOOKS
+    if (wiring_pause_fn) wiring_pause_fn(wiring_pause_user, "after-conf-read");
+#endif
     return S_OK;
 }
 
@@ -1487,13 +1557,12 @@ static s_result classify_claude_hooks(p_dir *root, wiring_report *out, const cha
     p_result rr = p_dir_read(cdir, "settings.json", JSON_MAX_BYTES + 1, &data, &length);
     p_dir_close(cdir);
     if (rr == P_MISSING) {
-        pt_ss->state = WIRING_MISSING;
-        copy_str(pt_ss->what, sizeof pt_ss->what, "missing");
-        pt_up->state = WIRING_MISSING;
-        copy_str(pt_up->what, sizeof pt_up->what, "missing");
-        return S_OK;
+        *why = ".claude/settings.json changed while being read";
+        return S_DAMAGED;
     }
     if (rr == P_TOO_LARGE) {
+        pt_ss->exists = true;
+        pt_up->exists = true;
         pt_ss->state = WIRING_EDITED;
         copy_str(pt_ss->what, sizeof pt_ss->what, "not JSON (line 1)");
         pt_up->state = WIRING_EDITED;
@@ -1504,6 +1573,8 @@ static s_result classify_claude_hooks(p_dir *root, wiring_report *out, const cha
         *why = rr == P_HELD ? ".claude/settings.json is held by another program" : "cannot read .claude/settings.json";
         return S_DAMAGED;
     }
+    pt_ss->exists = true;
+    pt_up->exists = true;
     text jerr = {0};
     json_node *doc = json_read(data, length, &jerr);
     p_free(data);
@@ -3067,11 +3138,11 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
     size_t length = 0;
     p_result r = p_dir_read(root, "AGENTS.md", JSON_MAX_BYTES, &data, &length);
     if (r == P_MISSING) {
-        pt->state = WIRING_MISSING;
-        copy_str(pt->what, sizeof pt->what, "missing");
-        return S_OK;
+        *why = "AGENTS.md changed while being read";
+        return S_DAMAGED;
     }
     if (r == P_TOO_LARGE) {
+        pt->exists = true;
         pt->state = WIRING_EDITED;
         copy_str(pt->what, sizeof pt->what, "AGENTS.md is too large");
         return S_OK;
@@ -3080,6 +3151,7 @@ static s_result classify_agents_rule(p_dir *root, wiring_report *out, const char
         *why = r == P_HELD ? "AGENTS.md is held by another program" : "cannot read AGENTS.md";
         return S_DAMAGED;
     }
+    pt->exists = true;
     unsigned best_version = 0;
     size_t canon_matches = 0;
     size_t edited_matches = 0;
@@ -3521,10 +3593,13 @@ static s_result scan_ref_file(p_dir *dir, const char *name, const char *rel_path
         out->refs_oversized++;
         return S_OK;
     }
-    if (r == P_MISSING) return S_OK;
+    if (r == P_MISSING) {
+        *why = "reference file changed while being read";
+        return S_DAMAGED;
+    }
     if (r != P_OK) {
         p_entry_kind k = P_ENTRY_MISSING;
-        if (p_dir_entry_kind(dir, name, &k) == P_OK && (k == P_ENTRY_LINK || k == P_ENTRY_MISSING)) return S_OK;
+        if (r != P_HELD && p_dir_entry_kind(dir, name, &k) == P_OK && k == P_ENTRY_LINK) return S_OK;
         *why = r == P_HELD ? "reference file is held by another program" : "cannot read reference file";
         return S_DAMAGED;
     }
@@ -3578,7 +3653,11 @@ static bool push_frame(dir_frame **stack, size_t *depth, size_t *cap, p_dir *dir
     }
     name_list nl = {0};
     nl.out = out;
+#ifdef HELIO_TEST_HOOKS
+    p_result lr = wiring_fail_ref_list == 1 ? P_HELD : p_dir_list(dir, collect_name, &nl);
+#else
     p_result lr = p_dir_list(dir, collect_name, &nl);
+#endif
     if (nl.failed) {
         free_name_list(&nl);
         p_free(prefix);
@@ -3649,9 +3728,12 @@ static s_result scan_ref_dir(p_dir *start_dir, const char *start_prefix, uint8_t
                         p_dir_close(sub);
                         res = S_DAMAGED;
                     }
-                } else if (sr != P_MISSING) {
+                } else if (sr == P_MISSING) {
+                    *why = "reference folder changed while being read";
+                    res = S_DAMAGED;
+                } else {
                     p_entry_kind k2 = P_ENTRY_MISSING;
-                    if (p_dir_entry_kind(top->dir, name, &k2) != P_OK || (k2 != P_ENTRY_LINK && k2 != P_ENTRY_MISSING)) {
+                    if (sr == P_HELD || p_dir_entry_kind(top->dir, name, &k2) != P_OK || k2 != P_ENTRY_LINK) {
                         *why = sr == P_HELD ? "reference folder is held by another program" : "cannot open reference folder";
                         res = S_DAMAGED;
                     }
@@ -3727,7 +3809,10 @@ static s_result scan_references(p_dir *root, wiring_report *out, const char **wh
         if (kind != P_ENTRY_DIR) continue;
         p_dir *sub = NULL;
         p_result sr = p_dir_open_child(root, ROOT_DIRS[i].name, &sub);
-        if (sr == P_MISSING) continue;
+        if (sr == P_MISSING) {
+            *why = "reference folder changed while being read";
+            return S_DAMAGED;
+        }
         if (sr != P_OK) {
             *why = sr == P_HELD ? "reference folder is held by another program" : "cannot open reference folder";
             return S_DAMAGED;
@@ -3765,6 +3850,28 @@ s_result wiring_classify(const char *folder, wiring_report *out, const char **wh
         return S_DAMAGED;
     }
 
+    p_entry_kind gkind = P_ENTRY_MISSING;
+    p_result gr = p_dir_entry_kind(root, ".git", &gkind);
+    if (gr != P_OK) {
+        p_dir_close(root);
+        *why = gr == P_HELD ? ".git is held by another program" : "cannot inspect .git";
+        return S_DAMAGED;
+    }
+    if (gkind == P_ENTRY_DIR) {
+        out->is_git = true;
+    } else if (gkind == P_ENTRY_FILE) {
+        char *gbuf = NULL;
+        size_t glen = 0;
+        p_result gpr = p_dir_read(root, ".git", 1, &gbuf, &glen);
+        p_free(gbuf);
+        if (gpr != P_OK && gpr != P_TOO_LARGE) {
+            p_dir_close(root);
+            *why = gpr == P_HELD ? ".git is held by another program" : "cannot read .git";
+            return S_DAMAGED;
+        }
+        out->is_git = true;
+    }
+
     s_result res = classify_conf(root, out, why);
     if (res == S_OK) res = classify_claude_hooks(root, out, why);
     if (res == S_OK) res = classify_agents_rule(root, out, why);
@@ -3780,6 +3887,8 @@ s_result wiring_classify(const char *folder, wiring_report *out, const char **wh
 
 void wiring_report_free(wiring_report *report) {
     if (!report) return;
+    p_free(report->upgrade_diff);
+    report->upgrade_diff = NULL;
     for (size_t i = 0; i < report->ref_count; i++) p_free(report->refs[i].file);
     p_free(report->refs);
     report->refs = NULL;

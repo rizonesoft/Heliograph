@@ -3,6 +3,7 @@
 #include "json.h"
 #include "helio.h"
 #include "watch.h"
+#include "wiring.h"
 
 /* The one table of commands. The dispatcher takes its word counts (the command itself included) from it, and the help
    prints its command lines from it: usage[1] is a second form of the same command. The order is the dispatcher's:
@@ -36,6 +37,7 @@ static const command_spec commands[] = {
     {"lanes", 1, 1, {"helio lanes"}, {"the operator's lane list (no lane): every lane with its sessions and counts"}},
     {"feed", 1, 1, {"helio feed [--since <us>]"}, {"the operator's change feed (no lane): every change since a microsecond cursor"}},
     {"version", 1, 1, {"helio version"}, {"the program's version and the wiring version it writes"}},
+    {"setup", 2, 2, {"helio setup --check <folder>"}, {"check how a folder is wired (read-only)"}},
     {"help", 1, 1, {"helio help"}, {"this text"}},
     {"init", 1, 1, {"helio init"}, {"make the store (once)"}},
     {"archive", 1, 1, {"helio archive"}, {"move closed jobs and expired notes to archive/<YYYY-MM>"}},
@@ -54,7 +56,7 @@ static const command_spec *command_named(const char *name) {
 }
 
 static const char help_tail[] =
-    "Options: --as <project/lane>, --about <paths>, --now or --whenever, --store <folder>,\n--key <text> (sending the same key again sends nothing new), --session <my-session> (who is calling),\n--for-session <target-session> (limit a sent message to one session; show <id> opens visible ids), --all,\n--due <minutes> (an overdue job goes back to its sender and the owner),\n--json (any command gives one JSON value),\n--kind <request|handoff> and --lane <lane> (take only: the next job, as the lane of this project),\n--since <us> (feed only: changes strictly newer than this Unix microsecond cursor),\n-- (end of options).\n"
+    "Options: --as <project/lane>, --about <paths>, --now or --whenever, --store <folder>,\n--key <text> (sending the same key again sends nothing new), --session <my-session> (who is calling),\n--for-session <target-session> (limit a sent message to one session; show <id> opens visible ids), --all,\n--due <minutes> (an overdue job goes back to its sender and the owner),\n--json (any command gives one JSON value),\n--kind <request|handoff> and --lane <lane> (take only: the next job, as the lane of this project),\n--since <us> (feed only: changes strictly newer than this Unix microsecond cursor),\n--check (setup only: read-only check of a folder's wiring),\n-- (end of options).\n"
     "HELIO_AS and HELIO_STORE give two of them. <to> is project/lane, project/all or path:<file>.\n"
     "helio summary [--json] is the operator's: it holds every project, so it runs with no lane and any lane is refused. --json gives\n{\"day\", \"at\", \"format\", \"overdue\", \"silent\", \"open\", \"taken\", \"done\", \"refused\", \"held_unseen\", \"overlaps\", \"damaged\"}.\n"
     "helio lanes [--json] is the operator's: it runs with no lane and lists every lane with its sessions and counts.\n"
@@ -79,9 +81,10 @@ static void help_text(text *out) {
 
 typedef struct options {
     const char *me, *about, *urgency, *folder, *session, *found_agent, *for_session, *key, *due, *kind, *lane_word, *since_word;
-    bool all, from_default, me_flag, session_flag, for_session_flag, kind_flag, lane_flag, due_flag, since_flag;
+    bool all, from_default, me_flag, session_flag, for_session_flag, kind_flag, lane_flag, due_flag, since_flag, check_flag;
     uint64_t since;
     bool optioned; /* any option but --json was given */
+    bool other_optioned; /* any option other than --check, --store, --json was given */
     char *words[4]; /* the command and what follows it */
     int count;
     place here;
@@ -255,6 +258,7 @@ static bool parse(options *o, int count, char **args) {
                                : NULL;
             if (value) {
                 o->optioned = true;
+                if (value != &o->folder) o->other_optioned = true;
                 if (++i == count) return o->why = (value == &o->since_word) ? "--since must be a time in microseconds" : "an option has no value", false;
                 *value = args[i];
                 if (value == &o->folder) o->from_default = false;
@@ -267,9 +271,10 @@ static bool parse(options *o, int count, char **args) {
                 if (value == &o->since_word) o->since_flag = true;
                 continue;
             }
-            if (same(args[i], "--all")) { o->all = o->optioned = true; continue; }
-            if (same(args[i], "--now")) { o->urgency = "now", o->optioned = true; continue; }
-            if (same(args[i], "--whenever")) { o->urgency = "whenever", o->optioned = true; continue; }
+            if (same(args[i], "--check")) { o->check_flag = o->optioned = true; continue; }
+            if (same(args[i], "--all")) { o->all = o->optioned = o->other_optioned = true; continue; }
+            if (same(args[i], "--now")) { o->urgency = "now", o->optioned = o->other_optioned = true; continue; }
+            if (same(args[i], "--whenever")) { o->urgency = "whenever", o->optioned = o->other_optioned = true; continue; }
             if (same(args[i], "--json")) continue; /* found for the whole call by json_flag */
             if (same(args[i], "--")) { end_opts = true; continue; }
             if (starts(args[i], "--")) return o->why = "there is no such option: see helio help", false;
@@ -277,7 +282,7 @@ static bool parse(options *o, int count, char **args) {
         if (o->count == 4) return o->why = "too many words: put the subject in quotes", false;
         o->words[o->count++] = args[i];
     }
-    if (o->count && same(o->words[0], "version")) return true; /* a version reads no session and no helio.conf: it answers anywhere */
+    if (o->count && (same(o->words[0], "version") || same(o->words[0], "setup"))) return true; /* version and setup --check read no session and no CWD helio.conf */
     if (!o->session_flag) {
         /* Explicit HELIO_SESSION wins; otherwise if exactly one integration session env var
            is set use it verbatim, and if nested integrations set 2+ vars combine them into a
@@ -2827,13 +2832,216 @@ static const char *daily_archive_reason(archive_fail_kind kind) {
     }
 }
 
+static void setup_claude_agent(const wiring_report *r, wiring_state *state_out, unsigned *ver_out, bool *has_ver_out) {
+    const wiring_point *p1 = &r->points[1], *p2 = &r->points[2];
+    *ver_out = 0;
+    *has_ver_out = false;
+    if (p1->state == WIRING_EDITED || p2->state == WIRING_EDITED) {
+        *state_out = WIRING_EDITED;
+        return;
+    }
+    if (p1->state == WIRING_OLD || p2->state == WIRING_OLD) {
+        *state_out = WIRING_OLD;
+        unsigned best = 0;
+        bool any_num = false;
+        const wiring_point *ps[2] = {p1, p2};
+        for (int i = 0; i < 2; i++) {
+            if (ps[i]->state == WIRING_OLD && ps[i]->version > 0 && !ps[i]->unversioned) {
+                if (!any_num || ps[i]->version < best) best = ps[i]->version, any_num = true;
+            }
+        }
+        *ver_out = best;
+        *has_ver_out = any_num;
+        return;
+    }
+    if (p1->state == WIRING_MISSING || p2->state == WIRING_MISSING) {
+        *state_out = WIRING_MISSING;
+        return;
+    }
+    *state_out = WIRING_CURRENT;
+    *ver_out = (unsigned)HELIO_WIRING;
+    *has_ver_out = true;
+}
+
+static const char *setup_overall_status(const wiring_report *r) {
+    if (r->points[0].state == WIRING_MISSING) return "none";
+    for (int i = 0; i < WIRING_POINT_COUNT; i++)
+        if (r->points[i].state == WIRING_OLD) return "old";
+    for (int i = 0; i < WIRING_POINT_COUNT; i++)
+        if (r->points[i].state == WIRING_EDITED) return "edited";
+    for (int i = 0; i < WIRING_POINT_COUNT; i++)
+        if (r->points[i].state == WIRING_MISSING) return "partial";
+    return "current";
+}
+
+static void json_put_agent_state(json_list *ag, const char *name, wiring_state st, unsigned ver, bool has_ver) {
+    json_key(ag, name);
+    json_list o = json_object(ag->out);
+    json_put_text(&o, "state", wiring_state_name(st));
+    if (has_ver) json_put_number(&o, "version", (uint64_t)ver);
+    else json_put_null(&o, "version");
+    json_object_end(&o);
+}
+
+static void add_agent_summary(text *out, const char *name, wiring_state st, unsigned ver, bool has_ver) {
+    add(out, name), add(out, "="), add(out, wiring_state_name(st));
+    if (has_ver) add(out, " v"), add_number(out, (uint64_t)ver, 0);
+}
+
+static int setup_check_command(const char *folder) {
+    wiring_report r = {0};
+    const char *why = NULL;
+    s_result sr = wiring_classify(folder, &r, &why);
+    if (sr == S_REFUSED) return fail(why ? why : "that folder does not exist", 2);
+    if (sr != S_OK) {
+        if (held_now()) reply.damaged = true;
+        return fail(why ? why : "cannot inspect folder", 3);
+    }
+    const char *status = setup_overall_status(&r);
+    wiring_state cl_st = WIRING_MISSING;
+    unsigned cl_ver = 0;
+    bool cl_has_ver = false;
+    setup_claude_agent(&r, &cl_st, &cl_ver, &cl_has_ver);
+    const wiring_point *p_ag = &r.points[3];
+    bool ag_has_ver = p_ag->version > 0 && !p_ag->unversioned;
+    bool has_upgrade = r.points[0].state == WIRING_OLD;
+
+    if (reply.on) {
+        json_list *f = fields();
+        json_put_text(f, "folder", folder);
+        json_put_bool(f, "git", r.is_git);
+        if (r.has_identity) {
+            json_key(f, "identity");
+            json_list id = json_object(f->out);
+            json_put_text(&id, "project", r.project);
+            json_put_text(&id, "lane", r.lane);
+            json_put_text(&id, "repository", r.repository);
+            json_object_end(&id);
+        } else {
+            json_put_null(f, "identity");
+        }
+        if (r.conf_wiring > 0) json_put_number(f, "wiring", (uint64_t)r.conf_wiring);
+        else json_put_null(f, "wiring");
+        json_put_number(f, "current", (uint64_t)HELIO_WIRING);
+        json_put_text(f, "status", status);
+        json_key(f, "agents");
+        json_list ag = json_object(f->out);
+        json_put_agent_state(&ag, "claude", cl_st, cl_ver, cl_has_ver);
+        json_put_agent_state(&ag, "codex", p_ag->state, p_ag->version, ag_has_ver);
+        json_put_agent_state(&ag, "antigravity", p_ag->state, p_ag->version, ag_has_ver);
+        json_object_end(&ag);
+        json_key(f, "points");
+        add(f->out, "[");
+        for (int i = 0; i < WIRING_POINT_COUNT; i++) {
+            if (i) add(f->out, ",");
+            const wiring_point *p = &r.points[i];
+            json_list po = json_object(f->out);
+            json_put_text(&po, "agent", p->agent);
+            json_put_text(&po, "file", p->file);
+            json_put_text(&po, "kind", p->kind);
+            json_put_bool(&po, "exists", p->exists);
+            json_put_text(&po, "state", wiring_state_name(p->state));
+            if (p->version > 0 && !p->unversioned) json_put_number(&po, "version", (uint64_t)p->version);
+            else json_put_null(&po, "version");
+            json_put_text(&po, "what", p->what);
+            json_object_end(&po);
+        }
+        add(f->out, "]");
+        json_key(f, "references");
+        add(f->out, "[");
+        for (size_t i = 0; i < r.ref_count; i++) {
+            if (i) add(f->out, ",");
+            json_list ro = json_object(f->out);
+            json_put_text(&ro, "file", r.refs[i].file ? r.refs[i].file : "");
+            json_key(&ro, "agents");
+            add(f->out, "[");
+            bool first_a = true;
+            if (r.refs[i].agents & WIRING_AGENT_CLAUDE) { add(f->out, "\"claude\""); first_a = false; }
+            if (r.refs[i].agents & WIRING_AGENT_CODEX) { if (!first_a) add(f->out, ","); add(f->out, "\"codex\""); first_a = false; }
+            if (r.refs[i].agents & WIRING_AGENT_ANTIGRAVITY) { if (!first_a) add(f->out, ","); add(f->out, "\"antigravity\""); }
+            add(f->out, "]");
+            json_object_end(&ro);
+        }
+        add(f->out, "]");
+        json_put_bool(f, "references_complete", r.refs_complete);
+        if (r.refs_complete) json_put_null(f, "references_partial_reason");
+        else json_put_text(f, "references_partial_reason", r.refs_partial_reason);
+        json_key(f, "upgrade");
+        add(f->out, "[");
+        if (has_upgrade) {
+            json_list uo = json_object(f->out);
+            json_put_text(&uo, "file", "helio.conf");
+            json_put_number(&uo, "plus", (uint64_t)r.upgrade_conf_plus);
+            json_put_number(&uo, "minus", (uint64_t)r.upgrade_conf_minus);
+            json_object_end(&uo);
+        }
+        add(f->out, "]");
+        json_put_text(f, "diff", has_upgrade && r.upgrade_diff ? r.upgrade_diff : "");
+        bool bad = f->out->failed;
+        wiring_report_free(&r);
+        return bad ? fail(OUTPUT_FAILED, 3) : 0;
+    }
+
+    text out = {0};
+    add(&out, "folder: "), add(&out, folder), add(&out, " (git: "), add(&out, r.is_git ? "yes" : "no"), add(&out, ")\n");
+    add(&out, "status: "), add(&out, status), add(&out, " (wiring: ");
+    if (r.conf_wiring > 0) add_number(&out, (uint64_t)r.conf_wiring, 0);
+    else if (r.points[0].unversioned) add(&out, "unversioned");
+    else add(&out, "none");
+    add(&out, ", current: "), add_number(&out, (uint64_t)HELIO_WIRING, 0), add(&out, ")\n");
+    if (r.has_identity) {
+        add(&out, "identity: "), add(&out, r.project);
+        if (*r.lane) add(&out, "/"), add(&out, r.lane);
+        if (*r.repository) add(&out, " (repository: "), add(&out, r.repository), add(&out, ")");
+        add(&out, "\n");
+    } else {
+        add(&out, "identity: none\n");
+    }
+    add(&out, "agents: ");
+    add_agent_summary(&out, "claude", cl_st, cl_ver, cl_has_ver);
+    add(&out, ", ");
+    add_agent_summary(&out, "codex", p_ag->state, p_ag->version, ag_has_ver);
+    add(&out, ", ");
+    add_agent_summary(&out, "antigravity", p_ag->state, p_ag->version, ag_has_ver);
+    add(&out, "\n");
+    for (int i = 0; i < WIRING_POINT_COUNT; i++) {
+        const wiring_point *p = &r.points[i];
+        add(&out, "  "), add(&out, p->agent), add(&out, "  "), add(&out, p->file), add(&out, "  "), add(&out, p->kind);
+        add(&out, "  "), add(&out, wiring_state_name(p->state));
+        if (p->version > 0 && !p->unversioned) add(&out, " v"), add_number(&out, (uint64_t)p->version, 0);
+        add(&out, p->exists ? "  exists  " : "  absent  "), add(&out, p->what), add(&out, "\n");
+    }
+    add(&out, "references: "), add_number(&out, (uint64_t)r.ref_count, 0);
+    if (!r.refs_complete) add(&out, " (partial: "), add(&out, r.refs_partial_reason), add(&out, ")");
+    add(&out, "\n");
+    for (size_t i = 0; i < r.ref_count; i++) {
+        add(&out, "  "), add(&out, r.refs[i].file ? r.refs[i].file : ""), add(&out, " (");
+        bool first_a = true;
+        if (r.refs[i].agents & WIRING_AGENT_CLAUDE) { add(&out, "claude"); first_a = false; }
+        if (r.refs[i].agents & WIRING_AGENT_CODEX) { if (!first_a) add(&out, ","); add(&out, "codex"); first_a = false; }
+        if (r.refs[i].agents & WIRING_AGENT_ANTIGRAVITY) { if (!first_a) add(&out, ","); add(&out, "antigravity"); }
+        add(&out, ")\n");
+    }
+    if (has_upgrade) {
+        add(&out, "upgrade: helio.conf (+"), add_number(&out, (uint64_t)r.upgrade_conf_plus, 0);
+        add(&out, "/-"), add_number(&out, (uint64_t)r.upgrade_conf_minus, 0), add(&out, ")\n");
+        if (r.upgrade_diff) add(&out, r.upgrade_diff);
+    }
+    wiring_report_free(&r);
+    bool good = print(&out);
+    return good ? 0 : fail(OUTPUT_FAILED, 3);
+}
+
 static int run(options *o, void (*pause)(void *user, const char *stage), void *pause_user) {
     archive_pauses(pause, pause_user);
 #ifdef HELIO_TEST_HOOKS
     feed_pauses(pause, pause_user);
+    wiring_pause_fn = pause;
+    wiring_pause_user = pause_user;
 #endif
     const char *command = o->count ? o->words[0] : "inbox";
     if (o->since_flag && !same(command, "feed")) return fail("--since is only for feed", 2);
+    if (o->check_flag && !same(command, "setup")) return fail("--check is only for setup", 2);
     if (same(command, "version")) { /* first: a version reads no folder and no store, and announces nothing */
         if (o->count != command_named("version")->least) return fail("version takes no words", 2);
         if (o->optioned) return fail("version takes no option but --json", 2);
@@ -2847,13 +3055,19 @@ static int run(options *o, void (*pause)(void *user, const char *stage), void *p
         bool good = print(&out);
         return good ? 0 : fail(OUTPUT_FAILED, 3);
     }
+    if (same(command, "setup")) { /* read-only folder wiring check: reads no store and announces nothing */
+        if (!o->check_flag) return fail("setup requires --check", 2);
+        if (o->other_optioned) return fail("setup --check takes no option but --check, --store and --json", 2);
+        if (o->count != 2) return fail("setup --check needs one folder", 2);
+        return setup_check_command(o->words[1]);
+    }
     /* The selectors of the queue form belong to take alone, and are checked before any command runs. */
     bool take_queue = same(command, "take") && o->count == 1;
     if ((o->kind_flag || o->lane_flag) && !take_queue)
         return fail(same(command, "take") ? "a job id cannot come with --kind or --lane" : "--kind and --lane are only for take", 2);
     if (take_queue && o->kind_flag && !same(o->kind, "request") && !same(o->kind, "handoff")) return fail("--kind is request or handoff: only those are jobs", 2);
     static const char *const structured[] = {"inbox", "log", "check", "show", "take", "release", "done", "refuse", "landed", "hello",
-                                             "init", "working", "archive", "ask", "hand", "tell", "find", "answer", "summary", "lanes", "feed"};
+                                             "init", "working", "archive", "ask", "hand", "tell", "find", "answer", "summary", "lanes", "feed", "setup"};
     for (size_t i = 0; i < sizeof structured / sizeof *structured; i++)
         if (same(command, structured[i])) reply.key = NULL;
     if (same(command, "help")) {
@@ -3151,7 +3365,7 @@ static const char *command_word(int count, char **args) {
    the commands with fields of their own none, any other word the plain text. */
 static const char *reply_key_for(const char *command) {
     static const char *const structured[] = {"inbox", "log", "check", "show", "take", "release", "done", "refuse", "landed", "hello",
-                                             "init", "working", "archive", "ask", "hand", "tell", "find", "answer", "summary", "lanes", "feed", "version"};
+                                             "init", "working", "archive", "ask", "hand", "tell", "find", "answer", "summary", "lanes", "feed", "version", "setup"};
     if (same(command, "help")) return "help";
     if (same(command, "hook")) return "context";
     for (size_t i = 0; i < sizeof structured / sizeof *structured; i++)

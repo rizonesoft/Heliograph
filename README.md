@@ -145,6 +145,7 @@ helio: it is already taken
 | `helio lanes` | The operator's command (no lane): every lane with its sessions and counts |
 | `helio feed [--since <us>]` | The operator's command (no lane): every change since a microsecond cursor |
 | `helio version` | The program's version and the wiring version it writes (`--json`: `version`, `wiring`) |
+| `helio setup --check <folder>` | Check how a folder is wired (read-only) |
 | `helio help` | Lists the commands |
 
 When `--session` is omitted, `HELIO_SESSION` is unset or empty, and only one nonempty integration variable supplies the session ID (`CODEX_THREAD_ID` for `codex`, `ANTIGRAVITY_CONVERSATION_ID` for `antigravity`, or `CLAUDE_CODE_SESSION_ID` for `claude`), `helio` infers that agent; an explicit `helio hello` or `helio hook claude` always outranks an inferred agent for the same session across repositories.
@@ -162,6 +163,7 @@ When `--session` is omitted, `HELIO_SESSION` is unset or empty, and only one non
 | `--all` | Shows everything, not only what is new |
 | `--kind <request\|handoff>`, `--lane <lane>` | For `take` without an id only: the next job, as that lane |
 | `--since <us>` | For `feed` only: changes strictly newer than this Unix microsecond cursor |
+| `--check` | For `setup` only: read-only check of a folder's wiring |
 | `--json` | Gives one JSON value |
 | `--` | End of options (later words starting with `--` are positional) |
 

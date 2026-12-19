@@ -681,11 +681,21 @@ p_result p_list_times(const char *path, bool (*each)(void *user, const char *nam
     im_text_free(&pattern);
     if (!wide) return P_FAILED;
     WIN32_FIND_DATAW found;
-    HANDLE search = FindFirstFileW(wide, &found);
-    DWORD err = search == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+    HANDLE search = INVALID_HANDLE_VALUE;
+    DWORD err = 0;
+    p_wait wait = {.once = call_held()};
+    for (;;) {
+        search = FindFirstFileW(wide, &found);
+        if (search != INVALID_HANDLE_VALUE) break;
+        err = GetLastError();
+        if (!passing_win(&wait, err)) break;
+    }
     im_free(wide);
-    if (search == INVALID_HANDLE_VALUE)
-        return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND ? P_MISSING : P_FAILED;
+    if (search == INVALID_HANDLE_VALUE) {
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return P_MISSING;
+        if (held_refusal(err)) return holds_held++, P_HELD;
+        return P_FAILED;
+    }
 #ifdef HELIO_TEST_HOOKS
     plat_list_calls++;
     if (plat_fail_list_after && plat_list_calls == plat_fail_list_after) {
@@ -733,11 +743,21 @@ p_result p_list(const char *path, bool (*each)(void *user, const char *name), vo
     im_text_free(&pattern);
     if (!wide) return P_FAILED;
     WIN32_FIND_DATAW found;
-    HANDLE search = FindFirstFileW(wide, &found);
-    DWORD err = search == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+    HANDLE search = INVALID_HANDLE_VALUE;
+    DWORD err = 0;
+    p_wait wait = {.once = call_held()};
+    for (;;) {
+        search = FindFirstFileW(wide, &found);
+        if (search != INVALID_HANDLE_VALUE) break;
+        err = GetLastError();
+        if (!passing_win(&wait, err)) break;
+    }
     im_free(wide);
-    if (search == INVALID_HANDLE_VALUE)
-        return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND ? P_MISSING : P_FAILED;
+    if (search == INVALID_HANDLE_VALUE) {
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return P_MISSING;
+        if (held_refusal(err)) return holds_held++, P_HELD;
+        return P_FAILED;
+    }
 #ifdef HELIO_TEST_HOOKS
     plat_list_calls++;
     if (plat_fail_list_after && plat_list_calls == plat_fail_list_after) {
@@ -763,10 +783,24 @@ p_result p_list(const char *path, bool (*each)(void *user, const char *name), vo
             im_free(name);
             if (!more) break;
         }
-        if (!FindNextFileW(search, &found)) {
-            if (GetLastError() != ERROR_NO_MORE_FILES) result = P_FAILED;
+        for (;;) {
+            if (FindNextFileW(search, &found)) break;
+            DWORD nerr = GetLastError();
+            if (nerr == ERROR_NO_MORE_FILES) {
+                more = false;
+                break;
+            }
+            if (passing_win(&wait, nerr)) continue;
+            if (held_refusal(nerr)) {
+                holds_held++;
+                result = P_HELD;
+            } else {
+                result = P_FAILED;
+            }
+            more = false;
             break;
         }
+        if (!more) break;
     }
     FindClose(search);
     return result;
@@ -1179,11 +1213,19 @@ p_result p_dir_entry_kind(p_dir *dir, const char *name, p_entry_kind *out) {
     wchar_t *wide = wide_alloc(child_path);
     im_free(child_path);
     if (!wide) return P_FAILED;
-    DWORD attrs = GetFileAttributesW(wide);
-    DWORD err = attrs == INVALID_FILE_ATTRIBUTES ? GetLastError() : 0;
+    DWORD attrs = INVALID_FILE_ATTRIBUTES;
+    DWORD err = 0;
+    p_wait wait = {.once = call_held()};
+    for (;;) {
+        attrs = GetFileAttributesW(wide);
+        if (attrs != INVALID_FILE_ATTRIBUTES) break;
+        err = GetLastError();
+        if (!passing_win(&wait, err)) break;
+    }
     im_free(wide);
     if (attrs == INVALID_FILE_ATTRIBUTES) {
         if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return *out = P_ENTRY_MISSING, P_OK;
+        if (held_refusal(err)) return holds_held++, P_HELD;
         return P_FAILED;
     }
     if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) *out = P_ENTRY_LINK;

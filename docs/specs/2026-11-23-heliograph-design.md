@@ -89,6 +89,7 @@ helio summary                                           the operator's day snaps
 helio lanes                                             the operator's lane list (sessions and counts)
 helio feed [--since <us>]                               the operator's change feed since a cursor
 helio version                                           the program's version and wiring version
+helio setup --check <folder>                            check how a folder is wired (read-only)
 helio help                                              the command list
 ```
 
@@ -106,6 +107,7 @@ Options:
 --all                                     everything, not only what is new
 --kind <request|handoff> --lane <lane>    for take without an id only: the next job, as that lane
 --since <us>                              for feed only: changes newer than this microsecond cursor
+--check                                   for setup only: read-only check of a folder's wiring
 --json                                    one JSON value
 --                                        end of options
 ```

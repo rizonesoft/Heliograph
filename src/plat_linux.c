@@ -566,19 +566,41 @@ p_result p_dir_open_root(const char *folder, p_dir **out) {
     if (!trimmed) return P_FAILED;
     memcpy(trimmed, folder, n);
     trimmed[n] = '\0';
-    int fd = open(trimmed, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-    int err = errno;
-    p_free(trimmed);
-    if (fd < 0) {
+    int cur = open(trimmed[0] == '/' ? "/" : ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (cur < 0) {
+        int err = errno;
+        p_free(trimmed);
         errno = err;
         return why();
     }
+    char *p = trimmed;
+    while (*p == '/') p++;
+    while (*p) {
+        char *slash = strchr(p, '/');
+        if (slash) *slash = '\0';
+        if (*p && strcmp(p, ".") != 0) {
+            int next = openat(cur, p, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+            if (next < 0) {
+                int err = errno;
+                close(cur);
+                p_free(trimmed);
+                errno = err;
+                return why();
+            }
+            close(cur);
+            cur = next;
+        }
+        if (!slash) break;
+        p = slash + 1;
+        while (*p == '/') p++;
+    }
+    p_free(trimmed);
     p_dir *dir = p_alloc(sizeof *dir);
     if (!dir) {
-        close(fd);
+        close(cur);
         return P_FAILED;
     }
-    dir->fd = fd;
+    dir->fd = cur;
     *out = dir;
     return P_OK;
 }

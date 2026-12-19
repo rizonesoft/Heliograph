@@ -525,6 +525,10 @@ int racer(int count, char **args) {
         store_fail_landed_oom = true;
         return helio(count - 1, args + 1);
     }
+    if (count >= 3 && same(args[1], "--fail-ref-list-cli")) {
+        wiring_fail_ref_list = 1;
+        return helio(count - 1, args + 1);
+    }
     if (count >= 3 && same(args[1], "--fail-archive-oom-cli")) {
         archive_fail_batch_oom = true;
         return helio(count - 1, args + 1);
