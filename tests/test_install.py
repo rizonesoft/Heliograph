@@ -2789,7 +2789,7 @@ class TestWindowsInstaller(unittest.TestCase):
                 subprocess.run([str(self.helio_exe), "init", "--store", str(store)], check=True, capture_output=True)
                 exe_sha = self.win_mod.sha256_file(self.helio_exe)
 
-                for boundary in ("after_staging_journal", "after_journal", "after_store", "after_exe", "after_launchers", "after_path", "after_manifest"):
+                for boundary in ("after_staging_journal", "after_journal", "after_first_store", "after_exe", "after_launchers", "after_store", "after_path", "after_manifest"):
                     win_to = root / f"crash_{boundary}"
 
                     def crash_at(stage: str, target: str = boundary) -> None:
@@ -3146,11 +3146,10 @@ class TestWindowsLauncherGone(unittest.TestCase):
         self.lay_old()
         up = boundaries(lambda **k: self.install(self.exe_b, self.new_store, "b", **k))
         down = boundaries(self.back)
-        for name in ("after_backup", "after_store", "after_exe", "after_drop_helio_cmd", "after_drop_helio", "after_drop_bin_helio_exe"):
-            self.assertIn(name, up)
-        self.assertIn("after_drop_helio_exe", down)
-        self.assertLess(up.index("after_store"), up.index("after_exe"))
-        self.assertLess(up.index("after_exe"), up.index("after_drop_helio_cmd"))
+        order = ["after_backup", "after_first_store", "after_exe", "after_launchers", "after_drop_helio_cmd", "after_drop_helio", "after_drop_bin_helio_exe", "after_store"]
+        self.assertEqual([n for n in up if n in order], order)
+        order = ["after_backup", "after_store", "after_exe", "after_launchers", "after_drop_helio_exe", "after_drop_helio_store"]
+        self.assertEqual([n for n in down if n in order], order)
 
         def stopped_at(target: str):
             def stop(stage: str) -> None:
@@ -3184,21 +3183,101 @@ class TestWindowsLauncherGone(unittest.TestCase):
             with self.subTest(back=target):
                 check(target, self.back, self.installed(), self.new_store)
 
-    def test_a_new_store_is_the_last_step_over_the_new_layout(self) -> None:
-        self.install(self.exe_a, self.old_store, "a")
-        seen: list[str] = []
+    def stores_used(self) -> set[str]:
+        """The store each kind of caller reaches now: Python, cmd.exe, and Git Bash, which looks for `helio` first."""
+        callers = self.callers()
+        used = set()
+        for name in ("python", "cmd.exe", "git bash"):
+            before = {sp: self.posts(sp) for sp in (self.old_store, self.new_store)}
+            sent = callers[name]("where")
+            self.assertEqual(sent.returncode, 0, (name, sent.stderr))
+            used |= {sp.name for sp, count in before.items() if self.posts(sp) != count}
+        return used
 
-        def look(stage: str) -> None:
-            seen.append(stage)
-            count = self.posts(self.old_store), self.posts(self.new_store)
-            self.assertEqual(self.start("tell", "demo/lane", stage, "--as", "demo/x", input=b"b").returncode, 0)
-            now = self.posts(self.old_store) - count[0], self.posts(self.new_store) - count[1]
-            self.assertEqual(now, (0, 1) if "after_store" in seen else (1, 0), stage)
+    def test_every_caller_changes_store_in_one_step(self) -> None:
+        """After each single change on disk, an install, a --back and the undoing of a stopped one leave all callers on
+        one store, and they change it once."""
+        primitives = ("_patiently", "_replace_win_exe", "_drop_file")
 
-        self.install(self.exe_b, self.new_store, "b", on_boundary=look)
-        self.assertLess(seen.index("after_exe"), seen.index("after_store"))
+        def watched(action) -> list[str]:
+            seen: list[str] = []
+
+            def after(name: str):
+                real = getattr(self.win_mod, name)
+
+                def call(*words, **more):
+                    result = real(*words, **more)
+                    used = self.stores_used()
+                    self.assertEqual(len(used), 1, f"callers on two stores after {name}: {used}")
+                    if not seen or seen[-1] not in used:
+                        seen.append(used.pop())
+                    return result
+                return call
+
+            with contextlib.ExitStack() as stack:
+                for name in primitives:
+                    stack.enter_context(mock.patch.object(self.win_mod, name, after(name)))
+                action()
+            return seen
+
+        old, new = self.old_store.name, self.new_store.name
+        self.lay_old()
+        self.assertEqual(watched(lambda: self.install(self.exe_b, self.new_store, "b")), [old, new])
+        self.assertEqual(watched(self.back), [new, old])
+        self.assertEqual(watched(self.back), [old, new])
+        self.assertEqual(watched(lambda: self.install(self.exe_c, self.old_store, "c")), [new, old])
+        self.assertEqual(watched(self.back), [old, new])
         self.back()
-        self.assertEqual(self.installed(), self.new_layout(self.exe_a, self.old_store, self.exe_b))
+        self.assertEqual(watched(lambda: self.install(self.exe_b, self.new_store, "b")), [old, new])
+
+        def undo(action, target: str) -> list[str]:
+            def stop(stage: str) -> None:
+                if stage == target:
+                    raise SimulatedCrash(stage)
+
+            with self.assertRaises(SimulatedCrash):
+                action(on_boundary=stop)
+            seen = watched(lambda: self.win_mod.recover_win_if_needed(self.win_to, self.reg_key))
+            self.assertEqual(self.status()[0], 0, self.status())
+            return seen
+
+        # The new layout is live with the launchers as the generation before: stopped halfway back to them, and undone.
+        self.win_mod.win_remove(win_to=self.win_to, reg_key=self.reg_key)
+        self.lay_old()
+        for target in ("after_first_store", "after_exe", "after_drop_helio", "after_store"):
+            with self.subTest(upgrade=target):
+                self.assertEqual(undo(lambda **k: self.install(self.exe_b, self.new_store, "b", **k), target)[-1:], [old])
+        self.install(self.exe_b, self.new_store, "b")
+        for target in ("after_store", "after_exe", "after_launchers", "after_drop_helio_exe", "after_drop_helio_store"):
+            with self.subTest(back=target):
+                self.assertEqual(undo(self.back, target)[-1:], [new])
+
+    def test_a_damaged_store_file_is_written_again_by_following_the_advice(self) -> None:
+        self.install(self.exe_a, self.old_store, "a")
+        self.install(self.exe_b, self.new_store, "b")
+        whole = self.installed()
+        (self.win_to / "helio.store").write_bytes(str(self.new_store).encode("utf-8"))
+        said = self.start("check")
+        self.assertEqual(said.returncode, 3)
+        self.assertIn(b"delete that file and run the installer again", said.stderr)
+        with self.assertRaises(self.win_mod.WinInstallError) as ctx:
+            self.install(self.exe_b, self.new_store, "b")
+        self.assertIn("delete it and install again", str(ctx.exception))
+        (self.win_to / "helio.store").unlink()
+        again = self.install(self.exe_b, self.new_store, "b")
+        self.assertEqual(self.installed(), whole)
+        self.assertEqual(again["previous"]["commit"], "a" * 40)
+        self.assertEqual((self.status()[0], self.start("check").returncode), (0, 0), self.status())
+
+    def test_the_folder_may_hold_what_only_the_launcher_could_not(self) -> None:
+        self.win_to = self.root / "Apps (Local) & ^Co!" / "Heliograph"
+        self.install(self.exe_a, self.old_store, "a")
+        self.assertEqual((self.status()[0], self.stores_used()), (0, {self.old_store.name}), self.status())
+        for bad in ("a;b", "100%"):
+            self.win_to = self.root / bad
+            with self.assertRaises(self.win_mod.WinInstallError) as ctx:
+                self.install(self.exe_a, self.old_store, "a")
+            self.assertEqual(ctx.exception.code, 2)
 
     def test_a_full_disk_at_any_flush_leaves_one_whole_generation(self) -> None:
         import errno

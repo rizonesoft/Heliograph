@@ -3343,7 +3343,7 @@ static int setup_add_command(const options *o) {
 #define STORE_FILE "helio.store"
 #define MOST_STORE_FILE 32768
 static bool store_line_ok(char *data, size_t n) {
-    if (n && data[n - 1] == '\n') n--;
+    if (!n || data[--n] != '\n') return false; /* cut short, and what is left could name another folder */
     if (n && data[n - 1] == '\r') n--;
     const unsigned char *s = (const unsigned char *)data;
     for (size_t i = 0, step; i < n; i += step)
@@ -3367,7 +3367,7 @@ static void store_beside_program(options *o) {
     p_free(data);
     if (r == P_HELD) held_before = p_holds_held(), o->store_why = "another program holds " STORE_FILE " beside helio.exe, which names the store: try again"; /* not a folder of the store: its own reason is the one to say */
     else if (r != P_TOO_LARGE && !line) o->store_why = STORE_FILE " beside helio.exe, which names the store, cannot be read";
-    else if (!line || !store_line_ok(line, length)) p_free(line), line = NULL, o->store_why = STORE_FILE " beside helio.exe does not name a store: run the installer again (python3 tools/install.py --windows), or give --store";
+    else if (!line || !store_line_ok(line, length)) p_free(line), line = NULL, o->store_why = STORE_FILE " beside helio.exe does not name a store: delete that file and run the installer again (python3 tools/install.py --windows), or give --store";
     if (line) p_free(o->default_env), o->folder = o->default_env = line, o->from_default = true;
 }
 

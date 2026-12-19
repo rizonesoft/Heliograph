@@ -61,7 +61,7 @@ WIN_PROGRAMS = (WIN_EXE_NAME, WIN_BIN_EXE, WIN_OLD_EXE)
 WIN_ALLOWED_SAVED_KEYS = set(WIN_OWN_FILES)
 WIN_ALLOWED_EXPECTED_KEYS = WIN_ALLOWED_SAVED_KEYS | {WIN_MANIFEST_NAME}
 MOST_STORE_FILE = 32768  # bytes helio.exe reads of helio.store
-BATCH_FORBIDDEN = set('\r\n\x00"%!&|<>^()')
+PATH_FORBIDDEN = set(';%"')  # what a folder on the Path cannot hold: a separator, a variable and a quote
 
 
 class WinInstallError(Exception):
@@ -187,6 +187,12 @@ def render_win_store(store_path: str) -> str:
     if size > MOST_STORE_FILE:
         raise WinInstallError("refusing a store path that is too long", code=2)
     return text
+
+
+def _store_line(manifest: dict[str, Any] | None) -> bytes | None:
+    """What helio.store holds to say the store of a manifest's live generation, of either layout."""
+    store = ((manifest or {}).get("current") or {}).get("store")
+    return f"{store}\n".encode("utf-8") if isinstance(store, str) else None
 
 
 def _entry_files(entry: dict[str, Any]) -> dict[str, str | None]:
@@ -536,7 +542,11 @@ def _store_needs_init(store_path: str) -> bool:
         return True
 
 
-def _verify_win_ownership(win_to: Path, manifest: dict[str, Any] | None, *, require_live: bool = False) -> None:
+def _verify_win_ownership(
+    win_to: Path, manifest: dict[str, Any] | None, *, require_live: bool = False, rewrites_store: bool = False
+) -> None:
+    """Refuse a file the manifest does not name or does not match. rewrites_store: helio.store may be missing, since
+    the manifest holds all it said and the caller writes it again."""
     for name in (*WIN_LIVE_FILES, WIN_MANIFEST_NAME, WIN_JOURNAL_NAME):
         if "/" not in name:
             _check_regular_or_absent(win_to / name)
@@ -558,12 +568,13 @@ def _verify_win_ownership(win_to: Path, manifest: dict[str, Any] | None, *, requ
     for rel in WIN_LIVE_FILES:
         p = win_to / rel
         if not p.exists():
-            if require_live and rel in files:
+            if require_live and rel in files and not (rewrites_store and rel == WIN_STORE_NAME):
                 raise WinInstallError(f"missing live file {p}", code=2)
         elif rel not in files:
             raise WinInstallError(f"refusing unowned file at {p}: {WIN_MANIFEST_NAME} does not name it", code=2)
         elif sha256_file(p) != files[rel]:
-            raise WinInstallError(f"refusing modified or unowned file at {p}", code=2)
+            hint = ": delete it and install again to have it written anew" if rel == WIN_STORE_NAME else ""
+            raise WinInstallError(f"refusing modified or unowned file at {p}{hint}", code=2)
 
     prev = manifest.get("previous")
     old_p = bin_dir / WIN_OLD_EXE_NAME
@@ -875,6 +886,8 @@ def recover_win_if_needed(win_to: Path, reg_key: str) -> bool:
         _check_regular_or_absent(target)
         actual = sha256_file(target)
         allowed = {h for h in (meta.get("sha256"), desired_hashes.get(rel)) if h}
+        if rel == WIN_STORE_NAME:  # on the way it says the store of the one generation or of the other
+            allowed |= {hashlib.sha256(line).hexdigest() for line in (_store_line(prev_manifest), _store_line(desired)) if line}
         if actual not in allowed:
             raise WinInstallError(f"recovery refusing externally created or modified file at {target}", code=2)
 
@@ -889,15 +902,12 @@ def recover_win_if_needed(win_to: Path, reg_key: str) -> bool:
             journal["retired"] = dict(extra_retired)
             _write_json_atomic(jp, journal)
 
-    # What was there comes back before what was not goes, so a `helio` stays on the Path.
-    for rel, meta in saved.items():
-        if not meta.get("existed"):
-            continue
+    def restore(rel: str, meta: dict[str, Any]) -> None:
         target = win_to / rel
         rec_path = win_to / meta["rec_name"]
         exp_sha = meta["sha256"]
         if target.exists() and sha256_file(target) == exp_sha:
-            continue
+            return
         if not rec_path.is_file() or sha256_file(rec_path) != exp_sha:
             raise WinInstallError(f"recovery failed: cannot restore {target} from snapshot", code=3)
         if rel in WIN_PROGRAMS and target.exists():
@@ -909,13 +919,29 @@ def recover_win_if_needed(win_to: Path, reg_key: str) -> bool:
         if rel in WIN_PROGRAMS:
             _replace_win_exe(restore_tmp, target, tx_id, retired_dir=retired_dir, suffix=".rec")
         else:
-            _patiently(lambda src=restore_tmp, dst=target: os.replace(src, dst))
-    for rel, meta in saved.items():
+            _patiently(lambda: os.replace(restore_tmp, target))
+
+    # Every caller changes store together, as in _publish_generation: where the launchers come back, helio.store says
+    # their store before they do; where they go, it says theirs until they are gone, and is restored last.
+    launchers_return = bool(saved.get(WIN_CMD_NAME, {}).get("existed"))
+    program_there = (win_to / WIN_EXE_NAME).exists()
+    line = _store_line(prev_manifest) if launchers_return and program_there else None
+    if not launchers_return and not program_there and (win_to / WIN_CMD_NAME).exists():
+        line = _store_line(desired)
+    if line and WIN_STORE_NAME in saved:
+        _write_text_file(win_to / WIN_STORE_NAME, line)
+    existed = {rel: meta for rel, meta in saved.items() if meta.get("existed")}
+    for rel in (*WIN_PROGRAMS, WIN_CMD_NAME, WIN_SH_NAME):  # a launcher comes after the program it starts, and goes before it
+        if rel in existed:
+            restore(rel, existed[rel])
+    for rel in WIN_OWN_FILES:
         target = win_to / rel
-        if not meta.get("existed") and target.exists():
+        if rel in saved and rel not in existed and target.exists():
             if rel in WIN_PROGRAMS:
                 note_retirement(target, sha256_file(target))
             _drop_file(win_to, rel, tx_id, suffix=".rec")
+    if WIN_STORE_NAME in existed:
+        restore(WIN_STORE_NAME, existed[WIN_STORE_NAME])
 
     if journal.get("path_added_this_tx"):
         remove_reg_path_entry(reg_key, win_to, path_had_value=bool(journal.get("path_had_value", True)))
@@ -1168,8 +1194,9 @@ def _publish_generation(
 ) -> None:
     """Put the files of journal["desired_manifest"]["current"] in place, then remove those of the other layout.
 
-    One step makes the generation the one in use: over the old layout, helio.exe appearing (its store file is there
-    already); over the new one, helio.store changing; back to the old one, the root helio.exe going.
+    One write of helio.store moves every caller to the new generation's store, whichever program it starts. Coming from
+    the launchers, helio.store first says the store they say, helio.exe joins them and they go, and then it changes.
+    Going back to them, it changes first, they join helio.exe, and that goes.
     """
     desired = journal["desired_manifest"]
     current = desired["current"]
@@ -1189,15 +1216,16 @@ def _publish_generation(
     if stage_old is not None:
         track(WIN_OLD_EXE, _replace_win_exe(stage_old, dest / WIN_OLD_EXE, tx_id, retired_dir=bin_dir))
         step("after_backup")
-    # A live helio.exe reads helio.store, so a new store is told to it last; with none live, the file waits for it.
-    store_last = (dest / WIN_EXE_NAME).exists()
+    def write_store(line: bytes | None) -> None:
+        if line:
+            _write_text_file(dest / WIN_STORE_NAME, line)
 
-    def write_store() -> None:
-        _write_text_file(dest / WIN_STORE_NAME, current["helio_store_text"].encode("utf-8"))
+    if WIN_STORE_NAME not in files:
+        write_store(_store_line(desired))
         step("after_store")
-
-    if WIN_STORE_NAME in files and not store_last:
-        write_store()
+    elif not (dest / WIN_EXE_NAME).exists():
+        write_store(_store_line(journal["previous_manifest"]) or _store_line(desired))
+        step("after_first_store")
     track(program, _replace_win_exe(stage_exe, dest / program, tx_id, retired_dir=bin_dir))
     step("after_exe")
     for rel in (WIN_CMD_NAME, WIN_SH_NAME):
@@ -1208,8 +1236,9 @@ def _publish_generation(
         if rel not in files and (dest / rel).exists():
             track(rel, _drop_file(dest, rel, tx_id))
             step(f"after_drop_{rel.replace('/', '_').replace('.', '_')}")
-    if WIN_STORE_NAME in files and store_last:
-        write_store()
+    if WIN_STORE_NAME in files:
+        write_store(_store_line(desired))
+        step("after_store")
 
 
 def _retirable(saved: dict[str, dict[str, Any]], tx_id: str) -> dict[str, str]:
@@ -1241,7 +1270,7 @@ def win_install(
     store_sha = hashlib.sha256(store_text.encode("utf-8")).hexdigest()
 
     dest = (win_to or default_win_to_dir()).resolve()
-    if ";" in str(dest) or any(ch in BATCH_FORBIDDEN for ch in str(dest)):
+    if any(ch in PATH_FORBIDDEN or ord(ch) < 32 for ch in str(dest)):
         raise WinInstallError(f"refusing unsafe Windows install folder path: {dest}", code=2)
     bin_dir = dest / WIN_BIN_SUBDIR
     dest.mkdir(parents=True, exist_ok=True)
@@ -1257,7 +1286,7 @@ def win_install(
                     f"destination {dest} is managed under registry key HKCU\\{existing['reg_key']}, not HKCU\\{reg_key}",
                     code=2,
                 )
-            _verify_win_ownership(dest, existing, require_live=existing is not None)
+            _verify_win_ownership(dest, existing, require_live=existing is not None, rewrites_store=True)
 
             prev_retired = _normalize_retired_map(existing.get("retired")) if existing else {}
             remaining_retired = _sweep_retired_exes(bin_dir, prev_retired)
@@ -1271,8 +1300,10 @@ def win_install(
             )
             path_added_this_tx = not already_on_path
 
+            store_file_there = (dest / WIN_STORE_NAME).exists()
+
             # Fast no-op check BEFORE staging or snapshotting files when nothing changed, Path is present, and store is ready.
-            if existing is not None and not path_added_this_tx and not _store_needs_init(store_path):
+            if existing is not None and store_file_there and not path_added_this_tx and not _store_needs_init(store_path):
                 src_sha_fast = sha256_file(source_exe)
                 if source_sha256 is None or src_sha_fast == source_sha256:
                     prev_cur = existing["current"]
@@ -1384,7 +1415,7 @@ def win_install(
                 final_path_added = prior_path_added or path_added_this_tx
 
                 # Identical reinstall with Path already present: no-op without republishing files or bumping installed_at.
-                if existing is not None and same_install and not path_added_this_tx:
+                if existing is not None and same_install and store_file_there and not path_added_this_tx:
                     result_manifest = dict(existing)
                     if remaining_retired != prev_retired or not isinstance(existing.get("retired"), dict):
                         result_manifest["retired"] = dict(remaining_retired)

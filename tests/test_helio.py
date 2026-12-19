@@ -20383,7 +20383,7 @@ class DefaultStoreFile(unittest.TestCase):
 
     def test_the_file_names_the_store_and_every_other_source_wins(self):
         for name in ("plain", "st\u00f6re \u65e5\u672c & 100% (1)"):
-            for end in ("\n", "\r\n", ""):
+            for end in ("\n", "\r\n"):
                 with self.subTest(name=name, end=end):
                     beside = self.store(name)
                     before = self.posts(beside)
@@ -20412,13 +20412,13 @@ class DefaultStoreFile(unittest.TestCase):
         self.assertIn(b"say where the store is", missing.stderr)
         good = str(self.store("good")).encode()
         damaged = {"empty": b"", "a line end": b"\n", "oversized": good + b"a" * 32768, "not UTF-8": good + b"\xff\n", "a control character": good + b"\x1b\n",
-                   "two lines": good + b"\n" + good + b"\n", "a NUL": good + b"\x00\n", "relative": b"good\n", "a drive alone": b"C:good\n"}
+                   "two lines": good + b"\n" + good + b"\n", "a NUL": good + b"\x00\n", "relative": b"good\n", "a drive alone": b"C:good\n", "cut short": good}
         for name, data in damaged.items():
             with self.subTest(name=name):
                 self.file.write_bytes(data)
                 refused = self.call("check")
                 self.assertEqual(refused.returncode, 3, refused.stderr)
-                self.assertIn(b"helio.store beside helio.exe does not name a store: run the installer again", refused.stderr)
+                self.assertIn(b"helio.store beside helio.exe does not name a store: delete that file and run the installer again", refused.stderr)
                 said = self.call("inbox", "--as", "os/main", "--json")
                 self.assertEqual((said.returncode, "helio.store" in json.loads(said.stdout)["error"]), (3, True), said.stdout)
                 self.works_without_it(good.decode())
