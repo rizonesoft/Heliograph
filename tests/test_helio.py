@@ -18722,42 +18722,35 @@ class Setup(Base):
                 self.assertFalse(json.loads(self._run_setup("setup", "--check", str(g_link), "--json").stdout.decode())["git"])
             finally:
                 subprocess.run(["cmd", "/c", "rmdir", str(g_link / ".git")], capture_output=True)
-            # Exercise a real \\wsl.localhost\<distro>\... UNC path on WSL-backed Windows hosts
-            # (prove.py stages test_helio.py onto a Windows-local drive, so discover the WSL share explicitly).
-            wsl_distros = []
-            try:
-                rw = subprocess.run(["wsl.exe", "-l", "-q"], capture_output=True, timeout=10)
-                if rw.returncode == 0 and rw.stdout:
-                    raw = rw.stdout
-                    txt = raw.decode("utf-16-le", errors="ignore") if b"\x00" in raw else raw.decode("utf-8", errors="ignore")
-                    for line in txt.splitlines():
-                        name = line.strip().lstrip("\ufeff")
-                        if name and name not in wsl_distros:
-                            wsl_distros.append(name)
-            except OSError:
-                pass
-            wsl_tmp = None
-            for distro in wsl_distros:
-                cand = Path(f"\\\\wsl.localhost\\{distro}\\tmp")
-                try:
-                    if cand.is_dir():
-                        wsl_tmp = cand
-                        break
-                except OSError:
-                    continue
-            if wsl_distros:
-                self.assertIsNotNone(wsl_tmp, f"WSL distros {wsl_distros} reported but no \\\\wsl.localhost\\<distro>\\tmp share is reachable")
-            if wsl_tmp is not None:
-                with tempfile.TemporaryDirectory(prefix="helio-unc-", dir=str(wsl_tmp)) as td:
-                    unc_repo = Path(td) / "repo"
-                    self._write_current(unc_repo)
-                    r_unc = self._run_setup("setup", "--check", str(unc_repo), "--json")
-                    self.assertEqual(r_unc.returncode, 0, r_unc.stdout + r_unc.stderr)
-                    j_unc = json.loads(r_unc.stdout.decode())
-                    self.assertEqual(j_unc, self._expected_json(unc_repo))
-                    r_unc_miss = self._run_setup("setup", "--check", str(Path(td) / "missing_unc"), "--json")
-                    self.assertEqual(r_unc_miss.returncode, 2, r_unc_miss.stdout + r_unc_miss.stderr)
-                    self.assertEqual(json.loads(r_unc_miss.stdout.decode()), {"error": "that folder does not exist", "code": 2})
+
+    def test_check_reads_a_wsl_unc_folder(self):
+        if not ON_WINDOWS:
+            self.skipTest("WSL UNC path check: Windows")
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            self.skipTest("WSL UNC path check: no WSL distro on GitHub Actions runner")
+        rw = subprocess.run(["wsl.exe", "-l", "-q"], capture_output=True, timeout=10)
+        self.assertEqual(rw.returncode, 0, f"wsl.exe -l -q failed: {rw.stdout!r} {rw.stderr!r}")
+        raw = rw.stdout
+        txt = raw.decode("utf-16-le", errors="ignore") if b"\x00" in raw else raw.decode("utf-8", errors="ignore")
+        wsl_distros = [line.strip().lstrip("\ufeff") for line in txt.splitlines() if line.strip()]
+        self.assertTrue(wsl_distros, "wsl.exe -l -q returned no WSL distros")
+        wsl_tmp = None
+        for distro in wsl_distros:
+            cand = Path(f"\\\\wsl.localhost\\{distro}\\tmp")
+            if cand.is_dir():
+                wsl_tmp = cand
+                break
+        self.assertIsNotNone(wsl_tmp, f"no reachable \\\\wsl.localhost\\<distro>\\tmp share for {wsl_distros}")
+        with tempfile.TemporaryDirectory(prefix="helio-unc-", dir=str(wsl_tmp)) as td:
+            unc_repo = Path(td) / "repo"
+            self._write_current(unc_repo)
+            r_unc = self._run_setup("setup", "--check", str(unc_repo), "--json")
+            self.assertEqual(r_unc.returncode, 0, r_unc.stdout + r_unc.stderr)
+            j_unc = json.loads(r_unc.stdout.decode())
+            self.assertEqual(j_unc, self._expected_json(unc_repo))
+            r_unc_miss = self._run_setup("setup", "--check", str(Path(td) / "missing_unc"), "--json")
+            self.assertEqual(r_unc_miss.returncode, 2, r_unc_miss.stdout + r_unc_miss.stderr)
+            self.assertEqual(json.loads(r_unc_miss.stdout.decode()), {"error": "that folder does not exist", "code": 2})
 
 
 if __name__ == "__main__":
