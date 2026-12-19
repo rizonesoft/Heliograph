@@ -59,7 +59,7 @@ title: "TODO-02 -- Console feeds and setup in the engine"
 | 16 | §16 | Blocking inbox wait and session delivery ack | §15 | [x] |
 | 17 | §17 | Claude Code mod: wake on new work and message pane | §16 | [x] |
 | 18 | §18 | Job taken over from an ended session of the same lane | -- | [ ] |
-| 19 | §19 | Windows launcher that does not run its arguments | -- | [ ] |
+| 19 | §19 | Windows launcher that does not run its arguments | -- | [x] |
 
 ## 1. Program and wiring version command
 
@@ -631,9 +631,12 @@ Found 2026-12-19 while building §17. On Windows a session reaches Heliograph th
 - [x] Let the phase install find the moved program, in `_probe_win_state` of `tools/phase_install.py`, and correct what `mods/heliograph/hooks/register.tsx` says of the launcher (it starts the plain name `helio`, so it needs no search). Done when: the phase install tests pass, one of them upgrades the present layout, fails after the Windows publication and finds both programs, the previous generation and the default store of the old layout restored, `claude plugin test mods/heliograph` passes, and one real window on Windows with the new install is woken once. Cheaper substitute: none.
 - [x] Prove every caller with hostile arguments. Done when: a Windows test finds `helio` on the Path from Python and Node (when installed) without a shell, from cmd.exe with the words quoted for one reading, from PowerShell 7 (when installed), Windows PowerShell and Git Bash, sends ten subjects (a quoted `&`, a bare `&`, a quoted `|`, a `&` and a `|` without a space, `%USERNAME%`, `!`, `^`, a trailing backslash, letters outside ASCII), and reads each back unchanged with no file written by a payload (Windows PowerShell 5.1 drops quotation marks and misreads a trailing backslash for every program, so there those prove only that nothing ran), and the same Python, PowerShell and Node calls over a copy of the present layout fail that check. Cheaper substitute: testing ordinary subjects.
 - [x] Update `README.md`, `docs/specs/2026-11-23-heliograph-design.md`, `design/SPEC.md`, `docs/specs/2026-11-30-heliograph-console-design.md` and the open items of `todo/02-console/TODO-01-console-foundation.md` for the new layout, with the rule for callers that ask for a shell. Done when: `DocsMatchProgram` passes, reads the order of the five store sources from the README and the design, the new layout and the rule for a shell from the README, the design and the console design, and finds no document that still tells a reader to start `bin\helio.exe` or `helio.cmd`. Cheaper substitute: none.
-- [ ] Commit: `install: helio.exe itself on the Windows Path, no command launcher`
+- [x] Commit: `install: helio.exe itself on the Windows Path, no command launcher`
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` and `python3 ../SDK/tools/prove.py .` exit 0, the hostile-argument test fails with the present `helio.cmd` and passes with the new layout, and after `python3 tools/install.py --windows` the probe that found the fault finds every Python subject whole.
+
+> **Verified:** 2026-12-20 | §19 | 7dbbf7d5675a94367f8c9235e246b41ad2a1c6eb
+> **Review:** `docs/reviews/d01-t02-s19.json`
 
 ## Verification
 
