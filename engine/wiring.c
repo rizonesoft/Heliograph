@@ -3928,7 +3928,7 @@ static bool hex64_valid(const char *s) {
 }
 
 static size_t wiring_max_bytes_for(const char *file) {
-    return same(file, "helio.conf") ? 65536u : 1048576u;
+    return same(file, "helio.conf") ? 65536u : (size_t)WIRING_REF_MAX_BYTES;
 }
 
 static void set_replace_err(char *err_buf, size_t err_cap, const char **why,
@@ -3997,11 +3997,7 @@ static void vctx_fail(replace_verify_ctx *v, s_result st, const char *prefix, co
     set_replace_err(v->msg, sizeof v->msg, NULL, prefix, suffix);
 }
 
-static bool wiring_verify_before_publish(void *user) {
-    replace_verify_ctx *v = (replace_verify_ctx *)user;
-#ifdef HELIO_TEST_HOOKS
-    if (wiring_pause_fn) wiring_pause_fn(wiring_pause_user, "before-publish");
-#endif
+static bool verify_target_state(replace_verify_ctx *v, bool check_hash) {
     if (!p_dir_same_child(v->root, v->rel_parent, v->parent) || !p_contained(v->folder, v->full_path)) {
         vctx_fail(v, S_REFUSED, v->file, " is outside the folder; nothing was written to it");
         return false;
@@ -4031,6 +4027,7 @@ static bool wiring_verify_before_publish(void *user) {
         vctx_fail(v, S_REFUSED, v->file, " changed while setup was running; nothing was written to it");
         return false;
     }
+    if (!check_hash) return true;
     char *cur = NULL;
     size_t cur_len = 0;
     p_result rr = p_dir_read(v->parent, v->leaf, v->max_bytes, &cur, &cur_len);
@@ -4059,6 +4056,14 @@ static bool wiring_verify_before_publish(void *user) {
     return true;
 }
 
+static bool wiring_verify_before_publish(void *user) {
+    replace_verify_ctx *v = (replace_verify_ctx *)user;
+#ifdef HELIO_TEST_HOOKS
+    if (wiring_pause_fn) wiring_pause_fn(wiring_pause_user, "before-publish");
+#endif
+    return verify_target_state(v, true);
+}
+
 s_result wiring_replace(const char *folder, const char *file, const char *expected_hash,
                         const char *data, size_t length, char *err_buf, size_t err_cap, const char **why) {
     const char *fallback = NULL;
@@ -4069,7 +4074,7 @@ s_result wiring_replace(const char *folder, const char *file, const char *expect
         set_replace_err(err_buf, err_cap, why, NULL, "invalid wiring write arguments");
         return S_REFUSED;
     }
-    bool expect_existing = expected_hash && *expected_hash;
+    bool expect_existing = expected_hash != NULL;
     if (expect_existing && !hex64_valid(expected_hash)) {
         set_replace_err(err_buf, err_cap, why, NULL, "invalid expected hash");
         return S_REFUSED;
@@ -4189,59 +4194,26 @@ s_result wiring_replace(const char *folder, const char *file, const char *expect
         }
     }
 
+    replace_verify_ctx vctx = {
+        .folder = folder,
+        .file = file,
+        .full_path = full.data,
+        .rel_parent = rel_parent,
+        .leaf = leaf,
+        .expected_hash = expected_hash,
+        .expect_existing = expect_existing,
+        .max_bytes = max_bytes,
+        .root = root,
+        .parent = parent,
+    };
+
     if (res == S_OK) {
 #ifdef HELIO_TEST_HOOKS
         if (wiring_pause_fn) wiring_pause_fn(wiring_pause_user, "before-temp-write");
 #endif
-        if (!p_dir_same_child(root, rel_parent, parent) || !p_contained(folder, full.data)) {
-            set_replace_err(err_buf, err_cap, why, file, " is outside the folder; nothing was written to it");
-            res = S_REFUSED;
-        }
-    }
-
-    if (res == S_OK) {
-        p_entry_kind lkind = P_ENTRY_MISSING;
-        p_result lkr = p_dir_entry_kind(parent, leaf, &lkind);
-        if (lkr != P_OK) {
-            set_replace_err(err_buf, err_cap, why, NULL, lkr == P_HELD ? "file is held by another program" : "cannot inspect target file");
-            res = S_DAMAGED;
-        } else if (lkind == P_ENTRY_LINK) {
-            set_replace_err(err_buf, err_cap, why, file, " is outside the folder; nothing was written to it");
-            res = S_REFUSED;
-        } else if (lkind == P_ENTRY_DIR || lkind == P_ENTRY_OTHER) {
-            set_replace_err(err_buf, err_cap, why, NULL, "target is not a regular file");
-            res = S_DAMAGED;
-        } else if (!expect_existing && lkind != P_ENTRY_MISSING) {
-            set_replace_err(err_buf, err_cap, why, file, " changed while setup was running; nothing was written to it");
-            res = S_REFUSED;
-        } else if (expect_existing && lkind == P_ENTRY_MISSING) {
-            set_replace_err(err_buf, err_cap, why, file, " changed while setup was running; nothing was written to it");
-            res = S_REFUSED;
-        } else if (expect_existing) {
-            char *cur = NULL;
-            size_t cur_len = 0;
-            p_result rr = p_dir_read(parent, leaf, max_bytes, &cur, &cur_len);
-            if (rr == P_MISSING) {
-                set_replace_err(err_buf, err_cap, why, file, " changed while setup was running; nothing was written to it");
-                res = S_REFUSED;
-            } else if (rr != P_OK) {
-                set_replace_err(err_buf, err_cap, why, NULL,
-                                rr == P_HELD ? "file is held by another program"
-                                : rr == P_TOO_LARGE ? "file is too large"
-                                : "cannot read target file");
-                res = S_DAMAGED;
-            } else {
-                char actual[65];
-                bool hashed = wiring_hash_bytes(cur, cur_len, actual);
-                p_free(cur);
-                if (!hashed) {
-                    set_replace_err(err_buf, err_cap, why, NULL, "out of memory");
-                    res = S_DAMAGED;
-                } else if (!same(actual, expected_hash)) {
-                    set_replace_err(err_buf, err_cap, why, file, " changed while setup was running; nothing was written to it");
-                    res = S_REFUSED;
-                }
-            }
+        if (!verify_target_state(&vctx, false)) {
+            res = vctx.status;
+            set_replace_err(err_buf, err_cap, why, NULL, vctx.msg);
         }
     }
 
@@ -4253,18 +4225,6 @@ s_result wiring_replace(const char *folder, const char *file, const char *expect
             set_replace_err(err_buf, err_cap, why, NULL, "out of memory");
             res = S_DAMAGED;
         } else {
-            replace_verify_ctx vctx = {
-                .folder = folder,
-                .file = file,
-                .full_path = full.data,
-                .rel_parent = rel_parent,
-                .leaf = leaf,
-                .expected_hash = expected_hash,
-                .expect_existing = expect_existing,
-                .max_bytes = max_bytes,
-                .root = root,
-                .parent = parent,
-            };
             p_result wr = p_dir_write_checked(parent, leaf, data ? data : "", length,
                                               expect_existing, uniq.data, wiring_verify_before_publish, &vctx);
             text_free(&uniq);

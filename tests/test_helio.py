@@ -18837,7 +18837,8 @@ class SetupWrites(Base):
         return r.stdout.decode().strip()
 
     def _replace(self, folder, rel_file, expected_hash, data: bytes, *, extra=()):
-        cmd = [str(RACER), "--wiring-replace", *extra, str(folder), rel_file, expected_hash or "-"]
+        exp_arg = "-" if expected_hash is None else expected_hash
+        cmd = [str(RACER), "--wiring-replace", *extra, str(folder), rel_file, exp_arg]
         r = run_group(cmd, input=data, timeout=30)
         payload = json.loads(r.stdout.decode())
         return r.returncode, payload
@@ -18906,8 +18907,8 @@ class SetupWrites(Base):
         self.assertEqual((rc, res), (0, {"ok": True}))
         self.assertEqual((repo / "helio.conf").read_bytes(), conf_max)
 
-        settings_max = b'{"pad":"' + (b"x" * (1048576 - 11)) + b'"}\n'
-        self.assertEqual(len(settings_max), 1048576)
+        settings_max = b'{"pad":"' + (b"x" * (262144 - 11)) + b'"}\n'
+        self.assertEqual(len(settings_max), 262144)
         rc, res = self._replace(repo, ".claude/settings.json", self._sha256(settings_v1), settings_max)
         self.assertEqual((rc, res), (0, {"ok": True}))
         self.assertEqual((repo / ".claude/settings.json").read_bytes(), settings_max)
@@ -19147,12 +19148,17 @@ class SetupWrites(Base):
         self.assertEqual((repo / ".claude/settings.json").read_bytes(), competing)
         self.assertEqual(self._part_files(repo), [])
 
-        # 4. Missing .claude with non-NULL expected_hash refuses WITHOUT creating .claude.
+        # 4. Missing .claude with non-NULL expected_hash (or empty string "") refuses WITHOUT creating .claude.
         no_claude = self.store / "no_claude_repo"
         no_claude.mkdir()
         rc, res = self._replace(no_claude, ".claude/settings.json", self._sha256(orig), setup_new)
         self.assertEqual(rc, 2, res)
         self.assertEqual(res["status"], "refused")
+        self.assertFalse((no_claude / ".claude").exists())
+        rc, res = self._replace(no_claude, ".claude/settings.json", "", setup_new)
+        self.assertEqual(rc, 2, res)
+        self.assertEqual(res["status"], "refused")
+        self.assertIn("invalid expected hash", res["error"])
         self.assertFalse((no_claude / ".claude").exists())
 
         # 5. Pre-publication operational failures: --fail-sync on create and replace, oversized input.
@@ -19173,6 +19179,23 @@ class SetupWrites(Base):
         self.assertEqual(res["status"], "damaged")
         self.assertIn("too large", res["error"])
         self.assertFalse((repo / "helio.conf").exists())
+
+        rc, res = self._replace(repo, ".claude/settings.json", self._sha256(competing), b"x" * 262145)
+        self.assertEqual(rc, 3, res)
+        self.assertEqual(res["status"], "damaged")
+        self.assertIn("too large", res["error"])
+        self.assertEqual((repo / ".claude/settings.json").read_bytes(), competing)
+
+        # Existing oversized settings file (> 256 KiB) also refuses with P_TOO_LARGE / S_DAMAGED on re-read.
+        big_repo = self.store / "big_existing_repo"
+        (big_repo / ".claude").mkdir(parents=True)
+        big_existing = b"x" * 262145
+        (big_repo / ".claude/settings.json").write_bytes(big_existing)
+        rc, res = self._replace(big_repo, ".claude/settings.json", self._sha256(big_existing), setup_new)
+        self.assertEqual(rc, 3, res)
+        self.assertEqual(res["status"], "damaged")
+        self.assertIn("too large", res["error"])
+        self.assertEqual((big_repo / ".claude/settings.json").read_bytes(), big_existing)
 
         # 6. Post-publication flush failure (--fail-write-flush) returns S_DAMAGED with distinct diagnostic and persisted bytes.
         flushed_new = b'{"published":true}\n'

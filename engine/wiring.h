@@ -88,7 +88,7 @@ bool wiring_hash_bytes(const char *data, size_t length, char out_hex[65]);
 /* Contained, conflict-safe write of a wiring file inside folder.
    - file is a relative path inside folder (e.g. "helio.conf", ".claude/settings.json", "AGENTS.md").
    - expected_hash is the 64-char lowercase SHA-256 hex digest of the existing file when replacing,
-     or NULL / "" when creating a file expected not to exist yet.
+     or NULL when creating a file expected not to exist yet (an empty string "" is refused as an invalid hash).
    - On failure, formats the diagnostic into err_buf (if non-NULL and err_cap > 0) and sets *why.
    - Returns S_OK on verified write, S_REFUSED on containment/link or concurrent-change conflict,
      or S_DAMAGED on operational failure (P_HELD, P_TOO_LARGE, I/O error, or post-publish P_UNFLUSHED). */
