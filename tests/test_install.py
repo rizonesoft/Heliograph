@@ -3237,20 +3237,24 @@ class TestWindowsLauncherGone(unittest.TestCase):
 
             with self.assertRaises(SimulatedCrash):
                 action(on_boundary=stop)
-            seen = watched(lambda: self.win_mod.recover_win_if_needed(self.win_to, self.reg_key))
+            stopped = self.stores_used()
+            self.assertEqual(len(stopped), 1, f"callers on two stores after a stop at {target}: {stopped}")
+            seen = [stopped.pop()]
+            after = watched(lambda: self.win_mod.recover_win_if_needed(self.win_to, self.reg_key))
+            self.assertTrue(after, "the recovery changed nothing on disk")
             self.assertEqual(self.status()[0], 0, self.status())
-            return seen
+            return seen + after[1:] if after[0] == seen[0] else seen + after
 
         # The new layout is live with the launchers as the generation before: stopped halfway back to them, and undone.
         self.win_mod.win_remove(win_to=self.win_to, reg_key=self.reg_key)
         self.lay_old()
-        for target in ("after_first_store", "after_exe", "after_drop_helio", "after_store"):
+        for target, used in (("after_first_store", [old]), ("after_exe", [old]), ("after_drop_helio", [old]), ("after_store", [new, old])):
             with self.subTest(upgrade=target):
-                self.assertEqual(undo(lambda **k: self.install(self.exe_b, self.new_store, "b", **k), target)[-1:], [old])
+                self.assertEqual(undo(lambda **k: self.install(self.exe_b, self.new_store, "b", **k), target), used)
         self.install(self.exe_b, self.new_store, "b")
         for target in ("after_store", "after_exe", "after_launchers", "after_drop_helio_exe", "after_drop_helio_store"):
             with self.subTest(back=target):
-                self.assertEqual(undo(self.back, target)[-1:], [new])
+                self.assertEqual(undo(self.back, target), [old, new])
 
     def test_a_damaged_store_file_is_written_again_by_following_the_advice(self) -> None:
         self.install(self.exe_a, self.old_store, "a")
