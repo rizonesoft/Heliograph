@@ -18159,6 +18159,9 @@ class Setup(Base):
                 (["setup", "--check", str(target), "--as", "os/main"], "setup --check takes no option but --check, --store and --json"),
                 (["setup", "--check", str(target), "--since", "1"], "setup --check takes no option but --check, --store and --json"),
                 (["setup", "--check", str(target), "--all"], "setup --check takes no option but --check, --store and --json"),
+                (["setup", "--check", str(target), "--bogus"], "setup --check takes no option but --check, --store and --json"),
+                (["--bogus", "setup", "--check", str(target)], "setup --check takes no option but --check, --store and --json"),
+                (["inbox", "--bogus"], "there is no such option: see helio help"),
                 (["setup", "--check", str(self.store / "nope")], "that folder does not exist"),
             ]
             for argv, expected_msg in refusals:
@@ -18220,6 +18223,54 @@ class Setup(Base):
         self.assertEqual(r_esc.returncode, 0, r_esc.stderr)
         self.assertNotIn(b"\x1b", r_esc.stdout)
 
+    def _expected_json(
+        self,
+        folder,
+        *,
+        git=True,
+        identity="default",
+        wiring=2,
+        current=2,
+        status="current",
+        agents=None,
+        points=None,
+        references=None,
+        references_complete=True,
+        references_partial_reason=None,
+        upgrade=None,
+        diff="",
+    ):
+        if identity == "default":
+            identity = {"project": "os", "lane": "apps", "repository": "heliograph"}
+        if agents is None:
+            agents = {
+                "claude": {"state": "current", "version": 2},
+                "codex": {"state": "current", "version": 2},
+                "antigravity": {"state": "current", "version": 2},
+            }
+        if points is None:
+            points = [
+                {"agent": "all", "file": "helio.conf", "kind": "conf", "exists": True, "state": "current", "version": 2, "what": "current"},
+                {"agent": "claude", "file": ".claude/settings.json", "kind": "hook:SessionStart", "exists": True, "state": "current", "version": 2, "what": "current"},
+                {"agent": "claude", "file": ".claude/settings.json", "kind": "hook:UserPromptSubmit", "exists": True, "state": "current", "version": 2, "what": "current"},
+                {"agent": "codex,antigravity", "file": "AGENTS.md", "kind": "rule", "exists": True, "state": "current", "version": 2, "what": "current"},
+            ]
+        return {
+            "folder": str(folder),
+            "git": git,
+            "identity": identity,
+            "wiring": wiring,
+            "current": current,
+            "status": status,
+            "agents": agents,
+            "points": points,
+            "references": [] if references is None else references,
+            "references_complete": references_complete,
+            "references_partial_reason": references_partial_reason,
+            "upgrade": [] if upgrade is None else upgrade,
+            "diff": diff,
+        }
+
     def test_check_json_shape(self):
         # 1. current
         f_cur = self.store / "shape_cur"
@@ -18227,51 +18278,58 @@ class Setup(Base):
         (f_cur / "docs").mkdir()
         put(f_cur / "docs/note.md", "see helio inbox\n")
         j_cur = json.loads(self._run_setup("setup", "--check", str(f_cur), "--json").stdout.decode())
-        self.assertEqual(j_cur["folder"], str(f_cur))
-        self.assertTrue(j_cur["git"])
-        self.assertEqual(j_cur["identity"], {"project": "os", "lane": "apps", "repository": "heliograph"})
-        self.assertEqual(j_cur["wiring"], 2)
-        self.assertEqual(j_cur["current"], 2)
-        self.assertEqual(j_cur["status"], "current")
-        self.assertEqual(j_cur["agents"], {
-            "claude": {"state": "current", "version": 2},
-            "codex": {"state": "current", "version": 2},
-            "antigravity": {"state": "current", "version": 2},
-        })
-        self.assertEqual(len(j_cur["points"]), 4)
-        self.assertTrue(all(p["exists"] and p["state"] == "current" and p["version"] == 2 for p in j_cur["points"]))
-        self.assertEqual(j_cur["references"], [{"file": "docs/note.md", "agents": ["claude", "codex", "antigravity"]}])
-        self.assertTrue(j_cur["references_complete"])
-        self.assertIsNone(j_cur["references_partial_reason"])
-        self.assertEqual(j_cur["upgrade"], [])
-        self.assertEqual(j_cur["diff"], "")
+        self.assertEqual(
+            j_cur,
+            self._expected_json(
+                f_cur,
+                references=[{"file": "docs/note.md", "agents": ["claude", "codex", "antigravity"]}],
+            ),
+        )
 
         # 2. old (unversioned v1 with CRLF and missing final newline)
         f_unv = self.store / "shape_unv"
         self._write_current(f_unv, wiring="")
         put(f_unv / "helio.conf", "project: os\r\nlane: apps")
         j_unv = json.loads(self._run_setup("setup", "--check", str(f_unv), "--json").stdout.decode())
-        self.assertIsNone(j_unv["wiring"])
-        self.assertEqual(j_unv["status"], "old")
-        self.assertEqual(j_unv["points"][0], {
+        unv_points = self._expected_json(f_unv)["points"]
+        unv_points[0] = {
             "agent": "all", "file": "helio.conf", "kind": "conf", "exists": True,
             "state": "old", "version": None, "what": "unversioned",
-        })
-        self.assertEqual(j_unv["upgrade"], [{"file": "helio.conf", "plus": 1, "minus": 0}])
-        self.assertEqual(j_unv["diff"], "--- helio.conf\n+++ helio.conf\n project: os\n lane: apps\n+wiring: 2\n")
+        }
+        self.assertEqual(
+            j_unv,
+            self._expected_json(
+                f_unv,
+                identity={"project": "os", "lane": "apps", "repository": ""},
+                wiring=None,
+                status="old",
+                points=unv_points,
+                upgrade=[{"file": "helio.conf", "plus": 1, "minus": 0}],
+                diff="--- helio.conf\n+++ helio.conf\n project: os\n lane: apps\n+wiring: 2\n",
+            ),
+        )
 
         # 3. old (explicit wiring: 1, repeated identical wiring: 1, CRLF, missing final newline)
         f_v1 = self.store / "shape_v1"
         self._write_current(f_v1, wiring="")
         put(f_v1 / "helio.conf", "project: os\r\nwiring: 1\r\nlane: apps\r\nwiring: 1")
         j_v1 = json.loads(self._run_setup("setup", "--check", str(f_v1), "--json").stdout.decode())
-        self.assertEqual(j_v1["wiring"], 1)
-        self.assertEqual(j_v1["status"], "old")
-        self.assertEqual(j_v1["points"][0]["version"], 1)
-        self.assertEqual(j_v1["upgrade"], [{"file": "helio.conf", "plus": 2, "minus": 2}])
+        v1_points = self._expected_json(f_v1)["points"]
+        v1_points[0] = {
+            "agent": "all", "file": "helio.conf", "kind": "conf", "exists": True,
+            "state": "old", "version": 1, "what": "old",
+        }
         self.assertEqual(
-            j_v1["diff"],
-            "--- helio.conf\n+++ helio.conf\n project: os\n-wiring: 1\n+wiring: 2\n lane: apps\n-wiring: 1\n+wiring: 2\n",
+            j_v1,
+            self._expected_json(
+                f_v1,
+                identity={"project": "os", "lane": "apps", "repository": ""},
+                wiring=1,
+                status="old",
+                points=v1_points,
+                upgrade=[{"file": "helio.conf", "plus": 2, "minus": 2}],
+                diff="--- helio.conf\n+++ helio.conf\n project: os\n-wiring: 1\n+wiring: 2\n lane: apps\n-wiring: 1\n+wiring: 2\n",
+            ),
         )
 
         # 4. partial (AGENTS.md absent)
@@ -18279,10 +18337,24 @@ class Setup(Base):
         self._write_current(f_part)
         (f_part / "AGENTS.md").unlink()
         j_part = json.loads(self._run_setup("setup", "--check", str(f_part), "--json").stdout.decode())
-        self.assertEqual(j_part["status"], "partial")
-        self.assertEqual(j_part["agents"]["codex"], {"state": "missing", "version": None})
-        self.assertFalse(j_part["points"][3]["exists"])
-        self.assertEqual(j_part["points"][3]["state"], "missing")
+        part_points = self._expected_json(f_part)["points"]
+        part_points[3] = {
+            "agent": "codex,antigravity", "file": "AGENTS.md", "kind": "rule", "exists": False,
+            "state": "missing", "version": None, "what": "missing",
+        }
+        self.assertEqual(
+            j_part,
+            self._expected_json(
+                f_part,
+                status="partial",
+                agents={
+                    "claude": {"state": "current", "version": 2},
+                    "codex": {"state": "missing", "version": None},
+                    "antigravity": {"state": "missing", "version": None},
+                },
+                points=part_points,
+            ),
+        )
 
         # 5. edited hook with all points present -> edited (never current); old conf + edited hook -> old
         f_ed = self.store / "shape_ed"
@@ -18294,56 +18366,158 @@ class Setup(Base):
             }
         }) + "\n")
         j_ed = json.loads(self._run_setup("setup", "--check", str(f_ed), "--json").stdout.decode())
-        self.assertEqual(j_ed["status"], "edited")
-        self.assertEqual(j_ed["agents"]["claude"], {"state": "edited", "version": None})
+        ed_points = self._expected_json(f_ed)["points"]
+        ed_points[1] = {
+            "agent": "claude", "file": ".claude/settings.json", "kind": "hook:SessionStart", "exists": True,
+            "state": "edited", "version": None, "what": "edited hook",
+        }
+        self.assertEqual(
+            j_ed,
+            self._expected_json(
+                f_ed,
+                status="edited",
+                agents={
+                    "claude": {"state": "edited", "version": None},
+                    "codex": {"state": "current", "version": 2},
+                    "antigravity": {"state": "current", "version": 2},
+                },
+                points=ed_points,
+            ),
+        )
         put(f_ed / "helio.conf", "project: os\nlane: apps\n")
         j_old_ed = json.loads(self._run_setup("setup", "--check", str(f_ed), "--json").stdout.decode())
-        self.assertEqual(j_old_ed["status"], "old")
+        old_ed_points = [dict(p) for p in ed_points]
+        old_ed_points[0] = {
+            "agent": "all", "file": "helio.conf", "kind": "conf", "exists": True,
+            "state": "old", "version": None, "what": "unversioned",
+        }
+        self.assertEqual(
+            j_old_ed,
+            self._expected_json(
+                f_ed,
+                identity={"project": "os", "lane": "apps", "repository": ""},
+                wiring=None,
+                status="old",
+                agents={
+                    "claude": {"state": "edited", "version": None},
+                    "codex": {"state": "current", "version": 2},
+                    "antigravity": {"state": "current", "version": 2},
+                },
+                points=old_ed_points,
+                upgrade=[{"file": "helio.conf", "plus": 1, "minus": 0}],
+                diff="--- helio.conf\n+++ helio.conf\n project: os\n lane: apps\n+wiring: 2\n",
+            ),
+        )
 
         # 6. none: absent vs existing-without-wiring .claude/settings.json and AGENTS.md
         f_none_abs = self.store / "shape_none_abs"
         f_none_abs.mkdir()
         j_na = json.loads(self._run_setup("setup", "--check", str(f_none_abs), "--json").stdout.decode())
-        self.assertEqual(j_na["status"], "none")
-        self.assertIsNone(j_na["identity"])
-        self.assertIsNone(j_na["wiring"])
-        self.assertTrue(all(not p["exists"] and p["state"] == "missing" for p in j_na["points"]))
+        self.assertEqual(
+            j_na,
+            self._expected_json(
+                f_none_abs,
+                git=False,
+                identity=None,
+                wiring=None,
+                status="none",
+                agents={
+                    "claude": {"state": "missing", "version": None},
+                    "codex": {"state": "missing", "version": None},
+                    "antigravity": {"state": "missing", "version": None},
+                },
+                points=[
+                    {"agent": "all", "file": "helio.conf", "kind": "conf", "exists": False, "state": "missing", "version": None, "what": "missing"},
+                    {"agent": "claude", "file": ".claude/settings.json", "kind": "hook:SessionStart", "exists": False, "state": "missing", "version": None, "what": "missing"},
+                    {"agent": "claude", "file": ".claude/settings.json", "kind": "hook:UserPromptSubmit", "exists": False, "state": "missing", "version": None, "what": "missing"},
+                    {"agent": "codex,antigravity", "file": "AGENTS.md", "kind": "rule", "exists": False, "state": "missing", "version": None, "what": "missing"},
+                ],
+            ),
+        )
 
         f_none_ex = self.store / "shape_none_ex"
         (f_none_ex / ".claude").mkdir(parents=True)
         put(f_none_ex / ".claude/settings.json", "{}\n")
         put(f_none_ex / "AGENTS.md", "# Project rules\n")
         j_ne = json.loads(self._run_setup("setup", "--check", str(f_none_ex), "--json").stdout.decode())
-        self.assertEqual(j_ne["status"], "none")
-        self.assertFalse(j_ne["points"][0]["exists"])
-        self.assertTrue(j_ne["points"][1]["exists"] and j_ne["points"][1]["state"] == "missing")
-        self.assertTrue(j_ne["points"][2]["exists"] and j_ne["points"][2]["state"] == "missing")
-        self.assertTrue(j_ne["points"][3]["exists"] and j_ne["points"][3]["state"] == "missing")
+        self.assertEqual(
+            j_ne,
+            self._expected_json(
+                f_none_ex,
+                git=False,
+                identity=None,
+                wiring=None,
+                status="none",
+                agents={
+                    "claude": {"state": "missing", "version": None},
+                    "codex": {"state": "missing", "version": None},
+                    "antigravity": {"state": "missing", "version": None},
+                },
+                points=[
+                    {"agent": "all", "file": "helio.conf", "kind": "conf", "exists": False, "state": "missing", "version": None, "what": "missing"},
+                    {"agent": "claude", "file": ".claude/settings.json", "kind": "hook:SessionStart", "exists": True, "state": "missing", "version": None, "what": "missing"},
+                    {"agent": "claude", "file": ".claude/settings.json", "kind": "hook:UserPromptSubmit", "exists": True, "state": "missing", "version": None, "what": "missing"},
+                    {"agent": "codex,antigravity", "file": "AGENTS.md", "kind": "rule", "exists": True, "state": "missing", "version": None, "what": "missing"},
+                ],
+            ),
+        )
 
         # 7. malformed helio.conf vs conflicting wiring stamps
         f_mal = self.store / "shape_mal"
         self._write_current(f_mal)
         put(f_mal / "helio.conf", "bad line without colon\n")
         j_mal = json.loads(self._run_setup("setup", "--check", str(f_mal), "--json").stdout.decode())
-        self.assertEqual(j_mal["status"], "edited")
-        self.assertIsNone(j_mal["identity"])
-        self.assertIsNone(j_mal["wiring"])
-        self.assertTrue(j_mal["points"][0]["exists"])
-        self.assertEqual(j_mal["points"][0]["state"], "edited")
-        self.assertEqual(j_mal["upgrade"], [])
-        self.assertEqual(j_mal["diff"], "")
+        mal_points = self._expected_json(f_mal)["points"]
+        mal_points[0] = {
+            "agent": "all", "file": "helio.conf", "kind": "conf", "exists": True,
+            "state": "edited", "version": None, "what": "helio.conf line 1: expected project, lane, repository, silent, wiring or path",
+        }
+        self.assertEqual(
+            j_mal,
+            self._expected_json(
+                f_mal,
+                identity=None,
+                wiring=None,
+                status="edited",
+                points=mal_points,
+            ),
+        )
 
         f_conf = self.store / "shape_conf"
         self._write_current(f_conf)
         put(f_conf / "helio.conf", "project: os\nlane: apps\nwiring: 1\nwiring: 2\n")
         j_conf = json.loads(self._run_setup("setup", "--check", str(f_conf), "--json").stdout.decode())
-        self.assertEqual(j_conf["status"], "edited")
-        self.assertEqual(j_conf["identity"], {"project": "os", "lane": "apps", "repository": ""})
-        self.assertIsNone(j_conf["wiring"])
-        self.assertTrue(j_conf["points"][0]["exists"])
-        self.assertEqual(j_conf["points"][0]["what"], "conflicting wiring lines")
-        self.assertEqual(j_conf["upgrade"], [])
-        self.assertEqual(j_conf["diff"], "")
+        conf_points = self._expected_json(f_conf)["points"]
+        conf_points[0] = {
+            "agent": "all", "file": "helio.conf", "kind": "conf", "exists": True,
+            "state": "edited", "version": None, "what": "conflicting wiring lines",
+        }
+        self.assertEqual(
+            j_conf,
+            self._expected_json(
+                f_conf,
+                identity={"project": "os", "lane": "apps", "repository": ""},
+                wiring=None,
+                status="edited",
+                points=conf_points,
+            ),
+        )
+
+        # 7b. partial reference scan in JSON (oversized file > 256 KiB)
+        f_pref = self.store / "shape_pref"
+        self._write_current(f_pref)
+        (f_pref / "docs").mkdir()
+        put(f_pref / "docs/huge.md", "helio " + ("x" * (262144 + 64)))
+        j_pref = json.loads(self._run_setup("setup", "--check", str(f_pref), "--json").stdout.decode())
+        self.assertEqual(
+            j_pref,
+            self._expected_json(
+                f_pref,
+                references=[],
+                references_complete=False,
+                references_partial_reason="oversized file",
+            ),
+        )
 
         # 8. Concurrent helio.conf replacement after read + deletion before read via racer
         f_race = self.store / "shape_race"
@@ -18548,13 +18722,42 @@ class Setup(Base):
                 self.assertFalse(json.loads(self._run_setup("setup", "--check", str(g_link), "--json").stdout.decode())["git"])
             finally:
                 subprocess.run(["cmd", "/c", "rmdir", str(g_link / ".git")], capture_output=True)
-            # Also exercise a \\wsl.localhost\ UNC path on Windows when available (ROOT is on \\wsl.localhost\ under prove.py).
-            if str(ROOT).startswith("\\\\wsl.localhost\\"):
-                r_unc = self._run_setup("setup", "--check", str(ROOT), "--json")
-                self.assertEqual(r_unc.returncode, 0, r_unc.stdout + r_unc.stderr)
-                j_unc = json.loads(r_unc.stdout.decode())
-                self.assertTrue(j_unc["git"])
-                self.assertEqual(j_unc["folder"], str(ROOT))
+            # Exercise a real \\wsl.localhost\<distro>\... UNC path on WSL-backed Windows hosts
+            # (prove.py stages test_helio.py onto a Windows-local drive, so discover the WSL share explicitly).
+            wsl_distros = []
+            try:
+                rw = subprocess.run(["wsl.exe", "-l", "-q"], capture_output=True, timeout=10)
+                if rw.returncode == 0 and rw.stdout:
+                    raw = rw.stdout
+                    txt = raw.decode("utf-16-le", errors="ignore") if b"\x00" in raw else raw.decode("utf-8", errors="ignore")
+                    for line in txt.splitlines():
+                        name = line.strip().lstrip("\ufeff")
+                        if name and name not in wsl_distros:
+                            wsl_distros.append(name)
+            except OSError:
+                pass
+            wsl_tmp = None
+            for distro in wsl_distros:
+                cand = Path(f"\\\\wsl.localhost\\{distro}\\tmp")
+                try:
+                    if cand.is_dir():
+                        wsl_tmp = cand
+                        break
+                except OSError:
+                    continue
+            if wsl_distros:
+                self.assertIsNotNone(wsl_tmp, f"WSL distros {wsl_distros} reported but no \\\\wsl.localhost\\<distro>\\tmp share is reachable")
+            if wsl_tmp is not None:
+                with tempfile.TemporaryDirectory(prefix="helio-unc-", dir=str(wsl_tmp)) as td:
+                    unc_repo = Path(td) / "repo"
+                    self._write_current(unc_repo)
+                    r_unc = self._run_setup("setup", "--check", str(unc_repo), "--json")
+                    self.assertEqual(r_unc.returncode, 0, r_unc.stdout + r_unc.stderr)
+                    j_unc = json.loads(r_unc.stdout.decode())
+                    self.assertEqual(j_unc, self._expected_json(unc_repo))
+                    r_unc_miss = self._run_setup("setup", "--check", str(Path(td) / "missing_unc"), "--json")
+                    self.assertEqual(r_unc_miss.returncode, 2, r_unc_miss.stdout + r_unc_miss.stderr)
+                    self.assertEqual(json.loads(r_unc_miss.stdout.decode()), {"error": "that folder does not exist", "code": 2})
 
 
 if __name__ == "__main__":

@@ -243,7 +243,7 @@ static bool parse(options *o, int count, char **args) {
     o->me = o->me_env ? o->me_env : "", o->folder = o->folder_env ? o->folder_env : "";
     if (!*o->folder && o->default_env && *o->default_env) o->folder = o->default_env, o->from_default = true;
     o->session = "";
-    bool end_opts = false;
+    bool end_opts = false, unknown_opt = false;
     for (int i = 1; i < count; i++) {
         if (!end_opts) {
             const char **value = same(args[i], "--as") ? &o->me
@@ -260,7 +260,10 @@ static bool parse(options *o, int count, char **args) {
             if (value) {
                 o->optioned = true;
                 if (value != &o->folder) o->other_optioned = true;
-                if (++i == count) return o->why = (value == &o->since_word) ? "--since must be a time in microseconds" : "an option has no value", false;
+                if (++i == count) {
+                    if (unknown_opt && !(o->count && same(o->words[0], "setup"))) return o->why = "there is no such option: see helio help", false;
+                    return o->why = (value == &o->since_word) ? "--since must be a time in microseconds" : "an option has no value", false;
+                }
                 *value = args[i];
                 if (value == &o->folder) o->from_default = false;
                 if (value == &o->me) o->me_flag = true;
@@ -278,14 +281,21 @@ static bool parse(options *o, int count, char **args) {
             if (same(args[i], "--whenever")) { o->urgency = "whenever", o->optioned = o->other_optioned = true; continue; }
             if (same(args[i], "--json")) continue; /* found for the whole call by json_flag */
             if (same(args[i], "--")) { end_opts = true; continue; }
-            if (starts(args[i], "--")) return o->why = "there is no such option: see helio help", false;
+            if (starts(args[i], "--")) {
+                if (o->count && !same(o->words[0], "setup")) return o->why = "there is no such option: see helio help", false;
+                unknown_opt = true;
+                o->optioned = o->other_optioned = true;
+                continue;
+            }
         }
         if (o->count == 4) {
             if (same(o->words[0], "setup")) { o->extra_words = true; continue; }
+            if (unknown_opt) return o->why = "there is no such option: see helio help", false;
             return o->why = "too many words: put the subject in quotes", false;
         }
         o->words[o->count++] = args[i];
     }
+    if (unknown_opt && !(o->count && same(o->words[0], "setup"))) return o->why = "there is no such option: see helio help", false;
     if (o->count && (same(o->words[0], "version") || same(o->words[0], "setup"))) return true; /* version and setup --check read no session and no CWD helio.conf */
     if (!o->session_flag) {
         /* Explicit HELIO_SESSION wins; otherwise if exactly one integration session env var
