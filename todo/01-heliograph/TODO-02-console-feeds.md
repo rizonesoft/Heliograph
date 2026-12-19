@@ -512,7 +512,9 @@ Today waking an open Claude window on new Heliograph work requires a 20-second P
 
 ## 17. Claude Code mod: wake on new work and message pane
 
-> **Started:** 2026-12-19T12:12Z
+> **Started:** 2026-12-19T12:32Z
+
+**Corrected 2026-12-19:** re-planned with `todo-graph.py replan`; the build first began at 2026-12-19T12:12Z; its review chain is kept as `docs/reviews/01-heliograph/D01-T02-s17-chain1.md`.
 
 Heliograph: 1797643410410305-dfd3b8
 
