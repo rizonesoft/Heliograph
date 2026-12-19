@@ -101,7 +101,7 @@ Sections: 6 | Checklist items: 24
 | Status | Reference   | Deliverable                                        | Needs | Items |
 | ------ | ----------- | -------------------------------------------------- | ----- | ----- |
 | [x]    | D01 T02 §10 | Contained, conflict-safe wiring writes             | none  | 3     |
-| [ ]    | D01 T02 §11 | Setup that adds missing wiring                     | none  | 7     |
+| [x]    | D01 T02 §11 | Setup that adds missing wiring                     | none  | 7     |
 | [ ]    | D01 T02 §12 | Setup upgrade of old wiring                        | none  | 5     |
 | [ ]    | D01 T02 §13 | Feeds and setup docs reconciled                    | none  | 3     |
 | [ ]    | D01 T02 §16 | Blocking inbox wait and session delivery ack       | none  | 3     |
@@ -174,6 +174,6 @@ Sections: 1 | Checklist items: 3
 | ------ | ----------- | ------------------------------------- | -------- | ----- |
 | [ ]    | D02 T01 §15 | Operator check of drag, snap and tray | operator | 3     |
 
-Progress: 54/105 verified sections, 3 ready to run now.
+Progress: 55/105 verified sections, 3 ready to run now.
 
-Checklist: 340/564 items completed (includes Commit items).
+Checklist: 341/564 items completed (includes Commit items).

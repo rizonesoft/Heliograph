@@ -51,7 +51,7 @@ title: "TODO-02 -- Console feeds and setup in the engine"
 | 8 | §8 | Wiring templates and point classifier | §1, §2, §7 | [x] |
 | 9 | §9 | Setup check of a folder | §8 | [x] |
 | 10 | §10 | Contained, conflict-safe wiring writes | §9 | [x] |
-| 11 | §11 | Setup that adds missing wiring | §10 | [ ] |
+| 11 | §11 | Setup that adds missing wiring | §10 | [x] |
 | 12 | §12 | Setup upgrade of old wiring | §11 | [ ] |
 | 13 | §13 | Feeds and setup docs reconciled | §4, §6, §12 | [ ] |
 | 14 | §14 | Unbounded zero-padded wiring token | §2 | [x] |
@@ -357,9 +357,12 @@ Every file setup writes stays inside the folder and is never written over a chan
 - [x] Add the rule line to `AGENTS.md` under its first operative `##` section (outside fenced code blocks and HTML comments), or append cleanly when no operative `##` heading exists, or create `AGENTS.md` with a title, `## Messages` heading, and the rule line, for Codex or Antigravity, once; leave edited or duplicate rules untouched under `left`. Done when: `Setup.test_add_writes_the_rule_once` verifies placement, preserved existing content, classifier read-back (`current`), single rule after two runs, and untouched unselected files across every agent selection (`claude`, `codex`, `antigravity`, and combinations). Cheaper substitute: appending every run, inserting inside a fenced example, or wiring unselected agents.
 - [x] Enforce safe `helio.conf` add policy (create with `project`, `lane`, optional `repository`, and `wiring: <HELIO_WIRING>` last when missing; preserve matching current `helio.conf` with unrelated settings like `silent:`/`path:` intact; leave old unversioned matching `helio.conf` untouched under `left` rather than silently running §12), retain original read hashes for guarded replacement, revalidate required wiring before stamping `helio.conf`, stop immediately without stamping on concurrent edits/deletions/creations or operational failures (`P_HELD`, `P_UNFLUSHED`, I/O errors) while reporting any persisted writes, and make a retry finish an interrupted add cleanly. Done when: `Setup.test_interrupted_add_finishes_on_retry` stops after each publication (using a test hook), confirms `setup --check` reports `none` with individual points present and no stamp before `helio.conf` is written, tests concurrent edits between publications and operational failure (`P_UNFLUSHED`/`P_HELD`), and confirms retry reaches `current` (or `partial` for single-agent selection) with zero duplicates on Linux, native Windows, and Windows WSL UNC paths. Cheaper substitute: writing `helio.conf` first or skipping cross-file revalidation before stamping.
 - [x] Leave every edited point alone and report exact `{"written": [{"file", "how": "new" | "merged"}], "left": [{"file", "why"}]}` (matching only files actually persisted, including partial failure and retry) in `--json` and concise text output. Done when: `Setup.test_add_leaves_edited_points` asserts complete `written` and `left` inventories, exact paths, `how`, reasons, unchanged hashes of edited and unselected files, and persisted state on partial failure and retry. Cheaper substitute: overwriting edited points or reporting unpersisted/unrelated files under `written`.
-- [ ] Commit: `setup: add Heliograph's wiring to a folder`
+- [x] Commit: `setup: add Heliograph's wiring to a folder`
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` and `python3 ../SDK/tools/prove.py .` exit 0 (covering Linux, native Windows, and Windows WSL UNC add/refusal/interruption/retry), and `Setup.test_interrupted_add_finishes_on_retry` fails when `helio.conf` is written first.
+
+> **Verified:** 2026-12-19 | §11 | e822fec40ecf2a2abf55b9ee8a7c0476f5178887
+> **Review:** `docs/reviews/d01-t02-s11.json`
 
 ## 12. Setup upgrade of old wiring
 

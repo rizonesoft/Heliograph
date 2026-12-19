@@ -1,0 +1,107 @@
+{
+  "ref": "D01 T02 \u00a711",
+  "title": "Setup that adds missing wiring",
+  "implementation_sha": "e822fec40ecf2a2abf55b9ee8a7c0476f5178887",
+  "date": "2026-12-19",
+  "reviews": [
+    {
+      "round": 1,
+      "report": "docs/reviews/01-heliograph/D01-T02-s11.md",
+      "verdict": "fixed",
+      "writer_model": "gemini-4-neon-medium"
+    }
+  ],
+  "checks": [
+    "app_build.py + prove.py (WSL 415/415, Windows 415/415 on f34954e) + Setup (WSL 10 ok/1 skip, Windows 11/11 on cc42b9b)"
+  ],
+  "completion": {
+    "report": "docs/reviews/01-heliograph/D01-T02-s11.md",
+    "verdict": "reconciled",
+    "candidate": "e822fec40ecf2a2abf55b9ee8a7c0476f5178887",
+    "reviewer": "astra",
+    "model": "gpt-6.3-astra",
+    "filed": [],
+    "writer_model": "gemini-4-neon-medium"
+  },
+  "rounds_spent": 1,
+  "round_cap": 33,
+  "plan": {
+    "report": "docs/reviews/01-heliograph/D01-T02-s11.md",
+    "candidate": "b8a86f8c1dea97ed348679cf5d24030951e7962a",
+    "reviewer": "astra",
+    "model": "gpt-6.3-astra",
+    "effort": "medium",
+    "lenses": [
+      "plan"
+    ],
+    "writer_model": "gemini-4-neon-medium"
+  },
+  "schedule_sha": "b8a86f8c1dea97ed348679cf5d24030951e7962a",
+  "schedule": {
+    "policy": "three-pass",
+    "pass_cap": 33,
+    "blocking": [
+      "P1",
+      "P2"
+    ],
+    "finding_classes": true,
+    "recurrence_cap": 3,
+    "replan_cap": 2,
+    "threat_model": true,
+    "plan": {
+      "effort": "medium",
+      "lenses": [
+        "plan"
+      ]
+    },
+    "rounds": [
+      {
+        "effort": "medium",
+        "lenses": [
+          "adversarial",
+          "integration",
+          "source-defect",
+          "consistency",
+          "quality",
+          "optimization",
+          "design"
+        ]
+      }
+    ],
+    "completion": {
+      "effort": "low",
+      "lenses": [
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "reconciliation": {
+      "effort": "low",
+      "lenses": [
+        "adversarial",
+        "integration",
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "lenses": {
+      "thread-safety": "Which state is reached from two threads (UI, worker, callback, timer) without one lock or atomic owning it, and which lock order, wait, cancellation or teardown can deadlock or run after its owner is gone?",
+      "memory-safety": "Which pointer, reference, view, handle or iterator can outlive what it refers to, and which size, index or cast is trusted unchecked?"
+    }
+  },
+  "passes_spent": 5,
+  "pass_cap": 33,
+  "writer_model": "gemini-4-neon-medium",
+  "reconciliations": [
+    {
+      "run": "2026-12-19T10:11:28Z",
+      "candidate": "8ef915359dec8a5786820704354fac677ee8caad",
+      "writer_model": "gemini-4-neon-medium"
+    },
+    {
+      "run": "2026-12-19T10:14:15Z",
+      "candidate": "e822fec40ecf2a2abf55b9ee8a7c0476f5178887",
+      "writer_model": "gemini-4-neon-medium"
+    }
+  ]
+}
