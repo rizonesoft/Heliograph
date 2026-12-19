@@ -406,13 +406,13 @@ Completion review of `D01 T02 §2` (`docs/reviews/01-heliograph/D01-T02-s2.md`) 
 **Build order:**
 
 1. Parse `wiring:` directly from the line slice without the 31-byte `take_word` cap or any extra token allocation. Done when: a 32-digit zero-padded `2` and a 65,536-byte `helio.conf` filled with zero-padded `2` read back as `wiring=2`, while long out-of-range, all-zero, malformed, and overflowing tokens refuse with the line-numbered range diagnostic.
-2. Prove the unbounded boundary and `setup --check` classifier contract in `Places.test_wiring_line_is_read`. Done when: the test passes and fails when `take_word` with a fixed-width buffer is restored.
+2. Prove the unbounded boundary and `setup --check` classifier contract in `Places.test_wiring_line_is_read`. Done when: the test passes, fails when the original 32-byte `take_word` buffer is restored, and direct inspection of `engine/place.c` (`place_parse_conf`) confirms the token slice is passed straight to `parse_wiring`/`parse_u64` with no token copy or allocation.
 
 - [ ] Parse `wiring:` in `engine/place.c` (`place_parse_conf`) directly from the trimmed token slice (stripping leading spaces, scanning non-space token bytes until `' '`, `\r`, `\n`, or NUL without `take_word`, a fixed-width stack buffer, or any extra per-token allocation) into `p->wiring` using `parse_u64` and `HELIO_WIRING` range validation. Done when: `racer --place-wiring` reads both 32-digit zero-padded `2` and a 65,536-byte `helio.conf` filled with zero-padded `2` as `wiring=2`, refuses 32-digit `3`, 32 zeros, long malformed, and long overflowing tokens with exit 2 and `helio.conf line 3: wiring must be a whole number from 1 to 2`, and `setup --check` classifies padded `1` as `old` with exact upgrade preview, padded `2` as `current`, and invalid or conflicting padded stamps as `edited` with exit 0. Cheaper substitute: widening the stack buffer to 64 bytes, which fails the 65,536-byte fixture.
-- [ ] Add the 32-digit zero-padded `2`, 65,536-byte zero-padded `2`, long invalid/overflowing tokens, and `setup --check` padded `1`/`2`/invalid/conflicting cases to `Places.test_wiring_line_is_read` in `tests/test_helio.py`. Done when: the test passes, and fails when `place_parse_conf` uses a fixed-width `take_word` buffer. Cheaper substitute: none.
+- [ ] Add the 32-digit zero-padded `2`, 65,536-byte zero-padded `2`, long invalid/overflowing tokens, and `setup --check` padded `1`/`2`/invalid/conflicting cases to `Places.test_wiring_line_is_read` in `tests/test_helio.py`. Done when: the test passes, fails when the original 32-byte `take_word` buffer is restored, and direct inspection confirms `place_parse_conf` passes the slice directly to `parse_u64`. Cheaper substitute: none.
 - [ ] Commit: `place: parse wiring without 31-digit token cap`
 
-**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0, and `Places.test_wiring_line_is_read` fails when `wiring:` goes back through a fixed-width `take_word` buffer.
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0, `Places.test_wiring_line_is_read` fails when `wiring:` goes back through the original 32-byte `take_word` buffer, and direct inspection of `engine/place.c` confirms zero token copy or allocation.
 
 ## 15. Inbox and hook: open requests first
 
