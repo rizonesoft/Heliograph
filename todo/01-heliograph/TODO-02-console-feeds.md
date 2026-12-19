@@ -344,6 +344,7 @@ Every file setup writes stays inside the folder and is never written over a chan
 **Phase:** 5
 **Needs:** none
 **Surface:** no
+**Threat model:** `helio setup <folder>` writes into a target repository on behalf of the console or operator; symlinks or junctions leading outside the folder, non-JSON `.claude/settings.json`, mismatched `helio.conf` identity, hand-edited hooks or rules, concurrent edits during setup, and mid-run interruption must never overwrite user configuration, leave half-written wiring stamped as current, or write outside the target folder.
 
 **Build order:**
 
