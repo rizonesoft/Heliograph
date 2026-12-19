@@ -4625,6 +4625,7 @@ static bool merge_agents_md(const char *data, size_t length, text *out, bool *un
 
 typedef struct {
     const char *folder;
+    const char *pending_file;
     bool check_settings;
     char settings_expected_hash[65];
     bool check_agents;
@@ -4634,8 +4635,15 @@ typedef struct {
     char conf_expected_hash[65];
 } stamp_prepublish_ctx;
 
+static void set_pending_refusal(char *msg_out, size_t msg_cap, const char *lead, const char *pending_file) {
+    text t = {0};
+    add(&t, lead), add(&t, "; "), add(&t, pending_file ? pending_file : "the pending file"), add(&t, " was not written");
+    copy_str(msg_out, msg_cap, (!t.failed && t.data) ? t.data : lead);
+    text_free(&t);
+}
+
 static bool verify_file_matches_hash(const char *folder, const char *rel, const char expected[65],
-                                     s_result *st_out, char *msg_out, size_t msg_cap) {
+                                     const char *pending_file, s_result *st_out, char *msg_out, size_t msg_cap) {
     text full = {0};
     if (!join_folder_rel(folder, rel, &full)) {
         *st_out = S_DAMAGED;
@@ -4645,14 +4653,17 @@ static bool verify_file_matches_hash(const char *folder, const char *rel, const 
     if (!p_contained(folder, full.data)) {
         text_free(&full);
         *st_out = S_REFUSED;
-        set_replace_err(msg_out, msg_cap, NULL, rel, " is outside the folder; helio.conf was not written");
+        text lead = {0};
+        add(&lead, rel), add(&lead, " is outside the folder");
+        set_pending_refusal(msg_out, msg_cap, (!lead.failed && lead.data) ? lead.data : "target is outside the folder", pending_file);
+        text_free(&lead);
         return false;
     }
     text_free(&full);
     p_dir *root = NULL;
     if (p_dir_open_root(folder, &root) != P_OK) {
         *st_out = S_REFUSED;
-        copy_str(msg_out, msg_cap, "folder is no longer accessible; helio.conf was not written");
+        set_pending_refusal(msg_out, msg_cap, "folder is no longer accessible", pending_file);
         return false;
     }
     p_dir *parent = root;
@@ -4663,7 +4674,10 @@ static bool verify_file_matches_hash(const char *folder, const char *rel, const 
         if (p_dir_open_child(root, ".claude", &sub) != P_OK) {
             p_dir_close(root);
             *st_out = S_REFUSED;
-            set_replace_err(msg_out, msg_cap, NULL, rel, " changed while setup was running; helio.conf was not written");
+            text lead = {0};
+            add(&lead, rel), add(&lead, " changed while setup was running");
+            set_pending_refusal(msg_out, msg_cap, (!lead.failed && lead.data) ? lead.data : "target changed while setup was running", pending_file);
+            text_free(&lead);
             return false;
         }
         parent = sub;
@@ -4676,7 +4690,10 @@ static bool verify_file_matches_hash(const char *folder, const char *rel, const 
         if (owns_parent) p_dir_close(parent);
         p_dir_close(root);
         *st_out = (kr != P_OK) ? S_DAMAGED : S_REFUSED;
-        set_replace_err(msg_out, msg_cap, NULL, rel, " changed while setup was running; helio.conf was not written");
+        text lead = {0};
+        add(&lead, rel), add(&lead, " changed while setup was running");
+        set_pending_refusal(msg_out, msg_cap, (!lead.failed && lead.data) ? lead.data : "target changed while setup was running", pending_file);
+        text_free(&lead);
         return false;
     }
     char *buf = NULL;
@@ -4686,7 +4703,10 @@ static bool verify_file_matches_hash(const char *folder, const char *rel, const 
     p_dir_close(root);
     if (rr != P_OK) {
         *st_out = (rr == P_MISSING || rr == P_TOO_LARGE) ? S_REFUSED : S_DAMAGED;
-        set_replace_err(msg_out, msg_cap, NULL, rel, " changed while setup was running; helio.conf was not written");
+        text lead = {0};
+        add(&lead, rel), add(&lead, " changed while setup was running");
+        set_pending_refusal(msg_out, msg_cap, (!lead.failed && lead.data) ? lead.data : "target changed while setup was running", pending_file);
+        text_free(&lead);
         return false;
     }
     char actual[65];
@@ -4694,17 +4714,21 @@ static bool verify_file_matches_hash(const char *folder, const char *rel, const 
     p_free(buf);
     if (!hashed || !same(actual, expected)) {
         *st_out = hashed ? S_REFUSED : S_DAMAGED;
-        set_replace_err(msg_out, msg_cap, NULL, rel, " changed while setup was running; helio.conf was not written");
+        text lead = {0};
+        add(&lead, rel), add(&lead, " changed while setup was running");
+        set_pending_refusal(msg_out, msg_cap, (!lead.failed && lead.data) ? lead.data : "target changed while setup was running", pending_file);
+        text_free(&lead);
         return false;
     }
     return true;
 }
 
-static bool verify_conf_still_absent(const char *folder, s_result *st_out, char *msg_out, size_t msg_cap) {
+static bool verify_conf_still_absent(const char *folder, const char *pending_file,
+                                     s_result *st_out, char *msg_out, size_t msg_cap) {
     p_dir *root = NULL;
     if (p_dir_open_root(folder, &root) != P_OK) {
         *st_out = S_REFUSED;
-        copy_str(msg_out, msg_cap, "folder is no longer accessible; nothing was written");
+        set_pending_refusal(msg_out, msg_cap, "folder is no longer accessible", pending_file);
         return false;
     }
     p_entry_kind k = P_ENTRY_MISSING;
@@ -4717,7 +4741,7 @@ static bool verify_conf_still_absent(const char *folder, s_result *st_out, char 
     }
     if (k != P_ENTRY_MISSING) {
         *st_out = S_REFUSED;
-        copy_str(msg_out, msg_cap, "helio.conf changed while setup was running; nothing was written");
+        set_pending_refusal(msg_out, msg_cap, "helio.conf changed while setup was running", pending_file);
         return false;
     }
     return true;
@@ -4725,13 +4749,13 @@ static bool verify_conf_still_absent(const char *folder, s_result *st_out, char 
 
 static bool verify_required_wiring_before_stamp(void *user, s_result *st_out, char *msg_out, size_t msg_cap) {
     stamp_prepublish_ctx *ctx = (stamp_prepublish_ctx *)user;
-    if (ctx->check_conf && !verify_file_matches_hash(ctx->folder, "helio.conf", ctx->conf_expected_hash, st_out, msg_out, msg_cap))
+    if (ctx->check_conf && !verify_file_matches_hash(ctx->folder, "helio.conf", ctx->conf_expected_hash, ctx->pending_file, st_out, msg_out, msg_cap))
         return false;
-    if (ctx->check_conf_absent && !verify_conf_still_absent(ctx->folder, st_out, msg_out, msg_cap))
+    if (ctx->check_conf_absent && !verify_conf_still_absent(ctx->folder, ctx->pending_file, st_out, msg_out, msg_cap))
         return false;
-    if (ctx->check_settings && !verify_file_matches_hash(ctx->folder, ".claude/settings.json", ctx->settings_expected_hash, st_out, msg_out, msg_cap))
+    if (ctx->check_settings && !verify_file_matches_hash(ctx->folder, ".claude/settings.json", ctx->settings_expected_hash, ctx->pending_file, st_out, msg_out, msg_cap))
         return false;
-    if (ctx->check_agents && !verify_file_matches_hash(ctx->folder, "AGENTS.md", ctx->agents_expected_hash, st_out, msg_out, msg_cap))
+    if (ctx->check_agents && !verify_file_matches_hash(ctx->folder, "AGENTS.md", ctx->agents_expected_hash, ctx->pending_file, st_out, msg_out, msg_cap))
         return false;
     return true;
 }
@@ -5138,6 +5162,7 @@ cleanup_preflight:
     if (write_settings) {
         stamp_prepublish_ctx sctx = {
             .folder = folder,
+            .pending_file = ".claude/settings.json",
             .check_conf = has_conf_existing,
             .check_conf_absent = !has_conf_existing,
         };
@@ -5172,6 +5197,7 @@ cleanup_preflight:
     if (write_agents) {
         stamp_prepublish_ctx sctx = {
             .folder = folder,
+            .pending_file = "AGENTS.md",
             .check_settings = has_settings_expected,
             .check_conf = has_conf_existing,
             .check_conf_absent = !has_conf_existing,
@@ -5208,6 +5234,7 @@ cleanup_preflight:
     if (write_conf) {
         stamp_prepublish_ctx sctx = {
             .folder = folder,
+            .pending_file = "helio.conf",
             .check_settings = has_settings_expected,
             .check_agents = has_agents_expected,
         };
