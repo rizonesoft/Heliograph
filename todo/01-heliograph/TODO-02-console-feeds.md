@@ -49,7 +49,7 @@ title: "TODO-02 -- Console feeds and setup in the engine"
 | 6 | §6 | Change feed since a cursor | §5 | [x] |
 | 7 | §7 | JSON reader with its own check program | -- | [x] |
 | 8 | §8 | Wiring templates and point classifier | §1, §2, §7 | [x] |
-| 9 | §9 | Setup check of a folder | §8 | [ ] |
+| 9 | §9 | Setup check of a folder | §8 | [x] |
 | 10 | §10 | Contained, conflict-safe wiring writes | §9 | [ ] |
 | 11 | §11 | Setup that adds missing wiring | §10 | [ ] |
 | 12 | §12 | Setup upgrade of old wiring | §11 | [ ] |
@@ -304,6 +304,9 @@ The scanner asks each folder how it is wired; this is the one call that answers,
 - [x] Commit: `setup: check how a folder is wired`
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0, `python3 ../SDK/tools/prove.py .` exits 0 on the committed tree (or targeted native Windows `Setup` tests run with `IMPOSSIBLE_BUILD` pointed at the Windows-visible built `build/linux` executables after `python3 ../SDK/tools/app_build.py --no-test .`), and `Setup.test_check_json_shape` fails when the edited folder reads current. **Corrected 2026-12-19 (plan review):** bound native Windows execution to `prove.py .` and explicit `IMPOSSIBLE_BUILD` setup.
+
+> **Verified:** 2026-12-19 | §9 | 2a554f2ef39962fa16ab19dc554407aef0453ff9
+> **Review:** `docs/reviews/d01-t02-s9.json`
 
 ## 10. Contained, conflict-safe wiring writes
 
