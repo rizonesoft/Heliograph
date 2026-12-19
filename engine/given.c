@@ -182,7 +182,8 @@ static p_result hold(const char *folder, p_dir **out) {
     return r == P_OK || r == P_EXISTS ? p_dir_open(folder, FOLDER, out) : r;
 }
 
-s_result given_write(store *s, actor me, uint64_t now, const given_set *fresh) {
+s_result given_write(store *s, actor me, uint64_t now, const given_set *fresh, bool *left) {
+    *left = false;
     if (!fresh->count) return S_OK;
     text prefix = {0}, body = {0};
     bool named = reader_name(&prefix, me);
@@ -201,14 +202,16 @@ s_result given_write(store *s, actor me, uint64_t now, const given_set *fresh) {
         if (r != P_EXISTS) break;
         r = attempt < 8 ? P_OK : P_FAILED;
     }
-    if (r == P_OK) { /* records that no longer count; one that cannot be removed now goes another time */
+    if (r == P_OK) { /* records that no longer count; the next write tries again for one that stays */
         name_list l = {0};
-        if (p_dir_list(dir, gather, &l) == P_OK)
-            for (size_t i = 0; i < l.count; i++) {
-                const char *stamp = stamp_of(l.names[i]);
-                uint64_t when;
-                if (stamp && name_time(stamp, &when) && expired(when, now)) p_dir_remove(dir, l.names[i]);
-            }
+        *left = p_dir_list(dir, gather, &l) != P_OK || l.failed;
+        for (size_t i = 0; i < l.count; i++) {
+            const char *stamp = stamp_of(l.names[i]);
+            uint64_t when;
+            if (!stamp || !name_time(stamp, &when) || !expired(when, now)) continue;
+            p_result gone = p_dir_remove(dir, l.names[i]);
+            if (gone != P_OK && gone != P_MISSING) *left = true;
+        }
         names_free(&l);
     }
     p_dir_close(dir), text_free(&prefix), text_free(&body);

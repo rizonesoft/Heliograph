@@ -1794,7 +1794,9 @@ static int given_command(store *s, const char *words, actor me) {
         if (!*at) break;
     }
     if (!code && (done.failed || archived.failed)) code = fail("out of memory", 3);
-    if (!code && given_write(s, me, now_us, &fresh) != S_OK) code = fail(s->why, 3);
+    bool left = false;
+    if (!code && given_write(s, me, now_us, &fresh, &left) != S_OK) code = fail(s->why, 3);
+    if (!code && left) fail("recorded, but a record older than 30 days in given/ could not be removed: the next helio given tries again", 0);
     if (!code && reply.on) {
         json_list *f = fields();
         json_key(f, "given"), add(f->out, "["), add(f->out, done.data ? done.data : ""), add(f->out, "]");

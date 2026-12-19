@@ -30,7 +30,8 @@ bool given_has(const given_set *set, const char *id, unsigned opening);
 bool given_add(given_set *set, const char *id, unsigned opening); /* false when out of memory */
 void given_free(given_set *set);
 /* Publishes one record of these receipts, whole or not at all, then removes the records of every session that no
-   longer count. Nothing to write is no record. */
-s_result given_write(store *s, actor me, uint64_t now, const given_set *fresh);
+   longer count; *left says that one of those could not be removed, which the record does not depend on. Nothing to
+   write is no record. */
+s_result given_write(store *s, actor me, uint64_t now, const given_set *fresh, bool *left);
 /* A line of report for each record that cannot be read; S_DAMAGED when there is one. */
 s_result given_check(store *s, text *report);

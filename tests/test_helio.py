@@ -20177,7 +20177,8 @@ class InboxWait(Base):
             self.assertEqual(len(self.ids(self.wait("--json"), code=3)), 1, damage[:40])  # what it named, and not the other record's
             report = self.helio("check", me=None)
             self.assertEqual((report.returncode, name in report.stdout.decode()), (3, True), damage[:40])
-            self.assertIn(name, " ".join(json.loads(self.helio("check", "--json", me=None).stdout)["problems"]))
+            reported = self.helio("check", "--json", me=None)
+            self.assertEqual((reported.returncode, name in " ".join(json.loads(reported.stdout)["problems"])), (3, True), damage[:40])
         (folder / name).unlink()
         self.assertEqual(self.helio("check", me=None).returncode, 0)
         # 30 days: an older record no longer counts and the next write removes it, whoever wrote it.
@@ -20194,6 +20195,19 @@ class InboxWait(Base):
         left = self.records()
         self.assertEqual((len(left), f"{reader}.{now - 29 * self.DAY}-1" in left), (2, True))
         self.assertEqual(self.wait().returncode, 1)
+        # An old record that cannot be removed (a folder stands for one another program holds) is said; the new one counts.
+        stuck = folder / f"{stranger}.{now - 31 * self.DAY}-2"
+        stuck.mkdir()
+        (stuck / "inside").write_bytes(b"x")
+        late = self.send("tell", to=self.ME)
+        kept = self.given(late)
+        self.assertEqual((kept["given"], len(kept["warnings"])), ([f"{late}@0"], 1))
+        self.assertIn("could not be removed", kept["warnings"][0])
+        text = self.helio("given", self.send("tell", to=self.ME), "--session", "s1", me=self.ME)
+        self.assertEqual((text.returncode, "could not be removed" in text.stderr.decode()), (0, True))
+        self.assertEqual(self.wait().returncode, 1)
+        (stuck / "inside").unlink()
+        stuck.rmdir()
         # A link or a junction in the folder's place is refused.
         folder.rename(self.store / "elsewhere")
         if ON_WINDOWS:
