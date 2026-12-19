@@ -18103,7 +18103,9 @@ class Setup(Base):
     def test_check_reads_and_never_writes(self):
         target = self.store / "ro_repo"
         self._write_current(target)
-        missing_store = self.store / "never_created_store"
+        missing_store_parent = self.store / "missing_store_parent"
+        missing_store_parent.mkdir()
+        missing_store = missing_store_parent / "never_created_store"
         env_store = self.store / "env_selected_store"
         env_store.mkdir()
         self.assertEqual(run(env_store, "init", me=None).returncode, 0)
@@ -18112,7 +18114,7 @@ class Setup(Base):
         put(bad_cwd / "helio.conf", "not valid conf :::\n")
 
         # On Linux, watch every write/create/delete/attrib event via inotify to detect even transient in-place writes.
-        watch_dirs = [target, target / ".claude", env_store, env_store / "messages", env_store / "sessions", env_store / "summary", bad_cwd]
+        watch_dirs = [target, target / ".claude", missing_store_parent, env_store, env_store / "messages", env_store / "sessions", env_store / "summary", bad_cwd]
         inotify_fd = None
         if not ON_WINDOWS:
             import ctypes, select
@@ -18153,7 +18155,9 @@ class Setup(Base):
                 (["setup", str(target)], "setup requires --check"),
                 (["setup", "--check"], "setup --check needs one folder"),
                 (["setup", "--check", str(target), "extra"], "setup --check needs one folder"),
+                (["setup", "--check", str(target), "x", "y", "z"], "setup --check needs one folder"),
                 (["setup", "--check", str(target), "--as", "os/main"], "setup --check takes no option but --check, --store and --json"),
+                (["setup", "--check", str(target), "--since", "1"], "setup --check takes no option but --check, --store and --json"),
                 (["setup", "--check", str(target), "--all"], "setup --check takes no option but --check, --store and --json"),
                 (["setup", "--check", str(self.store / "nope")], "that folder does not exist"),
             ]
@@ -18204,6 +18208,17 @@ class Setup(Base):
         self.assertIn("status: edited (wiring: 2, current: 2)", t_ed)
         self.assertIn("claude=edited", t_ed)
         self.assertIn("hook:SessionStart  edited", t_ed)
+
+        # Control characters in helio.conf comments or reference filenames must never reach terminal text output.
+        esc_repo = self.store / "txt_esc_repo"
+        self._write_current(esc_repo, wiring="")
+        put(esc_repo / "helio.conf", "# \x1b[31mred\x1b[0m\nproject: os\nlane: apps\n")
+        (esc_repo / "docs").mkdir()
+        if not ON_WINDOWS:
+            put(esc_repo / "docs/bad\x1bname.md", "helio\n")
+        r_esc = self._run_setup("setup", "--check", str(esc_repo))
+        self.assertEqual(r_esc.returncode, 0, r_esc.stderr)
+        self.assertNotIn(b"\x1b", r_esc.stdout)
 
     def test_check_json_shape(self):
         # 1. current
@@ -18412,6 +18427,7 @@ class Setup(Base):
         self.assertEqual(r_rl.returncode, 3, r_rl.stdout + r_rl.stderr)
         j_rl = json.loads(r_rl.stdout.decode())
         self.assertEqual(j_rl["code"], 3)
+        self.assertTrue(j_rl.get("held"), j_rl)
         self.assertIn("held", j_rl["error"])
         self.assertNotIn("status", j_rl)
 
@@ -18444,19 +18460,40 @@ class Setup(Base):
                     self.assertNotIn("status", json.loads(r_u.stdout.decode()))
                 finally:
                     unr.chmod(0o755)
+
+                # Search-only (0111) ancestor directory with readable target repository must succeed.
+                srch_parent = self.store / "search_only_parent"
+                srch_child = srch_parent / "repo"
+                self._write_current(srch_child)
+                srch_parent.chmod(0o111)
+                try:
+                    r_so = self._run_setup("setup", "--check", str(srch_child), "--json")
+                    self.assertEqual(r_so.returncode, 0, r_so.stdout + r_so.stderr)
+                    self.assertEqual(json.loads(r_so.stdout.decode())["status"], "current")
+                finally:
+                    srch_parent.chmod(0o755)
         else:
             import ctypes
-            # Windows junction as root -> exit 3
+            # Windows junction as root AND as ancestor component -> exit 3
             real_dir = self.store / "win_real"
             self._write_current(real_dir)
             junc = self.store / "win_junc"
             subprocess.run(["cmd", "/c", "mklink", "/J", str(junc), str(real_dir)], check=True, capture_output=True)
+            real_parent = self.store / "win_real_parent"
+            child_repo = real_parent / "child_repo"
+            self._write_current(child_repo)
+            parent_junc = self.store / "win_parent_junc"
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(parent_junc), str(real_parent)], check=True, capture_output=True)
             try:
                 r_j = self._run_setup("setup", "--check", str(junc), "--json")
                 self.assertEqual(r_j.returncode, 3, r_j.stdout + r_j.stderr)
                 self.assertNotIn("status", json.loads(r_j.stdout.decode()))
+                r_pj = self._run_setup("setup", "--check", str(parent_junc / "child_repo"), "--json")
+                self.assertEqual(r_pj.returncode, 3, r_pj.stdout + r_pj.stderr)
+                self.assertNotIn("status", json.loads(r_pj.stdout.decode()))
             finally:
                 subprocess.run(["cmd", "/c", "rmdir", str(junc)], capture_output=True)
+                subprocess.run(["cmd", "/c", "rmdir", str(parent_junc)], capture_output=True)
 
             # Native Windows exclusive file locks (dwShareMode=0) on helio.conf, .claude/settings.json, AGENTS.md, .git file, and reference file
             k32 = ctypes.windll.kernel32

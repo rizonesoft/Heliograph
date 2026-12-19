@@ -1523,11 +1523,8 @@ static s_result classify_claude_hooks(p_dir *root, wiring_report *out, const cha
     p_dir *cdir = NULL;
     p_result cr = p_dir_open_child(root, ".claude", &cdir);
     if (cr == P_MISSING) {
-        pt_ss->state = WIRING_MISSING;
-        copy_str(pt_ss->what, sizeof pt_ss->what, "missing");
-        pt_up->state = WIRING_MISSING;
-        copy_str(pt_up->what, sizeof pt_up->what, "missing");
-        return S_OK;
+        *why = ".claude changed while being read";
+        return S_DAMAGED;
     }
     if (cr != P_OK) {
         *why = cr == P_HELD ? ".claude is held by another program" : "cannot open .claude";
@@ -3654,7 +3651,13 @@ static bool push_frame(dir_frame **stack, size_t *depth, size_t *cap, p_dir *dir
     name_list nl = {0};
     nl.out = out;
 #ifdef HELIO_TEST_HOOKS
-    p_result lr = wiring_fail_ref_list == 1 ? P_HELD : p_dir_list(dir, collect_name, &nl);
+    p_result lr = P_OK;
+    if (wiring_fail_ref_list == 1) {
+        p_test_note_hold();
+        lr = P_HELD;
+    } else {
+        lr = p_dir_list(dir, collect_name, &nl);
+    }
 #else
     p_result lr = p_dir_list(dir, collect_name, &nl);
 #endif
@@ -3704,11 +3707,16 @@ static s_result scan_ref_dir(p_dir *start_dir, const char *start_prefix, uint8_t
         p_entry_kind kind = P_ENTRY_MISSING;
         p_result kr = p_dir_entry_kind(top->dir, name, &kind);
         if (kr != P_OK) {
-            *why = "cannot inspect reference entry";
+            *why = kr == P_HELD ? "reference entry is held by another program" : "cannot inspect reference entry";
             res = S_DAMAGED;
             break;
         }
-        if (kind == P_ENTRY_MISSING || kind == P_ENTRY_LINK || kind == P_ENTRY_OTHER) continue;
+        if (kind == P_ENTRY_MISSING) {
+            *why = "reference entry changed while being read";
+            res = S_DAMAGED;
+            break;
+        }
+        if (kind == P_ENTRY_LINK || kind == P_ENTRY_OTHER) continue;
         text rel = {0};
         add(&rel, top->rel_prefix);
         add(&rel, "/");

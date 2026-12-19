@@ -724,8 +724,24 @@ p_result p_list_times(const char *path, bool (*each)(void *user, const char *nam
             im_free(name);
             if (!keep) break;
         }
-        more = FindNextFileW(search, &found);
-        if (!more && GetLastError() != ERROR_NO_MORE_FILES) result = P_FAILED;
+        for (;;) {
+            if (FindNextFileW(search, &found)) break;
+            DWORD nerr = GetLastError();
+            if (nerr == ERROR_NO_MORE_FILES) {
+                more = false;
+                break;
+            }
+            if (passing_win(&wait, nerr)) continue;
+            if (held_refusal(nerr)) {
+                holds_held++;
+                result = P_HELD;
+            } else {
+                result = P_FAILED;
+            }
+            more = false;
+            break;
+        }
+        if (!more) break;
     }
     FindClose(search);
     return result;
@@ -891,10 +907,28 @@ static p_result hold_ancestor(const char *path, HANDLE *out) {
         if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) break;
         if (!passing_win(&wait, err)) break;
     }
-    im_free(wide);
     if (h == INVALID_HANDLE_VALUE) {
+        im_free(wide);
         if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return P_MISSING;
         if (held_refusal(err)) return holds_held++, P_HELD;
+        return P_FAILED;
+    }
+    DWORD attrs = INVALID_FILE_ATTRIBUTES;
+    DWORD aerr = 0;
+    for (;;) {
+        attrs = GetFileAttributesW(wide);
+        if (attrs != INVALID_FILE_ATTRIBUTES) break;
+        aerr = GetLastError();
+        if (!passing_win(&wait, aerr)) break;
+    }
+    im_free(wide);
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        CloseHandle(h);
+        if (held_refusal(aerr)) return holds_held++, P_HELD;
+        return P_FAILED;
+    }
+    if (!(attrs & FILE_ATTRIBUTE_DIRECTORY) || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        CloseHandle(h);
         return P_FAILED;
     }
     *out = h;
@@ -928,14 +962,26 @@ static p_result hold_folder(const char *path, HANDLE *out) {
         if (held_refusal(err)) return holds_held++, P_HELD; /* the wait ran out on another program's hold */
         return P_FAILED;
     }
-    DWORD attrs = GetFileAttributesW(wide); /* the held folder: its name cannot change while h is open */
-#ifdef HELIO_TEST_HOOKS
-    DWORD aerr = attrs == INVALID_FILE_ATTRIBUTES ? GetLastError() : 0;
-#endif
+    DWORD attrs = INVALID_FILE_ATTRIBUTES;
+    DWORD aerr = 0;
+    for (;;) {
+        attrs = GetFileAttributesW(wide); /* the held folder: its name cannot change while h is open */
+        if (attrs != INVALID_FILE_ATTRIBUTES) break;
+        aerr = GetLastError();
+        if (!passing_win(&wait, aerr)) break;
+    }
     im_free(wide);
-    if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY) || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
 #ifdef HELIO_TEST_HOOKS
-        note_hold(aerr ? aerr : 0x10000u | (attrs & 0xffffu), refused + 1, &wait, true);
+        note_hold(aerr, refused + 1, &wait, true);
+#endif
+        CloseHandle(h);
+        if (held_refusal(aerr)) return holds_held++, P_HELD;
+        return P_FAILED;
+    }
+    if (!(attrs & FILE_ATTRIBUTE_DIRECTORY) || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+#ifdef HELIO_TEST_HOOKS
+        note_hold(0x10000u | (attrs & 0xffffu), refused + 1, &wait, true);
 #endif
         CloseHandle(h);
         return P_FAILED;
@@ -1253,9 +1299,21 @@ static p_result open_inside(const char *path, DWORD access, HANDLE *out, p_wait 
         if (held_refusal(err)) return holds_held++, P_HELD;
         return P_FAILED;
     }
-    DWORD attrs = GetFileAttributesW(wide);
+    DWORD attrs = INVALID_FILE_ATTRIBUTES;
+    DWORD aerr = 0;
+    for (;;) {
+        attrs = GetFileAttributesW(wide);
+        if (attrs != INVALID_FILE_ATTRIBUTES) break;
+        aerr = GetLastError();
+        if (!passing_win(wait, aerr)) break;
+    }
     im_free(wide);
-    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        CloseHandle(h);
+        if (held_refusal(aerr)) return holds_held++, P_HELD;
+        return P_FAILED;
+    }
+    if (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) {
         CloseHandle(h);
         return P_FAILED;
     }

@@ -85,6 +85,7 @@ typedef struct options {
     uint64_t since;
     bool optioned; /* any option but --json was given */
     bool other_optioned; /* any option other than --check, --store, --json was given */
+    bool extra_words; /* more than 4 positional words were given */
     char *words[4]; /* the command and what follows it */
     int count;
     place here;
@@ -279,7 +280,10 @@ static bool parse(options *o, int count, char **args) {
             if (same(args[i], "--")) { end_opts = true; continue; }
             if (starts(args[i], "--")) return o->why = "there is no such option: see helio help", false;
         }
-        if (o->count == 4) return o->why = "too many words: put the subject in quotes", false;
+        if (o->count == 4) {
+            if (same(o->words[0], "setup")) { o->extra_words = true; continue; }
+            return o->why = "too many words: put the subject in quotes", false;
+        }
         o->words[o->count++] = args[i];
     }
     if (o->count && (same(o->words[0], "version") || same(o->words[0], "setup"))) return true; /* version and setup --check read no session and no CWD helio.conf */
@@ -2983,7 +2987,7 @@ static int setup_check_command(const char *folder) {
     }
 
     text out = {0};
-    add(&out, "folder: "), add(&out, folder), add(&out, " (git: "), add(&out, r.is_git ? "yes" : "no"), add(&out, ")\n");
+    add(&out, "folder: "), clean(&out, folder, true), add(&out, " (git: "), add(&out, r.is_git ? "yes" : "no"), add(&out, ")\n");
     add(&out, "status: "), add(&out, status), add(&out, " (wiring: ");
     if (r.conf_wiring > 0) add_number(&out, (uint64_t)r.conf_wiring, 0);
     else if (r.points[0].unversioned) add(&out, "unversioned");
@@ -3015,7 +3019,7 @@ static int setup_check_command(const char *folder) {
     if (!r.refs_complete) add(&out, " (partial: "), add(&out, r.refs_partial_reason), add(&out, ")");
     add(&out, "\n");
     for (size_t i = 0; i < r.ref_count; i++) {
-        add(&out, "  "), add(&out, r.refs[i].file ? r.refs[i].file : ""), add(&out, " (");
+        add(&out, "  "), clean(&out, r.refs[i].file ? r.refs[i].file : "", true), add(&out, " (");
         bool first_a = true;
         if (r.refs[i].agents & WIRING_AGENT_CLAUDE) { add(&out, "claude"); first_a = false; }
         if (r.refs[i].agents & WIRING_AGENT_CODEX) { if (!first_a) add(&out, ","); add(&out, "codex"); first_a = false; }
@@ -3025,7 +3029,7 @@ static int setup_check_command(const char *folder) {
     if (has_upgrade) {
         add(&out, "upgrade: helio.conf (+"), add_number(&out, (uint64_t)r.upgrade_conf_plus, 0);
         add(&out, "/-"), add_number(&out, (uint64_t)r.upgrade_conf_minus, 0), add(&out, ")\n");
-        if (r.upgrade_diff) add(&out, r.upgrade_diff);
+        if (r.upgrade_diff) clean(&out, r.upgrade_diff, false);
     }
     wiring_report_free(&r);
     bool good = print(&out);
@@ -3040,6 +3044,12 @@ static int run(options *o, void (*pause)(void *user, const char *stage), void *p
     wiring_pause_user = pause_user;
 #endif
     const char *command = o->count ? o->words[0] : "inbox";
+    if (same(command, "setup")) { /* read-only folder wiring check: reads no store and announces nothing */
+        if (!o->check_flag) return fail("setup requires --check", 2);
+        if (o->other_optioned) return fail("setup --check takes no option but --check, --store and --json", 2);
+        if (o->count != 2 || o->extra_words) return fail("setup --check needs one folder", 2);
+        return setup_check_command(o->words[1]);
+    }
     if (o->since_flag && !same(command, "feed")) return fail("--since is only for feed", 2);
     if (o->check_flag && !same(command, "setup")) return fail("--check is only for setup", 2);
     if (same(command, "version")) { /* first: a version reads no folder and no store, and announces nothing */
@@ -3054,12 +3064,6 @@ static int run(options *o, void (*pause)(void *user, const char *stage), void *p
         add(&out, "helio "), add(&out, HELIO_VERSION), add(&out, ", wiring "), add_number(&out, HELIO_WIRING, 0), add(&out, "\n");
         bool good = print(&out);
         return good ? 0 : fail(OUTPUT_FAILED, 3);
-    }
-    if (same(command, "setup")) { /* read-only folder wiring check: reads no store and announces nothing */
-        if (!o->check_flag) return fail("setup requires --check", 2);
-        if (o->other_optioned) return fail("setup --check takes no option but --check, --store and --json", 2);
-        if (o->count != 2) return fail("setup --check needs one folder", 2);
-        return setup_check_command(o->words[1]);
     }
     /* The selectors of the queue form belong to take alone, and are checked before any command runs. */
     bool take_queue = same(command, "take") && o->count == 1;

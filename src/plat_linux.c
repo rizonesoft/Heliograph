@@ -566,20 +566,28 @@ p_result p_dir_open_root(const char *folder, p_dir **out) {
     if (!trimmed) return P_FAILED;
     memcpy(trimmed, folder, n);
     trimmed[n] = '\0';
-    int cur = open(trimmed[0] == '/' ? "/" : ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    bool is_abs = (trimmed[0] == '/');
+    char *p = trimmed;
+    while (*p == '/') p++;
+    /* Open base with O_PATH when components follow so search-only (0111) ancestors work; open final directly with O_RDONLY. */
+    int base_flags = (*p ? O_PATH : O_RDONLY) | O_DIRECTORY | O_CLOEXEC;
+    int cur = open(is_abs ? "/" : ".", base_flags);
     if (cur < 0) {
         int err = errno;
         p_free(trimmed);
         errno = err;
         return why();
     }
-    char *p = trimmed;
-    while (*p == '/') p++;
+    bool have_readable = !*p;
     while (*p) {
         char *slash = strchr(p, '/');
         if (slash) *slash = '\0';
+        char *rest = slash ? slash + 1 : NULL;
+        while (rest && *rest == '/') rest++;
+        bool is_last = !rest || !*rest;
         if (*p && strcmp(p, ".") != 0) {
-            int next = openat(cur, p, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+            int flags = (is_last ? O_RDONLY : O_PATH) | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW;
+            int next = openat(cur, p, flags);
             if (next < 0) {
                 int err = errno;
                 close(cur);
@@ -589,12 +597,23 @@ p_result p_dir_open_root(const char *folder, p_dir **out) {
             }
             close(cur);
             cur = next;
+            if (is_last) have_readable = true;
         }
-        if (!slash) break;
-        p = slash + 1;
-        while (*p == '/') p++;
+        if (is_last) break;
+        p = rest;
     }
     p_free(trimmed);
+    if (!have_readable) {
+        int rd = openat(cur, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (rd < 0) {
+            int err = errno;
+            close(cur);
+            errno = err;
+            return why();
+        }
+        close(cur);
+        cur = rd;
+    }
     p_dir *dir = p_alloc(sizeof *dir);
     if (!dir) {
         close(cur);
