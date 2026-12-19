@@ -96,14 +96,16 @@ Sections: 11 | Checklist items: 59
 
 ### Phase 5: Setup writes in the engine
 
-Sections: 4 | Checklist items: 18
+Sections: 6 | Checklist items: 24
 
-| Status | Reference   | Deliverable                            | Needs | Items |
-| ------ | ----------- | -------------------------------------- | ----- | ----- |
-| [ ]    | D01 T02 §10 | Contained, conflict-safe wiring writes | none  | 3     |
-| [ ]    | D01 T02 §11 | Setup that adds missing wiring         | none  | 7     |
-| [ ]    | D01 T02 §12 | Setup upgrade of old wiring            | none  | 5     |
-| [ ]    | D01 T02 §13 | Feeds and setup docs reconciled        | none  | 3     |
+| Status | Reference   | Deliverable                                        | Needs | Items |
+| ------ | ----------- | -------------------------------------------------- | ----- | ----- |
+| [ ]    | D01 T02 §10 | Contained, conflict-safe wiring writes             | none  | 3     |
+| [ ]    | D01 T02 §11 | Setup that adds missing wiring                     | none  | 7     |
+| [ ]    | D01 T02 §12 | Setup upgrade of old wiring                        | none  | 5     |
+| [ ]    | D01 T02 §13 | Feeds and setup docs reconciled                    | none  | 3     |
+| [ ]    | D01 T02 §16 | Blocking inbox wait and session delivery ack       | none  | 3     |
+| [ ]    | D01 T02 §17 | Claude Code mod: wake on new work and message pane | none  | 3     |
 
 ### Phase 6: Console foundation
 
@@ -172,6 +174,6 @@ Sections: 1 | Checklist items: 3
 | ------ | ----------- | ------------------------------------- | -------- | ----- |
 | [ ]    | D02 T01 §15 | Operator check of drag, snap and tray | operator | 3     |
 
-Progress: 53/103 verified sections, 2 ready to run now.
+Progress: 53/105 verified sections, 3 ready to run now.
 
-Checklist: 331/558 items completed (includes Commit items).
+Checklist: 331/564 items completed (includes Commit items).

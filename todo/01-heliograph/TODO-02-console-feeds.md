@@ -56,6 +56,8 @@ title: "TODO-02 -- Console feeds and setup in the engine"
 | 13 | §13 | Feeds and setup docs reconciled | §4, §6, §12 | [ ] |
 | 14 | §14 | Unbounded zero-padded wiring token | §2 | [x] |
 | 15 | §15 | Inbox and hook: open requests first | -- | [x] |
+| 16 | §16 | Blocking inbox wait and session delivery ack | §15 | [ ] |
+| 17 | §17 | Claude Code mod: wake on new work and message pane | §16 | [ ] |
 
 ## 1. Program and wiring version command
 
@@ -450,6 +452,50 @@ In `impossible/main`, 130 stale notes filled the 99-row inbox cap and the 2 KB C
 
 > **Verified:** 2026-12-19 | §15 | f6b1629594e949eaba068f61ae32852f2a022dce
 > **Review:** `docs/reviews/d01-t02-s15.json`
+
+## 16. Blocking inbox wait and session delivery ack
+
+Heliograph: 1797643410410305-dfd3b8
+
+Today waking an open Claude window on new Heliograph work requires a 20-second Python polling loop outside `helio` (`cadence inbox --wait --keep`, then `--seen <ids>`). Every project needs one `helio` command that blocks until there is work this session has not yet been given, prints it (using the `helio inbox` tier order: open jobs first, then fresh messages, stale last), and marks those IDs given to this session only when explicitly acknowledged so a window closing before prompt submission loses nothing and `helio hook claude` never hands the model the same message twice.
+
+**Phase:** 5
+**Needs:** none
+**Surface:** no
+**Threat model:** Platforms: Linux/WSL and Windows native `helio` (`engine/helio.c`, `engine/store.c`, `src/plat_linux.c`, `src/plat_windows.c`) tested under Python 3 on both hosts. Concurrent writers and process lifecycle: a blocked waiter must wake on store changes, exit cleanly without leaving orphaned children or busy-spinning, survive concurrent archival or Windows sharing holds (`P_HELD`), and never mark messages given before the caller acknowledges them. Coordination: per-session given state must agree between the blocking wait command and `helio hook claude` so neither duplicates a message already delivered to the same session, while leaving unread state intact for other sessions and for `helio inbox`. Input origin: untrusted message IDs, session IDs, store paths, and timeout/option flags.
+
+**Build order:**
+
+1. Add the blocking wait command and explicit session-delivery ack to `engine/helio.c` and platform wait/sleep helpers in `src/plat_linux.c` and `src/plat_windows.c`. Done when: the command blocks until new ungiven work arrives for the lane, prints it in `helio inbox` order (text and `--json`), leaves it ungiven until acknowledged, and suppresses duplicate delivery in both subsequent waits and `helio hook claude` once acknowledged.
+2. Prove cross-platform wake, crash-before-ack retry, and hook deduplication in `tests/test_helio.py` and update `README.md` and `docs/specs/2026-11-23-heliograph-design.md`. Done when: `DocsMatchProgram` and full WSL + Windows test suites pass.
+
+- [ ] Add a blocking wait form and explicit session-delivery ack to `engine/helio.c` (with platform wait helper in `src/plat_linux.c` and `src/plat_windows.c`) that resolves the lane from `HELIO_AS` or `helio.conf` (refusing cleanly when neither is set), waits without busy-spinning until there is open-job or message work for the lane not yet acknowledged for this session, outputs the waiting items in `helio inbox` order (text and `--json`) without marking them given, and provides an explicit ack call that records the given IDs for the session so neither another wait nor `helio hook claude` delivers the same item twice. Done when: a new `InboxWait` test class in `tests/test_helio.py` proves blocking until a new post lands, crash-before-ack re-delivery on the next wait, post-ack silence in both the next wait and `helio hook claude`, independent delivery to a different session ID, and clean refusal when no lane is configured or the store is damaged/held. Cheaper substitute: marking messages given before returning from wait, which drops wakes when a window closes before prompt submission.
+- [ ] Update `helio help` in `engine/helio.c`, `README.md`, and `docs/specs/2026-11-23-heliograph-design.md` to document the blocking wait and ack forms. Done when: `DocsMatchProgram` passes on WSL and Windows. Cheaper substitute: none.
+- [ ] Commit: `inbox: blocking wait and explicit session delivery ack`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` and `python3 ../SDK/tools/prove.py .` exit 0, and `InboxWait` fails if wait marks items given before ack or if `helio hook claude` re-emits an acknowledged item.
+
+## 17. Claude Code mod: wake on new work and message pane
+
+Heliograph: 1797643410410305-dfd3b8
+
+Build a small Claude Code plugin in `mods/heliograph/` (`claude --plugin-dir mods/heliograph`) that wakes an open Claude window only when new Heliograph work arrives (via the blocking `helio` wait/ack command from §16, with an environment off-switch so Cadence's existing waking never double-wakes) and provides a message pane showing open jobs first then messages in `helio inbox` order with Take, Done, Refuse, and typed Answer on a person's press, a status line count, and clear damaged/unreadable source reporting without any model calls. Opening a message in the pane is the operator reading it, not the session, so pane inspection never marks an item seen or given for the session.
+
+**Phase:** 5
+**Needs:** none
+**Surface:** no
+**Threat model:** Platforms: Claude Code 2.1.351+ plugin runtime (`mods/heliograph/.claude-plugin/plugin.json`, `mods/heliograph/hooks/hooks.json`, `mods/heliograph/hooks/register.tsx`). Untrusted message text from other sessions is rendered strictly as plain text, never as an instruction or approval; actions (`take`, `done`, `refuse`, `answer`) run only on an explicit user press; child `helio` processes and timers terminate cleanly when the window closes so nothing leaks with time or open windows; unreadable or missing lane/store state is surfaced in the pane and never shown as "all clear"; and Codex and Antigravity never depend on the mod.
+
+**Build order:**
+
+1. Load the `plugin-authoring` skill and inspect `/home/derickpayne/cadence/mods/cadence` (structure and review lessons only, no Cadence-specific code), then implement `mods/heliograph/` using `helio` JSON output and §16's wait/ack command. Done when: `claude plugin validate` and `claude plugin test` pass.
+2. Verify waking off-switch, ack-after-submit, pane actions, unreadable-source display, and child-process cleanup in `mods/heliograph/*.test.tsx`, plus one real attended window trial. Done when: all plugin tests pass and the attended trial is recorded before answering `cadence/oliver-grant` with the shipping commit.
+
+- [ ] Create `mods/heliograph/` (`.claude-plugin/plugin.json`, `hooks/hooks.json`, `hooks/register.tsx`, `tsconfig.json`, and `heliograph.test.tsx`) that resolves the lane via `helio` (`HELIO_AS` else `helio.conf`, reporting cleanly and doing nothing when neither is set), wakes an open window only on new work using §16's blocking wait and ack-after-submit (disabled when `HELIO_MOD_NO_WAKE=1` so Cadence never double-wakes), renders the lane's open jobs first then messages in `helio inbox` order with a status-line count, shows full message text on press without marking it seen for the session, supports Take, Done, Refuse, and typed Answer on press only, surfaces unreadable/damaged sources in the pane, and tears down all timers and child processes on window close. Done when: `claude plugin validate mods/heliograph` and `claude plugin test mods/heliograph` pass with tests covering ack-after-submit, off-switch, pane actions, read-without-marking-seen, unreadable source display, and child teardown. Cheaper substitute: polling `helio inbox` on a timer in JavaScript instead of §16's blocking wait, or swallowing errors into an empty "all clear" pane.
+- [ ] Run one real attended Claude Code window trial (`claude --plugin-dir mods/heliograph`), record the result and any design adjustments made, and answer `cadence/oliver-grant` (`1797643410410305-dfd3b8`) with the commit and note that pane inspection does not mark items seen for the session. Done when: the attended trial passes and `1797643410410305-dfd3b8` is closed with `helio done`. Cheaper substitute: none.
+- [ ] Commit: `mod: Claude Code waking and message pane plugin`
+
+**Test checkpoint:** `claude plugin validate mods/heliograph` and `claude plugin test mods/heliograph` exit 0, and `python3 ../SDK/tools/app_build.py .` exits 0 with zero dependency on the mod from Codex or Antigravity.
 
 ## Verification
 
