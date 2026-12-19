@@ -64,10 +64,10 @@ extern const char *plat_read_log_path;
 typedef struct {
     const char *folder;
     const char *stages;
-    bool timed_out; /* a pause released by its 30-second limit, not by the test: the run proves nothing */
+    bool timed_out; /* a pause released by its own limit, not by the test: the run proves nothing */
 } pause_ctx;
 
-enum { PAUSE_TIMED_OUT = 105 };
+enum { PAUSE_TIMED_OUT = 105, PAUSE_LIMIT_US = 240000000 }; /* a peer may archive 200 jobs on a slow disk meanwhile: ARCHIVE_GUARD of the tests */
 
 static bool want_stage(const char *stages, const char *stage) {
     size_t n = len(stage);
@@ -94,7 +94,7 @@ static void on_pause(void *user, const char *stage) {
         uint64_t saved_now = plat_now_override, saved_step = plat_now_step, saved_list_step = plat_list_step;
         plat_now_override = 0, plat_now_step = 0, plat_list_step = 0;
         p_write(paused.data, "x", 1, true, "p");
-        for (uint64_t until = p_now() + 30000000;;) {
+        for (uint64_t until = p_now() + PAUSE_LIMIT_US;;) {
             if (p_now() > until) {
                 ctx->timed_out = true;
                 break;
