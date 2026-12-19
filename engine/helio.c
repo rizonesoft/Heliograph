@@ -87,7 +87,7 @@ static void help_text(text *out) {
 typedef struct options {
     const char *me, *about, *urgency, *folder, *session, *found_agent, *for_session, *key, *due, *kind, *lane_word, *since_word, *timeout_word;
     const char *project_word, *repository_word, *agents_word;
-    bool all, from_default, me_flag, session_flag, for_session_flag, kind_flag, lane_flag, due_flag, since_flag, timeout_flag, check_flag, keep;
+    bool all, from_default, me_flag, session_flag, for_session_flag, kind_flag, lane_flag, due_flag, since_flag, timeout_flag, check_flag, keep, store_flag;
     bool project_flag, repository_flag, agents_flag, dup_setup_opt, unknown_opt, about_flag, key_flag, urgency_flag;
     uint64_t since;
     bool optioned; /* any option but --json was given */
@@ -99,6 +99,7 @@ typedef struct options {
     text lane, to, worker;
     char *me_env, *folder_env, *default_env, *session_env;
     const char *why;
+    const char *store_why; /* the file beside the program that names the store cannot be used: said where a store is needed */
 } options;
 
 /* With --json a call gives one JSON value: what it would print is gathered under `key`, its first error and the
@@ -281,7 +282,7 @@ static bool parse(options *o, int count, char **args) {
                     (value == &o->agents_word && o->agents_flag))
                     o->dup_setup_opt = true;
                 *value = args[i];
-                if (value == &o->folder) o->from_default = false;
+                if (value == &o->folder) o->from_default = false, o->store_flag = true;
                 if (value == &o->me) o->me_flag = true;
                 if (value == &o->session) o->session_flag = true;
                 if (value == &o->for_session) o->for_session_flag = true;
@@ -3337,6 +3338,39 @@ static int setup_add_command(const options *o) {
     return good ? 0 : fail(OUTPUT_FAILED, 3);
 }
 
+/* When nothing else names a store, an installed helio.exe reads the one its installer wrote beside it: the whole path in
+   UTF-8 and one line end. A file that does not hold that is never guessed at, and no other store is tried. */
+#define STORE_FILE "helio.store"
+#define MOST_STORE_FILE 32768
+static bool store_line_ok(char *data, size_t n) {
+    if (n && data[n - 1] == '\n') n--;
+    if (n && data[n - 1] == '\r') n--;
+    const unsigned char *s = (const unsigned char *)data;
+    for (size_t i = 0, step; i < n; i += step)
+        if (s[i] < 32 || s[i] == 127 || !(step = json_utf8_length(s + i, n - i))) return false;
+    bool letter = n && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z'));
+    bool drive = n >= 3 && letter && s[1] == ':' && (s[2] == '\\' || s[2] == '/');
+    bool share = n >= 3 && s[0] == '\\' && s[1] == '\\';
+    data[n] = 0;
+    return drive || share;
+}
+
+static void store_beside_program(options *o) {
+    if (*o->folder || o->store_flag) return;
+    char *path = NULL, *data = NULL;
+    size_t length = 0;
+    p_result r = p_beside_program(STORE_FILE, &path);
+    if (r == P_OK) r = p_read(path, MOST_STORE_FILE, &data, &length);
+    p_free(path);
+    if (r == P_MISSING) return;
+    char *line = r == P_OK ? copy(data, length) : NULL;
+    p_free(data);
+    if (r == P_HELD) held_before = p_holds_held(), o->store_why = "another program holds " STORE_FILE " beside helio.exe, which names the store: try again"; /* not a folder of the store: its own reason is the one to say */
+    else if (r != P_TOO_LARGE && !line) o->store_why = STORE_FILE " beside helio.exe, which names the store, cannot be read";
+    else if (!line || !store_line_ok(line, length)) p_free(line), line = NULL, o->store_why = STORE_FILE " beside helio.exe does not name a store: run the installer again (python3 tools/install.py --windows), or give --store";
+    if (line) p_free(o->default_env), o->folder = o->default_env = line, o->from_default = true;
+}
+
 static int run(options *o, void (*pause)(void *user, const char *stage), void *pause_user) {
     archive_pauses(pause, pause_user);
 #ifdef HELIO_TEST_HOOKS
@@ -3379,6 +3413,7 @@ static int run(options *o, void (*pause)(void *user, const char *stage), void *p
         bool good = print(&out);
         return good ? 0 : fail(OUTPUT_FAILED, 3);
     }
+    store_beside_program(o);
     /* The selectors of the queue form belong to take alone, and are checked before any command runs. */
     bool take_queue = same(command, "take") && o->count == 1;
     if ((o->kind_flag || o->lane_flag) && !take_queue)
@@ -3411,7 +3446,7 @@ static int run(options *o, void (*pause)(void *user, const char *stage), void *p
         }
         return 0;
     }
-    if (!*o->folder) return fail("say where the store is: --store or HELIO_STORE", 2);
+    if (!*o->folder) return o->store_why ? fail(o->store_why, 3) : fail("say where the store is: --store or HELIO_STORE", 2);
     if (same(command, "init")) {
         if (o->for_session_flag) return fail("--for-session is only for sending a message", 2);
         if (o->count != command_named("init")->least) return fail("init takes no words", 2);

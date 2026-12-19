@@ -10,8 +10,9 @@
 //   Reading a message there is the person reading it: it marks nothing seen or given for the session.
 // - A session nobody opened (`claude -p`, an SDK host, an unattended run) gets nothing at all.
 //
-// Nothing written by a person or another agent is ever an argument of a command: on Windows `helio` is a .cmd launcher,
-// and cmd.exe runs what such text quotes its way out to. Arguments are checked ids and fixed words; text goes to stdin.
+// Nothing written by a person or another agent is ever an argument of a command: an older install on
+// Windows starts `helio` through a .cmd launcher, and cmd.exe runs what such text quotes its way out to. Arguments are
+// checked ids and fixed words; text goes to stdin.
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 

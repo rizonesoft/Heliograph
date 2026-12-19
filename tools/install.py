@@ -1926,6 +1926,12 @@ def main(argv: list[str] | None = None) -> int:
                     cur = manifest["current"]
                     label = f"{cur['commit']} (dirty)" if cur.get("dirty") else cur["commit"]
                     print(f"restored {label} in {(win_to or win_mod.default_win_to_dir()).resolve()}")
+                    if win_mod.starts_through_cmd(manifest):
+                        print(
+                            "warning: this version starts helio through helio.cmd, where text inside an argument can run a command "
+                            "when Python or another program starts it: install the current version again soon",
+                            file=sys.stderr,
+                        )
                     return 0
                 if args.remove:
                     removed = win_mod.win_remove(win_to=win_to, reg_key=args.reg_key, phase_tx_id=args.phase_tx)
@@ -1951,7 +1957,7 @@ def main(argv: list[str] | None = None) -> int:
                 shadowings = manifest.get("shadowings") or (
                     [
                         {
-                            "target": manifest.get("shadowed_target") or str(dest_dir / win_mod.WIN_CMD_NAME),
+                            "target": manifest.get("shadowed_target") or str(dest_dir / win_mod.WIN_EXE_NAME),
                             "by": manifest["shadowed_by"],
                         }
                     ]

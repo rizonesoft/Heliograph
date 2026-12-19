@@ -1884,7 +1884,7 @@ class TestQuickInstaller(unittest.TestCase):
                         "-c",
                         (
                             "import os, subprocess; "
-                            f"r=subprocess.run([{win_to_new + '\\\\helio.cmd'!r}, 'check'], env={{k:v for k,v in os.environ.items() if k!='HELIO_STORE'}}, "
+                            f"r=subprocess.run([{win_to_new + '\\\\helio.exe'!r}, 'check'], env={{k:v for k,v in os.environ.items() if k!='HELIO_STORE'}}, "
                             "cwd=os.environ.get('TEMP', 'C:\\\\Windows\\\\Temp'), capture_output=True, text=True); "
                             "print(r.stdout + r.stderr); raise SystemExit(r.returncode)"
                         ),
@@ -1908,9 +1908,9 @@ class TestQuickInstaller(unittest.TestCase):
                 self.assertIn("wslpath", stderr_buf.getvalue())
 
                 # Bare `helio` in BOTH Windows cmd.exe and PowerShell (with PATH derived from HKCU\<reg_key>
-                # appended to system PATH in real Windows user-PATH order) resolves to <win_to>\helio.cmd
+                # appended to system PATH in real Windows user-PATH order) resolves to <win_to>\helio.exe
                 # AND reads back the message sent from WSL!
-                expected_cmd = win_to + "\\helio.cmd"
+                expected_cmd = win_to + "\\helio.exe"
                 shell_probe = win_start(
                     [
                         "python.exe",
@@ -2022,7 +2022,7 @@ class TestQuickInstaller(unittest.TestCase):
                 empty_wsl_dir.mkdir()
                 empty_wsl_unc = subprocess.run(["wslpath", "-w", str(empty_wsl_dir)], capture_output=True, text=True, check=True).stdout.strip()
                 r_empty_wsl = win_start(
-                    ["python.exe", "-c", f"import subprocess; r=subprocess.run([{win_to + '\\\\bin\\\\helio.exe'!r}, 'check', '--store', {empty_wsl_unc!r}], capture_output=True, text=True); print(r.stderr); raise SystemExit(r.returncode)"],
+                    ["python.exe", "-c", f"import subprocess; r=subprocess.run([{win_to + '\\\\helio.exe'!r}, 'check', '--store', {empty_wsl_unc!r}], capture_output=True, text=True); print(r.stderr); raise SystemExit(r.returncode)"],
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True, repeatable=True)
@@ -2128,10 +2128,10 @@ class TestWindowsInstaller(unittest.TestCase):
                     win_to=win_to,
                     reg_key=reg_key,
                 )
-                # helio.cmd is in win_to; helio.exe is in win_to\bin (NOT beside helio.cmd!).
-                self.assertTrue((win_to / "helio.cmd").is_file())
-                self.assertFalse((win_to / "helio.exe").exists())
-                self.assertTrue((win_to / "bin" / "helio.exe").is_file())
+                # The program itself and its store file are in win_to, and nothing that would pass arguments on.
+                self.assertEqual(sorted(p.name for p in win_to.iterdir()), ["bin", "helio.exe", "helio.store", "installed.win.json"])
+                self.assertEqual((win_to / "helio.store").read_bytes(), (str(default_store) + "\n").encode("utf-8"))
+                self.assertEqual(list((win_to / "bin").iterdir()), [])
 
                 existed_p, reg_path_val, _ = self.win_mod.read_reg_path(reg_key)
                 self.assertTrue(existed_p)
@@ -2144,11 +2144,11 @@ class TestWindowsInstaller(unittest.TestCase):
                 ]
                 base_env["PATH"] = f"{';'.join(clean_sys)};{reg_path_val}"
 
-                # Bare `helio` from cmd.exe outside win_to resolves to <win_to>\helio.cmd and reaches default_store.
+                # Bare `helio` from cmd.exe outside win_to resolves to <win_to>\helio.exe and reaches default_store.
                 w_cmd = subprocess.run(["cmd.exe", "/c", "where", "helio"], cwd=str(outside_cwd), env=base_env, capture_output=True, text=True)
                 self.assertEqual(w_cmd.returncode, 0, w_cmd.stderr)
                 where_lines = [ln.strip().lower() for ln in w_cmd.stdout.strip().splitlines() if ln.strip()]
-                self.assertIn(str((win_to / "helio.cmd").resolve()).lower(), where_lines)
+                self.assertIn(str((win_to / "helio.exe").resolve()).lower(), where_lines)
                 self.assertTrue(where_lines[0].startswith(str(win_to.resolve()).lower() + "\\"), where_lines)
                 r_cmd = subprocess.run(
                     ["cmd.exe", "/c", "helio", "inbox", "--as", "demo/win"],
@@ -2159,13 +2159,13 @@ class TestWindowsInstaller(unittest.TestCase):
                 self.assertEqual(r_cmd.returncode, 0, r_cmd.stdout + r_cmd.stderr)
                 self.assertIn("msg-default", r_cmd.stdout)
 
-                # Bare `helio` from PowerShell outside win_to resolves to <win_to>\helio.cmd and reaches default_store.
+                # Bare `helio` from PowerShell outside win_to resolves to <win_to>\helio.exe and reaches default_store.
                 ps = shutil.which("powershell.exe")
                 self.assertIsNotNone(ps, "powershell.exe is required for Windows command discovery test")
                 assert ps is not None
                 w_ps = subprocess.run([ps, "-NoProfile", "-Command", "(Get-Command helio).Source"], cwd=str(outside_cwd), env=base_env, capture_output=True, text=True)
                 self.assertEqual(w_ps.returncode, 0, w_ps.stderr)
-                self.assertEqual(w_ps.stdout.strip().lower(), str((win_to / "helio.cmd").resolve()).lower())
+                self.assertEqual(w_ps.stdout.strip().lower(), str((win_to / "helio.exe").resolve()).lower())
                 r_ps = subprocess.run(
                     [ps, "-NoProfile", "-Command", "helio inbox --as demo/win"],
                     cwd=str(outside_cwd),
@@ -2326,7 +2326,7 @@ class TestWindowsInstaller(unittest.TestCase):
                 self.assertEqual(r_ctrl.returncode, 3)
                 self.assertNotIn(b"\x1b", r_ctrl.stderr)
 
-                # Non-ASCII Unicode Windows store path works through helio.cmd via HELIO_DEFAULT_STORE_HEX!
+                # Non-ASCII Unicode Windows store path works through helio.store!
                 uni_store = root / "Donn\u00e9es_store"
                 self.win_mod.win_install(
                     source_exe=self.helio_exe,
@@ -2336,7 +2336,7 @@ class TestWindowsInstaller(unittest.TestCase):
                     win_to=win_to,
                     reg_key=reg_key,
                 )
-                self.assertIn("HELIO_DEFAULT_STORE_HEX=", (win_to / "helio.cmd").read_text(encoding="ascii"))
+                self.assertEqual((win_to / "helio.store").read_text(encoding="utf-8"), f"{uni_store}\n")
                 r_uni = subprocess.run(
                     ["cmd.exe", "/c", "helio", "check"],
                     cwd=str(outside_cwd),
@@ -2346,7 +2346,7 @@ class TestWindowsInstaller(unittest.TestCase):
                 self.assertEqual(r_uni.returncode, 0, r_uni.stdout + r_uni.stderr)
 
                 # Semicolon in --to is refused with exit 2; non-empty unrelated --store is refused with exit 2;
-                # PATHEXT missing .CMD fails win_status with exit 3!
+                # PATHEXT missing .EXE fails win_status with exit 3!
                 with self.assertRaises(self.win_mod.WinInstallError) as ctx:
                     self.win_mod.win_install(
                         source_exe=self.helio_exe,
@@ -2372,7 +2372,7 @@ class TestWindowsInstaller(unittest.TestCase):
                     )
                 self.assertEqual(ctx.exception.code, 2)
 
-                with mock.patch.dict(os.environ, {"PATHEXT": ".COM;.EXE;.BAT"}):
+                with mock.patch.dict(os.environ, {"PATHEXT": ".COM;.BAT;.CMD"}):
                     code_pe, lines_pe = self.win_mod.win_status(win_to=win_to, reg_key=reg_key)
                     self.assertEqual(code_pe, 3, lines_pe)
                     self.assertTrue(any("PATHEXT" in ln for ln in lines_pe), lines_pe)
@@ -2392,7 +2392,7 @@ class TestWindowsInstaller(unittest.TestCase):
                 code_reinit, lines_reinit = self.win_mod.win_status(win_to=win_to, reg_key=reg_key)
                 self.assertEqual(code_reinit, 0, lines_reinit)
 
-                # An earlier extensionless `helio` script on HKCU\<reg_key>\Path shadows the Git Bash shim:
+                # An earlier extensionless `helio` script on HKCU\<reg_key>\Path shadows helio.exe in Git Bash:
                 # win_install reports `shadowed_by` naming it and win_status exits 3 naming it; removing it restores exit 0!
                 import winreg
 
@@ -2416,18 +2416,18 @@ class TestWindowsInstaller(unittest.TestCase):
                     )
                     self.assertTrue((uni_store / "messages").is_dir())
                     sh_shadow_expected = str(sh_shadow_file.parent.resolve() / sh_shadow_file.name)
-                    win_sh_expected = str(win_to.resolve() / "helio")
+                    win_sh_expected = str(win_to.resolve() / "helio.exe")
                     self.assertEqual(os.path.normcase(m_sh_shadow["shadowed_by"]), os.path.normcase(sh_shadow_expected))
                     self.assertEqual(os.path.normcase(m_sh_shadow["shadowed_target"]), os.path.normcase(win_sh_expected))
                     code_shs, lines_shs = self.win_mod.win_status(win_to=win_to, reg_key=reg_key)
                     self.assertEqual(code_shs, 3, lines_shs)
                     self.assertTrue(any(str(sh_shadow_file.resolve()).lower() in ln.lower() for ln in lines_shs), lines_shs)
 
-                    # Even a symlink in an earlier PATH dir pointing at <win_to>\helio is detected as shadowing
-                    # (without resolving the leaf) because `dirname "$0"` would look under the link's dir!
+                    # Even a symlink in an earlier PATH dir pointing at <win_to>\helio.exe is detected as shadowing
+                    # (without resolving the leaf): an install or a remove here would not reach it.
                     sh_shadow_file.unlink()
                     try:
-                        sh_shadow_file.symlink_to(win_to / "helio")
+                        sh_shadow_file.symlink_to(win_to / "helio.exe")
                     except OSError:
                         # Non-admin Windows without Developer Mode may refuse file symlinks; fall back to regular file.
                         sh_shadow_file.write_text("#!/bin/sh\necho LINK\n", encoding="utf-8")
@@ -2438,7 +2438,7 @@ class TestWindowsInstaller(unittest.TestCase):
                     self.assertEqual(code_lnk, 3)
 
                     # When an earlier directory supplies BOTH helio.cmd and extensionless helio (e.g., an older
-                    # Heliograph install earlier on Path), install reports BOTH conflicts (cmd AND Git Bash shim)
+                    # Heliograph install earlier on Path), install reports BOTH conflicts (cmd AND Git Bash)
                     # in `shadowings` and on CLI stderr!
                     cmd_shadow_file = sh_shadow_dir / "helio.cmd"
                     cmd_shadow_file.write_text("@echo off\necho OLD_CMD\n", encoding="utf-8")
@@ -2457,7 +2457,7 @@ class TestWindowsInstaller(unittest.TestCase):
                         for s in m_both.get("shadowings", [])
                     }
                     self.assertIn(
-                        (os.path.normcase(str((win_to / "helio.cmd").resolve())), os.path.normcase(str(cmd_shadow_file.resolve()))),
+                        (os.path.normcase(str((win_to / "helio.exe").resolve())), os.path.normcase(str(cmd_shadow_file.resolve()))),
                         pairs,
                         m_both,
                     )
@@ -2491,7 +2491,7 @@ class TestWindowsInstaller(unittest.TestCase):
                     err_lines = [ln.strip().lower() for ln in cli_both.stderr.splitlines()]
                     expected_cmd_warn = (
                         f"warning: another helio earlier on path shadows "
-                        f"{(win_to / 'helio.cmd').resolve()}: {cmd_shadow_file.resolve()}"
+                        f"{(win_to / 'helio.exe').resolve()}: {cmd_shadow_file.resolve()}"
                     ).lower()
                     expected_sh_warn = (
                         f"warning: another helio earlier on path shadows "
@@ -2502,9 +2502,9 @@ class TestWindowsInstaller(unittest.TestCase):
                 finally:
                     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, reg_key, 0, winreg.KEY_SET_VALUE) as k:
                         winreg.SetValueEx(k, "Path", 0, orig_rk, orig_rp)
-                # Store-restoring identical reinstall when PATHEXT omits .CMD ALSO reports shadowed_by!
+                # Store-restoring identical reinstall when PATHEXT omits .EXE ALSO reports shadowed_by!
                 shutil.rmtree(uni_store)
-                with mock.patch.dict(os.environ, {"PATHEXT": ".COM;.EXE;.BAT"}):
+                with mock.patch.dict(os.environ, {"PATHEXT": ".COM;.BAT;.CMD"}):
                     m_pe_reinit = self.win_mod.win_install(
                         source_exe=self.helio_exe,
                         source_sha256=exe_sha,
@@ -2551,10 +2551,10 @@ class TestWindowsInstaller(unittest.TestCase):
 
                 self.win_mod.win_install(source_exe=exe_a, source_sha256=sha_a, store_path=str(s1), commit="a" * 40, win_to=win_to, reg_key=reg_key)
 
-                # Hold live bin\helio.exe running via `tell` blocked on stdin (CREATE_NO_WINDOW).
+                # Hold live helio.exe running via `tell` blocked on stdin (CREATE_NO_WINDOW).
                 create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
                 holder = subprocess.Popen(
-                    [str(win_to / "bin" / "helio.exe"), "tell", "demo/lane", "busy-upgrade", "--as", "demo/sender", "--store", str(s1)],
+                    [str(win_to / "helio.exe"), "tell", "demo/lane", "busy-upgrade", "--as", "demo/sender", "--store", str(s1)],
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
@@ -2564,7 +2564,7 @@ class TestWindowsInstaller(unittest.TestCase):
                 try:
                     self.assertIsNone(holder.poll())
                     m2 = self.win_mod.win_install(source_exe=exe_b, source_sha256=sha_b, store_path=str(s2), commit="b" * 40, win_to=win_to, reg_key=reg_key)
-                    self.assertEqual(self.win_mod.sha256_file(win_to / "bin" / "helio.exe"), sha_b)
+                    self.assertEqual(self.win_mod.sha256_file(win_to / "helio.exe"), sha_b)
                     self.assertGreaterEqual(len(m2["retired"]), 1, "expected busy live helio.exe to be renamed to .retired")
                     retired_name = next(iter(m2["retired"].keys()))
                     retired_file = win_to / "bin" / retired_name
@@ -2595,26 +2595,6 @@ class TestWindowsInstaller(unittest.TestCase):
                 self.assertFalse(retired_file.exists())
                 self.assertEqual(m3["previous"]["helio_exe_sha256"], sha_a)
 
-                # Intact earlier-template helio.cmd passes win_status (hash match), and upgrade + win_back
-                # restores the exact earlier helio.cmd bytes!
-                exe_c = root / "helio_c.exe"
-                make_distinct_binary(self.helio_exe, exe_c, b"WIN_C_UNKNOWN")
-                mp = win_to / self.win_mod.WIN_MANIFEST_NAME
-                earlier_cmd_bytes = b"@echo off\r\nREM Managed by Heliograph installer\r\nREM earlier template\r\n"
-                (win_to / "helio.cmd").write_bytes(earlier_cmd_bytes)
-                m_cur = json.loads(mp.read_text(encoding="utf-8"))
-                m_cur["current"]["helio_cmd_sha256"] = self.win_mod.sha256_file(win_to / "helio.cmd")
-                m_cur["current"].pop("helio_cmd_text", None)
-                mp.write_text(json.dumps(m_cur), encoding="utf-8")
-                code_earl, lines_earl = self.win_mod.win_status(win_to=win_to, reg_key=reg_key)
-                self.assertEqual(code_earl, 0, lines_earl)
-                self.win_mod.win_install(source_exe=exe_c, source_sha256=self.win_mod.sha256_file(exe_c), store_path=str(s2), commit="c" * 40, win_to=win_to, reg_key=reg_key)
-                self.win_mod.win_back(win_to=win_to, reg_key=reg_key)
-                self.assertEqual((win_to / "helio.cmd").read_bytes(), earlier_cmd_bytes)
-                # Restore B over A cleanly for the remaining status/back checks below.
-                self.win_mod.win_install(source_exe=exe_a, source_sha256=sha_a, store_path=str(s1), commit="a" * 40, win_to=win_to, reg_key=reg_key)
-                self.win_mod.win_install(source_exe=exe_b, source_sha256=sha_b, store_path=str(s2), commit="b" * 40, win_to=win_to, reg_key=reg_key)
-
                 # Status healthy -> 0; tamper checks (wrapper, empty store, top-level helio.exe shadow, wrong reg_key) -> 3.
                 code, _ = self.win_mod.win_status(win_to=win_to, reg_key=reg_key)
                 self.assertEqual(code, 0)
@@ -2630,16 +2610,18 @@ class TestWindowsInstaller(unittest.TestCase):
                 self.win_mod.win_install(source_exe=exe_a, source_sha256=sha_a, store_path=str(s1), commit="a" * 40, win_to=win_to, reg_key=reg_key)
                 self.win_mod.win_install(source_exe=exe_b, source_sha256=sha_b, store_path=str(s2), commit="b" * 40, win_to=win_to, reg_key=reg_key)
 
-                # Top-level helio.exe shadowing helio.cmd fails status and refuses install.
-                shadow_exe = win_to / "helio.exe"
-                shadow_exe.write_bytes(b"shadow")
-                code, lines = self.win_mod.win_status(win_to=win_to, reg_key=reg_key)
-                self.assertEqual(code, 3)
-                self.assertTrue(any("shadow" in l for l in lines), lines)
-                with self.assertRaises(self.win_mod.WinInstallError) as ctx:
-                    self.win_mod.win_install(source_exe=exe_b, source_sha256=sha_b, store_path=str(s2), commit="b" * 40, win_to=win_to, reg_key=reg_key)
-                self.assertEqual(ctx.exception.code, 2)
-                shadow_exe.unlink()
+                # A launcher put back by hand, or any other file of a reserved name, fails status and refuses install.
+                for rel in ("helio.cmd", "helio", "bin/helio.exe"):
+                    foreign = win_to / rel
+                    foreign.write_bytes(b"not the installer's")
+                    code, lines = self.win_mod.win_status(win_to=win_to, reg_key=reg_key)
+                    self.assertEqual(code, 3)
+                    self.assertTrue(any("unexpected file" in ln and str(foreign) in ln for ln in lines), lines)
+                    with self.assertRaises(self.win_mod.WinInstallError) as ctx:
+                        self.win_mod.win_install(source_exe=exe_b, source_sha256=sha_b, store_path=str(s2), commit="b" * 40, win_to=win_to, reg_key=reg_key)
+                    self.assertEqual(ctx.exception.code, 2)
+                    self.assertEqual(foreign.read_bytes(), b"not the installer's")
+                    foreign.unlink()
 
                 # Wrong --reg-key on remove is refused without touching the wrong registry key!
                 wrong_key = self._new_reg_key()
@@ -2647,12 +2629,12 @@ class TestWindowsInstaller(unittest.TestCase):
                     self.win_mod.win_remove(win_to=win_to, reg_key=wrong_key)
                 self.assertEqual(ctx.exception.code, 2)
 
-                orig_cmd = (win_to / "helio.cmd").read_bytes()
-                (win_to / "helio.cmd").write_bytes(orig_cmd + b"REM edited\r\n")
+                orig_cmd = (win_to / "helio.store").read_bytes()
+                (win_to / "helio.store").write_bytes(str(s1).encode("utf-8") + b"\n")
                 code, lines = self.win_mod.win_status(win_to=win_to, reg_key=reg_key)
                 self.assertEqual(code, 3)
-                self.assertTrue(any("helio.cmd" in l for l in lines), lines)
-                (win_to / "helio.cmd").write_bytes(orig_cmd)
+                self.assertTrue(any("helio.store" in ln for ln in lines), lines)
+                (win_to / "helio.store").write_bytes(orig_cmd)
 
                 # Test --back and corrupt-backup refusal.
                 saved_old = (win_to / "bin" / "helio.exe.old").read_bytes()
@@ -2660,12 +2642,12 @@ class TestWindowsInstaller(unittest.TestCase):
                 with self.assertRaises(self.win_mod.WinInstallError) as ctx:
                     self.win_mod.win_back(win_to=win_to, reg_key=reg_key)
                 self.assertEqual(ctx.exception.code, 2)
-                self.assertEqual(self.win_mod.sha256_file(win_to / "bin" / "helio.exe"), sha_b)
+                self.assertEqual(self.win_mod.sha256_file(win_to / "helio.exe"), sha_b)
                 (win_to / "bin" / "helio.exe.old").write_bytes(saved_old)
 
                 m_back = self.win_mod.win_back(win_to=win_to, reg_key=reg_key)
                 self.assertEqual(m_back["current"]["helio_exe_sha256"], sha_a)
-                self.assertEqual(self.win_mod.sha256_file(win_to / "bin" / "helio.exe"), sha_a)
+                self.assertEqual(self.win_mod.sha256_file(win_to / "helio.exe"), sha_a)
                 self.assertEqual(m_back["current"]["store"], str(s1))
 
                 # Unrelated user files (including a file named .install.lock!) are preserved and keep win_to alive on remove.
@@ -2676,18 +2658,20 @@ class TestWindowsInstaller(unittest.TestCase):
                 self.assertTrue(self.win_mod.win_remove(win_to=win_to, reg_key=reg_key))
                 self.assertTrue(keep.is_file())
                 self.assertEqual(user_lock.read_text(encoding="utf-8"), "user lock file\n")
-                self.assertFalse((win_to / "helio.cmd").exists())
+                self.assertFalse((win_to / "helio.exe").exists() or (win_to / "helio.store").exists())
                 self.assertFalse((win_to / "bin").exists())
 
-                # Unowned pre-existing helio.cmd with no manifest is refused with byte-for-byte preservation.
-                foreign_dir = root / "foreign_dest"
-                foreign_dir.mkdir()
-                foreign_cmd = foreign_dir / "helio.cmd"
-                foreign_cmd.write_bytes(b"@echo custom user script\r\n")
-                with self.assertRaises(self.win_mod.WinInstallError) as ctx:
-                    self.win_mod.win_install(source_exe=exe_a, source_sha256=sha_a, store_path=str(s1), commit="a" * 40, win_to=foreign_dir, reg_key=reg_key)
-                self.assertEqual(ctx.exception.code, 2)
-                self.assertEqual(foreign_cmd.read_bytes(), b"@echo custom user script\r\n")
+                # An unowned file of either layout with no manifest is refused with byte-for-byte preservation.
+                for rel in ("helio.exe", "helio.store", "helio.cmd", "helio", "bin/helio.exe"):
+                    foreign_dir = root / f"foreign_{rel.replace('/', '_')}"
+                    foreign = foreign_dir / rel
+                    foreign.parent.mkdir(parents=True)
+                    foreign.write_bytes(b"custom user file\r\n")
+                    with self.assertRaises(self.win_mod.WinInstallError) as ctx:
+                        self.win_mod.win_install(source_exe=exe_a, source_sha256=sha_a, store_path=str(s1), commit="a" * 40, win_to=foreign_dir, reg_key=reg_key)
+                    self.assertEqual(ctx.exception.code, 2)
+                    self.assertEqual(foreign.read_bytes(), b"custom user file\r\n")
+                    self.assertEqual(self.win_mod.win_status(win_to=foreign_dir, reg_key=reg_key)[0], 3)
         finally:
             self._delete_reg_key(reg_key)
 
@@ -2713,11 +2697,11 @@ class TestWindowsInstaller(unittest.TestCase):
                     self.assertEqual(val, str(win_to.resolve()))
 
                     # Second identical install is a true no-op (skips broadcast, does not bump installed_at or rewrite files).
-                    cmd_mtime = (win_to / "helio.cmd").stat().st_mtime_ns
+                    exe_mtime = (win_to / "helio.exe").stat().st_mtime_ns
                     m2 = self.win_mod.win_install(source_exe=self.helio_exe, source_sha256=exe_sha, store_path=str(store), commit="a" * 40, win_to=win_to, reg_key=reg_key)
                     self.assertEqual(bcast.call_count, 1)
                     self.assertEqual(m2["current"]["installed_at"], m1["current"]["installed_at"])
-                    self.assertEqual((win_to / "helio.cmd").stat().st_mtime_ns, cmd_mtime)
+                    self.assertEqual((win_to / "helio.exe").stat().st_mtime_ns, exe_mtime)
 
                     # Remove deletes Path value and folder completely.
                     self.assertTrue(self.win_mod.win_remove(win_to=win_to, reg_key=reg_key))
@@ -2805,7 +2789,7 @@ class TestWindowsInstaller(unittest.TestCase):
                 subprocess.run([str(self.helio_exe), "init", "--store", str(store)], check=True, capture_output=True)
                 exe_sha = self.win_mod.sha256_file(self.helio_exe)
 
-                for boundary in ("after_staging_journal", "after_journal", "after_exe", "after_cmd", "after_path", "after_manifest"):
+                for boundary in ("after_staging_journal", "after_journal", "after_store", "after_exe", "after_launchers", "after_path", "after_manifest"):
                     win_to = root / f"crash_{boundary}"
 
                     def crash_at(stage: str, target: str = boundary) -> None:
@@ -2827,7 +2811,7 @@ class TestWindowsInstaller(unittest.TestCase):
                     self.assertTrue(self.win_mod.recover_win_if_needed(win_to, reg_key))
                     self.assertFalse((win_to / self.win_mod.WIN_JOURNAL_NAME).exists())
                     if boundary != "after_manifest":
-                        self.assertFalse((win_to / "helio.cmd").exists())
+                        self.assertEqual([p.name for p in win_to.rglob("*") if p.is_file()], [])
                         _, raw_p, _ = self.win_mod.read_reg_path(reg_key)
                         self.assertNotIn(str(win_to.resolve()), raw_p)
                     else:
@@ -2851,7 +2835,7 @@ class TestWindowsInstaller(unittest.TestCase):
                         on_boundary=lambda st: (_ for _ in ()).throw(SimulatedCrash(st)) if st == "after_backup" else None,
                     )
                 self.assertTrue(self.win_mod.recover_win_if_needed(upg_to, reg_key))
-                self.assertEqual(self.win_mod.sha256_file(upg_to / "bin" / "helio.exe"), sha_a)
+                self.assertEqual(self.win_mod.sha256_file(upg_to / "helio.exe"), sha_a)
                 self.assertFalse((upg_to / "bin" / "helio.exe.old").exists())
 
                 # Complete upgrade to B, then interrupt win_back at after_exe and recover back to B.
@@ -2862,7 +2846,7 @@ class TestWindowsInstaller(unittest.TestCase):
                         on_boundary=lambda st: (_ for _ in ()).throw(SimulatedCrash(st)) if st == "after_exe" else None,
                     )
                 self.assertTrue(self.win_mod.recover_win_if_needed(upg_to, reg_key))
-                self.assertEqual(self.win_mod.sha256_file(upg_to / "bin" / "helio.exe"), sha_b)
+                self.assertEqual(self.win_mod.sha256_file(upg_to / "helio.exe"), sha_b)
 
                 # Interrupt win_remove at after_path and finish removal cleanly via retry.
                 with self.assertRaises(SimulatedCrash):
@@ -2873,18 +2857,18 @@ class TestWindowsInstaller(unittest.TestCase):
                 self.assertTrue(self.win_mod.recover_win_if_needed(upg_to, reg_key))
                 self.assertFalse(upg_to.exists())
 
-                # Recovery refuses to delete a user-created helio.cmd planted after an interrupted first install.
+                # Recovery refuses to delete a user-created helio.exe planted after an interrupted first install.
                 ext_to = root / "crash_ext_file"
                 with self.assertRaises(SimulatedCrash):
                     self.win_mod.win_install(
                         source_exe=exe_a, source_sha256=sha_a, store_path=str(store), commit="a" * 40, win_to=ext_to, reg_key=reg_key,
                         on_boundary=lambda st: (_ for _ in ()).throw(SimulatedCrash(st)) if st == "after_journal" else None,
                     )
-                (ext_to / "helio.cmd").write_bytes(b"@echo user restored script\r\n")
+                (ext_to / "helio.exe").write_bytes(b"@echo user restored script\r\n")
                 with self.assertRaises(self.win_mod.WinInstallError) as ctx:
                     self.win_mod.recover_win_if_needed(ext_to, reg_key)
                 self.assertEqual(ctx.exception.code, 2)
-                self.assertEqual((ext_to / "helio.cmd").read_bytes(), b"@echo user restored script\r\n")
+                self.assertEqual((ext_to / "helio.exe").read_bytes(), b"@echo user restored script\r\n")
 
                 # Interrupted recovery when restoring A over busy B (pre-recording B's digest in journal BEFORE rename,
                 # and retrying recovery after writing restored manifest before journal unlink) sweeps B cleanly!
@@ -2904,7 +2888,7 @@ class TestWindowsInstaller(unittest.TestCase):
                 def crash_after_restore_replace(staged, target, tid, **kwargs):
                     res = real_replace(staged, target, tid, **kwargs)
                     if target.name == "helio.exe":
-                        shutil.copy2(exe_b, target.parent / ret_b_name)
+                        shutil.copy2(exe_b, kwargs["retired_dir"] / ret_b_name)
                         raise SimulatedCrash("after_restore_replace")
                     return res
                 with mock.patch.object(self.win_mod, "_replace_win_exe", side_effect=crash_after_restore_replace):
@@ -2914,7 +2898,7 @@ class TestWindowsInstaller(unittest.TestCase):
                 j_after_crash = json.loads(jp_leg.read_text(encoding="utf-8"))
                 self.assertEqual(j_after_crash["retired"].get(ret_b_name), sha_b)
                 self.assertTrue(self.win_mod.recover_win_if_needed(leg_j_to, reg_key))
-                self.assertEqual(self.win_mod.sha256_file(leg_j_to / "bin" / "helio.exe"), sha_a)
+                self.assertEqual(self.win_mod.sha256_file(leg_j_to / "helio.exe"), sha_a)
                 self.assertFalse((leg_j_to / "bin" / ret_b_name).exists())
                 self.win_mod.win_remove(win_to=leg_j_to, reg_key=reg_key)
 
@@ -2942,7 +2926,7 @@ class TestWindowsInstaller(unittest.TestCase):
                 self.win_mod.win_install(source_exe=exe_a, source_sha256=sha_a, store_path=str(store), commit="a" * 40, win_to=held_to, reg_key=reg_key)
                 create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
                 holder_a = subprocess.Popen(
-                    [str(held_to / "bin" / "helio.exe"), "tell", "demo/lane", "held-a-rec", "--as", "demo/sender", "--store", str(store)],
+                    [str(held_to / "helio.exe"), "tell", "demo/lane", "held-a-rec", "--as", "demo/sender", "--store", str(store)],
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
@@ -2963,7 +2947,7 @@ class TestWindowsInstaller(unittest.TestCase):
                         holder_a.kill()
                         holder_a.communicate()
                 self.assertTrue(self.win_mod.recover_win_if_needed(held_to, reg_key))
-                self.assertEqual(self.win_mod.sha256_file(held_to / "bin" / "helio.exe"), sha_a)
+                self.assertEqual(self.win_mod.sha256_file(held_to / "helio.exe"), sha_a)
                 self.assertFalse((held_to / self.win_mod.WIN_JOURNAL_NAME).exists())
                 self.assertEqual([p.name for p in (held_to / "bin").glob("*.retired")], [])
                 self.win_mod.win_remove(win_to=held_to, reg_key=reg_key)
@@ -2982,16 +2966,344 @@ class TestWindowsInstaller(unittest.TestCase):
                 self.assertIn(str(d2.resolve()), val)
                 # Exactly one is first on Path (status 0); the second is shadowed (shadowed_by set + status 3 naming winner!).
                 first_d, second_d, second_res = (d1, d2, r2) if val.index(str(d1.resolve())) < val.index(str(d2.resolve())) else (d2, d1, r1)
-                self.assertEqual(Path(second_res["shadowed_by"]).resolve(), (first_d / "helio.cmd").resolve())
+                self.assertEqual(Path(second_res["shadowed_by"]).resolve(), (first_d / "helio.exe").resolve())
                 c_first, l_first = self.win_mod.win_status(win_to=first_d, reg_key=reg_key)
                 self.assertEqual(c_first, 0, l_first)
                 c_sec, l_sec = self.win_mod.win_status(win_to=second_d, reg_key=reg_key)
                 self.assertEqual(c_sec, 3, l_sec)
-                self.assertTrue(any(str((first_d / "helio.cmd").resolve()).lower() in ln.lower() for ln in l_sec), l_sec)
+                self.assertTrue(any(str((first_d / "helio.exe").resolve()).lower() in ln.lower() for ln in l_sec), l_sec)
                 self.win_mod.win_remove(win_to=d1, reg_key=reg_key)
                 self.win_mod.win_remove(win_to=d2, reg_key=reg_key)
         finally:
             self._delete_reg_key(reg_key)
+
+
+OLD_LAYOUT_CMD = (
+    "@echo off\r\nREM Managed by Heliograph installer\r\nsetlocal EnableExtensions\r\n"
+    'set "HELIO_DEFAULT_STORE={store}"\r\n"%~dp0bin\\helio.exe" %*\r\nexit /b %ERRORLEVEL%\r\n'
+)
+OLD_LAYOUT_SH = "#!/bin/sh\n# Managed by Heliograph installer\nHELIO_DEFAULT_STORE='{store}' exec \"$(dirname \"$0\")/bin/helio.exe\" \"$@\"\n"
+
+
+def lay_old_windows_layout(win_mod, win_to: Path, exe: Path, store: Path, commit: str, reg_key: str) -> dict[str, bytes]:
+    """Put down what the installer wrote before D01 T02 §19 (as of 462439e), and return its files."""
+    files = {
+        "helio.cmd": OLD_LAYOUT_CMD.format(store=store).encode("utf-8"),
+        "helio": OLD_LAYOUT_SH.format(store=store).encode("utf-8"),
+        "bin/helio.exe": exe.read_bytes(),
+    }
+    (win_to / "bin").mkdir(parents=True, exist_ok=True)  # laid again after a start the WSL relay timed out
+    for rel, data in files.items():
+        (win_to / rel).write_bytes(data)
+    added, had_value, kind = win_mod.ensure_reg_path_entry(reg_key, win_to)
+    current = {
+        "commit": commit, "dirty": False, "installed_at": "2026-12-19T14:59:00Z", "store": str(store),
+        "helio_exe_sha256": win_mod.sha256_file(win_to / "bin" / "helio.exe"),
+        "helio_cmd_sha256": win_mod.sha256_file(win_to / "helio.cmd"), "helio_cmd_text": files["helio.cmd"].decode("utf-8"),
+        "helio_sh_sha256": win_mod.sha256_file(win_to / "helio"), "helio_sh_text": files["helio"].decode("utf-8"),
+    }
+    manifest = {"schema_version": 1, "current": current, "previous": None, "path_added": added, "path_had_value": had_value,
+                "path_original_kind": kind, "reg_key": reg_key, "retired": {}}
+    (win_to / win_mod.WIN_MANIFEST_NAME).write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return files
+
+
+@unittest.skipUnless(os.name == "nt", "Windows-native installer tests run on Windows via prove.py")
+class TestWindowsLauncherGone(unittest.TestCase):
+    """D01 T02 §19: helio.exe itself is on the Path, so nothing has cmd.exe read an argument a second time."""
+
+    SUBJECTS = {
+        "quoted ampersand": '" & echo x>hit.txt & "', "ampersand": "fix a & echo x>hit.txt", "quoted pipe": '" | echo x>hit.txt | "',
+        "ampersand without a space": "a&echo.>hit.txt", "pipe without a space": "a|echo.>hit.txt",
+        "percent": "%USERNAME% 100%", "exclamation": "a !USERNAME! b", "caret": "a ^ b ^& c", "trailing backslash": 'C:\\some folder\\',
+        "letters": "caf\u00e9 \u65e5\u672c",
+    }
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.mod = load_installer()
+        cls.win_mod = cls.mod._load_win_install()
+        cls.helio_exe = Path(os.environ.get("IMPOSSIBLE_BUILD") or (REPO / "build" / "linux")) / "helio.exe"
+
+    def setUp(self) -> None:
+        import uuid
+        import winreg
+
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.reg_key = f"Software\\HeliographTest\\win_{uuid.uuid4().hex[:12]}"
+
+        def forget() -> None:
+            with contextlib.suppress(OSError):
+                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, self.reg_key)
+
+        self.addCleanup(forget)
+        self.win_to = self.root / "Heliograph"
+        self.old_store, self.new_store = self.root / "old store", self.root / "new store"
+        for sp in (self.old_store, self.new_store):
+            subprocess.run([str(self.helio_exe), "init", "--store", str(sp)], check=True, capture_output=True)
+        self.exe_a, self.exe_b, self.exe_c = (self.root / f"{n}.exe" for n in "abc")
+        for exe, tag in ((self.exe_a, b"LAY_A"), (self.exe_b, b"LAY_B"), (self.exe_c, b"LAY_C")):
+            make_distinct_binary(self.helio_exe, exe, tag)
+
+    def lay_old(self) -> dict[str, bytes]:
+        return lay_old_windows_layout(self.win_mod, self.win_to, self.exe_a, self.old_store, "a" * 40, self.reg_key)
+
+    def install(self, exe: Path, store: Path, commit: str, **more):
+        return self.win_mod.win_install(source_exe=exe, source_sha256=self.win_mod.sha256_file(exe), store_path=str(store), commit=commit * 40,
+                                        win_to=self.win_to, reg_key=self.reg_key, **more)
+
+    def back(self, **more):
+        return self.win_mod.win_back(win_to=self.win_to, reg_key=self.reg_key, **more)
+
+    def status(self) -> tuple[int, list[str]]:
+        return self.win_mod.win_status(win_to=self.win_to, reg_key=self.reg_key)
+
+    def files(self) -> dict[str, bytes]:
+        return {p.relative_to(self.win_to).as_posix(): p.read_bytes() for p in self.win_to.rglob("*") if p.is_file()}
+
+    def installed(self) -> dict[str, bytes]:
+        return {k: v for k, v in self.files().items() if k != self.win_mod.WIN_MANIFEST_NAME}
+
+    def env(self) -> dict[str, str]:
+        """This machine's environment with the test's install as the only `helio` on the Path, and no store named."""
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("HELIO_") and k.upper() != "PATH"}
+        kept = [d for d in os.environ.get("PATH", "").split(";") if d and not any((Path(d) / n).is_file() for n in ("helio", "helio.cmd", "helio.exe"))]
+        env["PATH"] = ";".join([*kept, self.win_mod.read_reg_path(self.reg_key)[1]])
+        return env
+
+    def start(self, *words: str, **more) -> subprocess.CompletedProcess[bytes]:
+        env = self.env()
+        found = shutil.which("helio", path=env["PATH"])
+        self.assertIsNotNone(found)
+        return subprocess.run([str(found), *words], env=env, cwd=self.root, capture_output=True, timeout=60, **more)
+
+    def posts(self, store: Path) -> int:
+        return len(list((store / "messages").glob("*.post")))
+
+    def new_layout(self, exe: Path, store: Path, old: Path) -> dict[str, bytes]:
+        return {"helio.exe": exe.read_bytes(), "helio.store": f"{store}\n".encode(), "bin/helio.exe.old": old.read_bytes()}
+
+    def test_upgrade_over_the_old_layout_with_its_program_running_then_back_and_forward(self) -> None:
+        old = self.lay_old()
+        self.assertEqual(self.status()[0], 0, self.status())
+        holder = subprocess.Popen([str(self.win_to / "bin" / "helio.exe"), "tell", "demo/lane", "held", "--as", "demo/sender", "--store", str(self.old_store)],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        try:
+            up = self.install(self.exe_b, self.new_store, "b")
+            self.assertEqual(list(up["retired"].values()), [self.win_mod.sha256_file(self.exe_a)])
+            _, err = holder.communicate(input=b"body\n", timeout=30)
+            self.assertEqual(holder.returncode, 0, err)
+        finally:
+            if holder.poll() is None:
+                holder.kill()
+                holder.communicate()
+        before = self.files()
+        self.assertEqual(self.status()[0], 0, self.status())
+        again = self.install(self.exe_b, self.new_store, "b")
+        self.assertEqual((again["retired"], again["current"]), ({}, up["current"]))
+        self.assertEqual(self.installed(), self.new_layout(self.exe_b, self.new_store, self.exe_a))
+        self.assertEqual({k: v for k, v in before.items() if k in self.installed()}, self.installed(), "a repeat rewrote a file")
+        count = self.posts(self.new_store)
+        self.assertEqual(self.start("tell", "demo/lane", "new", "--as", "demo/x", input=b"b").returncode, 0)
+        self.assertEqual(self.posts(self.new_store), count + 1)
+
+        def cli(*words: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run([sys.executable, str(REPO / "tools" / "install.py"), "--windows", *words, "--to", str(self.win_to), "--reg-key", self.reg_key],
+                                  capture_output=True, text=True, timeout=120)
+
+        undone = cli("--back")
+        self.assertEqual(undone.returncode, 0, undone.stderr)
+        self.assertIn("helio.cmd", undone.stderr)
+        self.assertIn("can run a command", undone.stderr)
+        self.assertEqual(self.installed(), {**old, "bin/helio.exe.old": self.exe_b.read_bytes()})
+        self.assertEqual(self.status()[0], 0, self.status())
+        count = self.posts(self.old_store)
+        self.assertEqual(self.start("tell", "demo/lane", "old", "--as", "demo/x", input=b"b").returncode, 0)
+        self.assertEqual(self.posts(self.old_store), count + 1)
+        forward = cli("--back")
+        self.assertEqual((forward.returncode, forward.stderr), (0, ""))
+        self.assertEqual(self.installed(), self.new_layout(self.exe_b, self.new_store, self.exe_a))
+        self.assertEqual(self.status()[0], 0, self.status())
+
+    def test_either_layout_is_removed_whole(self) -> None:
+        self.lay_old()
+        self.assertTrue(self.win_mod.win_remove(win_to=self.win_to, reg_key=self.reg_key))
+        self.assertFalse(self.win_to.exists())
+        self.lay_old()
+        self.install(self.exe_b, self.new_store, "b")
+        self.assertTrue(self.win_mod.win_remove(win_to=self.win_to, reg_key=self.reg_key))
+        self.assertFalse(self.win_to.exists())
+        self.assertNotIn(str(self.win_to), self.win_mod.read_reg_path(self.reg_key)[1])
+
+    def test_a_stop_at_every_boundary_across_the_layouts_recovers(self) -> None:
+        def boundaries(action) -> list[str]:
+            seen: list[str] = []
+            action(on_boundary=seen.append)
+            return seen
+
+        self.lay_old()
+        up = boundaries(lambda **k: self.install(self.exe_b, self.new_store, "b", **k))
+        down = boundaries(self.back)
+        for name in ("after_backup", "after_store", "after_exe", "after_drop_helio_cmd", "after_drop_helio", "after_drop_bin_helio_exe"):
+            self.assertIn(name, up)
+        self.assertIn("after_drop_helio_exe", down)
+        self.assertLess(up.index("after_store"), up.index("after_exe"))
+        self.assertLess(up.index("after_exe"), up.index("after_drop_helio_cmd"))
+
+        def stopped_at(target: str):
+            def stop(stage: str) -> None:
+                if stage == target:
+                    raise SimulatedCrash(stage)
+            return stop
+
+        def check(target: str, action, before: dict[str, bytes], before_store: Path) -> None:
+            manifest = self.files()[self.win_mod.WIN_MANIFEST_NAME]
+            with self.assertRaises(SimulatedCrash):
+                action(on_boundary=stopped_at(target))
+            if target not in ("after_staging_journal", "after_manifest"):  # whatever was stopped, some helio still starts
+                self.assertEqual(self.start("check").returncode, 0)
+            self.assertTrue(self.win_mod.recover_win_if_needed(self.win_to, self.reg_key))
+            self.assertEqual(self.status()[0], 0, self.status())
+            if target != "after_manifest":
+                self.assertEqual(self.installed(), before)
+                self.assertEqual(json.loads(self.files()[self.win_mod.WIN_MANIFEST_NAME]), json.loads(manifest))
+                count = self.posts(before_store)
+                self.assertEqual(self.start("tell", "demo/lane", "s", "--as", "demo/x", input=b"b").returncode, 0)
+                self.assertEqual(self.posts(before_store), count + 1)
+
+        # The install stands at the old layout here: put back by --back, with B as its other generation.
+        self.assertTrue((self.win_to / "helio.cmd").is_file())
+        for target in up:
+            with self.subTest(upgrade=target):
+                check(target, lambda **k: self.install(self.exe_c, self.new_store, "c", **k), self.installed(), self.old_store)
+                if target == "after_manifest":
+                    self.assertTrue((self.win_to / "helio.exe").is_file())
+        for target in down:
+            with self.subTest(back=target):
+                check(target, self.back, self.installed(), self.new_store)
+
+    def test_a_new_store_is_the_last_step_over_the_new_layout(self) -> None:
+        self.install(self.exe_a, self.old_store, "a")
+        seen: list[str] = []
+
+        def look(stage: str) -> None:
+            seen.append(stage)
+            count = self.posts(self.old_store), self.posts(self.new_store)
+            self.assertEqual(self.start("tell", "demo/lane", stage, "--as", "demo/x", input=b"b").returncode, 0)
+            now = self.posts(self.old_store) - count[0], self.posts(self.new_store) - count[1]
+            self.assertEqual(now, (0, 1) if "after_store" in seen else (1, 0), stage)
+
+        self.install(self.exe_b, self.new_store, "b", on_boundary=look)
+        self.assertLess(seen.index("after_exe"), seen.index("after_store"))
+        self.back()
+        self.assertEqual(self.installed(), self.new_layout(self.exe_a, self.old_store, self.exe_b))
+
+    def test_a_full_disk_at_any_flush_leaves_one_whole_generation(self) -> None:
+        import errno
+
+        real = os.fsync
+        self.lay_old()
+
+        def once(action, lasting: bool, before: Path, after: Path) -> None:
+            at = 0
+            while True:
+                at += 1
+                calls = [0]
+
+                def failing(fd: int, calls=calls, at=at) -> None:
+                    calls[0] += 1
+                    if calls[0] == at or (lasting and calls[0] > at):
+                        raise OSError(errno.ENOSPC, "No space left on device")
+                    real(fd)
+
+                was = self.installed()
+                with mock.patch.object(self.win_mod.os, "fsync", failing):
+                    try:
+                        action()
+                    except self.win_mod.WinInstallError as exc:
+                        self.assertEqual(exc.code, 3, exc)
+                    else:
+                        self.assertLess(calls[0], at, "a failed flush was not reported")
+                        return
+                self.win_mod.recover_win_if_needed(self.win_to, self.reg_key)
+                with self.subTest(flush=at, lasting=lasting):
+                    self.assertEqual(self.status()[0], 0, self.status())
+                    self.assertEqual(self.installed(), was)
+                    self.assertIn(str(self.win_to), self.win_mod.read_reg_path(self.reg_key)[1])
+                    self.assertEqual(json.loads((self.win_to / self.win_mod.WIN_MANIFEST_NAME).read_text(encoding="utf-8"))["current"]["store"], str(before))
+                    self.assertEqual(self.start("check").returncode, 0)
+                self.assertLess(at, 60)
+
+        for lasting in (False, True):
+            once(lambda: self.install(self.exe_b, self.new_store, "b"), lasting, self.old_store, self.new_store)
+            self.assertTrue((self.win_to / "helio.exe").is_file())
+            once(self.back, lasting, self.new_store, self.old_store)
+            self.assertTrue((self.win_to / "helio.cmd").is_file())
+
+    def callers(self) -> dict[str, object]:
+        env = self.env()
+        quiet = {"env": env, "cwd": self.root, "capture_output": True, "timeout": 60, "input": b"b"}
+        found = str(shutil.which("helio", path=env["PATH"]))
+        out: dict[str, object] = {"python": lambda subject: subprocess.run([found, "tell", "demo/b", subject, "--as", "demo/a"], **quiet)}
+
+        def cmd(subject: str):
+            line = subprocess.list2cmdline(["helio", "tell", "demo/b", subject, "--as", "demo/a"])
+            return subprocess.run('cmd.exe /d /v:off /s /c "' + "".join("^" + c if c in '()%!^"<>&|' else c for c in line) + '"', **quiet)
+
+        out["cmd.exe"] = cmd
+
+        def shell(program: str, *words: str):
+            return lambda subject: subprocess.run([program, *words], **{**quiet, "env": {**env, "SUBJECT": subject}})
+
+        for name in ("powershell", "pwsh"):
+            if program := shutil.which(name):
+                out[name] = shell(program, "-NoProfile", "-Command", "'b' | helio tell demo/b $env:SUBJECT --as demo/a; exit $LASTEXITCODE")
+        git = shutil.which("git")
+        bash = next((b for b in (Path(git).resolve().parent.parent / "bin" / "bash.exe" if git else None, Path(r"C:\Program Files\Git\bin\bash.exe")) if b and b.is_file()), None)
+        if bash:
+            out["git bash"] = shell(str(bash), "-c", 'echo b | helio tell demo/b "$SUBJECT" --as demo/a')
+        if node := shutil.which("node"):
+            script = "const r=require('child_process').spawnSync('helio',['tell','demo/b',process.env.SUBJECT,'--as','demo/a'],{input:'b'});process.exit(r.error?9:r.status)"
+            out["node"] = shell(node, "-e", script)
+        return out
+
+    def carried(self, store: Path, send, subject: str, *, by_old_powershell: bool = False) -> bool:
+        """Whether the subject arrived as it was given and ran nothing. Windows PowerShell 5.1 itself drops quotation
+        marks, and reads a trailing backslash as part of the next word, for any program: there, only that nothing ran."""
+        hit = self.root / "hit.txt"
+        hit.unlink(missing_ok=True)
+        before = {p.name for p in (store / "messages").glob("*.post")}
+        result = send(subject)
+        new = [p.name[:-5] for p in (store / "messages").glob("*.post") if p.name not in before]
+        if by_old_powershell and any(c in subject for c in '"\\'):
+            return not hit.exists()
+        if result.returncode or len(new) != 1 or hit.exists():
+            return False
+        shown = subprocess.run([str(self.helio_exe), "show", new[0], "--as", "demo/b", "--json", "--store", str(store)], capture_output=True, timeout=60)
+        return json.loads(shown.stdout)["subject"] == subject
+
+    def test_every_caller_passes_hostile_text_whole(self) -> None:
+        self.lay_old()
+        old = self.callers()
+        self.assertFalse(self.carried(self.old_store, old["python"], self.SUBJECTS["quoted ampersand"]), "the old launcher carried what it must not")
+        self.assertTrue((self.root / "hit.txt").exists(), "the old launcher ran nothing: this test proves nothing")
+        self.assertFalse(self.carried(self.old_store, old["python"], self.SUBJECTS["percent"]))
+        for name in ("powershell", "pwsh"):
+            if name in old:
+                self.carried(self.old_store, old[name], self.SUBJECTS["ampersand without a space"])
+                self.assertTrue((self.root / "hit.txt").exists(), f"{name} ran nothing through the old launcher")
+        if "node" in old:
+            self.assertFalse(self.carried(self.old_store, old["node"], "plain"), "Node started a .cmd without a shell")
+        self.install(self.exe_b, self.new_store, "b")
+        callers = self.callers()
+        for required in ("python", "cmd.exe", "powershell", "git bash"):
+            self.assertIn(required, callers)
+        for name, send in callers.items():
+            for what, subject in self.SUBJECTS.items():
+                with self.subTest(caller=name, subject=what):
+                    self.assertTrue(self.carried(self.new_store, send, subject, by_old_powershell=name == "powershell"))
 
 
 @unittest.skipIf(os.name == "nt", "WSL phase installer tests run on Linux/WSL")
@@ -3788,8 +4100,8 @@ class TestPhaseInstaller(unittest.TestCase):
                 self.assertEqual(retry_keyed_id, keyed_id)
                 self.assertEqual(len(list((store_dir / "messages").glob("*.post"))), msg_count_before)
 
-                # Verify restored Windows c4de2fe reader via Windows `helio.cmd` (check, show, job state, keyed-send dedup)!
-                # Note: pre-§16 baseline `c4de2fe` predates `HELIO_DEFAULT_STORE`, so pass `--store <win_store>` via `helio.cmd`.
+                # Verify restored Windows c4de2fe reader via Windows `helio` (check, show, job state, keyed-send dedup)!
+                # Note: pre-§16 baseline `c4de2fe` predates `HELIO_DEFAULT_STORE`, so pass `--store <win_store>`.
                 w_chk = self.phase_mod._run_clean_win_helio(self.python_exe, reg_key, ["check", "--store", win_store], command="check")
                 self.assertEqual(w_chk.returncode, 0, w_chk.stdout + w_chk.stderr)
                 w_tell = self.phase_mod._run_clean_win_helio(self.python_exe, reg_key, ["show", tell_id, "--as", "impossible/b", "--store", win_store], command="show")
@@ -3995,6 +4307,68 @@ class TestPhaseInstaller(unittest.TestCase):
                 win_after = self.phase_mod._probe_win_state(self.python_exe, win_install_py_win, win_to, reg_key)
                 self.assertEqual(win_after["exe_sha"], v1_e_sha)
                 self.assertEqual(win_after["manifest"]["current"]["commit"], v1_commit)
+
+                # 3b. The same fault, and a stop with a later restart, where Windows still has the layout before
+                # D01 T02 §19 (helio.cmd, bin\\helio.exe): both come back to that layout whole, its backup and store too.
+                tests_win = self.win_mod.wsl_to_windows_path(REPO / "tests")
+                with_tests = "import json, pathlib, sys\nsys.path.insert(0, sys.argv[1])\nimport test_install as t\n"
+
+                def windows_files() -> dict[str, str]:
+                    done = win_start([self.python_exe, "-B", "-c", with_tests + "to = pathlib.Path(sys.argv[2])\n"
+                                      "print(json.dumps({p.relative_to(to).as_posix(): t.load_installer().sha256_file(p) for p in to.rglob('*') if p.is_file()}))\n", tests_win, win_to],
+                                     stdin=subprocess.DEVNULL, capture_output=True, text=True, repeatable=True)
+                    self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                    return json.loads(done.stdout.strip().splitlines()[-1])
+
+                gone = self.phase_mod._run_win_cli(self.python_exe, install_py_win, ["--remove", "--to", win_to, "--reg-key", reg_key])
+                self.assertEqual(gone.returncode, 0, gone.stdout + gone.stderr)
+                laid = win_start([self.python_exe, "-B", "-c", with_tests + "t.lay_old_windows_layout(t.load_installer()._load_win_install(), pathlib.Path(sys.argv[2]), "
+                                  "pathlib.Path(sys.argv[3]), sys.argv[4], sys.argv[5], sys.argv[6])\n", tests_win, win_to, self.win_mod.wsl_to_windows_path(v1_e), win_store, v1_commit, reg_key],
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, repeatable=True)
+                self.assertEqual(laid.returncode, 0, laid.stdout + laid.stderr)
+                old_files = windows_files()
+                self.assertEqual(sorted(old_files), ["bin/helio.exe", "helio", "helio.cmd", "installed.win.json"])
+                again = dict(repo=checkout, phase=0, to_dir=to_dir, store_dir=store_dir, wrapper_path=wrapper, win_to_raw=win_to, reg_key=reg_key, sdk_url="unused", install_mod=self.mod)
+
+                def back_at_the_old_layout() -> None:
+                    state = self.phase_mod._probe_win_state(self.python_exe, win_install_py_win, win_to, reg_key)
+                    self.assertEqual((state["status_code"], state["exe_sha"]), (0, v1_e_sha), state["status_lines"])
+                    self.assertIsNone(state["manifest"]["previous"])
+                    self.assertEqual((state["manifest"]["current"]["commit"], state["manifest"]["current"]["store"]), (v1_commit, win_store))
+                    now = windows_files()
+                    self.assertEqual({k: v for k, v in now.items() if k != "installed.win.json"}, {k: v for k, v in old_files.items() if k != "installed.win.json"})
+                    looked = self.phase_mod._run_clean_win_helio(self.python_exe, reg_key, ["check"], command="check")
+                    self.assertEqual(looked.returncode, 0, looked.stdout + looked.stderr)
+
+                published: list[str] = []
+
+                def fail_after_look(stage: str) -> None:
+                    if stage == "before_roundtrip":
+                        state = self.phase_mod._probe_win_state(self.python_exe, win_install_py_win, win_to, reg_key)
+                        self.assertEqual(state["exe_sha"], self.mod.sha256_file(v2_e))
+                        published.extend(sorted(windows_files()))
+                        raise self.mod.InstallError("planted fault across the layouts", code=3)
+
+                on_path = mock.patch.dict(os.environ, {"PATH": f"{wrapper.parent}:{os.environ.get('PATH', '/usr/bin:/bin')}"})
+                with on_path, self.assertRaises(self.mod.InstallError) as ctx:
+                    self.phase_mod.run_phase_install(**again, on_verify=fail_after_look)
+                self.assertIn("planted fault across the layouts", str(ctx.exception))
+                self.assertEqual([p for p in published if not p.startswith(".")], ["bin/helio.exe.old", "helio.exe", "helio.store", "installed.win.json"])
+                back_at_the_old_layout()
+
+                def stop_after_windows(stage: str) -> None:
+                    if stage in ("after_win_install", "after_rollback_journal"):  # the second ends the rollback as well
+                        raise SimulatedCrash(stage)
+
+                with on_path, self.assertRaises(SimulatedCrash):
+                    self.phase_mod.run_phase_install(**again, on_boundary=stop_after_windows)
+                self.assertTrue((to_dir / self.phase_mod.PHASE_JOURNAL_NAME).exists())
+                self.phase_mod._recover_pending_phase_journal(
+                    to_dir=to_dir, wrapper_path=wrapper, store_dir=store_dir, win_to_raw=win_to, reg_key=reg_key, python_exe=self.python_exe,
+                    install_py_win=install_py_win, win_install_py_win=win_install_py_win, install_mod=self.mod,
+                )
+                self.assertFalse((to_dir / self.phase_mod.PHASE_JOURNAL_NAME).exists())
+                back_at_the_old_layout()
 
                 # 4. Ordinary --back / --remove refused with exit 3 while phase.journal.json exists!
                 self.mod.write_json_atomic(to_dir / self.phase_mod.PHASE_JOURNAL_NAME, crashed_journal)

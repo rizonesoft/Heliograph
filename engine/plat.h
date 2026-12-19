@@ -95,3 +95,6 @@ p_result p_env_checked(const char *name, char **value_out);
 bool p_print(const char *text);
 bool p_error(const char *text);
 const char *p_host(void); /* "windows" or "linux" */
+/* The path of a file with this name in the folder of the running program, as new memory. P_MISSING where the system
+   keeps no such file (Linux: the installed wrapper says what it would hold). */
+p_result p_beside_program(const char *name, char **path_out);

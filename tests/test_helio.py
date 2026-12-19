@@ -13584,8 +13584,27 @@ exec {shlex.quote(str(PROGRAM))} "$@"
         shadowed = send({"HELIO_DEFAULT_STORE": str(folders["default"]), "HELIO_DEFAULT_STORE_HEX": str(hex_store).encode("utf-8").hex()})
         self.assertEqual(sorted(p.name for p in (folders["default"] / "messages").glob("*.post")), sorted([f"{only_default}.post", f"{shadowed}.post"]))
         for text in (self.readme(), self.design()):
-            self.assertIn("`--store` wins over `HELIO_STORE`, and `HELIO_STORE` wins over `HELIO_DEFAULT_STORE`, which wins over `HELIO_DEFAULT_STORE_HEX`", text)
-            self.assertIn("launcher gives `HELIO_DEFAULT_STORE` instead (`HELIO_DEFAULT_STORE_HEX`, the path in UTF-8 as hex digits, when the path is not ASCII)", text)
+            self.assertIn("`--store` wins over `HELIO_STORE`, and `HELIO_STORE` wins over `HELIO_DEFAULT_STORE`, which wins over `HELIO_DEFAULT_STORE_HEX`, which wins over `helio.store`", text)
+            self.assertIn("reads it from `helio.store`, the file the installer writes beside it, when a call names no store", text)
+
+    def test_the_docs_name_the_windows_program_and_the_rule_for_a_shell(self):
+        console = (ROOT / "docs/specs/2026-11-30-heliograph-console-design.md").read_text(encoding="utf-8")
+        spec = (ROOT / "design/SPEC.md").read_text(encoding="utf-8")
+        plan = (ROOT / "todo/02-console/TODO-01-console-foundation.md").read_text(encoding="utf-8")
+        self.assertIn("installing `helio.exe` and `helio.store` in `%LOCALAPPDATA%\\Heliograph`", self.readme())
+        for text in (self.readme(), self.design()):
+            for word in ("`shell=True`", "`shell: true`", "standard input", "cmd.exe"):
+                self.assertIn(word, text)
+        for name, text in (("console design", console), ("SPEC", spec), ("console plan", plan)):
+            with self.subTest(document=name):
+                self.assertIn("%LOCALAPPDATA%\\Heliograph", text)
+                self.assertIn("`helio.store` beside it", text)
+                self.assertIn("shell", text)
+                self.assertNotIn("bin\\helio.exe", text)
+                self.assertNotIn("helio.cmd", text)
+        # the old launcher is named only where its going is told
+        self.assertEqual((self.readme().count("helio.cmd"), self.readme().count("bin\\helio.exe")), (1, 0))
+        self.assertEqual((self.design().count("helio.cmd"), self.design().count("bin\\helio.exe")), (1, 1))
 
     def test_exit_3_can_follow_a_change_already_stored(self):
         for where, text in (("README", self.readme()), ("design", self.design())):
@@ -20329,6 +20348,124 @@ class InboxWait(Base):
         self.assertIn(HOOK_DAMAGE, shown)
         self.assertIn(job, shown)
         self.assertNotIn(note, shown)
+
+
+@unittest.skipUnless(ON_WINDOWS, "only the installed Windows program reads a store file beside itself")
+class DefaultStoreFile(unittest.TestCase):
+    """D01 T02 §19: helio.exe reads its store from helio.store beside it when nothing else names one, so that no
+    launcher has to pass its arguments on."""
+
+    SOURCES = ("HELIO_AS", "HELIO_STORE", "HELIO_DEFAULT_STORE", "HELIO_DEFAULT_STORE_HEX", "HELIO_SESSION",
+               "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID")
+
+    def setUp(self):
+        made = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(made.cleanup)
+        self.root = Path(made.name).resolve()
+        self.folder = self.root / "program folder"
+        self.folder.mkdir()
+        shutil.copy2(PROGRAM, self.folder / "helio.exe")
+        shutil.copy2(RACER, self.folder / "racer.exe")
+        self.file = self.folder / "helio.store"
+        self.env = {k: v for k, v in os.environ.items() if k not in self.SOURCES}
+
+    def call(self, *arguments, extra_env=None, program="helio.exe"):
+        return subprocess.run([str(self.folder / program), *arguments], input=b"b", capture_output=True, cwd=self.root,
+                              env={**self.env, **(extra_env or {})}, timeout=60)
+
+    def store(self, name):
+        made = self.root / name
+        self.assertEqual(self.call("init", "--store", str(made)).returncode, 0)
+        return made
+
+    def posts(self, store):
+        return len(list((store / "messages").glob("*.post")))
+
+    def test_the_file_names_the_store_and_every_other_source_wins(self):
+        for name in ("plain", "st\u00f6re \u65e5\u672c & 100% (1)"):
+            for end in ("\n", "\r\n", ""):
+                with self.subTest(name=name, end=end):
+                    beside = self.store(name)
+                    before = self.posts(beside)
+                    self.file.write_bytes((str(beside) + end).encode("utf-8"))
+                    sent = self.call("tell", "os/all", "Hi", "--as", "os/main")
+                    self.assertEqual(sent.returncode, 0, sent.stderr)
+                    self.assertEqual(self.posts(beside), before + 1)
+        beside, count = self.store("plain"), self.posts(self.root / "plain")
+        self.file.write_bytes((str(beside) + "\n").encode("utf-8"))
+        other = self.store("other")
+        for source, words, env in (("--store", ("--store", str(other)), {}),
+                                   ("HELIO_STORE", (), {"HELIO_STORE": str(other)}),
+                                   ("HELIO_DEFAULT_STORE", (), {"HELIO_DEFAULT_STORE": str(other)}),
+                                   ("HELIO_DEFAULT_STORE_HEX", (), {"HELIO_DEFAULT_STORE_HEX": str(other).encode("utf-8").hex()})):
+            with self.subTest(source=source):
+                before = self.posts(other)
+                sent = self.call("tell", "os/all", "Hi", "--as", "os/main", *words, extra_env=env)
+                self.assertEqual(sent.returncode, 0, sent.stderr)
+                self.assertEqual((self.posts(other), self.posts(beside)), (before + 1, count))
+        empty = self.call("check", "--store", "")
+        self.assertEqual((empty.returncode, b"say where the store is" in empty.stderr), (2, True), empty.stderr)
+
+    def test_a_missing_file_leaves_the_refusal_and_a_damaged_one_is_named(self):
+        missing = self.call("check")
+        self.assertEqual(missing.returncode, 2)
+        self.assertIn(b"say where the store is", missing.stderr)
+        good = str(self.store("good")).encode()
+        damaged = {"empty": b"", "a line end": b"\n", "oversized": good + b"a" * 32768, "not UTF-8": good + b"\xff\n", "a control character": good + b"\x1b\n",
+                   "two lines": good + b"\n" + good + b"\n", "a NUL": good + b"\x00\n", "relative": b"good\n", "a drive alone": b"C:good\n"}
+        for name, data in damaged.items():
+            with self.subTest(name=name):
+                self.file.write_bytes(data)
+                refused = self.call("check")
+                self.assertEqual(refused.returncode, 3, refused.stderr)
+                self.assertIn(b"helio.store beside helio.exe does not name a store: run the installer again", refused.stderr)
+                said = self.call("inbox", "--as", "os/main", "--json")
+                self.assertEqual((said.returncode, "helio.store" in json.loads(said.stdout)["error"]), (3, True), said.stdout)
+                self.works_without_it(good.decode())
+
+    def test_a_held_file_is_named_as_held(self):
+        import msvcrt
+        good = str(self.store("good"))
+        self.file.write_bytes((good + "\n").encode())
+        with open(self.file, "r+b") as held:
+            msvcrt.locking(held.fileno(), msvcrt.LK_NBLCK, 32)
+            try:
+                refused = self.call("check")
+                self.assertEqual(refused.returncode, 3, refused.stderr)
+                self.assertIn(b"another program holds helio.store beside helio.exe", refused.stderr)
+                self.assertIn(b"try again", refused.stderr)
+                self.works_without_it(good)
+            finally:
+                held.seek(0)
+                msvcrt.locking(held.fileno(), msvcrt.LK_UNLCK, 32)
+        self.assertEqual(self.call("check").returncode, 0)
+
+    def works_without_it(self, good):
+        wired = self.root / "wired"
+        wired.mkdir(exist_ok=True)
+        for words, env in ((("version",), {}), (("help",), {}), (("setup", "--check", str(wired)), {}), (("check", "--store", good), {}),
+                           (("check",), {"HELIO_STORE": good}), (("check",), {"HELIO_DEFAULT_STORE": good}), (("check",), {"HELIO_DEFAULT_STORE_HEX": good.encode().hex()})):
+            result = self.call(*words, extra_env=env)
+            self.assertNotIn(b"helio.store", result.stderr, words)
+            self.assertIn(result.returncode, (0, 1) if words[0] == "setup" else (0,), (words, result.stderr))
+
+    def test_only_a_call_that_needs_it_opens_the_file(self):
+        good = str(self.store("good"))
+        self.file.write_bytes((good + "\n").encode())
+        wired = self.root / "wired"
+        wired.mkdir()
+
+        def opened(*words, env=None):
+            log = self.root / "reads.txt"
+            log.unlink(missing_ok=True)
+            self.call("--log-reads", str(log), *words, extra_env=env, program="racer.exe")
+            return log.is_file() and "helio.store" in log.read_text(encoding="utf-8")
+
+        self.assertTrue(opened("check"))
+        for words, env in ((("version",), {}), (("setup", "--check", str(wired)), {}), (("check", "--store", good), {}), (("check", "--store", ""), {}),
+                           (("check",), {"HELIO_STORE": good}), (("check",), {"HELIO_DEFAULT_STORE": good}), (("check",), {"HELIO_DEFAULT_STORE_HEX": good.encode().hex()})):
+            with self.subTest(words=words, env=sorted(env)):
+                self.assertFalse(opened(*words, env=env))
 
 
 if __name__ == "__main__":

@@ -2,11 +2,14 @@
 
 Runs under Windows Python (directly or invoked from WSL via python.exe).
 Installs:
-  - <win_to>\\bin\\helio.exe       (native Windows binary, kept off PATH)
-  - <win_to>\\bin\\helio.exe.old   (previous generation backup for --back)
-  - <win_to>\\helio.cmd            (command shim on PATH with store precedence & WSL check)
+  - <win_to>\\helio.exe           (the program itself, on PATH: no launcher reads its arguments a second time)
+  - <win_to>\\helio.store         (the store it uses when a call names none: one path in UTF-8)
+  - <win_to>\\bin\\helio.exe.old   (previous generation backup for --back, and retired programs still running)
   - <win_to>\\installed.win.json   (provenance, hashes, Path ownership, retired files)
   - HKCU\\<reg_key>\\Path          (adds <win_to> once, preserving kind & % vars)
+
+A generation in the manifest names its own files. Before D01 T02 §19 they were helio.cmd, helio (Git Bash) and
+bin\\helio.exe; that layout is still checked, upgraded from, rolled back to and removed, and never written anew.
 """
 
 from __future__ import annotations
@@ -41,20 +44,23 @@ WIN_CMD_NAME = "helio.cmd"
 WIN_SH_NAME = "helio"
 WIN_BIN_SUBDIR = "bin"
 WIN_EXE_NAME = "helio.exe"
+WIN_STORE_NAME = "helio.store"
 WIN_OLD_EXE_NAME = "helio.exe.old"
 WIN_MANIFEST_NAME = "installed.win.json"
 WIN_JOURNAL_NAME = "install.win.journal.json"
 WIN_PHASE_MARKER_NAME = ".phase-active.json"
-WIN_CMD_MARKER = "REM Managed by Heliograph installer"
-WIN_SH_MARKER = "# Managed by Heliograph installer"
 DEFAULT_REG_KEY = "Environment"
 HELIO_MARKERS = (b"HELIO_STORE", b"helio passes messages")
 TX_ID_RE = re.compile(r"^[0-9a-f]{12}$")
 WIN_RETIRED_RE = re.compile(r"^\.helio\.exe(?:\.old)?\.[0-9a-f]{12}(?:\.rec)?\.retired$")
-WIN_RESERVED_ROOT = (WIN_CMD_NAME, WIN_SH_NAME, WIN_EXE_NAME, WIN_MANIFEST_NAME, WIN_JOURNAL_NAME)
-WIN_RESERVED_BIN = (WIN_EXE_NAME, WIN_OLD_EXE_NAME)
-WIN_ALLOWED_SAVED_KEYS = {WIN_CMD_NAME, WIN_SH_NAME, f"{WIN_BIN_SUBDIR}/{WIN_EXE_NAME}", f"{WIN_BIN_SUBDIR}/{WIN_OLD_EXE_NAME}"}
+WIN_BIN_EXE = f"{WIN_BIN_SUBDIR}/{WIN_EXE_NAME}"  # where the old layout kept the program
+WIN_OLD_EXE = f"{WIN_BIN_SUBDIR}/{WIN_OLD_EXE_NAME}"
+WIN_LIVE_FILES = (WIN_EXE_NAME, WIN_STORE_NAME, WIN_CMD_NAME, WIN_SH_NAME, WIN_BIN_EXE)  # of either layout
+WIN_OWN_FILES = (*WIN_LIVE_FILES, WIN_OLD_EXE)
+WIN_PROGRAMS = (WIN_EXE_NAME, WIN_BIN_EXE, WIN_OLD_EXE)
+WIN_ALLOWED_SAVED_KEYS = set(WIN_OWN_FILES)
 WIN_ALLOWED_EXPECTED_KEYS = WIN_ALLOWED_SAVED_KEYS | {WIN_MANIFEST_NAME}
+MOST_STORE_FILE = 32768  # bytes helio.exe reads of helio.store
 BATCH_FORBIDDEN = set('\r\n\x00"%!&|<>^()')
 
 
@@ -168,37 +174,51 @@ def _extract_wsl_distro(store_path: str) -> str | None:
     return None
 
 
-def render_win_cmd(default_store: str) -> str:
-    """Render helio.cmd (CRLF) forwarding %* directly to bin\\helio.exe with HELIO_DEFAULT_STORE."""
-    if not default_store or any(ch in BATCH_FORBIDDEN for ch in default_store):
-        raise WinInstallError(f"refusing unsafe store path for helio.cmd: {default_store!r}", code=2)
-    if default_store.isascii():
-        env_line = f'set "HELIO_DEFAULT_STORE={default_store}"'
-    else:
-        # Pure ASCII UTF-8 hex avoids cmd.exe code-page corruption on non-UTF-8 locales.
-        env_line = f'set "HELIO_DEFAULT_STORE_HEX={default_store.encode("utf-8").hex()}"'
-    lines = [
-        "@echo off",
-        WIN_CMD_MARKER,
-        "setlocal EnableExtensions",
-        env_line,
-        '"%~dp0bin\\helio.exe" %*',
-        "exit /b %ERRORLEVEL%",
-    ]
-    return "\r\n".join(lines) + "\r\n"
+def render_win_store(store_path: str) -> str:
+    """What helio.store holds: the store's whole path and one line end, as helio.exe reads it."""
+    full = re.match(r"(?:[A-Za-z]:[\\/]|\\\\)", store_path)
+    if not full or any(ord(ch) < 32 or ord(ch) == 127 for ch in store_path):
+        raise WinInstallError(f"refusing a store path that is not a full Windows path: {store_path!r}", code=2)
+    text = store_path + "\n"
+    try:
+        size = len(text.encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        raise WinInstallError(f"refusing a store path that cannot be written in UTF-8: {store_path!r}", code=2) from exc
+    if size > MOST_STORE_FILE:
+        raise WinInstallError("refusing a store path that is too long", code=2)
+    return text
 
 
-def render_win_sh(default_store: str) -> str:
-    """Render companion Git Bash / POSIX shim `helio` (LF) so `command -v helio` and hooks work in Git Bash."""
-    if not default_store or any(ch in BATCH_FORBIDDEN for ch in default_store):
-        raise WinInstallError(f"refusing unsafe store path for helio shim: {default_store!r}", code=2)
-    sq = default_store.replace("'", "'\"'\"'")
-    lines = [
-        "#!/bin/sh",
-        WIN_SH_MARKER,
-        f"HELIO_DEFAULT_STORE='{sq}' exec \"$(dirname \"$0\")/bin/helio.exe\" \"$@\"",
-    ]
-    return "\n".join(lines) + "\n"
+def _entry_files(entry: dict[str, Any]) -> dict[str, str | None]:
+    """The live files of a generation with their hashes, the program last: which layout it is, it says itself."""
+    if entry.get("helio_store_sha256"):
+        return {WIN_STORE_NAME: entry["helio_store_sha256"], WIN_EXE_NAME: entry.get("helio_exe_sha256")}
+    files = {WIN_CMD_NAME: entry.get("helio_cmd_sha256")}
+    if entry.get("helio_sh_sha256"):
+        files[WIN_SH_NAME] = entry["helio_sh_sha256"]
+    files[WIN_BIN_EXE] = entry.get("helio_exe_sha256")
+    return files
+
+
+_TEXT_KEYS = {WIN_STORE_NAME: "helio_store", WIN_CMD_NAME: "helio_cmd", WIN_SH_NAME: "helio_sh"}
+
+
+def _entry_program(entry: dict[str, Any]) -> str:
+    return WIN_EXE_NAME if entry.get("helio_store_sha256") else WIN_BIN_EXE
+
+
+def _entry_command(entry: dict[str, Any]) -> str:
+    """The file that cmd.exe and PowerShell start as `helio`."""
+    return WIN_EXE_NAME if entry.get("helio_store_sha256") else WIN_CMD_NAME
+
+
+def starts_through_cmd(manifest: dict[str, Any]) -> bool:
+    """Whether the installed generation is of the old layout, whose helio.cmd has cmd.exe read the arguments again."""
+    return _entry_command(manifest["current"]) == WIN_CMD_NAME
+
+
+def live_program(win_to: Path, manifest: dict[str, Any] | None) -> Path:
+    return win_to / (_entry_program(manifest["current"]) if manifest else WIN_EXE_NAME)
 
 
 def default_win_to_dir() -> Path:
@@ -424,7 +444,7 @@ def _find_winning_helio(reg_key: str, win_to: Path) -> Path | None:
 
 
 def _find_winning_helio_sh(reg_key: str, win_to: Path) -> Path | None:
-    """Return the first extensionless `helio` (Git Bash / POSIX shim) resolved via Windows effective PATH.
+    """Return the first `helio` Git Bash finds via Windows effective PATH: in each folder the name itself, then helio.exe.
 
     Resolves the parent directory (so a directory junction to `<win_to>` matches) while preserving the leaf
     (so a file symlink in a different directory is detected as shadowing).
@@ -433,25 +453,41 @@ def _find_winning_helio_sh(reg_key: str, win_to: Path) -> Path | None:
         dp = Path(d)
         if not dp.is_dir():
             continue
-        cand = dp / WIN_SH_NAME
-        if cand.is_file():
-            return cand.parent.resolve() / cand.name
+        for name in (WIN_SH_NAME, WIN_EXE_NAME):
+            cand = dp / name
+            if cand.is_file():
+                return cand.parent.resolve() / cand.name
     return None
 
 
-def _annotate_shadowing(manifest: dict[str, Any], reg_key: str, dest: Path) -> dict[str, Any]:
+def _same_path(a: Path | str, b: Path | str) -> bool:
+    return os.path.normcase(str(a)) == os.path.normcase(str(b))
+
+
+def _shadowings(entry: dict[str, Any], reg_key: str, dest: Path) -> list[dict[str, str]]:
+    """What stands before this install's `helio` for cmd.exe and PowerShell, and for Git Bash."""
+    out: list[dict[str, str]] = []
+    command = _entry_command(entry)
+    target = (dest / command).resolve()
     winner = _find_winning_helio(reg_key, dest)
-    winner_sh = _find_winning_helio_sh(reg_key, dest)
-    out = dict(manifest)
-    cmd_target = (dest / WIN_CMD_NAME).resolve()
-    sh_target = dest.resolve() / WIN_SH_NAME
-    shadowings: list[dict[str, str]] = []
     if winner is None:
-        shadowings.append({"target": str(cmd_target), "by": "none (.CMD missing from PATHEXT)"})
-    elif winner != cmd_target:
-        shadowings.append({"target": str(cmd_target), "by": str(winner)})
-    if winner_sh is not None and os.path.normcase(str(winner_sh)) != os.path.normcase(str(sh_target)):
-        shadowings.append({"target": str(sh_target), "by": str(winner_sh)})
+        out.append({"target": str(target), "by": f"none ({Path(command).suffix.upper()} missing from PATHEXT)"})
+    elif not _same_path(winner, target):
+        out.append({"target": str(target), "by": str(winner)})
+    files = _entry_files(entry)
+    sh_name = WIN_SH_NAME if WIN_SH_NAME in files else WIN_EXE_NAME if WIN_EXE_NAME in files else None
+    winner_sh = _find_winning_helio_sh(reg_key, dest)
+    if sh_name and winner_sh is not None:
+        sh_target = dest.resolve() / sh_name
+        item = {"target": str(sh_target), "by": str(winner_sh)}
+        if not _same_path(winner_sh, sh_target) and item not in out:
+            out.append(item)
+    return out
+
+
+def _annotate_shadowing(manifest: dict[str, Any], reg_key: str, dest: Path) -> dict[str, Any]:
+    out = dict(manifest)
+    shadowings = _shadowings(manifest["current"], reg_key, dest)
     if shadowings:
         out["shadowings"] = shadowings
         out["shadowed_by"] = shadowings[0]["by"]
@@ -501,49 +537,33 @@ def _store_needs_init(store_path: str) -> bool:
 
 
 def _verify_win_ownership(win_to: Path, manifest: dict[str, Any] | None, *, require_live: bool = False) -> None:
-    for name in WIN_RESERVED_ROOT:
-        _check_regular_or_absent(win_to / name)
-    root_exe = win_to / WIN_EXE_NAME
-    if root_exe.exists() or _is_reparse_or_symlink(root_exe):
-        raise WinInstallError(f"refusing top-level {root_exe} which would shadow {WIN_CMD_NAME} on PATH", code=2)
+    for name in (*WIN_LIVE_FILES, WIN_MANIFEST_NAME, WIN_JOURNAL_NAME):
+        if "/" not in name:
+            _check_regular_or_absent(win_to / name)
     bin_dir = win_to / WIN_BIN_SUBDIR
     if _is_reparse_or_symlink(bin_dir):
         raise WinInstallError(f"refusing symlink bin directory: {bin_dir}", code=2)
     if bin_dir.exists() and not bin_dir.is_dir():
         raise WinInstallError(f"refusing non-directory bin path: {bin_dir}", code=2)
-    for name in WIN_RESERVED_BIN:
+    for name in (WIN_EXE_NAME, WIN_OLD_EXE_NAME):
         _check_regular_or_absent(bin_dir / name)
 
     if manifest is None:
-        for p in (win_to / WIN_CMD_NAME, win_to / WIN_SH_NAME, bin_dir / WIN_EXE_NAME, bin_dir / WIN_OLD_EXE_NAME):
-            if p.exists():
-                raise WinInstallError(f"refusing unowned file at {p} (no {WIN_MANIFEST_NAME})", code=2)
+        for rel in WIN_OWN_FILES:
+            if (win_to / rel).exists():
+                raise WinInstallError(f"refusing unowned file at {win_to / rel} (no {WIN_MANIFEST_NAME})", code=2)
         return
 
-    cur = manifest["current"]
-    exe_p = bin_dir / WIN_EXE_NAME
-    if not exe_p.exists():
-        if require_live:
-            raise WinInstallError(f"missing live executable {exe_p}", code=2)
-    else:
-        if sha256_file(exe_p) != cur.get("helio_exe_sha256"):
-            raise WinInstallError(f"refusing modified or unowned executable at {exe_p}", code=2)
-
-    cmd_p = win_to / WIN_CMD_NAME
-    if not cmd_p.exists():
-        if require_live:
-            raise WinInstallError(f"missing live command wrapper {cmd_p}", code=2)
-    else:
-        if sha256_file(cmd_p) != cur.get("helio_cmd_sha256"):
-            raise WinInstallError(f"refusing modified or unowned wrapper at {cmd_p}", code=2)
-
-    sh_p = win_to / WIN_SH_NAME
-    if not sh_p.exists():
-        if require_live and cur.get("helio_sh_sha256"):
-            raise WinInstallError(f"missing live Git Bash shim {sh_p}", code=2)
-    else:
-        if sha256_file(sh_p) != cur.get("helio_sh_sha256"):
-            raise WinInstallError(f"refusing modified or unowned Git Bash shim at {sh_p}", code=2)
+    files = _entry_files(manifest["current"])
+    for rel in WIN_LIVE_FILES:
+        p = win_to / rel
+        if not p.exists():
+            if require_live and rel in files:
+                raise WinInstallError(f"missing live file {p}", code=2)
+        elif rel not in files:
+            raise WinInstallError(f"refusing unowned file at {p}: {WIN_MANIFEST_NAME} does not name it", code=2)
+        elif sha256_file(p) != files[rel]:
+            raise WinInstallError(f"refusing modified or unowned file at {p}", code=2)
 
     prev = manifest.get("previous")
     old_p = bin_dir / WIN_OLD_EXE_NAME
@@ -595,19 +615,23 @@ def _sweep_retired_exes(bin_dir: Path, retired_map: dict[str, str]) -> dict[str,
     return remaining
 
 
-def _replace_win_exe(staged: Path, target: Path, tx_id: str, *, suffix: str = "") -> str | None:
-    """Replace target with staged. If target is busy on Windows, rename it aside to a tracked .retired file."""
+def _busy(exc: OSError) -> bool:
+    return getattr(exc, "winerror", None) in (5, 32) or isinstance(exc, PermissionError)
+
+
+def _replace_win_exe(staged: Path, target: Path, tx_id: str, *, retired_dir: Path, suffix: str = "") -> str | None:
+    """Replace target with staged. If target is busy on Windows, rename it into retired_dir as a tracked .retired file."""
     try:
         os.replace(staged, target)
         return None
     except OSError as exc:
-        if getattr(exc, "winerror", None) not in (5, 32) and not isinstance(exc, PermissionError):
+        if not _busy(exc):
             raise
-        retired = target.parent / f".{target.name}.{tx_id}{suffix}.retired"
+        retired = retired_dir / f".{target.name}.{tx_id}{suffix}.retired"
         try:
             os.replace(target, retired)
         except OSError as ren_exc:
-            if getattr(ren_exc, "winerror", None) in (5, 32) or isinstance(ren_exc, PermissionError):
+            if _busy(ren_exc):
                 raise WinBusyExecutableError(target) from ren_exc
             raise
         try:
@@ -615,26 +639,64 @@ def _replace_win_exe(staged: Path, target: Path, tx_id: str, *, suffix: str = ""
         except OSError as pub_exc:
             with contextlib.suppress(OSError):
                 os.replace(retired, target)
-            if getattr(pub_exc, "winerror", None) in (5, 32) or isinstance(pub_exc, PermissionError):
+            if _busy(pub_exc):
                 raise WinBusyExecutableError(target) from pub_exc
             raise
         return retired.name
 
 
+def _patiently(action: Callable[[], Any], *, tries: int = 40, pause: float = 0.05) -> None:
+    """Run action again while another program has the file open: a `helio` reads helio.store for a moment."""
+    for left in range(tries - 1, -1, -1):
+        try:
+            action()
+            return
+        except OSError as exc:
+            if not left or not _busy(exc):
+                raise
+            time.sleep(pause)
+
+
+def _write_text_file(path: Path, data: bytes) -> None:
+    """Publish a launcher or store file, leaving one that holds those bytes already as it is."""
+    if path.is_file() and path.read_bytes() == data:
+        return
+    _patiently(lambda: _write_bytes_atomic(path, data))
+
+
+def _drop_file(win_to: Path, rel: str, tx_id: str, *, suffix: str = "") -> str | None:
+    """Remove a file of the installer's. A program that is running is renamed into bin as a tracked .retired file."""
+    p = win_to / rel
+    if rel not in WIN_PROGRAMS:
+        _patiently(p.unlink)
+        return None
+    try:
+        p.unlink()
+        return None
+    except OSError as exc:
+        if not _busy(exc):
+            raise
+    retired = win_to / WIN_BIN_SUBDIR / f".{p.name}.{tx_id}{suffix}.retired"
+    try:
+        os.replace(p, retired)
+    except OSError as exc:
+        if _busy(exc):
+            raise WinBusyExecutableError(p) from exc
+        raise
+    return retired.name
+
+
+def _temp_rel(rel: str, tx_id: str, kind: str) -> str:
+    folder, _, name = rel.rpartition("/")
+    return f"{folder}/.{name}.{tx_id}.{kind}" if folder else f".{name}.{tx_id}.{kind}"
+
+
+def _win_temps(tx_id: str) -> list[str]:
+    return [_temp_rel(rel, tx_id, kind) for rel in WIN_OWN_FILES for kind in ("rec", "stage", "restore")]
+
+
 def _is_valid_win_temp(rel: str, tx_id: str) -> bool:
-    if not isinstance(rel, str) or ".." in rel:
-        return False
-    allowed = {
-        f".helio.cmd.{tx_id}.rec",
-        f".helio.{tx_id}.rec",
-        f"bin/.helio.exe.{tx_id}.rec",
-        f"bin/.helio.exe.{tx_id}.stage",
-        f"bin/.helio.exe.{tx_id}.restore",
-        f"bin/.helio.exe.old.{tx_id}.rec",
-        f"bin/.helio.exe.old.{tx_id}.stage",
-        f"bin/.helio.exe.old.{tx_id}.restore",
-    }
-    return rel in allowed
+    return isinstance(rel, str) and rel in _win_temps(tx_id)
 
 
 def _cleanup_win_temps(win_to: Path, temp_files: list[str], tx_id: str) -> None:
@@ -695,14 +757,10 @@ def _validate_win_journal(journal: Any, win_to: Path, reg_key: str) -> dict[str,
 def _desired_win_hashes(desired: dict[str, Any] | None) -> dict[str, str | None]:
     if not isinstance(desired, dict):
         return {}
-    cur = desired.get("current") or {}
-    prev = desired.get("previous") or {}
-    return {
-        WIN_CMD_NAME: cur.get("helio_cmd_sha256"),
-        WIN_SH_NAME: cur.get("helio_sh_sha256"),
-        f"{WIN_BIN_SUBDIR}/{WIN_EXE_NAME}": cur.get("helio_exe_sha256"),
-        f"{WIN_BIN_SUBDIR}/{WIN_OLD_EXE_NAME}": prev.get("helio_exe_sha256"),
-    }
+    files = _entry_files(desired.get("current") or {})
+    out: dict[str, str | None] = {rel: files.get(rel) for rel in WIN_LIVE_FILES}
+    out[WIN_OLD_EXE] = (desired.get("previous") or {}).get("helio_exe_sha256")
+    return out
 
 
 def _manifests_recovery_match(
@@ -821,32 +879,43 @@ def recover_win_if_needed(win_to: Path, reg_key: str) -> bool:
             raise WinInstallError(f"recovery refusing externally created or modified file at {target}", code=2)
 
     extra_retired: dict[str, str] = _normalize_retired_map(journal.get("retired"))
+    retired_dir = win_to / WIN_BIN_SUBDIR
+
+    def note_retirement(target: Path, sha: str) -> None:
+        """Say in the journal what a busy program will be renamed to, before it is."""
+        name = f".{target.name}.{tx_id}.rec.retired"
+        if extra_retired.get(name) != sha:
+            extra_retired[name] = sha
+            journal["retired"] = dict(extra_retired)
+            _write_json_atomic(jp, journal)
+
+    # What was there comes back before what was not goes, so a `helio` stays on the Path.
+    for rel, meta in saved.items():
+        if not meta.get("existed"):
+            continue
+        target = win_to / rel
+        rec_path = win_to / meta["rec_name"]
+        exp_sha = meta["sha256"]
+        if target.exists() and sha256_file(target) == exp_sha:
+            continue
+        if not rec_path.is_file() or sha256_file(rec_path) != exp_sha:
+            raise WinInstallError(f"recovery failed: cannot restore {target} from snapshot", code=3)
+        if rel in WIN_PROGRAMS and target.exists():
+            note_retirement(target, sha256_file(target))
+        restore_tmp = win_to / _temp_rel(rel, tx_id, "restore")
+        if restore_tmp.exists():
+            restore_tmp.unlink()
+        _copy_to_staged(rec_path, restore_tmp)
+        if rel in WIN_PROGRAMS:
+            _replace_win_exe(restore_tmp, target, tx_id, retired_dir=retired_dir, suffix=".rec")
+        else:
+            _patiently(lambda src=restore_tmp, dst=target: os.replace(src, dst))
     for rel, meta in saved.items():
         target = win_to / rel
-        if meta.get("existed"):
-            rec_path = win_to / meta["rec_name"]
-            exp_sha = meta["sha256"]
-            if target.exists() and sha256_file(target) == exp_sha:
-                continue
-            if not rec_path.is_file() or sha256_file(rec_path) != exp_sha:
-                raise WinInstallError(f"recovery failed: cannot restore {target} from snapshot", code=3)
-            cur_target_sha = sha256_file(target) if target.exists() else None
-            if cur_target_sha and target.parent == win_to / WIN_BIN_SUBDIR and target.name in WIN_RESERVED_BIN:
-                potential_ret = f".{target.name}.{tx_id}.rec.retired"
-                if extra_retired.get(potential_ret) != cur_target_sha:
-                    extra_retired[potential_ret] = cur_target_sha
-                    journal["retired"] = dict(extra_retired)
-                    _write_json_atomic(jp, journal)
-            restore_tmp = target.parent / f".{target.name}.{tx_id}.restore"
-            if restore_tmp.exists():
-                restore_tmp.unlink()
-            _copy_to_staged(rec_path, restore_tmp)
-            ret = _replace_win_exe(restore_tmp, target, tx_id, suffix=".rec")
-            if ret and cur_target_sha:
-                extra_retired[ret] = cur_target_sha
-        else:
-            if target.exists():
-                target.unlink()
+        if not meta.get("existed") and target.exists():
+            if rel in WIN_PROGRAMS:
+                note_retirement(target, sha256_file(target))
+            _drop_file(win_to, rel, tx_id, suffix=".rec")
 
     if journal.get("path_added_this_tx"):
         remove_reg_path_entry(reg_key, win_to, path_had_value=bool(journal.get("path_had_value", True)))
@@ -1056,6 +1125,102 @@ def win_phase_restore_prev(
         _write_json_atomic(dest / WIN_MANIFEST_NAME, manifest)
 
 
+def _snapshot_files(dest: Path, tx_id: str) -> dict[str, dict[str, Any]]:
+    """Copy every file of the installer's that exists beside itself, for the journal to restore from."""
+    saved: dict[str, dict[str, Any]] = {}
+    for rel in WIN_OWN_FILES:
+        if (dest / rel).exists():
+            rec_rel = _temp_rel(rel, tx_id, "rec")
+            _copy_to_staged(dest / rel, dest / rec_rel)
+            saved[rel] = {"existed": True, "rec_name": rec_rel, "sha256": sha256_file(dest / rec_rel)}
+        else:
+            saved[rel] = {"existed": False, "rec_name": None, "sha256": None}
+    return saved
+
+
+def _as_previous(entry: dict[str, Any], dest: Path, saved: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """The live generation as the manifest keeps it for --back, with the text of each file that is not the program."""
+    out = {
+        "commit": entry["commit"],
+        "dirty": bool(entry.get("dirty", False)),
+        "installed_at": entry.get("installed_at"),
+        "helio_exe_sha256": entry["helio_exe_sha256"],
+        "store": entry["store"],
+    }
+    for rel, sha in _entry_files(entry).items():
+        key = _TEXT_KEYS.get(rel)
+        if key:
+            text = entry.get(f"{key}_text")
+            if not isinstance(text, str) and saved[rel]["existed"]:
+                text = (dest / saved[rel]["rec_name"]).read_bytes().decode("utf-8")
+            out[f"{key}_sha256"], out[f"{key}_text"] = sha, text
+    return out
+
+
+def _publish_generation(
+    dest: Path,
+    stage_exe: Path,
+    stage_old: Path | None,
+    tx_id: str,
+    saved: dict[str, dict[str, Any]],
+    journal: dict[str, Any],
+    on_boundary: Callable[[str], None] | None,
+) -> None:
+    """Put the files of journal["desired_manifest"]["current"] in place, then remove those of the other layout.
+
+    One step makes the generation the one in use: over the old layout, helio.exe appearing (its store file is there
+    already); over the new one, helio.store changing; back to the old one, the root helio.exe going.
+    """
+    desired = journal["desired_manifest"]
+    current = desired["current"]
+    bin_dir = dest / WIN_BIN_SUBDIR
+    files = _entry_files(current)
+    program = _entry_program(current)
+
+    def step(name: str) -> None:
+        if on_boundary:
+            on_boundary(name)
+
+    def track(rel: str, retired_name: str | None) -> None:
+        if retired_name:
+            desired["retired"][retired_name] = saved[rel]["sha256"]
+            _write_json_atomic(dest / WIN_JOURNAL_NAME, journal)
+
+    if stage_old is not None:
+        track(WIN_OLD_EXE, _replace_win_exe(stage_old, dest / WIN_OLD_EXE, tx_id, retired_dir=bin_dir))
+        step("after_backup")
+    # A live helio.exe reads helio.store, so a new store is told to it last; with none live, the file waits for it.
+    store_last = (dest / WIN_EXE_NAME).exists()
+
+    def write_store() -> None:
+        _write_text_file(dest / WIN_STORE_NAME, current["helio_store_text"].encode("utf-8"))
+        step("after_store")
+
+    if WIN_STORE_NAME in files and not store_last:
+        write_store()
+    track(program, _replace_win_exe(stage_exe, dest / program, tx_id, retired_dir=bin_dir))
+    step("after_exe")
+    for rel in (WIN_CMD_NAME, WIN_SH_NAME):
+        if rel in files:
+            _write_text_file(dest / rel, current[f"{_TEXT_KEYS[rel]}_text"].encode("utf-8"))
+    step("after_launchers")
+    for rel in WIN_LIVE_FILES:
+        if rel not in files and (dest / rel).exists():
+            track(rel, _drop_file(dest, rel, tx_id))
+            step(f"after_drop_{rel.replace('/', '_').replace('.', '_')}")
+    if WIN_STORE_NAME in files and store_last:
+        write_store()
+
+
+def _retirable(saved: dict[str, dict[str, Any]], tx_id: str) -> dict[str, str]:
+    """The names busy programs may be renamed to, for the journal to hold before any is. Only one program is live."""
+    out = {}
+    for rel in WIN_PROGRAMS:
+        if saved[rel]["existed"]:
+            out[f".{Path(rel).name}.{tx_id}.retired"] = saved[rel]["sha256"]
+    return out
+
+
 def win_install(
     *,
     source_exe: Path,
@@ -1068,16 +1233,12 @@ def win_install(
     phase_tx_id: str | None = None,
     on_boundary: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """Install helio.exe into <win_to>\\bin, helio.cmd into <win_to>, and add <win_to> to HKCU\\<reg_key>\\Path."""
+    """Install helio.exe and helio.store into <win_to> and add <win_to> to HKCU\\<reg_key>\\Path."""
     if not source_exe.is_file():
         raise WinInstallError(f"source executable is missing: {source_exe}", code=3)
 
-    cmd_text = render_win_cmd(store_path)
-    cmd_bytes = cmd_text.encode("utf-8")
-    cmd_sha = hashlib.sha256(cmd_bytes).hexdigest()
-    sh_text = render_win_sh(store_path)
-    sh_bytes = sh_text.encode("utf-8")
-    sh_sha = hashlib.sha256(sh_bytes).hexdigest()
+    store_text = render_win_store(store_path)
+    store_sha = hashlib.sha256(store_text.encode("utf-8")).hexdigest()
 
     dest = (win_to or default_win_to_dir()).resolve()
     if ";" in str(dest) or any(ch in BATCH_FORBIDDEN for ch in str(dest)):
@@ -1117,8 +1278,7 @@ def win_install(
                     prev_cur = existing["current"]
                     fast_same = (
                         prev_cur.get("helio_exe_sha256") == src_sha_fast
-                        and prev_cur.get("helio_cmd_sha256") == cmd_sha
-                        and prev_cur.get("helio_sh_sha256") == sh_sha
+                        and prev_cur.get("helio_store_sha256") == store_sha
                         and prev_cur.get("store") == store_path
                         and prev_cur.get("commit") == commit
                         and bool(prev_cur.get("dirty", False)) == dirty
@@ -1131,16 +1291,7 @@ def win_install(
                         return _annotate_shadowing(result_manifest, reg_key, dest)
 
             tx_id = secrets.token_hex(6)
-            temp_files = [
-                f".helio.cmd.{tx_id}.rec",
-                f".helio.{tx_id}.rec",
-                f"bin/.helio.exe.{tx_id}.rec",
-                f"bin/.helio.exe.{tx_id}.stage",
-                f"bin/.helio.exe.{tx_id}.restore",
-                f"bin/.helio.exe.old.{tx_id}.rec",
-                f"bin/.helio.exe.old.{tx_id}.stage",
-                f"bin/.helio.exe.old.{tx_id}.restore",
-            ]
+            temp_files = _win_temps(tx_id)
             staging_journal = {
                 "schema_version": 2,
                 "op": "install",
@@ -1150,13 +1301,13 @@ def win_install(
                 "reg_key": reg_key,
                 "temp_files": temp_files,
             }
-            _write_json_atomic(dest / WIN_JOURNAL_NAME, staging_journal)
-            if on_boundary:
-                on_boundary("after_staging_journal")
-
             try:
+                _write_json_atomic(dest / WIN_JOURNAL_NAME, staging_journal)
+                if on_boundary:
+                    on_boundary("after_staging_journal")
+
                 # Copy source_exe into our locked staging file FIRST, then verify PE identity & SHA-256 on the staged bytes!
-                stage_exe = bin_dir / f".helio.exe.{tx_id}.stage"
+                stage_exe = dest / _temp_rel(WIN_EXE_NAME, tx_id, "stage")
                 _copy_to_staged(source_exe, stage_exe)
                 if not _is_heliograph_pe(stage_exe):
                     raise WinInstallError(f"staged executable is not a Heliograph PE binary: {source_exe}", code=3)
@@ -1198,19 +1349,7 @@ def win_install(
                                     code=3,
                                 )
 
-                saved: dict[str, dict[str, Any]] = {}
-                for rel, rec_rel in (
-                    (WIN_CMD_NAME, f".helio.cmd.{tx_id}.rec"),
-                    (WIN_SH_NAME, f".helio.{tx_id}.rec"),
-                    (f"{WIN_BIN_SUBDIR}/{WIN_EXE_NAME}", f"bin/.helio.exe.{tx_id}.rec"),
-                    (f"{WIN_BIN_SUBDIR}/{WIN_OLD_EXE_NAME}", f"bin/.helio.exe.old.{tx_id}.rec"),
-                ):
-                    p = dest / rel
-                    if p.exists():
-                        _copy_to_staged(p, dest / rec_rel)
-                        saved[rel] = {"existed": True, "rec_name": rec_rel, "sha256": sha256_file(dest / rec_rel)}
-                    else:
-                        saved[rel] = {"existed": False, "rec_name": None, "sha256": None}
+                saved = _snapshot_files(dest, tx_id)
 
                 previous_entry: dict[str, Any] | None = None
                 rotate_old = False
@@ -1219,8 +1358,7 @@ def win_install(
                     prev_cur = existing["current"]
                     same_install = (
                         prev_cur.get("helio_exe_sha256") == actual_sha
-                        and prev_cur.get("helio_cmd_sha256") == cmd_sha
-                        and prev_cur.get("helio_sh_sha256") == sh_sha
+                        and prev_cur.get("helio_store_sha256") == store_sha
                         and prev_cur.get("store") == store_path
                         and prev_cur.get("commit") == commit
                         and bool(prev_cur.get("dirty", False)) == dirty
@@ -1230,23 +1368,7 @@ def win_install(
                         previous_entry = existing.get("previous")
                         rotate_old = False
                     else:
-                        prev_cmd_text = prev_cur.get("helio_cmd_text")
-                        if not isinstance(prev_cmd_text, str) and saved[WIN_CMD_NAME]["existed"]:
-                            prev_cmd_text = (dest / saved[WIN_CMD_NAME]["rec_name"]).read_bytes().decode("utf-8")
-                        prev_sh_text = prev_cur.get("helio_sh_text")
-                        if not isinstance(prev_sh_text, str) and saved[WIN_SH_NAME]["existed"]:
-                            prev_sh_text = (dest / saved[WIN_SH_NAME]["rec_name"]).read_bytes().decode("utf-8")
-                        previous_entry = {
-                            "commit": prev_cur["commit"],
-                            "dirty": bool(prev_cur.get("dirty", False)),
-                            "installed_at": prev_cur.get("installed_at"),
-                            "helio_exe_sha256": prev_cur["helio_exe_sha256"],
-                            "helio_cmd_sha256": prev_cur["helio_cmd_sha256"],
-                            "helio_cmd_text": prev_cmd_text,
-                            "helio_sh_sha256": prev_cur.get("helio_sh_sha256"),
-                            "helio_sh_text": prev_sh_text,
-                            "store": prev_cur["store"],
-                        }
+                        previous_entry = _as_previous(prev_cur, dest, saved)
                         rotate_old = True
 
                 path_existed_before, raw_path_before, path_kind_before = read_reg_path(reg_key)
@@ -1278,10 +1400,8 @@ def win_install(
                         "dirty": dirty,
                         "installed_at": _utc_now(),
                         "helio_exe_sha256": actual_sha,
-                        "helio_cmd_sha256": cmd_sha,
-                        "helio_cmd_text": cmd_text,
-                        "helio_sh_sha256": sh_sha,
-                        "helio_sh_text": sh_text,
+                        "helio_store_sha256": store_sha,
+                        "helio_store_text": store_text,
                         "store": store_path,
                     },
                     "previous": previous_entry,
@@ -1293,13 +1413,7 @@ def win_install(
                 }
 
                 # Pre-record potential retired filenames + hashes BEFORE renaming any busy binary.
-                pre_retired = dict(remaining_retired)
-                old_rel = f"{WIN_BIN_SUBDIR}/{WIN_OLD_EXE_NAME}"
-                exe_rel = f"{WIN_BIN_SUBDIR}/{WIN_EXE_NAME}"
-                if rotate_old and saved[old_rel]["existed"] and saved[old_rel]["sha256"]:
-                    pre_retired[f".{WIN_OLD_EXE_NAME}.{tx_id}.retired"] = saved[old_rel]["sha256"]
-                if saved[exe_rel]["existed"] and saved[exe_rel]["sha256"]:
-                    pre_retired[f".{WIN_EXE_NAME}.{tx_id}.retired"] = saved[exe_rel]["sha256"]
+                pre_retired = {**remaining_retired, **_retirable(saved, tx_id)}
 
                 journal = {
                     "schema_version": 2,
@@ -1321,29 +1435,11 @@ def win_install(
                 if on_boundary:
                     on_boundary("after_journal")
 
-                if rotate_old:
-                    stage_old = bin_dir / f".helio.exe.old.{tx_id}.stage"
-                    _copy_to_staged(dest / saved[exe_rel]["rec_name"], stage_old)
-                    retired_old = _replace_win_exe(stage_old, bin_dir / WIN_OLD_EXE_NAME, tx_id)
-                    if retired_old and saved[old_rel]["sha256"]:
-                        desired_manifest["retired"][retired_old] = saved[old_rel]["sha256"]
-                        journal["desired_manifest"] = desired_manifest
-                        _write_json_atomic(dest / WIN_JOURNAL_NAME, journal)
-                    if on_boundary:
-                        on_boundary("after_backup")
-
-                retired_name = _replace_win_exe(stage_exe, bin_dir / WIN_EXE_NAME, tx_id)
-                if retired_name and saved[exe_rel]["sha256"]:
-                    desired_manifest["retired"][retired_name] = saved[exe_rel]["sha256"]
-                    journal["desired_manifest"] = desired_manifest
-                    _write_json_atomic(dest / WIN_JOURNAL_NAME, journal)
-                if on_boundary:
-                    on_boundary("after_exe")
-
-                _write_bytes_atomic(dest / WIN_CMD_NAME, cmd_bytes)
-                _write_bytes_atomic(dest / WIN_SH_NAME, sh_bytes)
-                if on_boundary:
-                    on_boundary("after_cmd")
+                stage_old: Path | None = None
+                if rotate_old and existing is not None:
+                    stage_old = dest / _temp_rel(WIN_OLD_EXE, tx_id, "stage")
+                    _copy_to_staged(dest / saved[_entry_program(existing["current"])]["rec_name"], stage_old)
+                _publish_generation(dest, stage_exe, stage_old, tx_id, saved, journal, on_boundary)
 
                 if path_added_this_tx:
                     ensure_reg_path_entry(reg_key, dest)
@@ -1363,7 +1459,7 @@ def win_install(
 
 
 def win_status(*, win_to: Path | None = None, reg_key: str = DEFAULT_REG_KEY) -> tuple[int, list[str]]:
-    """Verify Windows installation: live/backup hashes, helio.cmd bytes, Path entry, and initialized store."""
+    """Verify Windows installation: live/backup hashes, no file it does not own, Path entry, and initialized store."""
     dest = (win_to or default_win_to_dir()).resolve()
     bin_dir = dest / WIN_BIN_SUBDIR
     lines: list[str] = []
@@ -1373,11 +1469,7 @@ def win_status(*, win_to: Path | None = None, reg_key: str = DEFAULT_REG_KEY) ->
     if (dest / WIN_JOURNAL_NAME).exists():
         return (3, [f"interrupted Windows operation pending recovery: {dest / WIN_JOURNAL_NAME}"])
     if not (dest / WIN_MANIFEST_NAME).exists():
-        present = [
-            str(p)
-            for p in (dest / WIN_CMD_NAME, dest / WIN_SH_NAME, dest / WIN_EXE_NAME, bin_dir / WIN_EXE_NAME, bin_dir / WIN_OLD_EXE_NAME)
-            if p.exists() or _is_reparse_or_symlink(p)
-        ]
+        present = [str(dest / r) for r in WIN_OWN_FILES if (dest / r).exists() or _is_reparse_or_symlink(dest / r)]
         if not present:
             return (1, [f"not installed in {dest}"])
         return (3, [f"partial or unmanaged Windows installation in {dest}: {', '.join(present)}"])
@@ -1396,27 +1488,16 @@ def win_status(*, win_to: Path | None = None, reg_key: str = DEFAULT_REG_KEY) ->
     lines.append(f"store: {cur['store']}")
 
     problems: list[str] = []
-    if (dest / WIN_EXE_NAME).exists() or _is_reparse_or_symlink(dest / WIN_EXE_NAME):
-        problems.append(f"unexpected top-level executable shadowing {WIN_CMD_NAME}: {dest / WIN_EXE_NAME}")
-
-    exe_p = bin_dir / WIN_EXE_NAME
-    if _is_reparse_or_symlink(exe_p) or not exe_p.is_file():
-        problems.append(f"missing or invalid executable: {exe_p}")
-    elif sha256_file(exe_p) != cur.get("helio_exe_sha256"):
-        problems.append(f"modified executable: {exe_p}")
-
-    cmd_p = dest / WIN_CMD_NAME
-    if _is_reparse_or_symlink(cmd_p) or not cmd_p.is_file():
-        problems.append(f"missing or invalid wrapper: {cmd_p}")
-    elif sha256_file(cmd_p) != cur.get("helio_cmd_sha256"):
-        problems.append(f"wrapper content mismatch: {cmd_p}")
-
-    sh_p = dest / WIN_SH_NAME
-    if cur.get("helio_sh_sha256"):
-        if _is_reparse_or_symlink(sh_p) or not sh_p.is_file():
-            problems.append(f"missing or invalid Git Bash shim: {sh_p}")
-        elif sha256_file(sh_p) != cur.get("helio_sh_sha256"):
-            problems.append(f"Git Bash shim content mismatch: {sh_p}")
+    files = _entry_files(cur)
+    for rel in WIN_LIVE_FILES:
+        p = dest / rel
+        if rel in files:
+            if _is_reparse_or_symlink(p) or not p.is_file():
+                problems.append(f"missing or invalid file: {p}")
+            elif sha256_file(p) != files[rel]:
+                problems.append(f"modified file: {p}")
+        elif p.exists() or _is_reparse_or_symlink(p):
+            problems.append(f"unexpected file, which this install did not write: {p}")
 
     prev = manifest.get("previous")
     old_p = bin_dir / WIN_OLD_EXE_NAME
@@ -1438,15 +1519,8 @@ def win_status(*, win_to: Path | None = None, reg_key: str = DEFAULT_REG_KEY) ->
         if not any(seg.strip() and _norm_path_entry(seg, expand_env=expand_existing) == target_norm for seg in (raw_path.split(";") if raw_path else [])):
             problems.append(f"missing from HKCU\\{reg_key}\\Path: {dest}")
         else:
-            winner = _find_winning_helio(reg_key, dest)
-            if winner is None:
-                problems.append(f"helio command cannot resolve via PATHEXT (check that .CMD is in PATHEXT): {cmd_p}")
-            elif winner != cmd_p.resolve():
-                problems.append(f"another helio earlier on PATH shadows {cmd_p}: {winner}")
-            if cur.get("helio_sh_sha256"):
-                winner_sh = _find_winning_helio_sh(reg_key, dest)
-                if winner_sh is not None and os.path.normcase(str(winner_sh)) != os.path.normcase(str(dest.resolve() / WIN_SH_NAME)):
-                    problems.append(f"another extensionless helio earlier on PATH shadows Git Bash shim {sh_p}: {winner_sh}")
+            for sh in _shadowings(cur, reg_key, dest):
+                problems.append(f"another helio earlier on PATH shadows {sh['target']}: {sh['by']}")
 
     store_p = Path(cur["store"])
     if not store_p.is_dir() or not (store_p / "messages").is_dir():
@@ -1494,108 +1568,38 @@ def win_back(
             if not old_p.is_file():
                 raise WinInstallError(f"cannot roll back: backup {old_p} is missing", code=2)
 
-            prev_cmd_text = prev.get("helio_cmd_text")
-            if isinstance(prev_cmd_text, str):
-                cand_bytes = prev_cmd_text.encode("utf-8")
-                if hashlib.sha256(cand_bytes).hexdigest() != prev.get("helio_cmd_sha256"):
-                    raise WinInstallError("cannot roll back: recorded previous wrapper text does not match its hash", code=2)
-                cmd_text = prev_cmd_text
-                cmd_bytes = cand_bytes
-                cmd_sha = prev["helio_cmd_sha256"]
-            else:
-                cmd_text = render_win_cmd(prev["store"])
-                cmd_bytes = cmd_text.encode("utf-8")
-                cmd_sha = hashlib.sha256(cmd_bytes).hexdigest()
-
-            prev_sh_text = prev.get("helio_sh_text")
-            if isinstance(prev_sh_text, str):
-                cand_sh = prev_sh_text.encode("utf-8")
-                if hashlib.sha256(cand_sh).hexdigest() != prev.get("helio_sh_sha256"):
-                    raise WinInstallError("cannot roll back: recorded previous Git Bash shim text does not match its hash", code=2)
-                sh_text = prev_sh_text
-                sh_bytes = cand_sh
-                sh_sha = prev["helio_sh_sha256"]
-            else:
-                sh_text = render_win_sh(prev["store"])
-                sh_bytes = sh_text.encode("utf-8")
-                sh_sha = hashlib.sha256(sh_bytes).hexdigest()
+            for rel, sha in _entry_files(prev).items():
+                if rel in _TEXT_KEYS:
+                    text = prev.get(f"{_TEXT_KEYS[rel]}_text")
+                    if not isinstance(text, str) or hashlib.sha256(text.encode("utf-8")).hexdigest() != sha:
+                        raise WinInstallError(f"cannot roll back: the recorded text of the previous {rel} does not match its hash", code=2)
 
             tx_id = secrets.token_hex(6)
-            temp_files = [
-                f".helio.cmd.{tx_id}.rec",
-                f".helio.{tx_id}.rec",
-                f"bin/.helio.exe.{tx_id}.rec",
-                f"bin/.helio.exe.{tx_id}.stage",
-                f"bin/.helio.exe.{tx_id}.restore",
-                f"bin/.helio.exe.old.{tx_id}.rec",
-                f"bin/.helio.exe.old.{tx_id}.stage",
-                f"bin/.helio.exe.old.{tx_id}.restore",
-            ]
-            _write_json_atomic(
-                dest / WIN_JOURNAL_NAME,
-                {
-                    "schema_version": 2,
-                    "op": "back",
-                    "phase": "staging",
-                    "tx_id": tx_id,
-                    "win_to": str(dest),
-                    "reg_key": reg_key,
-                    "temp_files": temp_files,
-                },
-            )
+            temp_files = _win_temps(tx_id)
             try:
-                saved: dict[str, dict[str, Any]] = {}
-                for rel, rec_rel in (
-                    (WIN_CMD_NAME, f".helio.cmd.{tx_id}.rec"),
-                    (WIN_SH_NAME, f".helio.{tx_id}.rec"),
-                    (f"{WIN_BIN_SUBDIR}/{WIN_EXE_NAME}", f"bin/.helio.exe.{tx_id}.rec"),
-                    (f"{WIN_BIN_SUBDIR}/{WIN_OLD_EXE_NAME}", f"bin/.helio.exe.old.{tx_id}.rec"),
-                ):
-                    p = dest / rel
-                    if p.exists():
-                        _copy_to_staged(p, dest / rec_rel)
-                        saved[rel] = {"existed": True, "rec_name": rec_rel, "sha256": sha256_file(dest / rec_rel)}
-                    else:
-                        saved[rel] = {"existed": False, "rec_name": None, "sha256": None}
+                _write_json_atomic(
+                    dest / WIN_JOURNAL_NAME,
+                    {
+                        "schema_version": 2,
+                        "op": "back",
+                        "phase": "staging",
+                        "tx_id": tx_id,
+                        "win_to": str(dest),
+                        "reg_key": reg_key,
+                        "temp_files": temp_files,
+                    },
+                )
+
+                saved = _snapshot_files(dest, tx_id)
 
                 cur = manifest["current"]
-                cur_cmd_text = cur.get("helio_cmd_text")
-                if not isinstance(cur_cmd_text, str):
-                    cur_cmd_text = (dest / saved[WIN_CMD_NAME]["rec_name"]).read_bytes().decode("utf-8")
-                cur_sh_text = cur.get("helio_sh_text")
-                if not isinstance(cur_sh_text, str) and saved[WIN_SH_NAME]["existed"]:
-                    cur_sh_text = (dest / saved[WIN_SH_NAME]["rec_name"]).read_bytes().decode("utf-8")
                 swept_retired = _sweep_retired_exes(bin_dir, _normalize_retired_map(manifest.get("retired")))
                 desired_manifest = dict(manifest)
-                desired_manifest["current"] = {
-                    "commit": prev["commit"],
-                    "dirty": bool(prev.get("dirty", False)),
-                    "installed_at": _utc_now(),
-                    "helio_exe_sha256": prev["helio_exe_sha256"],
-                    "helio_cmd_sha256": cmd_sha,
-                    "helio_cmd_text": cmd_text,
-                    "helio_sh_sha256": sh_sha,
-                    "helio_sh_text": sh_text,
-                    "store": prev["store"],
-                }
-                desired_manifest["previous"] = {
-                    "commit": cur["commit"],
-                    "dirty": bool(cur.get("dirty", False)),
-                    "installed_at": cur.get("installed_at"),
-                    "helio_exe_sha256": cur["helio_exe_sha256"],
-                    "helio_cmd_sha256": cur["helio_cmd_sha256"],
-                    "helio_cmd_text": cur_cmd_text,
-                    "helio_sh_sha256": cur.get("helio_sh_sha256"),
-                    "helio_sh_text": cur_sh_text,
-                    "store": cur["store"],
-                }
+                desired_manifest["current"] = {**prev, "dirty": bool(prev.get("dirty", False)), "installed_at": _utc_now()}
+                desired_manifest["previous"] = _as_previous(cur, dest, saved)
                 desired_manifest["retired"] = dict(swept_retired)
 
-                old_rel = f"{WIN_BIN_SUBDIR}/{WIN_OLD_EXE_NAME}"
-                exe_rel = f"{WIN_BIN_SUBDIR}/{WIN_EXE_NAME}"
-                pre_retired = dict(swept_retired)
-                pre_retired[f".{WIN_OLD_EXE_NAME}.{tx_id}.retired"] = saved[old_rel]["sha256"]
-                pre_retired[f".{WIN_EXE_NAME}.{tx_id}.retired"] = saved[exe_rel]["sha256"]
+                pre_retired = {**swept_retired, **_retirable(saved, tx_id)}
 
                 journal = {
                     "schema_version": 2,
@@ -1617,27 +1621,11 @@ def win_back(
                 if on_boundary:
                     on_boundary("after_journal")
 
-                stage_exe = bin_dir / f".helio.exe.{tx_id}.stage"
-                stage_old = bin_dir / f".helio.exe.old.{tx_id}.stage"
-                _copy_to_staged(dest / saved[old_rel]["rec_name"], stage_exe)
-                _copy_to_staged(dest / saved[exe_rel]["rec_name"], stage_old)
-
-                retired_old = _replace_win_exe(stage_old, bin_dir / WIN_OLD_EXE_NAME, tx_id)
-                retired_name = _replace_win_exe(stage_exe, bin_dir / WIN_EXE_NAME, tx_id)
-                if retired_old or retired_name:
-                    if retired_old:
-                        desired_manifest["retired"][retired_old] = saved[old_rel]["sha256"]
-                    if retired_name:
-                        desired_manifest["retired"][retired_name] = saved[exe_rel]["sha256"]
-                    journal["desired_manifest"] = desired_manifest
-                    _write_json_atomic(dest / WIN_JOURNAL_NAME, journal)
-                if on_boundary:
-                    on_boundary("after_exe")
-
-                _write_bytes_atomic(dest / WIN_CMD_NAME, cmd_bytes)
-                _write_bytes_atomic(dest / WIN_SH_NAME, sh_bytes)
-                if on_boundary:
-                    on_boundary("after_cmd")
+                stage_exe = dest / _temp_rel(_entry_program(prev), tx_id, "stage")
+                stage_old = dest / _temp_rel(WIN_OLD_EXE, tx_id, "stage")
+                _copy_to_staged(dest / saved[WIN_OLD_EXE]["rec_name"], stage_exe)
+                _copy_to_staged(dest / saved[_entry_program(cur)]["rec_name"], stage_old)
+                _publish_generation(dest, stage_exe, stage_old, tx_id, saved, journal, on_boundary)
 
                 _write_json_atomic(dest / WIN_MANIFEST_NAME, desired_manifest)
                 if on_boundary:
@@ -1670,13 +1658,7 @@ def win_remove(
             _check_win_phase_marker(dest, phase_tx_id, require_active=(phase_tx_id is not None))
             recovered = recover_win_if_needed(dest, reg_key)
             manifest = read_win_manifest(dest)
-            owned_rels = [
-                WIN_CMD_NAME,
-                WIN_SH_NAME,
-                f"{WIN_BIN_SUBDIR}/{WIN_EXE_NAME}",
-                f"{WIN_BIN_SUBDIR}/{WIN_OLD_EXE_NAME}",
-                WIN_MANIFEST_NAME,
-            ]
+            owned_rels = [*WIN_OWN_FILES, WIN_MANIFEST_NAME]
             if manifest is None:
                 if any((dest / r).exists() for r in owned_rels):
                     _verify_win_ownership(dest, None)
@@ -1713,11 +1695,11 @@ def win_remove(
                 "retired": retired_map,
                 "temp_files": [],
             }
-            _write_json_atomic(dest / WIN_JOURNAL_NAME, journal)
-            if on_boundary:
-                on_boundary("after_journal")
-
             try:
+                _write_json_atomic(dest / WIN_JOURNAL_NAME, journal)
+                if on_boundary:
+                    on_boundary("after_journal")
+
                 if path_added:
                     remove_reg_path_entry(reg_key, dest, path_had_value=path_had_value)
                 if on_boundary:

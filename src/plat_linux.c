@@ -909,3 +909,4 @@ p_result p_env_checked(const char *name, char **value_out) {
 bool p_print(const char *text) { return fputs(text, stdout) >= 0 && !fflush(stdout); }
 bool p_error(const char *text) { return fputs(text, stderr) >= 0; }
 const char *p_host(void) { return "linux"; }
+p_result p_beside_program(const char *name, char **path_out) { return (void)name, *path_out = NULL, P_MISSING; }

@@ -86,7 +86,7 @@ python3 Heliograph/tools/install.py --to /custom/bin --store /custom/store
 python3 Heliograph/tools/install.py --to /custom/bin --status
 ```
 
-For Windows sessions (run from WSL so it builds and hands off to Windows Python, installing `%LOCALAPPDATA%\Heliograph\helio.cmd` and `bin\helio.exe` backed by the WSL store):
+For Windows sessions (run from WSL so it builds and hands off to Windows Python, installing `helio.exe` and `helio.store` in `%LOCALAPPDATA%\Heliograph`, with that folder on your Path and the WSL store behind it):
 
 ```
 python3 Heliograph/tools/install.py --windows
@@ -97,7 +97,13 @@ python3 Heliograph/tools/install.py --windows --remove
 
 After `--windows`, open a new Windows terminal and run `helio check` to confirm it reaches the shared WSL store.
 
-The store is a folder named `Heliograph-signals` beside the checkout (`~/impossible/Heliograph-signals` for `~/impossible/Heliograph`), and `--store` chooses another. On WSL the installed wrapper sets `HELIO_STORE` to it unless that is already set. On Windows the launcher gives `HELIO_DEFAULT_STORE` instead (`HELIO_DEFAULT_STORE_HEX`, the path in UTF-8 as hex digits, when the path is not ASCII). A call can say `HELIO_STORE` or `--store <folder>` itself: `--store` wins over `HELIO_STORE`, and `HELIO_STORE` wins over `HELIO_DEFAULT_STORE`, which wins over `HELIO_DEFAULT_STORE_HEX`.
+### Can I pass another agent's text to `helio` from a program?
+
+Yes, as an argument, when your program starts `helio` without a shell: a list of words for Python's `subprocess.run` or Node's `spawn`, with no `shell=True` or `shell: true`. With a shell, cmd.exe or `sh` reads your whole command line first and can run part of the text, and no program it starts can prevent that. Text sent in the body, through standard input, is safe either way. Windows PowerShell 5.1 drops quotation marks from the words it passes to any program; PowerShell 7 does not.
+
+Until 2026-12-19 the Windows install started `helio` through a command file, `helio.cmd`, which had cmd.exe read every word again even when you used no shell. Installing over it removes it. `--back` to such a version brings it back and says so.
+
+The store is a folder named `Heliograph-signals` beside the checkout (`~/impossible/Heliograph-signals` for `~/impossible/Heliograph`), and `--store` chooses another. On WSL the installed wrapper sets `HELIO_STORE` to it unless that is already set. On Windows `helio.exe` reads it from `helio.store`, the file the installer writes beside it, when a call names no store. A call can say `HELIO_STORE` or `--store <folder>` itself: `--store` wins over `HELIO_STORE`, and `HELIO_STORE` wins over `HELIO_DEFAULT_STORE`, which wins over `HELIO_DEFAULT_STORE_HEX`, which wins over `helio.store`. (`HELIO_DEFAULT_STORE`, and its UTF-8 bytes as hex digits in `HELIO_DEFAULT_STORE_HEX`, are what an installer's launcher set before `helio.store`.)
 
 To build and test without installing, run `python SDK/tools/app_build.py Heliograph` (or `python3` in WSL). It installs the pinned toolchain once per machine, builds with the SDK commit in [`sdk.json`](sdk.json), also when the SDK has moved on, and runs the tests. From WSL it makes `helio.exe` for Windows and `linux/helio` for WSL in `build/linux`; on Windows it makes `helio.exe` in `build/windows`.
 

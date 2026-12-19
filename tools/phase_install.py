@@ -587,7 +587,7 @@ def _probe_win_state(
         "dest = (win_to or mod.default_win_to_dir()).resolve()\n"
         "manifest = mod.read_win_manifest(dest) if dest.is_dir() else None\n"
         "st_code, st_lines = mod.win_status(win_to=win_to, reg_key=reg_key)\n"
-        "exe_p = dest / mod.WIN_BIN_SUBDIR / mod.WIN_EXE_NAME\n"
+        "exe_p = mod.live_program(dest, manifest)\n"
         "exe_sha = mod.sha256_file(exe_p) if exe_p.is_file() else ''\n"
         "marker_tx = mod.read_win_phase_marker_tx(dest) if dest.is_dir() else None\n"
         "print(json.dumps({'dest': str(dest), 'manifest': manifest, 'status_code': st_code, "

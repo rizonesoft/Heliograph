@@ -1722,3 +1722,23 @@ p_result p_dir_list(p_dir *dir, bool (*each)(void *user, const char *name), void
 p_result p_dir_list_times(p_dir *dir, bool (*each)(void *user, const char *name, uint64_t mtime_us), void *user) { return p_list_times(dir->path, each, user); }
 
 const char *p_host(void) { return "windows"; }
+
+p_result p_beside_program(const char *name, char **path_out) {
+    *path_out = NULL;
+    size_t room = 512, extra = im_length(name) + 1;
+    for (;;) {
+        wchar_t *wide = p_alloc((room + extra) * sizeof *wide);
+        if (!wide) return P_FAILED;
+        DWORD got = GetModuleFileNameW(NULL, wide, (DWORD)room);
+        if (!got || (got == room && room >= 32768)) return p_free(wide), P_FAILED;
+        if (got == room) { /* cut short */
+            p_free(wide), room *= 2;
+            continue;
+        }
+        while (got && wide[got - 1] != L'\\' && wide[got - 1] != L'/') got--;
+        for (size_t i = 0; i < extra; i++) wide[got + i] = (wchar_t)(unsigned char)name[i]; /* a name of ours, in ASCII */
+        *path_out = utf8_alloc(wide);
+        p_free(wide);
+        return *path_out ? P_OK : P_FAILED;
+    }
+}

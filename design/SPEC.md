@@ -98,7 +98,7 @@ The wiring versions in the fixture (`v2`, `v3`) are sample values. The console s
 ## Data and truth
 
 - The console reads the store only through `helio` with `--json`, and wires folders only through `helio setup`. It never reads or writes a store file or a wiring file itself, so the engine stays the one owner of the store format, the one-taker rule, the unread rules and the wiring templates.
-- It runs `bin\helio.exe` of the Windows install directly with an argument list and the store the install names, from a neutral working folder with `HELIO_AS` and `HELIO_SESSION` cleared for operator reads.
+- It runs `helio.exe` of the Windows install (`%LOCALAPPDATA%\Heliograph`) directly with an argument list and no shell, and the store that `helio.store` beside it names, from a neutral working folder with `HELIO_AS` and `HELIO_SESSION` cleared for operator reads.
 - Counts, unread marks, SILENT and job states are taken from the latest read and never counted up inside the console.
 - Refresh: a folder watcher on the store is a hint only (a read 250 ms after a change); every 2 s the console reads `helio lanes` and the change feed from its cursor (which overlaps the previous read, every change upserted by its identity); every 60 s it reads everything and replaces what it shows. Session liveness comes from the engine.
 - Freshness: the store card says `Store OK, checked <time>`. When a read fails (exit 3, a held folder, helio missing), it says `Stale since <time>, retrying` in `silent`, the badges turn grey, and nothing shows a number the console cannot stand behind.
