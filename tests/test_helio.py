@@ -18728,7 +18728,7 @@ class Setup(Base):
             self.skipTest("WSL UNC path check: Windows")
         if os.environ.get("GITHUB_ACTIONS") == "true":
             self.skipTest("WSL UNC path check: no WSL distro on GitHub Actions runner")
-        rw = subprocess.run(["wsl.exe", "-l", "-q"], capture_output=True, timeout=10)
+        rw = run_group(["wsl.exe", "-l", "-q"], timeout=10)
         self.assertEqual(rw.returncode, 0, f"wsl.exe -l -q failed: {rw.stdout!r} {rw.stderr!r}")
         raw = rw.stdout
         txt = raw.decode("utf-16-le", errors="ignore") if b"\x00" in raw else raw.decode("utf-8", errors="ignore")
