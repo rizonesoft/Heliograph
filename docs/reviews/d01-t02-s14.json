@@ -1,0 +1,96 @@
+{
+  "ref": "D01 T02 \u00a714",
+  "title": "Unbounded zero-padded wiring token",
+  "implementation_sha": "c762014c1e49c708284941c4a1ac2e8b8ad97652",
+  "date": "2026-12-19",
+  "reviews": [
+    {
+      "round": 1,
+      "report": "docs/reviews/01-heliograph/D01-T02-s14.md",
+      "verdict": "fixed",
+      "writer_model": "gemini-4-neon-medium"
+    }
+  ],
+  "checks": [
+    "WSL app_build.py . (066e537): Ran 405 tests in 1071.290s OK (skipped=44); Windows prove.py . (066e537): Ran 405 tests in 1297.741s OK (skipped=51), proved on Windows: Heliograph 066e537; CI build.yml green (run-50440679473)"
+  ],
+  "completion": {
+    "report": "docs/reviews/01-heliograph/D01-T02-s14.md",
+    "verdict": "completed",
+    "candidate": "066e537b038856aee2045fe7d707b67dbb16c1e1",
+    "reviewer": "astra",
+    "model": "gpt-6.3-astra",
+    "filed": [],
+    "writer_model": "gemini-4-neon-medium"
+  },
+  "rounds_spent": 1,
+  "round_cap": 33,
+  "plan": {
+    "report": "docs/reviews/01-heliograph/D01-T02-s14.md",
+    "candidate": "84b7bdc92f02987107445ff19318b1a6c7ba70ec",
+    "reviewer": "astra",
+    "model": "gpt-6.3-astra",
+    "effort": "medium",
+    "lenses": [
+      "plan"
+    ],
+    "writer_model": "gemini-4-neon-medium"
+  },
+  "schedule_sha": "84b7bdc92f02987107445ff19318b1a6c7ba70ec",
+  "schedule": {
+    "policy": "three-pass",
+    "pass_cap": 33,
+    "blocking": [
+      "P1",
+      "P2"
+    ],
+    "finding_classes": true,
+    "recurrence_cap": 3,
+    "replan_cap": 2,
+    "threat_model": true,
+    "plan": {
+      "effort": "medium",
+      "lenses": [
+        "plan"
+      ]
+    },
+    "rounds": [
+      {
+        "effort": "medium",
+        "lenses": [
+          "adversarial",
+          "integration",
+          "source-defect",
+          "consistency",
+          "quality",
+          "optimization",
+          "design"
+        ]
+      }
+    ],
+    "completion": {
+      "effort": "low",
+      "lenses": [
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "reconciliation": {
+      "effort": "low",
+      "lenses": [
+        "adversarial",
+        "integration",
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "lenses": {
+      "thread-safety": "Which state is reached from two threads (UI, worker, callback, timer) without one lock or atomic owning it, and which lock order, wait, cancellation or teardown can deadlock or run after its owner is gone?",
+      "memory-safety": "Which pointer, reference, view, handle or iterator can outlive what it refers to, and which size, index or cast is trusted unchecked?"
+    }
+  },
+  "passes_spent": 3,
+  "pass_cap": 33,
+  "writer_model": "gemini-4-neon-medium",
+  "reconciliations": []
+}

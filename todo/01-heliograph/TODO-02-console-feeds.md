@@ -54,7 +54,7 @@ title: "TODO-02 -- Console feeds and setup in the engine"
 | 11 | §11 | Setup that adds missing wiring | §10 | [ ] |
 | 12 | §12 | Setup upgrade of old wiring | §11 | [ ] |
 | 13 | §13 | Feeds and setup docs reconciled | §4, §6, §12 | [ ] |
-| 14 | §14 | Unbounded zero-padded wiring token | §2 | [ ] |
+| 14 | §14 | Unbounded zero-padded wiring token | §2 | [x] |
 | 15 | §15 | Inbox and hook: open requests first | -- | [x] |
 
 ## 1. Program and wiring version command
@@ -413,6 +413,9 @@ Completion review of `D01 T02 §2` (`docs/reviews/01-heliograph/D01-T02-s2.md`) 
 - [x] Commit: `place: parse wiring without 31-digit token cap`
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0, and `Places.test_wiring_line_is_read` fails when `wiring:` goes back through a fixed-width `take_word` buffer.
+
+> **Verified:** 2026-12-19 | §14 | c762014c1e49c708284941c4a1ac2e8b8ad97652
+> **Review:** `docs/reviews/d01-t02-s14.json`
 
 ## 15. Inbox and hook: open requests first
 

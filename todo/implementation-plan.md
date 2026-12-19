@@ -91,7 +91,7 @@ Sections: 11 | Checklist items: 59
 | [x]    | D01 T02 §7  | JSON reader with its own check program                   | none  | 5     |
 | [x]    | D01 T02 §8  | Wiring templates and point classifier                    | none  | 5     |
 | [x]    | D01 T02 §9  | Setup check of a folder                                  | none  | 5     |
-| [ ]    | D01 T02 §14 | Unbounded zero-padded wiring token                       | none  | 3     |
+| [x]    | D01 T02 §14 | Unbounded zero-padded wiring token                       | none  | 3     |
 | [x]    | D01 T02 §15 | Inbox and hook: open requests first                      | none  | 5     |
 
 ### Phase 5: Setup writes in the engine
@@ -172,6 +172,6 @@ Sections: 1 | Checklist items: 3
 | ------ | ----------- | ------------------------------------- | -------- | ----- |
 | [ ]    | D02 T01 §15 | Operator check of drag, snap and tray | operator | 3     |
 
-Progress: 52/103 verified sections, 3 ready to run now.
+Progress: 53/103 verified sections, 2 ready to run now.
 
 Checklist: 331/558 items completed (includes Commit items).
