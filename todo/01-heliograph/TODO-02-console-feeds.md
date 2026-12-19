@@ -56,7 +56,7 @@ title: "TODO-02 -- Console feeds and setup in the engine"
 | 13 | §13 | Feeds and setup docs reconciled | §4, §6, §12 | [ ] |
 | 14 | §14 | Unbounded zero-padded wiring token | §2 | [x] |
 | 15 | §15 | Inbox and hook: open requests first | -- | [x] |
-| 16 | §16 | Blocking inbox wait and session delivery ack | §15 | [ ] |
+| 16 | §16 | Blocking inbox wait and session delivery ack | §15 | [x] |
 | 17 | §17 | Claude Code mod: wake on new work and message pane | §16 | [ ] |
 | 18 | §18 | Job taken over from an ended session of the same lane | -- | [ ] |
 | 19 | §19 | Windows launcher that does not run its arguments | -- | [ ] |
@@ -508,9 +508,12 @@ Today waking an open Claude window on new Heliograph work requires a 20-second P
 - [x] Carry a hold or damage out of the wait: a read that met a held file or folder and has no rows to give is tried again on the next look, and ends the wait with exit 3 and the held notice after 15 in a row or when the timeout comes first; rows that could be read are given at once beside a held or damaged one, with exit 3; damage without rows ends the wait with exit 3. Done when: `InboxWait.test_wait_damage_and_holds` gets exit 3 with the readable row beside a damaged post, exit 3 for a store folder that is gone, and on Windows a wait that outlives a 5 second exclusive hold on a post and then returns its row, and exit 3 at the timeout of a wait whose post stays held. Cheaper substitute: treating an unreadable store as an empty inbox.
 - [x] Count the new option and signatures everywhere options are read: `--timeout` among the valued options of `parse`, `json_flag` and `command_word`, `reply_key_for` and the structured lists, `--since` refused as "only for feed and wait" and `--timeout` as "only for wait", and `<ids>` and `<seconds>` with a session in `DocsMatchProgram.run_signature`. Done when: the existing `feed` tests pass with the new wording and `test_wait_refusals` covers `--timeout` on another command, without a value and not a number. Cheaper substitute: leaving the new commands out of `DocsMatchProgram`.
 - [x] Update `help_tail` and `commands[]` in `engine/helio.c`, the command and option tables of `README.md` and the Commands block of `docs/specs/2026-11-23-heliograph-design.md` with both commands, `--since` for `wait`, `--timeout`, the delivery rule and the `given/` folder. Done when: `DocsMatchProgram` passes on WSL and Windows. Cheaper substitute: none.
-- [ ] Commit: `inbox: blocking wait and explicit session delivery ack`
+- [x] Commit: `inbox: blocking wait and explicit session delivery ack`
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` and `python3 ../SDK/tools/prove.py .` exit 0, and `InboxWait` fails if `helio wait` records what it returns before `helio given`, writes a session heartbeat, or if `helio hook claude` repeats an acknowledged row.
+
+> **Verified:** 2026-12-19 | §16 | 4ebccb441d1dc0cd179c5dbbe880d0cde2d8378f
+> **Review:** `docs/reviews/d01-t02-s16.json`
 
 ## 17. Claude Code mod: wake on new work and message pane
 
@@ -555,7 +558,7 @@ A small Claude Code plugin in `mods/heliograph/` (`claude --plugin-dir mods/heli
 - [x] Start over at `/clear` (`classic.SessionStart` with `source: clear`) and keep the window's start time over a reload. Done when: tests see the old wait ended, the new one ask from the time of `/clear` as the new session, the same ID recorded for that session, one start time over a reload and another for another process. Cheaper substitute: none.
 - [x] Write `mods/heliograph/README.md`, the repository's `.claude-plugin/marketplace.json`, and a paragraph in `README.md`. Done when: `claude plugin validate .` passes for the marketplace and `DocsMatchProgram` still passes. Cheaper substitute: none.
 - [x] Run the mod in a real Claude window in WSL with a scratch store and the project's hook. Done when: the run file quotes the calls of two wakes, Take, Done with an answer, Refuse and Answer, a job released and told again as `open@2`, `/clear`, the store's state after each, a folder without a lane, an unattended window, and no wait left after the window closed. Cheaper substitute: the test kit alone.
-- [ ] Run it in a real Claude window on Windows with the installed `helio`. Done when: the run file quotes a wake, its record, a Take, an answer read back whole with `" & whoami & "` in it, and no `helio.exe wait` left after the window closed. Cheaper substitute: the WSL run alone.
+- [x] Run it in a real Claude window on Windows with the installed `helio`. Done when: the run file quotes a wake, its record, a Take, an answer read back whole with `" & whoami & "` in it, and no `helio.exe wait` left after the window closed. Cheaper substitute: the WSL run alone.
 - [ ] Commit: `mod: Claude Code waking and message pane plugin`
 
 **Test checkpoint:** `claude plugin validate mods/heliograph`, `claude plugin validate .`, `claude plugin test mods/heliograph`, `tsc -p mods/heliograph --noEmit` and `python3 ../SDK/tools/app_build.py .` exit 0, the run file holds both real-window runs, and nothing in `helio`, Codex or Antigravity depends on the mod.

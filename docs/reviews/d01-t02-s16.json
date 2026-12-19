@@ -1,0 +1,104 @@
+{
+  "ref": "D01 T02 \u00a716",
+  "title": "Blocking inbox wait and session delivery ack",
+  "implementation_sha": "4ebccb441d1dc0cd179c5dbbe880d0cde2d8378f",
+  "date": "2026-12-19",
+  "reviews": [
+    {
+      "round": 1,
+      "report": "docs/reviews/01-heliograph/D01-T02-s16.md",
+      "verdict": "fixed",
+      "writer_model": "claude-opus-5-5"
+    }
+  ],
+  "checks": [
+    "python3 ../SDK/tools/app_build.py . on 4ebccb4 -> app rc 0, OK (skipped=45)",
+    "CI build.yml on 4ebccb4 -> success, ubuntu-latest Ran 426 tests OK, windows-latest Ran 433 tests OK",
+    "python3 ../SDK/tools/prove.py . on 462439e (4ebccb4 plus the review record) -> Ran 433 tests in 1522.038s OK (skipped=52), proved on Windows: Heliograph 462439e"
+  ],
+  "completion": {
+    "report": "docs/reviews/01-heliograph/D01-T02-s16.md",
+    "verdict": "reconciled",
+    "candidate": "4ebccb441d1dc0cd179c5dbbe880d0cde2d8378f",
+    "reviewer": "astra",
+    "model": "gpt-6.3-astra",
+    "filed": [],
+    "writer_model": "claude-opus-5-5"
+  },
+  "rounds_spent": 1,
+  "round_cap": 33,
+  "plan": {
+    "report": "docs/reviews/01-heliograph/D01-T02-s16.md",
+    "candidate": "97d6a2e623a89c7534c912a4c32adb58e908d0f6",
+    "reviewer": "astra",
+    "model": "gpt-6.3-astra",
+    "effort": "medium",
+    "lenses": [
+      "plan"
+    ],
+    "writer_model": "claude-opus-5-5"
+  },
+  "schedule_sha": "97d6a2e623a89c7534c912a4c32adb58e908d0f6",
+  "schedule": {
+    "policy": "three-pass",
+    "pass_cap": 33,
+    "blocking": [
+      "P1",
+      "P2"
+    ],
+    "finding_classes": true,
+    "recurrence_cap": 3,
+    "replan_cap": 2,
+    "threat_model": true,
+    "plan": {
+      "effort": "medium",
+      "lenses": [
+        "plan"
+      ]
+    },
+    "rounds": [
+      {
+        "effort": "medium",
+        "lenses": [
+          "adversarial",
+          "integration",
+          "source-defect",
+          "consistency",
+          "quality",
+          "optimization",
+          "design"
+        ]
+      }
+    ],
+    "completion": {
+      "effort": "low",
+      "lenses": [
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "reconciliation": {
+      "effort": "low",
+      "lenses": [
+        "adversarial",
+        "integration",
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "lenses": {
+      "thread-safety": "Which state is reached from two threads (UI, worker, callback, timer) without one lock or atomic owning it, and which lock order, wait, cancellation or teardown can deadlock or run after its owner is gone?",
+      "memory-safety": "Which pointer, reference, view, handle or iterator can outlive what it refers to, and which size, index or cast is trusted unchecked?"
+    }
+  },
+  "passes_spent": 4,
+  "pass_cap": 33,
+  "writer_model": "claude-opus-5-5",
+  "reconciliations": [
+    {
+      "run": "2026-12-19T14:00:25Z",
+      "candidate": "4ebccb441d1dc0cd179c5dbbe880d0cde2d8378f",
+      "writer_model": "claude-opus-5-5"
+    }
+  ]
+}
