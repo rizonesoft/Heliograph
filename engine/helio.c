@@ -3127,7 +3127,16 @@ static int setup_add_command(const options *o) {
                                    o->repository_flag ? o->repository_word : NULL,
                                    agents, &r, &why);
     if (sr != S_OK) {
-        if (reply.on && (r.written_count > 0 || r.left_count > 0)) emit_setup_add_json_fields(&r);
+        if (reply.on) {
+            if (r.written_count > 0 || r.left_count > 0) emit_setup_add_json_fields(&r);
+        } else if (r.written_count > 0 || r.left_count > 0) {
+            text out = {0};
+            for (size_t i = 0; i < r.written_count; i++)
+                add(&out, "written: "), add(&out, r.written[i].file), add(&out, " ("), add(&out, r.written[i].how), add(&out, ")\n");
+            for (size_t i = 0; i < r.left_count; i++)
+                add(&out, "left: "), add(&out, r.left[i].file), add(&out, " ("), add(&out, r.left[i].why), add(&out, ")\n");
+            print(&out);
+        }
         if (sr == S_REFUSED) return fail(why ? why : "setup refused", 2);
         if (held_now() || r.published_unflushed) reply.damaged = true;
         return fail(why ? why : "setup failed", 3);
@@ -3463,7 +3472,7 @@ static int run(options *o, void (*pause)(void *user, const char *stage), void *p
 
 /* True when --json is one of the call's words, not the value of an option that takes one. */
 static bool json_flag(int count, char **args) {
-    static const char *const valued[] = {"--as", "--session", "--for-session", "--key", "--due", "--about", "--store", "--kind", "--lane", "--since"};
+    static const char *const valued[] = {"--as", "--session", "--for-session", "--key", "--due", "--about", "--store", "--kind", "--lane", "--since", "--project", "--repository", "--agents"};
     for (int i = 1; i < count; i++) {
         bool takes = false;
         for (size_t k = 0; k < sizeof valued / sizeof *valued; k++) takes = takes || same(args[i], valued[k]);
@@ -3477,7 +3486,7 @@ static bool json_flag(int count, char **args) {
 /* The command word of a call, found before the words are read in full, so that a refusal while reading them already
    has the command's shape: the first word that is not an option or an option's value ("inbox" when there is none). */
 static const char *command_word(int count, char **args) {
-    static const char *const valued[] = {"--as", "--session", "--for-session", "--key", "--due", "--about", "--store", "--kind", "--lane", "--since"};
+    static const char *const valued[] = {"--as", "--session", "--for-session", "--key", "--due", "--about", "--store", "--kind", "--lane", "--since", "--project", "--repository", "--agents"};
     for (int i = 1; i < count; i++) {
         bool takes = false;
         for (size_t k = 0; k < sizeof valued / sizeof *valued; k++) takes = takes || same(args[i], valued[k]);

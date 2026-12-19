@@ -4326,7 +4326,7 @@ static bool bytes_eq_n(const char *a, const char *b, size_t n) {
 }
 
 static bool conf_has_conflicting_identity_keys(const char *data, size_t length) {
-    size_t proj_n = 0, lane_n = 0, repo_n = 0, wiring_n = 0;
+    size_t proj_n = 0, lane_n = 0, repo_n = 0;
     size_t i = 0;
     while (i < length) {
         size_t start = i;
@@ -4341,9 +4341,8 @@ static bool conf_has_conflicting_identity_keys(const char *data, size_t length) 
         if (n >= 8 && bytes_eq_n(data + s, "project:", 8)) proj_n++;
         else if (n >= 5 && bytes_eq_n(data + s, "lane:", 5)) lane_n++;
         else if (n >= 11 && bytes_eq_n(data + s, "repository:", 11)) repo_n++;
-        else if (n >= 7 && bytes_eq_n(data + s, "wiring:", 7)) wiring_n++;
     }
-    return proj_n > 1 || lane_n > 1 || repo_n > 1 || wiring_n > 1;
+    return proj_n > 1 || lane_n > 1 || repo_n > 1;
 }
 
 static char *dup_cstr_n(const char *s, size_t n) {
@@ -4419,11 +4418,11 @@ static json_node *build_canonical_hook_wrapper(void) {
         json_tree_free(to_val); json_tree_free(inner); json_tree_free(wrap);
         return NULL;
     }
-    if (!jobj_append(entry, "type", t_val)) { json_tree_free(t_val); goto fail; }
+    if (!jobj_append(entry, "type", t_val)) goto fail;
     t_val = NULL;
-    if (!jobj_append(entry, "command", c_val)) { json_tree_free(c_val); goto fail; }
+    if (!jobj_append(entry, "command", c_val)) goto fail;
     c_val = NULL;
-    if (!jobj_append(entry, "timeout", to_val)) { json_tree_free(to_val); goto fail; }
+    if (!jobj_append(entry, "timeout", to_val)) goto fail;
     to_val = NULL;
     if (!jarr_append(inner, entry)) goto fail;
     entry = NULL;
@@ -4514,10 +4513,11 @@ static bool validate_settings_shape(const json_node *root, char *err, size_t err
                     }
                 }
             }
-            if (inner_hooks_n > 1) {
+            if (inner_hooks_n != 1) {
                 text t = {0};
-                add(&t, ".claude/settings.json hooks."), add(&t, events[e]), add(&t, " entry has duplicate hooks keys");
-                copy_str(err, err_cap, !t.failed && t.data ? t.data : ".claude/settings.json entry has duplicate hooks keys");
+                add(&t, ".claude/settings.json hooks."), add(&t, events[e]),
+                add(&t, inner_hooks_n == 0 ? " entry is missing hooks array" : " entry has duplicate hooks keys");
+                copy_str(err, err_cap, !t.failed && t.data ? t.data : ".claude/settings.json entry has invalid hooks");
                 text_free(&t);
                 return false;
             }
@@ -4535,9 +4535,12 @@ static bool is_operative_h2_heading(const char *line, size_t n) {
 }
 
 /* Inserts AGENTS_RULE_V12 into existing AGENTS.md under the first operative ## heading (outside
-   fenced code blocks and HTML comments), or appends a ## Messages section when no operative ## heading exists. */
-static bool merge_agents_md(const char *data, size_t length, text *out) {
+   fenced code blocks and HTML comments), or appends a ## Messages section when no operative ## heading exists.
+   Sets *unclosed_block = true and returns false when EOF is reached inside an unclosed fence or HTML comment
+   without an earlier operative ## heading. */
+static bool merge_agents_md(const char *data, size_t length, text *out, bool *unclosed_block) {
     *out = (text){0};
+    if (unclosed_block) *unclosed_block = false;
     bool use_crlf = false;
     for (size_t i = 0; i + 1 < length; i++) {
         if (data[i] == '\r' && data[i + 1] == '\n') { use_crlf = true; break; }
@@ -4593,14 +4596,24 @@ static bool merge_agents_md(const char *data, size_t length, text *out) {
                               (data[next_pos] == '\r' && next_pos + 1 < length && data[next_pos + 1] == '\n')));
         if (!next_is_blank) add(out, nl);
         else {
-            /* Consume the existing blank line so the rule sits right below it. */
             if (data[next_pos] == '\r') next_pos++;
             if (next_pos < length && data[next_pos] == '\n') next_pos++;
             add(out, nl);
         }
         add(out, AGENTS_RULE_V12), add(out, nl);
-        if (next_pos < length) add_bytes(out, data + next_pos, length - next_pos);
+        if (next_pos < length) {
+            /* Always separate the inserted list item from following prose with a blank line so CommonMark
+               never absorbs the following paragraph as a lazy continuation line of the rule. */
+            bool rem_starts_blank = (data[next_pos] == '\n' ||
+                                     (data[next_pos] == '\r' && next_pos + 1 < length && data[next_pos + 1] == '\n'));
+            if (!rem_starts_blank) add(out, nl);
+            add_bytes(out, data + next_pos, length - next_pos);
+        }
     } else {
+        if (fence_ch || html_kind) {
+            if (unclosed_block) *unclosed_block = true;
+            return false;
+        }
         add_bytes(out, data, length);
         if (length > 0 && data[length - 1] != '\n') add(out, nl);
         if (length > 0) add(out, nl);
@@ -4616,6 +4629,8 @@ typedef struct {
     char settings_expected_hash[65];
     bool check_agents;
     char agents_expected_hash[65];
+    bool check_conf;
+    char conf_expected_hash[65];
 } stamp_prepublish_ctx;
 
 static bool verify_file_matches_hash(const char *folder, const char *rel, const char expected[65],
@@ -4686,6 +4701,8 @@ static bool verify_file_matches_hash(const char *folder, const char *rel, const 
 
 static bool verify_required_wiring_before_stamp(void *user, s_result *st_out, char *msg_out, size_t msg_cap) {
     stamp_prepublish_ctx *ctx = (stamp_prepublish_ctx *)user;
+    if (ctx->check_conf && !verify_file_matches_hash(ctx->folder, "helio.conf", ctx->conf_expected_hash, st_out, msg_out, msg_cap))
+        return false;
     if (ctx->check_settings && !verify_file_matches_hash(ctx->folder, ".claude/settings.json", ctx->settings_expected_hash, st_out, msg_out, msg_cap))
         return false;
     if (ctx->check_agents && !verify_file_matches_hash(ctx->folder, "AGENTS.md", ctx->agents_expected_hash, st_out, msg_out, msg_cap))
@@ -4727,7 +4744,8 @@ s_result wiring_setup_add(const char *folder, const char *project, const char *l
     bool write_conf = false;
     char settings_orig_hash[65] = {0}, settings_expected_hash[65] = {0};
     char agents_orig_hash[65] = {0}, agents_expected_hash[65] = {0};
-    bool has_settings_expected = false, has_agents_expected = false;
+    char conf_orig_hash[65] = {0};
+    bool has_settings_expected = false, has_agents_expected = false, has_conf_existing = false;
     s_result res = S_OK;
 
     /* 1. Containment checks for all targeted paths before any read/write. */
@@ -4773,16 +4791,23 @@ s_result wiring_setup_add(const char *folder, const char *project, const char *l
             }
             if (conf_has_conflicting_identity_keys(cdata, clen)) {
                 p_free(cdata);
-                res = setup_fail(out, why, S_REFUSED, NULL, "helio.conf has conflicting identity or wiring fields");
+                res = setup_fail(out, why, S_REFUSED, NULL, "helio.conf has conflicting identity fields");
                 goto cleanup_preflight;
             }
+            if (!wiring_hash_bytes(cdata, clen, conf_orig_hash)) {
+                p_free(cdata);
+                res = setup_fail(out, why, S_DAMAGED, NULL, "out of memory");
+                goto cleanup_preflight;
+            }
+            has_conf_existing = true;
             place pl = {0};
             const char *pwhy = NULL;
             s_result pr = place_parse_conf(&pl, cdata, clen, &pwhy);
             p_free(cdata);
             if (pr != S_OK || pl.wiring_conflict) {
+                const char *err_msg = (pwhy && *pwhy) ? pwhy : (pl.wiring_conflict ? "helio.conf has conflicting wiring lines" : "helio.conf is invalid");
+                res = setup_fail(out, why, S_REFUSED, NULL, err_msg);
                 place_close(&pl);
-                res = setup_fail(out, why, S_REFUSED, NULL, pwhy ? pwhy : "helio.conf is invalid");
                 goto cleanup_preflight;
             }
             if (!same(pl.project, project) || !same(pl.lane, lane)) {
@@ -5022,10 +5047,22 @@ s_result wiring_setup_add(const char *folder, const char *project, const char *l
                 memcpy(agents_expected_hash, agents_orig_hash, 65);
                 has_agents_expected = true;
             } else if (apt.state == WIRING_MISSING) {
-                bool merged_ok = merge_agents_md(adata, alen, &agents_new);
+                bool unclosed = false;
+                bool merged_ok = merge_agents_md(adata, alen, &agents_new, &unclosed);
                 p_free(adata);
+                if (unclosed) {
+                    res = setup_fail(out, why, S_REFUSED, NULL, "AGENTS.md ends inside an unclosed code fence or HTML comment");
+                    goto cleanup_preflight;
+                }
                 if (!merged_ok || agents_new.length > WIRING_REF_MAX_BYTES) {
                     res = setup_fail(out, why, S_REFUSED, NULL, "AGENTS.md merged output exceeds size limit");
+                    goto cleanup_preflight;
+                }
+                wiring_point verify_pt = {0};
+                const char *vwhy = NULL;
+                if (classify_agents_bytes(agents_new.data, agents_new.length, &verify_pt, &vwhy) != S_OK ||
+                    verify_pt.state != WIRING_CURRENT) {
+                    res = setup_fail(out, why, S_REFUSED, NULL, "AGENTS.md merged output did not classify as current");
                     goto cleanup_preflight;
                 }
                 if (!wiring_hash_bytes(agents_new.data, agents_new.length, agents_expected_hash)) {
@@ -5073,6 +5110,11 @@ cleanup_preflight:
 #endif
 
     if (write_settings) {
+        stamp_prepublish_ctx sctx = {
+            .folder = folder,
+            .check_conf = has_conf_existing,
+        };
+        if (has_conf_existing) memcpy(sctx.conf_expected_hash, conf_orig_hash, 65);
         bool published = false;
 #ifdef HELIO_TEST_HOOKS
         if (wiring_fail_flush_on_write == writes_done + 1) plat_fail_write_flush = 1;
@@ -5080,7 +5122,8 @@ cleanup_preflight:
         s_result wr = wiring_replace_ex(folder, ".claude/settings.json",
                                         settings_existed ? settings_orig_hash : NULL,
                                         settings_new.data, settings_new.length,
-                                        NULL, NULL, &published,
+                                        has_conf_existing ? verify_required_wiring_before_stamp : NULL,
+                                        has_conf_existing ? &sctx : NULL, &published,
                                         out ? out->err : NULL, out ? sizeof out->err : 0, why);
 #ifdef HELIO_TEST_HOOKS
         if (wiring_fail_flush_on_write == writes_done + 1) plat_fail_write_flush = 0;
@@ -5101,6 +5144,14 @@ cleanup_preflight:
     }
 
     if (write_agents) {
+        stamp_prepublish_ctx sctx = {
+            .folder = folder,
+            .check_settings = has_settings_expected,
+            .check_conf = has_conf_existing,
+        };
+        if (has_settings_expected) memcpy(sctx.settings_expected_hash, settings_expected_hash, 65);
+        if (has_conf_existing) memcpy(sctx.conf_expected_hash, conf_orig_hash, 65);
+        bool need_xcheck = has_settings_expected || has_conf_existing;
         bool published = false;
 #ifdef HELIO_TEST_HOOKS
         if (wiring_fail_flush_on_write == writes_done + 1) plat_fail_write_flush = 1;
@@ -5108,7 +5159,8 @@ cleanup_preflight:
         s_result wr = wiring_replace_ex(folder, "AGENTS.md",
                                         agents_existed ? agents_orig_hash : NULL,
                                         agents_new.data, agents_new.length,
-                                        NULL, NULL, &published,
+                                        need_xcheck ? verify_required_wiring_before_stamp : NULL,
+                                        need_xcheck ? &sctx : NULL, &published,
                                         out ? out->err : NULL, out ? sizeof out->err : 0, why);
 #ifdef HELIO_TEST_HOOKS
         if (wiring_fail_flush_on_write == writes_done + 1) plat_fail_write_flush = 0;
