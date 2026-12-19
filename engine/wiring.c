@@ -4630,6 +4630,7 @@ typedef struct {
     bool check_agents;
     char agents_expected_hash[65];
     bool check_conf;
+    bool check_conf_absent;
     char conf_expected_hash[65];
 } stamp_prepublish_ctx;
 
@@ -4699,9 +4700,34 @@ static bool verify_file_matches_hash(const char *folder, const char *rel, const 
     return true;
 }
 
+static bool verify_conf_still_absent(const char *folder, s_result *st_out, char *msg_out, size_t msg_cap) {
+    p_dir *root = NULL;
+    if (p_dir_open_root(folder, &root) != P_OK) {
+        *st_out = S_REFUSED;
+        copy_str(msg_out, msg_cap, "folder is no longer accessible; nothing was written");
+        return false;
+    }
+    p_entry_kind k = P_ENTRY_MISSING;
+    p_result kr = p_dir_entry_kind(root, "helio.conf", &k);
+    p_dir_close(root);
+    if (kr != P_OK) {
+        *st_out = S_DAMAGED;
+        copy_str(msg_out, msg_cap, "cannot inspect helio.conf");
+        return false;
+    }
+    if (k != P_ENTRY_MISSING) {
+        *st_out = S_REFUSED;
+        copy_str(msg_out, msg_cap, "helio.conf changed while setup was running; nothing was written");
+        return false;
+    }
+    return true;
+}
+
 static bool verify_required_wiring_before_stamp(void *user, s_result *st_out, char *msg_out, size_t msg_cap) {
     stamp_prepublish_ctx *ctx = (stamp_prepublish_ctx *)user;
     if (ctx->check_conf && !verify_file_matches_hash(ctx->folder, "helio.conf", ctx->conf_expected_hash, st_out, msg_out, msg_cap))
+        return false;
+    if (ctx->check_conf_absent && !verify_conf_still_absent(ctx->folder, st_out, msg_out, msg_cap))
         return false;
     if (ctx->check_settings && !verify_file_matches_hash(ctx->folder, ".claude/settings.json", ctx->settings_expected_hash, st_out, msg_out, msg_cap))
         return false;
@@ -5113,6 +5139,7 @@ cleanup_preflight:
         stamp_prepublish_ctx sctx = {
             .folder = folder,
             .check_conf = has_conf_existing,
+            .check_conf_absent = !has_conf_existing,
         };
         if (has_conf_existing) memcpy(sctx.conf_expected_hash, conf_orig_hash, 65);
         bool published = false;
@@ -5122,8 +5149,7 @@ cleanup_preflight:
         s_result wr = wiring_replace_ex(folder, ".claude/settings.json",
                                         settings_existed ? settings_orig_hash : NULL,
                                         settings_new.data, settings_new.length,
-                                        has_conf_existing ? verify_required_wiring_before_stamp : NULL,
-                                        has_conf_existing ? &sctx : NULL, &published,
+                                        verify_required_wiring_before_stamp, &sctx, &published,
                                         out ? out->err : NULL, out ? sizeof out->err : 0, why);
 #ifdef HELIO_TEST_HOOKS
         if (wiring_fail_flush_on_write == writes_done + 1) plat_fail_write_flush = 0;
@@ -5148,10 +5174,10 @@ cleanup_preflight:
             .folder = folder,
             .check_settings = has_settings_expected,
             .check_conf = has_conf_existing,
+            .check_conf_absent = !has_conf_existing,
         };
         if (has_settings_expected) memcpy(sctx.settings_expected_hash, settings_expected_hash, 65);
         if (has_conf_existing) memcpy(sctx.conf_expected_hash, conf_orig_hash, 65);
-        bool need_xcheck = has_settings_expected || has_conf_existing;
         bool published = false;
 #ifdef HELIO_TEST_HOOKS
         if (wiring_fail_flush_on_write == writes_done + 1) plat_fail_write_flush = 1;
@@ -5159,8 +5185,7 @@ cleanup_preflight:
         s_result wr = wiring_replace_ex(folder, "AGENTS.md",
                                         agents_existed ? agents_orig_hash : NULL,
                                         agents_new.data, agents_new.length,
-                                        need_xcheck ? verify_required_wiring_before_stamp : NULL,
-                                        need_xcheck ? &sctx : NULL, &published,
+                                        verify_required_wiring_before_stamp, &sctx, &published,
                                         out ? out->err : NULL, out ? sizeof out->err : 0, why);
 #ifdef HELIO_TEST_HOOKS
         if (wiring_fail_flush_on_write == writes_done + 1) plat_fail_write_flush = 0;

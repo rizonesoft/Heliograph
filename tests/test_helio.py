@@ -19125,11 +19125,33 @@ class Setup(Base):
         fresh.mkdir()
         r3 = self._run_setup("setup", str(fresh), "--project", "os", "--lane", "apps", "--agents", "antigravity", "--json")
         self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
-        self.assertEqual(json.loads(r3.stdout.decode())["written"], [
-            {"file": "AGENTS.md", "how": "new"},
-            {"file": "helio.conf", "how": "new"},
-        ])
+        self.assertEqual(json.loads(r3.stdout.decode()), {
+            "written": [
+                {"file": "AGENTS.md", "how": "new"},
+                {"file": "helio.conf", "how": "new"},
+            ],
+            "left": [],
+        })
         self.assertTrue((fresh / "AGENTS.md").read_text(encoding="utf-8").startswith("# AGENTS.md\n"))
+
+        # 4. Mixed selections: claude,codex and claude,antigravity wire both Claude hooks and AGENTS.md cleanly and stay idempotent.
+        for sel in ("claude,codex", "claude,antigravity"):
+            mrepo = self.store / f"agents_mixed_{sel.replace(',', '_')}"
+            mrepo.mkdir()
+            rm = self._run_setup("setup", str(mrepo), "--project", "os", "--lane", "apps", "--agents", sel, "--json")
+            self.assertEqual(rm.returncode, 0, rm.stdout + rm.stderr)
+            self.assertEqual(json.loads(rm.stdout.decode()), {
+                "written": [
+                    {"file": ".claude/settings.json", "how": "new"},
+                    {"file": "AGENTS.md", "how": "new"},
+                    {"file": "helio.conf", "how": "new"},
+                ],
+                "left": [],
+            })
+            self.assertEqual(json.loads(self._run_setup("setup", "--check", str(mrepo), "--json").stdout.decode())["status"], "current")
+            rm2 = self._run_setup("setup", str(mrepo), "--project", "os", "--lane", "apps", "--agents", sel, "--json")
+            self.assertEqual(rm2.returncode, 0, rm2.stdout + rm2.stderr)
+            self.assertEqual(json.loads(rm2.stdout.decode()), {"written": [], "left": []})
 
     def test_interrupted_add_finishes_on_retry(self):
         # 1. Interrupt after 1st write (.claude/settings.json): unstamped (status == none), retry reaches current with zero duplicates.
@@ -19140,7 +19162,8 @@ class Setup(Base):
                                "helio", "setup", str(repo), "--project", "os", "--lane", "apps", "--json"], timeout=30)
             self.assertEqual(r_cut.returncode, 3, r_cut.stdout + r_cut.stderr)
             j_cut = json.loads(r_cut.stdout.decode())
-            self.assertEqual([w["file"] for w in j_cut["written"]], expected_first)
+            self.assertEqual(j_cut["written"], [{"file": f, "how": "new"} for f in expected_first])
+            self.assertEqual(j_cut["left"], [])
             self.assertFalse((repo / "helio.conf").exists(), "helio.conf must be written last")
             chk_mid = json.loads(self._run_setup("setup", "--check", str(repo), "--json").stdout.decode())
             self.assertEqual(chk_mid["status"], "none")
@@ -19156,7 +19179,7 @@ class Setup(Base):
             self.assertEqual(r_retry.returncode, 0, r_retry.stdout + r_retry.stderr)
             j_retry = json.loads(r_retry.stdout.decode())
             remaining = [f for f in (".claude/settings.json", "AGENTS.md", "helio.conf") if f not in expected_first]
-            self.assertEqual([w["file"] for w in j_retry["written"]], remaining)
+            self.assertEqual(j_retry, {"written": [{"file": f, "how": "new"} for f in remaining], "left": []})
             chk_done = json.loads(self._run_setup("setup", "--check", str(repo), "--json").stdout.decode())
             self.assertEqual(chk_done["status"], "current")
             self.assertEqual(chk_done["wiring"], 2)
@@ -19236,7 +19259,44 @@ class Setup(Base):
             for fn in ("paused.before-publish", "resume.before-publish"):
                 (self.store / fn).unlink(missing_ok=True)
 
-        # 3. Post-publication flush failure (P_UNFLUSHED) on write 1 stops subsequent writes and reports persisted write in both JSON and text mode.
+        # 2c. Competing helio.conf created concurrently after Claude settings and before AGENTS.md publishes: AGENTS.md refused.
+        late_conf_repo = self.store / "late_conf_race"
+        late_conf_repo.mkdir()
+        p3 = subprocess.Popen(
+            [str(RACER), "--setup-cli", "--pause", "before-publish", str(self.store), "2", "--",
+             "helio", "setup", str(late_conf_repo), "--project", "os", "--lane", "apps", "--json"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **pg_kwargs,
+        )
+        try:
+            for _ in range(200):
+                if (self.store / "paused.before-publish").exists():
+                    break
+                time.sleep(0.02)
+            self.assertTrue((self.store / "paused.before-publish").exists())
+            put(late_conf_repo / "helio.conf", "project: other\nlane: core\nwiring: 2\n")
+            put(self.store / "resume.before-publish", "go")
+            out3, err3 = p3.communicate(timeout=30)
+            self.assertEqual(p3.returncode, 2, (p3.returncode, out3, err3))
+            j3 = json.loads(out3.decode())
+            self.assertIn("helio.conf changed while setup was running", j3["error"])
+            self.assertEqual(j3["written"], [{"file": ".claude/settings.json", "how": "new"}])
+            self.assertFalse((late_conf_repo / "AGENTS.md").exists())
+            self.assertEqual((late_conf_repo / "helio.conf").read_text(encoding="utf-8"), "project: other\nlane: core\nwiring: 2\n")
+        finally:
+            if p3.poll() is None:
+                if ON_WINDOWS:
+                    run_group(["taskkill", "/T", "/F", "/PID", str(p3.pid)], timeout=10)
+                else:
+                    try:
+                        os.killpg(p3.pid, 9)
+                    except ProcessLookupError:
+                        pass
+                p3.wait(timeout=10)
+            for s in (p3.stdout, p3.stderr):
+                if s:
+                    s.close()
+            for fn in ("paused.before-publish", "resume.before-publish"):
+                (self.store / fn).unlink(missing_ok=True)
         uf1 = self.store / "unflushed_1"
         uf1.mkdir()
         r_uf1 = run_group([str(RACER), "--setup-cli", "--fail-flush-write", "1", "--",
@@ -19288,24 +19348,40 @@ class Setup(Base):
             self.assertEqual(r_held_retry.returncode, 0, r_held_retry.stdout + r_held_retry.stderr)
             self.assertEqual(json.loads(self._run_setup("setup", "--check", str(held_repo), "--json").stdout.decode())["status"], "current")
 
-        # 6. Native Windows WSL UNC add + interrupt + retry proof.
+        # 6. Native Windows WSL UNC add refusal + interrupt after 1st and 2nd writes + retry proof.
         if ON_WINDOWS and not os.environ.get("GITHUB_ACTIONS"):
             distros = run_group(["wsl.exe", "-l", "-q"], timeout=15)
             self.assertEqual(distros.returncode, 0, distros.stderr)
             names = [line.strip() for line in distros.stdout.decode("utf-16le", errors="ignore").splitlines() if line.strip()]
             self.assertTrue(names)
-            unc_root = Path(f"\\\\wsl.localhost\\{names[0]}\\tmp\\helio_setup_unc_{os.getpid()}_{time.time_ns()}")
-            unc_root.mkdir(parents=True, exist_ok=True)
+            unc_base = Path(f"\\\\wsl.localhost\\{names[0]}\\tmp\\helio_setup_unc_{os.getpid()}_{time.time_ns()}")
+            unc_base.mkdir(parents=True, exist_ok=True)
             try:
-                r_u1 = run_group([str(RACER), "--setup-cli", "--stop-after", "1", "--",
-                                  "helio", "setup", str(unc_root), "--project", "os", "--lane", "apps", "--json"], timeout=30)
-                self.assertEqual(r_u1.returncode, 3, r_u1.stdout + r_u1.stderr)
-                self.assertFalse((unc_root / "helio.conf").exists())
-                r_u2 = self._run_setup("setup", str(unc_root), "--project", "os", "--lane", "apps", "--json")
-                self.assertEqual(r_u2.returncode, 0, r_u2.stdout + r_u2.stderr)
-                self.assertEqual(json.loads(self._run_setup("setup", "--check", str(unc_root), "--json").stdout.decode())["status"], "current")
+                # 6a. UNC add-mode refusal writes nothing.
+                unc_bad = unc_base / "bad_json"
+                self._put(unc_bad / ".claude/settings.json", "{broken")
+                snap_unc_bad = self._inv(unc_bad)
+                r_ubad = self._run_setup("setup", str(unc_bad), "--project", "os", "--lane", "apps", "--json")
+                self.assertEqual(r_ubad.returncode, 2, r_ubad.stdout + r_ubad.stderr)
+                self.assertIn("not JSON", json.loads(r_ubad.stdout.decode())["error"])
+                self.assertEqual(self._inv(unc_bad), snap_unc_bad)
+
+                # 6b. UNC interruption after write 1 and after write 2 + retry reaches current without duplicates.
+                for stop_n, exp_first in ((1, [".claude/settings.json"]), (2, [".claude/settings.json", "AGENTS.md"])):
+                    unc_repo = unc_base / f"cut_{stop_n}"
+                    unc_repo.mkdir()
+                    r_u1 = run_group([str(RACER), "--setup-cli", "--stop-after", str(stop_n), "--",
+                                      "helio", "setup", str(unc_repo), "--project", "os", "--lane", "apps", "--json"], timeout=30)
+                    self.assertEqual(r_u1.returncode, 3, r_u1.stdout + r_u1.stderr)
+                    self.assertEqual(json.loads(r_u1.stdout.decode())["written"], [{"file": f, "how": "new"} for f in exp_first])
+                    self.assertFalse((unc_repo / "helio.conf").exists())
+                    r_u2 = self._run_setup("setup", str(unc_repo), "--project", "os", "--lane", "apps", "--json")
+                    self.assertEqual(r_u2.returncode, 0, r_u2.stdout + r_u2.stderr)
+                    rem = [f for f in (".claude/settings.json", "AGENTS.md", "helio.conf") if f not in exp_first]
+                    self.assertEqual(json.loads(r_u2.stdout.decode()), {"written": [{"file": f, "how": "new"} for f in rem], "left": []})
+                    self.assertEqual(json.loads(self._run_setup("setup", "--check", str(unc_repo), "--json").stdout.decode())["status"], "current")
             finally:
-                shutil.rmtree(unc_root, ignore_errors=True)
+                shutil.rmtree(unc_base, ignore_errors=True)
 
     def test_add_leaves_edited_points(self):
         repo = self.store / "edited_points_repo"
@@ -19324,9 +19400,13 @@ class Setup(Base):
         r = self._run_setup("setup", str(repo), "--project", "os", "--lane", "apps", "--json")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         j = json.loads(r.stdout.decode())
-        self.assertEqual(j["written"], [{"file": "helio.conf", "how": "new"}])
-        self.assertEqual([x["file"] for x in j["left"]], [".claude/settings.json", "AGENTS.md"])
-        self.assertTrue(all(x["why"] for x in j["left"]))
+        self.assertEqual(j, {
+            "written": [{"file": "helio.conf", "how": "new"}],
+            "left": [
+                {"file": ".claude/settings.json", "why": "edited SessionStart and UserPromptSubmit hooks"},
+                {"file": "AGENTS.md", "why": "edited rule"},
+            ],
+        })
         self.assertEqual(hashlib.sha256((repo / ".claude/settings.json").read_bytes()).hexdigest(), h_settings)
         self.assertEqual(hashlib.sha256((repo / "AGENTS.md").read_bytes()).hexdigest(), h_agents)
 
