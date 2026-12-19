@@ -19069,10 +19069,47 @@ class SetupWrites(Base):
             finally:
                 subprocess.run(["cmd", "/c", "rmdir", str(cl_junc)], capture_output=True)
 
-            # Cross-drive check on Windows (e.g. C:\ vs D:\) and UNC mismatch.
-            other_drive = "C:\\Windows" if str(repo).upper().startswith("D:") else "D:\\"
-            if Path(other_drive).exists():
-                self.assertFalse(self._contained(repo, Path(other_drive) / "file.txt"))
+            # Leaf junction and broken junction refused unconditionally on Windows.
+            agents_junc = repo / "AGENTS.md"
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(agents_junc), str(outside)], check=True, capture_output=True)
+            try:
+                self.assertFalse(self._contained(repo, agents_junc))
+                rc, res = self._replace(repo, "AGENTS.md", None, b"pwn\n")
+                self.assertEqual(rc, 2, res)
+            finally:
+                subprocess.run(["cmd", "/c", "rmdir", str(agents_junc)], capture_output=True)
+
+            broken_junc = repo / "broken.md"
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(broken_junc), str(outside / "does_not_exist")], check=True, capture_output=True)
+            try:
+                self.assertFalse(self._contained(repo, broken_junc))
+                rc, res = self._replace(repo, "broken.md", None, b"pwn\n")
+                self.assertEqual(rc, 2, res)
+            finally:
+                subprocess.run(["cmd", "/c", "rmdir", str(broken_junc)], capture_output=True)
+
+            # Leaf file symlink and broken file symlink on Windows (when symlink privilege is held).
+            for link_name, link_target, exp_hash in (
+                ("AGENTS.md", outside_agents, self._sha256(outside_agents.read_bytes())),
+                ("broken.md", outside / "does_not_exist.md", None),
+            ):
+                link_path = repo / link_name
+                try:
+                    os.symlink(link_target, link_path)
+                except OSError as e:
+                    if getattr(e, "winerror", None) != 1314:  # ERROR_PRIVILEGE_NOT_HELD
+                        raise
+                    break
+                try:
+                    self.assertFalse(self._contained(repo, link_path))
+                    rc, res = self._replace(repo, link_name, exp_hash, b"pwn\n")
+                    self.assertEqual(rc, 2, res)
+                finally:
+                    link_path.unlink(missing_ok=True)
+
+            # Cross-drive check on Windows (unconditional lexical root mismatch) and UNC mismatch.
+            other_drive = "Z:\\outside" if not str(repo).upper().startswith("Z:") else "Y:\\outside"
+            self.assertFalse(self._contained(repo, Path(other_drive) / "file.txt"))
             self.assertFalse(self._contained(repo, Path("\\\\wsl.localhost\\Ubuntu\\tmp\\file.txt")))
 
         # Complete outside and sibling directory inventories must be unchanged (zero edits, zero new files).
