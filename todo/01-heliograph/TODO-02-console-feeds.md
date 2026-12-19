@@ -55,7 +55,7 @@ title: "TODO-02 -- Console feeds and setup in the engine"
 | 12 | §12 | Setup upgrade of old wiring | §11 | [ ] |
 | 13 | §13 | Feeds and setup docs reconciled | §4, §6, §12 | [ ] |
 | 14 | §14 | Unbounded zero-padded wiring token | §2 | [ ] |
-| 15 | §15 | Inbox and hook: open requests first | -- | [ ] |
+| 15 | §15 | Inbox and hook: open requests first | -- | [x] |
 
 ## 1. Program and wiring version command
 
@@ -434,6 +434,9 @@ In `impossible/main`, 130 stale notes filled the 99-row inbox cap and the 2 KB C
 - [x] Commit: `inbox: open requests first, hook under 1800 bytes, landed jobs not silent`
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0, `python3 ../SDK/tools/prove.py .` exits 0 on the committed tree, and `InboxOrdering.test_open_request_beats_130_stale_notes` fails if stale notes sort ahead of open requests or exceed 1,800 bytes in `hook claude` or `hook claude --json`.
+
+> **Verified:** 2026-12-19 | §15 | f6b1629594e949eaba068f61ae32852f2a022dce
+> **Review:** `docs/reviews/d01-t02-s15.json`
 
 ## Verification
 
