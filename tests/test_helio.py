@@ -7165,7 +7165,7 @@ class JsonReading(JsonCalls):
         self.assertEqual(self.shown(t + 500, big["id"])["body"], full)
         # nothing for me: the empty inbox
         r = self.at(t + 500, "--json", "--as", "os/apps")
-        self.assertEqual(self.value(r, 1), {"messages": [], "held": 0, "held_jobs": 0, "held_open_jobs": 0, "held_answers": 0, "held_notes": 0, "more": False})
+        self.assertEqual(self.value(r, 1), {"messages": [], "held": 0, "held_jobs": 0, "held_open_jobs": 0, "held_answers": 0, "held_notes": 0, "more": False, "lane": "os/apps", "session": ""})
 
     # item 7: log and show through the visibility and seen-mark paths of the text forms
     def test_log_and_show_see_what_the_text_forms_see(self):
@@ -20221,6 +20221,29 @@ class InboxWait(Base):
         self.assertEqual(self.helio("given", job, "--session", "s3", me=self.ME).returncode, 3)
         self.assertEqual(sorted(p.name for p in (self.store / "elsewhere").iterdir()), before)
 
+    def test_show_keep_and_whose_inbox(self):
+        """A program that shows a message to a person reads it whole, and the session has still not seen it."""
+        note = self.send("tell", to=self.ME, body="long " * 1000)
+        for more in ((), ("--json",)):
+            shown = self.helio("show", note, "--keep", "--session", "s1", *more, me=self.ME)
+            self.assertEqual((shown.returncode, b"long " * 1000 in shown.stdout), (0, True))
+        self.assertEqual(list((self.store / "messages").glob(f"{note}.seen*")), [])
+        for reply in (self.helio("inbox", "--json", "--session", "s1", me=self.ME), self.wait("--json")):
+            value = json.loads(reply.stdout)
+            self.assertEqual((value["lane"], value["session"], [m["id"] for m in value["messages"]]), (self.ME, "s1", [note]))
+        # Two session variables make one nested session, which only helio can name.
+        nested = json.loads(self.helio("inbox", "--json", me=self.ME, extra_env={"CLAUDE_CODE_SESSION_ID": "a", "CODEX_THREAD_ID": "b"}).stdout)["session"]
+        self.assertTrue(nested.startswith("nested-"), nested)
+        # The owner's alert about a silent session stays too.
+        old = int(time.time() * 1e6) - 8 * 3_600_000_000
+        alert = run_at(self.store, old, "tell", "os/userland", "gone", "--for-session", "s-gone", me="os/main", body=b"b").stdout.decode().strip()
+        self.assertEqual(self.helio("show", alert, "--keep", me="os/owner").returncode, 0)
+        self.assertIn(alert, self.helio(me="os/owner").stdout.decode())
+        self.assertEqual(self.helio("show", note, "--session", "s1", me=self.ME).returncode, 0)
+        self.assertEqual(self.wait().returncode, 1)
+        refused = self.helio("inbox", "--keep", me=self.ME)
+        self.assertEqual((refused.returncode, "--keep is only for show" in refused.stderr.decode()), (2, True))
+
     def test_given_refusals_write_nothing(self):
         job, note = self.send(to=self.ME), self.send("tell", to=self.ME)
         private = self.helio("tell", "other/a", "s", me="other/b", body="b").stdout.decode().strip()
@@ -20279,7 +20302,13 @@ class InboxWait(Base):
         self.assertEqual(self.helio("release", job, "--session", "s1", me=self.ME).returncode, 0)
         again = unframe(self, self.hook().split("\n", 1)[1])[0]
         self.assertEqual([(row.split()[0], "  request open@2: " in row) for row in again], [(job, True)])  # its exact receipt is <id>@2
-        self.assertNotIn("open@", self.helio("inbox", me=self.ME).stdout.decode() + self.hook(session="s3").replace("open@2", ""))
+        # Taken once more, its row still names that opening, so what the hook showed can be acknowledged.
+        self.assertEqual(self.helio("take", job, "--session", "s4", me=self.ME).returncode, 0)
+        self.assertIn("  request taken by os/apps@2: ", self.hook(session="s4"))
+        self.assertEqual(self.helio("release", job, "--session", "s4", me=self.ME).returncode, 0)
+        self.given(f"{job}@2")
+        self.assertIn("  request open@4: ", self.hook())
+        self.assertNotIn("open@", self.helio("inbox", me=self.ME).stdout.decode() + self.hook(session="s3").replace("open@4", ""))
         self.given(job)
         # Held counts leave out what was given too.
         more = [self.send("tell", to=self.ME, subject="a subject long enough to fill the hook " + "x" * 60) for _ in range(60)]
@@ -20290,7 +20319,7 @@ class InboxWait(Base):
         self.assertFalse({row.split()[0] for row in rows} & {job, note, *more[:20]})
         # What an unreadable record names is shown again, and only that.
         for name in self.records():
-            if f"{job}@2" in (self.store / "given" / name).read_text():
+            if f"{job}@4" in (self.store / "given" / name).read_text():
                 put(self.store / "given" / name, "damaged")
         shown = self.hook()
         self.assertIn(HOOK_DAMAGE, shown)

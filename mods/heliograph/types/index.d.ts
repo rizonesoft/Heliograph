@@ -23,6 +23,7 @@ export type HelioMessage = {
 
 export type HelioReply = {
   messages: HelioMessage[]
+  session: string // the one helio answered for
   held: number // rows left out by the inbox's limits
   error?: string
 }
@@ -30,7 +31,6 @@ export type HelioReply = {
 export type HelioView = {
   at: string
   reply: HelioReply
-  session: string // the one this window's helio runs as
   all: boolean // every row was asked for
 }
 
@@ -43,6 +43,7 @@ declare module 'claude-code' {
       trouble: Shaped<string>
       waking: Shaped<string>
       open: Shaped<string>
+      page: Shaped<number>
       draft: Shaped<string>
       note: Shaped<string>
       whole: Shaped<HelioMessage | null>

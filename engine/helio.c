@@ -59,7 +59,7 @@ static const command_spec *command_named(const char *name) {
 }
 
 static const char help_tail[] =
-    "Options: --as <project/lane>, --about <paths>, --now or --whenever, --store <folder>,\n--key <text> (sending the same key again sends nothing new), --session <my-session> (who is calling),\n--for-session <target-session> (limit a sent message to one session; show <id> opens visible ids), --all,\n--due <minutes> (an overdue job goes back to its sender and the owner),\n--json (any command gives one JSON value),\n--kind <request|handoff> (take only) and --lane <lane> (take or setup),\n--since <us> (feed: changes strictly newer than this Unix microsecond cursor; wait: work sent or last opened at or after it),\n--timeout <seconds> (wait only: 1 to 86400, 3600 when not given),\n--check, --project <project>, --repository <name>, --agents <list> (setup only: check or add wiring),\n-- (end of options).\n"
+    "Options: --as <project/lane>, --about <paths>, --now or --whenever, --store <folder>,\n--key <text> (sending the same key again sends nothing new), --session <my-session> (who is calling),\n--for-session <target-session> (limit a sent message to one session; show <id> opens visible ids), --all,\n--due <minutes> (an overdue job goes back to its sender and the owner),\n--json (any command gives one JSON value),\n--kind <request|handoff> (take only) and --lane <lane> (take or setup),\n--since <us> (feed: changes strictly newer than this Unix microsecond cursor; wait: work sent or last opened at or after it),\n--timeout <seconds> (wait only: 1 to 86400, 3600 when not given),\n--keep (show only: leave the message unseen),\n--check, --project <project>, --repository <name>, --agents <list> (setup only: check or add wiring),\n-- (end of options).\n"
     "HELIO_AS and HELIO_STORE give two of them. <to> is project/lane, project/all or path:<file>.\n"
     "helio summary [--json] is the operator's: it holds every project, so it runs with no lane and any lane is refused. --json gives\n{\"day\", \"at\", \"format\", \"overdue\", \"silent\", \"open\", \"taken\", \"done\", \"refused\", \"held_unseen\", \"overlaps\", \"damaged\"}.\n"
     "helio lanes [--json] is the operator's: it runs with no lane and lists every lane with its sessions and counts.\n"
@@ -87,7 +87,7 @@ static void help_text(text *out) {
 typedef struct options {
     const char *me, *about, *urgency, *folder, *session, *found_agent, *for_session, *key, *due, *kind, *lane_word, *since_word, *timeout_word;
     const char *project_word, *repository_word, *agents_word;
-    bool all, from_default, me_flag, session_flag, for_session_flag, kind_flag, lane_flag, due_flag, since_flag, timeout_flag, check_flag;
+    bool all, from_default, me_flag, session_flag, for_session_flag, kind_flag, lane_flag, due_flag, since_flag, timeout_flag, check_flag, keep;
     bool project_flag, repository_flag, agents_flag, dup_setup_opt, unknown_opt, about_flag, key_flag, urgency_flag;
     uint64_t since;
     bool optioned; /* any option but --json was given */
@@ -298,6 +298,7 @@ static bool parse(options *o, int count, char **args) {
                 continue;
             }
             if (same(args[i], "--check")) { o->check_flag = o->optioned = true; continue; }
+            if (same(args[i], "--keep")) { o->keep = o->optioned = o->other_optioned = true; continue; }
             if (same(args[i], "--all")) { o->all = o->optioned = o->other_optioned = true; continue; }
             if (same(args[i], "--now")) { o->urgency = "now", o->urgency_flag = o->optioned = o->other_optioned = true; continue; }
             if (same(args[i], "--whenever")) { o->urgency = "whenever", o->urgency_flag = o->optioned = o->other_optioned = true; continue; }
@@ -387,7 +388,8 @@ _Static_assert(sizeof HOOK_HELD <= sizeof HOOK_DAMAGE, "the hook's byte budget r
 enum { TRAILER_RESERVE = sizeof(MAX_TRAILER) - 1 };
 _Static_assert(TRAILER_RESERVE == 102, "TRAILER_RESERVE must match the worst-case grouped trailer");
 
-/* opening names which opening of a released job a row is ("open@2"), for a reader that records what it was given; 0 says nothing. */
+/* opening names which opening of a released job a row is ("open@2", "taken by os/apps@2"), for a reader that records
+   what it was given; 0 says nothing. */
 static void format_line(text *out, const message *m, const job *now, bool good, bool overdue, bool silent, bool stale, const char *landed, unsigned opening) {
     add(out, "| "), add(out, m->id), add(out, "  "), add(out, m->time), add(out, "  "), add(out, m->from), add(out, " to "), add(out, m->to);
     if (m->for_session && *m->for_session) add(out, " (for "), add(out, m->for_session), add(out, ")");
@@ -397,7 +399,7 @@ static void format_line(text *out, const message *m, const job *now, bool good, 
         static const char *const names[] = {" open", " taken by ", " done by ", " refused by "};
         if (good) add(out, names[now->state]), add(out, now->by);
         else add(out, held_now() ? " unread (archive folder held)" : " damaged"); /* a job's steps are read from archive/ */
-        if (good && now->state == OPEN && opening) add(out, "@"), add_number(out, opening, 0);
+        if (good && opening) add(out, "@"), add_number(out, opening, 0);
         if (good && overdue) add(out, " OVERDUE");
     }
     if (good && silent) add(out, " SILENT");
@@ -1563,6 +1565,7 @@ static int finish(listing *l, size_t damaged) {
                 json_put_number(f, "held_answers", (uint64_t)l->held_answers);
                 json_put_number(f, "held_notes", (uint64_t)l->held_notes);
                 json_put_bool(f, "more", l->held > 0);
+                json_put_text(f, "lane", or_empty(l->me.lane)), json_put_text(f, "session", or_empty(l->me.session)); /* whose inbox this is */
             }
             if (f->out->failed) {
                 text_free(&reply.fields);
@@ -1730,7 +1733,7 @@ static int wait_for_work(const char *folder, bool from_default, actor me, const 
             break;
         }
         if (spent >= timeout_ms) {
-            listing none = {.json = reply.on, .with_held = true};
+            listing none = {.me = me, .json = reply.on, .with_held = true};
             code = finish(&none, 0);
             break;
         }
@@ -2008,6 +2011,7 @@ static int show(store *s, const char *id, actor me, const place *here, const opt
        mark that then fails shows in the exit code alone. */
     if (!reply_send()) return 3;
     if (known) return known;
+    if (o->keep) return 0; /* read for a person: the session has not seen it, and an alert stays */
     if (mine) {
         if (was_archived) {
             if ((result = store_seen_archived(s, id, me)) != S_OK) return fail(s->why, result);
@@ -3349,7 +3353,7 @@ static int run(options *o, void (*pause)(void *user, const char *stage), void *p
             return setup_check_command(o->words[1]);
         }
         if (o->unknown_opt || o->me_flag || o->session_flag || o->for_session_flag || o->kind_flag ||
-            o->due_flag || o->since_flag || o->timeout_flag || o->all || o->about_flag || o->key_flag || o->urgency_flag)
+            o->due_flag || o->since_flag || o->timeout_flag || o->keep || o->all || o->about_flag || o->key_flag || o->urgency_flag)
             return fail("setup takes only --project, --lane, --repository, --agents, --store and --json", 2);
         if (o->dup_setup_opt) return fail("duplicate setup option", 2);
         if (o->count != 2 || o->extra_words) return fail("setup needs one folder", 2);
@@ -3360,6 +3364,7 @@ static int run(options *o, void (*pause)(void *user, const char *stage), void *p
         return fail("--project, --repository and --agents are only for setup", 2);
     if (o->since_flag && !same(command, "feed") && !same(command, "wait")) return fail("--since is only for feed and wait", 2);
     if (o->timeout_flag && !same(command, "wait")) return fail("--timeout is only for wait", 2);
+    if (o->keep && !same(command, "show")) return fail("--keep is only for show", 2);
     if (o->check_flag && !same(command, "setup")) return fail("--check is only for setup", 2);
     if (same(command, "version")) { /* first: a version reads no folder and no store, and announces nothing */
         if (o->count != command_named("version")->least) return fail("version takes no words", 2);

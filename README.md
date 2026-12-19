@@ -54,8 +54,7 @@ Legend: ✅ works · 📋 planned
 | Messages and jobs | ✅ | Ask, hand over, tell, find and answer; take, release, finish or refuse a job |
 | One taker for each job | ✅ | [Raced](tests/test_helio.py) from Windows and Linux at once, when tested in WSL |
 | Routing by path | ✅ | [`helio.conf`](engine/place.h) says who owns which path |
-| Claude Code hook | ✅ | New messages at the start of a session and with each prompt |
-| Claude Code mod | ✅ | [Wakes an open window](mods/heliograph/README.md) for new work alone, and a message pane |
+| Claude Code hook | ✅ | New messages at session start and each prompt; a [mod](mods/heliograph) wakes windows |
 | Codex and Antigravity | ✅ | They run `helio` between sections of an unattended run |
 | Due times, overlap warnings | ✅ | Shown by the inbox and by `helio working` |
 | Daily summary | ✅ | Saved by the first call of the day; `helio summary` reads it |
@@ -167,6 +166,7 @@ When `--session` is omitted, `HELIO_SESSION` is unset or empty, and only one non
 | `--all` | Shows everything, not only what is new |
 | `--kind <request\|handoff>`, `--lane <lane>` | For `take` without an id (and `--lane` for `setup`): job kind or lane |
 | `--since <us>` | `feed`: changes strictly newer than this microsecond time; `wait`: work sent or opened since |
+| `--keep` | For `show` only: leaves the message unseen |
 | `--timeout <seconds>` | For `wait` only: how long to block, 1 to 86400 (3600 when not given) |
 | `--check`, `--project <project>`, `--repository <name>`, `--agents <list>` | For `setup` only: read-only check or add missing wiring (`claude,codex,antigravity`) |
 | `--json` | Gives one JSON value |
@@ -178,7 +178,7 @@ A taker is silent when it has shown no sign of life for `silent: <minutes>` (a l
 
 An inbox row is marked `stale` in text and `hook claude` (`"stale":true` in `--json`, `false` when fresh) when it is an overdue job (past `--due`), a taken job more than 7 days after its take time, or an open job or unseen heads-up, finding or answer more than 3 days after it was sent. Closed jobs and unreadable rows are never marked stale, and staleness never archives a message.
 
-`helio wait` and `helio given` let a program hand new work to a session once. `helio wait` needs a lane and a session, blocks until a message the session has not seen or an open job is there for it, prints it as `helio inbox` does and exits 0; at its timeout it exits 1. It leaves out taken jobs, reports on jobs you sent and an owner's alerts, and it writes nothing, so an idle window that waits never passes for a live taker. The same work comes back from the next `helio wait` until `helio given <ids>` records it, so a window that closes in between loses nothing. `<ids>` is one word, separated by commas: message IDs, or the `receipt` each row of `helio wait --json` carries (`<id>@<opening>`), which stays exact when a job was taken and released meanwhile. `helio hook claude` prints a job that was released as `open@<opening>`, so what it showed has an exact receipt too. After that `helio wait` and `helio hook claude` leave the work out for that session alone; a released job comes back, and `helio inbox` is never filtered. `helio given --json` gives `{"given": [<receipts>], "archived": [<ids>]}`, refuses the whole call with exit 2 when an ID is unknown, and marks nothing seen. A record counts for 30 days.
+`helio wait` and `helio given` let a program hand new work to a session once. `helio wait` needs a lane and a session, blocks until a message the session has not seen or an open job is there for it, prints it as `helio inbox` does and exits 0; at its timeout it exits 1. It leaves out taken jobs, reports on jobs you sent and an owner's alerts, and it writes nothing, so an idle window that waits never passes for a live taker. The same work comes back from the next `helio wait` until `helio given <ids>` records it, so a window that closes in between loses nothing. `<ids>` is one word, separated by commas: message IDs, or the `receipt` each row of `helio wait --json` carries (`<id>@<opening>`), which stays exact when a job was taken and released meanwhile. `helio hook claude` prints a job that was released as `open@<opening>` (`taken by <lane>@<opening>` once taken again), so what it showed has an exact receipt too. After that `helio wait` and `helio hook claude` leave the work out for that session alone; a released job comes back, and `helio inbox` is never filtered. `helio given --json` gives `{"given": [<receipts>], "archived": [<ids>]}`, refuses the whole call with exit 2 when an ID is unknown, and marks nothing seen. A record counts for 30 days.
 
 A closed job (done or refused) is archived 30 days after it closed. A heads-up, finding or answer is archived 30 days after it was sent, once everyone it is for has seen it; one nobody has seen stays. A message moves to `archive/<YYYY-MM>`, the month of its own id. `helio archive` moves what is due, and the first inbox of the UTC day moves at most 200 messages. An archived message still opens with `helio show <id>`.
 
