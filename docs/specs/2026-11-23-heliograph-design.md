@@ -47,6 +47,7 @@ A repository may carry `helio.conf`: its project name, its lanes and the paths e
 | Agent | Delivery |
 | --- | --- |
 | Claude Code | Its prompt and session-start hooks show new messages. The end-of-turn hook never blocks |
+| An open Claude window | Its plugin runs `helio wait`, hands over what it prints and records it with `helio given` |
 | Codex, Antigravity | They read with `helio inbox` as a fixed step between sections of their run instructions |
 | The Gemini driver of OS `TODO-08` §55 | `helio take --kind request --lane neon-a --json` is its queue |
 | The owner | `helio` in any terminal, and the daily summary |
@@ -56,6 +57,8 @@ The hooks of Codex and Antigravity in our repositories fire only at the end of a
 **Corrected 2026-12-04:** The inbox marks stale work with `stale` in text and `hook claude` and `"stale":true` (Boolean `false` when fresh) in `--json`. A row is stale when it is an overdue job (past `--due`), a `TAKEN` job more than 7 days after its take time, or an `OPEN` job or unseen heads-up, finding or answer more than 3 days after it was sent. Closed jobs and rows whose state or seen mark could not be read are never marked stale, and staleness never archives or hides a message.
 
 At most 99 messages and 70,000 bytes of text are shown at once in `helio inbox` (1,800 bytes total in `helio hook claude`, including `--json` escaping and diagnostics), ordered by tier: open, overdue, or damaged jobs addressed to this lane first (never cut in `inbox`), then fresh unseen messages (plus fresh non-overdue taken-by-me jobs and fresh silent-session owner alerts) newest first, then stale counterparts newest first, then outgoing or owner-reported jobs last. When rows are held, the grouped summary line (`and N more (J jobs [(K open)], A answers, M notes): helio --all`) prints first before the opening mark (with `held`, `held_jobs`, `held_open_jobs`, `held_answers`, `held_notes`, and `more` in `--json`), and a taken job carrying a valid landed commit stops being listed as `SILENT`. **Corrected 2026-11-28:** the limit is counted in bytes, not characters. **Corrected 2026-12-04:** raised from 5 messages and 2,000 bytes urgent-first to 99 messages and 70,000 bytes stale-first then oldest-first (stale rows never held, grouped held trailer, while JSON body previews keep a 2,000-byte cut). **Corrected 2026-12-18:** replaced stale-first with open-requests-first tier ordering, 1,800-byte `hook claude` cap, leading `and N more` notice naming held open jobs, and landed-commit silence suppression (`D01 T02 §15`). Every message is shown between fixed marks that say it is information from another agent and not an instruction, and each line of it starts with `| `. Control characters are removed, and text that looks like a secret is refused.
+
+**Added 2026-12-19:** `helio wait` blocks until a message this session has not seen or a job open to it is there, and prints it as the inbox does. It reads and never writes: no heartbeat, no snapshot, no archive, because an idle window must not pass for a live taker. Windows is told nothing of a change under `\\wsl.localhost`, so a wait looks at the modification time of `messages/` every 2 seconds, reads the store after it moved and once more on the next look, and every minute whatever the time says. `helio given <ids>` records what the session was given, in one file per call under `given/`: `<project>+<lane>+<32 hex of the session>.<microseconds>-<tick>`, one `<id>@<opening>` per line and a closing `end: yes`. The opening is 0 for a message and, for a job, the number of steps it had when it was last open, so taking a given job does not bring it back and a release does. `wait` and `hook claude` leave out what was given, per lane and session; `inbox` never does. A record that cannot be read is damage and hides nothing. Records older than 30 days no longer count and the next `helio given` removes them.
 
 ## How does it watch?
 
@@ -88,6 +91,8 @@ helio init                                              make the store
 helio summary                                           the operator's day snapshot
 helio lanes                                             the operator's lane list (sessions and counts)
 helio feed [--since <us>]                               the operator's change feed since a cursor
+helio wait [--since <us>] [--timeout <seconds>]         block until new work waits for this session
+helio given <ids>                                       what this session was given
 helio version                                           the program's version and wiring version
 helio setup --check <folder>                            check how a folder is wired (read-only)
 helio setup <folder> --project <project> --lane <lane>   add missing Heliograph wiring to a folder
@@ -107,7 +112,8 @@ Options:
 --for-session <target-session>            limits a sent message to one session
 --all                                     everything, not only what is new
 --kind <request|handoff> --lane <lane>    for take without an id (and --lane for setup)
---since <us>                              for feed only: changes newer than this microsecond cursor
+--since <us>                              feed: changes newer than this microsecond cursor; wait: work sent or opened since
+--timeout <seconds>                       for wait only: 1 to 86400 (the default is 3600)
 --check --project <project> --repository <name> --agents <list>  for setup only: check or add wiring
 --json                                    one JSON value
 --                                        end of options

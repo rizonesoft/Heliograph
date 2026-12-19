@@ -669,6 +669,9 @@ uint64_t p_tick(void) {
     return mixed;
 }
 
+uint64_t p_ms(void) { return ms_now(); }
+void p_sleep(unsigned ms) { Sleep(ms); }
+
 p_result p_list_times(const char *path, bool (*each)(void *user, const char *name, uint64_t mtime_us), void *user) {
     im_text pattern = {0};
     im_add(&pattern, path), im_add(&pattern, "\\*");

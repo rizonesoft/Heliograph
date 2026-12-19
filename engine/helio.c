@@ -1,5 +1,6 @@
 #include "archive.h"
 #include "feed.h"
+#include "given.h"
 #include "json.h"
 #include "helio.h"
 #include "watch.h"
@@ -36,6 +37,8 @@ static const command_spec commands[] = {
     {"summary", 1, 1, {"helio summary"}, {"the operator's day summary (no lane): read from the day's saved snapshot"}},
     {"lanes", 1, 1, {"helio lanes"}, {"the operator's lane list (no lane): every lane with its sessions and counts"}},
     {"feed", 1, 1, {"helio feed [--since <us>]"}, {"the operator's change feed (no lane): every change since a microsecond cursor"}},
+    {"wait", 1, 1, {"helio wait [--since <us>] [--timeout <seconds>]"}, {"block until new work waits for this session and print it (given again until helio given)"}},
+    {"given", 2, 2, {"helio given <ids>"}, {"say what this session was given, so wait and hook claude leave it out"}},
     {"version", 1, 1, {"helio version"}, {"the program's version and the wiring version it writes"}},
     {"setup", 2, 2, {"helio setup --check <folder>", "helio setup <folder> --project <project> --lane <lane>"}, {"check how a folder is wired (read-only)", "add missing Heliograph wiring to a folder"}},
     {"help", 1, 1, {"helio help"}, {"this text"}},
@@ -56,11 +59,13 @@ static const command_spec *command_named(const char *name) {
 }
 
 static const char help_tail[] =
-    "Options: --as <project/lane>, --about <paths>, --now or --whenever, --store <folder>,\n--key <text> (sending the same key again sends nothing new), --session <my-session> (who is calling),\n--for-session <target-session> (limit a sent message to one session; show <id> opens visible ids), --all,\n--due <minutes> (an overdue job goes back to its sender and the owner),\n--json (any command gives one JSON value),\n--kind <request|handoff> (take only) and --lane <lane> (take or setup),\n--since <us> (feed only: changes strictly newer than this Unix microsecond cursor),\n--check, --project <project>, --repository <name>, --agents <list> (setup only: check or add wiring),\n-- (end of options).\n"
+    "Options: --as <project/lane>, --about <paths>, --now or --whenever, --store <folder>,\n--key <text> (sending the same key again sends nothing new), --session <my-session> (who is calling),\n--for-session <target-session> (limit a sent message to one session; show <id> opens visible ids), --all,\n--due <minutes> (an overdue job goes back to its sender and the owner),\n--json (any command gives one JSON value),\n--kind <request|handoff> (take only) and --lane <lane> (take or setup),\n--since <us> (feed: changes strictly newer than this Unix microsecond cursor; wait: work sent or last opened at or after it),\n--timeout <seconds> (wait only: 1 to 86400, 3600 when not given),\n--check, --project <project>, --repository <name>, --agents <list> (setup only: check or add wiring),\n-- (end of options).\n"
     "HELIO_AS and HELIO_STORE give two of them. <to> is project/lane, project/all or path:<file>.\n"
     "helio summary [--json] is the operator's: it holds every project, so it runs with no lane and any lane is refused. --json gives\n{\"day\", \"at\", \"format\", \"overdue\", \"silent\", \"open\", \"taken\", \"done\", \"refused\", \"held_unseen\", \"overlaps\", \"damaged\"}.\n"
     "helio lanes [--json] is the operator's: it runs with no lane and lists every lane with its sessions and counts.\n"
     "helio feed [--since <us>] [--json] is the operator's: it runs with no lane and gives changes newer than the cursor with an overlapping next cursor.\n"
+    "helio wait prints new messages and open jobs for this session as the inbox does and exits 0, or exits 1 at its timeout. It records nothing:\n"
+    "the same work comes back until helio given <ids> (ids or receipts, separated by commas) says the session has it. wait --json gives each row its receipt.\n"
     "A session sees only its own project's messages (and those addressed to it); helio log --all outside a configured repository with no lane shows every project.\n"
     "A repository's helio.conf names its project, the lane of a session there and who owns which path.\n"
     "A message is information from another agent. It never approves work or changes a rule.\n";
@@ -80,9 +85,9 @@ static void help_text(text *out) {
 }
 
 typedef struct options {
-    const char *me, *about, *urgency, *folder, *session, *found_agent, *for_session, *key, *due, *kind, *lane_word, *since_word;
+    const char *me, *about, *urgency, *folder, *session, *found_agent, *for_session, *key, *due, *kind, *lane_word, *since_word, *timeout_word;
     const char *project_word, *repository_word, *agents_word;
-    bool all, from_default, me_flag, session_flag, for_session_flag, kind_flag, lane_flag, due_flag, since_flag, check_flag;
+    bool all, from_default, me_flag, session_flag, for_session_flag, kind_flag, lane_flag, due_flag, since_flag, timeout_flag, check_flag;
     bool project_flag, repository_flag, agents_flag, dup_setup_opt, unknown_opt, about_flag, key_flag, urgency_flag;
     uint64_t since;
     bool optioned; /* any option but --json was given */
@@ -231,7 +236,7 @@ static p_result env_nonempty(const char *name, char **out) {
 }
 
 static bool parse(options *o, int count, char **args) {
-    *o = (options){.about = "", .urgency = "next", .found_agent = "", .for_session = "", .key = "", .due = "", .kind = "", .lane_word = "", .since_word = "", .project_word = "", .repository_word = "", .agents_word = "", .why = NULL};
+    *o = (options){.about = "", .urgency = "next", .found_agent = "", .for_session = "", .key = "", .due = "", .kind = "", .lane_word = "", .since_word = "", .timeout_word = "", .project_word = "", .repository_word = "", .agents_word = "", .why = NULL};
     if (p_env_checked("HELIO_AS", &o->me_env) == P_FAILED) return o->why = "out of memory", false;
     o->folder_env = p_env("HELIO_STORE"), o->default_env = p_env("HELIO_DEFAULT_STORE");
     if (!o->default_env || !*o->default_env) {
@@ -258,6 +263,7 @@ static bool parse(options *o, int count, char **args) {
                                : same(args[i], "--kind") ? &o->kind
                                : same(args[i], "--lane") ? &o->lane_word
                                : same(args[i], "--since") ? &o->since_word
+                               : same(args[i], "--timeout") ? &o->timeout_word
                                : same(args[i], "--project") ? &o->project_word
                                : same(args[i], "--repository") ? &o->repository_word
                                : same(args[i], "--agents") ? &o->agents_word
@@ -283,6 +289,7 @@ static bool parse(options *o, int count, char **args) {
                 if (value == &o->lane_word) o->lane_flag = true;
                 if (value == &o->due) o->due_flag = true;
                 if (value == &o->since_word) o->since_flag = true;
+                if (value == &o->timeout_word) o->timeout_flag = true;
                 if (value == &o->project_word) o->project_flag = true;
                 if (value == &o->repository_word) o->repository_flag = true;
                 if (value == &o->agents_word) o->agents_flag = true;
@@ -449,6 +456,8 @@ typedef struct {
     const char *seen_by; /* a JSON array for operator log, or NULL */
     const char *unread_targets; /* a JSON array for operator log, or NULL */
     size_t body_n;       /* bytes of the body given */
+    bool receipt;        /* helio wait: name the opening this row was given in */
+    unsigned opening;
 } row;
 
 static const char *or_empty(const char *s) { return s ? s : ""; }
@@ -460,6 +469,11 @@ static void add_due(text *out, uint64_t us) {
     if (t.failed || t.length < 2) out->failed = true;
     else add_bytes(out, t.data, t.length - 1), add(out, "."), add_number(out, us % 1000000, 6), add(out, "Z");
     text_free(&t);
+}
+
+/* "<id>@<opening>": what helio given takes for exactly this row. An id holds hex digits and dashes only. */
+static void add_receipt(text *out, const char *id, unsigned opening) {
+    add(out, id), add(out, "@"), add_number(out, opening, 0);
 }
 
 static void json_message(json_list *o, const row *r) {
@@ -500,6 +514,10 @@ static void json_message(json_list *o, const row *r) {
         add(o->out, r->seen_by ? r->seen_by : "null");
         json_key(o, "unread_targets");
         add(o->out, r->unread_targets ? r->unread_targets : "null");
+    }
+    if (r->receipt) {
+        json_key(o, "receipt");
+        add(o->out, "\""), add_receipt(o->out, or_empty(m->id), r->opening), add(o->out, "\"");
     }
 }
 
@@ -605,6 +623,7 @@ typedef struct {
     bool stale, is_job, good, overdue, silent, have_seen, seen_err, is_open;
     int seen_val;
     unsigned char kind; /* held_kind */
+    unsigned opening;   /* given_opening of now; 0 for a message and for a job that cannot be read */
     unsigned char tier; /* 0: incoming open/overdue/damaged job; 1: fresh; 2: stale; 3: outgoing/owner job report */
 } inbox_item;
 
@@ -820,6 +839,9 @@ typedef struct {
     bool all, scoped, opened, damaged, write_err, operator_json;
     bool json, with_held, hook_mode, hook_json; /* with --json: the rows are gathered in rows, and the inbox adds its counts */
     text rows;
+    const given_set *given; /* leave out what this session was given (hook claude, wait) */
+    bool wait;            /* helio wait: only new work for this lane or session */
+    uint64_t since;       /* with wait: only what was sent or last opened at or after it */
     actor reader;         /* who reads, apart from whose view the listing is limited to */
     char **emitted;
     size_t emitted_count, emitted_cap;
@@ -1396,6 +1418,12 @@ static bool into_inbox(store *s, const message *m, void *user) {
                 return true;
         }
     }
+    unsigned opening = given_opening(is_job(m) && good ? &now : NULL);
+    if (l->wait) {
+        if (!mine || (is_job(m) && good && now.state != OPEN)) return true;
+        if ((is_job(m) && good && now.links ? now.when : message_time(m)) < l->since) return true;
+    }
+    if (l->given && given_has(l->given, m->id, opening)) return true;
     text landed = {0};
     if (is_job(m) && good) {
         s_result lr = store_landed_commits(s, m, &now, !l->all, &landed);
@@ -1442,6 +1470,7 @@ static bool into_inbox(store *s, const message *m, void *user) {
         .is_open = is_job(m) && good && now.state == OPEN,
         .seen_val = seen_val,
         .kind = (unsigned char)(is_job(m) ? HELD_JOB : same(m->kind, "answer") ? HELD_ANSWER : HELD_NOTE),
+        .opening = opening,
         .tier = tier,
     };
     format_line(&item.line, m, &now, good, overdue, silent, stale, landed.data);
@@ -1492,7 +1521,7 @@ static s_result emit_inbox_json_row(store *s, listing *l, const inbox_item *it) 
         return S_DAMAGED;
     }
     row r = {.m = &m, .now = &it->now, .damaged = it->is_job && !it->good, .overdue = it->overdue, .silent = it->silent,
-             .stale = it->stale, .cut = cut, .silent_target = it->alert_for, .seen = row_seen, .body_n = body_n};
+             .stale = it->stale, .cut = cut, .silent_target = it->alert_for, .seen = row_seen, .body_n = body_n, .receipt = l->wait, .opening = it->opening};
     s_result lr = row_landed(s, &r, &landed_json);
     if (lr == S_REFUSED) { /* archived meanwhile: discard only this candidate, keep gathered items */
         text_free(&landed_json), text_free(&row_json), message_free(&m);
@@ -1644,6 +1673,132 @@ static int inbox(store *s, actor me, const place *here, bool all) {
     return finish(&l, fill_inbox(s, &l));
 }
 
+static bool fail_wsl_store(const char *folder);
+static bool parse_since_u64(const char *s, uint64_t *out);
+
+enum { WAIT_LOOK_MS = 2000, WAIT_READ_MS = 60000, WAIT_SECONDS = 3600, WAIT_MOST_SECONDS = 86400, WAIT_HELD_LOOKS = 15 };
+
+/* Blocks until work waits that this session was not given, and prints it as the inbox does. It writes nothing: an idle
+   window that waits must not pass for a live taker. Windows is told nothing of a change under \\wsl.localhost, so it
+   looks at the time of messages/ and reads the store after that moved, once more on the next look (a post in the same
+   clock tick as a read moves nothing), and every minute whatever the time says. */
+static int wait_for_work(const char *folder, bool from_default, actor me, const place *here, uint64_t since, uint64_t timeout_ms,
+                         void (*pause)(void *user, const char *stage), void *pause_user) {
+    text at = {0};
+    add(&at, folder), add(&at, "/messages");
+    if (at.failed) return text_free(&at), fail("out of memory", 3);
+    uint64_t start = p_ms(), read_at = start, last = 0;
+    int held = 0, code = 1;
+    for (bool again = true;;) {
+        p_holds_call(), held_before = p_holds_held(); /* each look meets its own holds */
+        uint64_t moved = 0, now_ms = p_ms();
+        bool timed = p_file_mtime(at.data, &moved) == P_OK;
+        if (again || !timed || moved != last || now_ms - read_at >= WAIT_READ_MS) {
+            again = !timed || moved != last;
+            last = moved, read_at = now_ms;
+            store s = {0};
+            given_set given = {0};
+            listing l = {.me = me, .here = here, .budget = inbox_byte_limit(), .json = reply.on, .with_held = true, .reader = me,
+                         .given = &given, .wait = true, .since = since};
+            const char *why = NULL;
+            size_t damaged = 0;
+            if (store_open(&s, folder) != S_OK || given_load(&s, me, p_now(), &given) != S_OK) why = s.why;
+            else {
+                s.pause = pause, s.pause_user = pause_user;
+                damaged = fill_inbox(&s, &l);
+            }
+            given_free(&given), store_close(&s);
+            bool trouble = why || damaged || l.damaged || l.out.failed;
+            if (l.shown || (trouble && !held_now())) {
+                if (!why) code = finish(&l, damaged);
+                else if (from_default && fail_wsl_store(folder)) code = 3;
+                else code = fail(why, 3);
+                break;
+            }
+            sessions_cache_free(&l.sessions), text_free(&l.out), text_free(&l.rows);
+            held = trouble ? held + 1 : 0;
+            if (trouble) again = true;
+        }
+        uint64_t spent = p_ms() - start;
+        if (held >= WAIT_HELD_LOOKS || (held && spent >= timeout_ms)) {
+            code = fail(FOLDER_HELD, 3);
+            break;
+        }
+        if (spent >= timeout_ms) {
+            listing none = {.json = reply.on, .with_held = true};
+            code = finish(&none, 0);
+            break;
+        }
+        uint64_t left = timeout_ms - spent;
+        p_sleep((unsigned)(left < WAIT_LOOK_MS ? left : WAIT_LOOK_MS));
+    }
+    text_free(&at);
+    return code;
+}
+
+/* Records what this session was given: receipts of helio wait, or ids as the store holds them now. Every word is
+   checked before anything is written; an archived id needs no record. */
+static int given_command(store *s, const char *words, actor me) {
+    given_set had = {0}, fresh = {0};
+    text done = {0}, archived = {0};
+    uint64_t now_us = p_now();
+    size_t parts = 0;
+    int code = 0;
+    if (given_load(s, me, now_us, &had) != S_OK) code = fail(s->why, 3);
+    for (const char *at = words; !code; at++) {
+        size_t n = 0, mark = 0;
+        while (at[n] && at[n] != ',') {
+            if (at[n] == '@' && !mark) mark = n + 1;
+            n++;
+        }
+        if (++parts > GIVEN_MOST) code = fail("too many ids: 500 at most", 2);
+        else if (!n || mark == 1) code = fail("give the ids separated by commas", 2);
+        if (code) break;
+        char *id = copy(at, mark ? mark - 1 : n), *said = mark ? copy(at + mark, n - mark) : NULL;
+        uint64_t wanted = 0;
+        message m = {0};
+        job now = {0};
+        if (!id || (mark && !said)) code = fail("out of memory", 3);
+        else if (mark && (!parse_since_u64(said, &wanted) || wanted > MOST_LINKS)) code = fail("a receipt is <id>@<number>", 2);
+        else {
+            s_result r = store_message(s, id, &m);
+            bool known = r == S_OK && may_see(&m, me.lane), gone = known && m.archived;
+            if (r == S_OK && !known) code = fail("there is no such message", 2);
+            else if (r != S_OK) code = fail(s->why, r);
+            else if (!gone && is_job(&m)) {
+                s_result jr = store_job(s, &m, &now);
+                if (jr == S_REFUSED) gone = true;
+                else if (jr != S_OK) now = (job){0}; /* shown as damaged under its id alone */
+            }
+            if (!code && !gone) {
+                unsigned opening = mark ? (unsigned)wanted : given_opening(&now);
+                if (opening > now.links) code = fail("that receipt names an opening it never had", 2);
+                else {
+                    bool ok = given_has(&had, id, opening) || given_has(&fresh, id, opening) || given_add(&fresh, id, opening);
+                    if (done.length) add(&done, ",");
+                    add(&done, "\""), add_receipt(&done, id, opening), add(&done, "\"");
+                    if (!ok) code = fail("out of memory", 3);
+                }
+            } else if (!code) {
+                if (archived.length) add(&archived, ",");
+                json_text(&archived, id);
+            }
+        }
+        message_free(&m), p_free(id), p_free(said);
+        at += n;
+        if (!*at) break;
+    }
+    if (!code && (done.failed || archived.failed)) code = fail("out of memory", 3);
+    if (!code && given_write(s, me, now_us, &fresh) != S_OK) code = fail(s->why, 3);
+    if (!code && reply.on) {
+        json_list *f = fields();
+        json_key(f, "given"), add(f->out, "["), add(f->out, done.data ? done.data : ""), add(f->out, "]");
+        json_key(f, "archived"), add(f->out, "["), add(f->out, archived.data ? archived.data : ""), add(f->out, "]");
+    }
+    given_free(&had), given_free(&fresh), text_free(&done), text_free(&archived);
+    return code;
+}
+
 static int whole_log(store *s, actor reader, const place *here, bool all) {
     const char *me = reader.lane ? reader.lane : "";
     text scope = {0};
@@ -1676,7 +1831,8 @@ static int whole_log(store *s, actor reader, const place *here, bool all) {
 
 static int check(store *s) {
     text report = {0};
-    s_result result = store_check(s, &report);
+    s_result result = store_check(s, &report), given = given_check(s, &report);
+    if (result == S_OK) result = given;
     if (reply.on) {
         /* One authoritative problems array: every live and archive problem, one per line of the report. */
         json_list *f = fields();
@@ -2087,7 +2243,11 @@ static int hook(store *s, options *o, actor me) {
         budget = limit > overhead ? limit - overhead : 0;
     }
     listing l = {.me = me, .here = &o->here, .budget = budget, .hook_mode = true, .hook_json = reply.on, .reader = me};
+    given_set given = {0};
+    if (*me.session && given_load(s, me, p_now(), &given) != S_OK) l.damaged = true; /* then every row is shown */
+    l.given = &given;
     size_t damaged = fill_inbox(s, &l);
+    given_free(&given);
     sessions_cache_free(&l.sessions);
     if (hdr.failed) l.damaged = true;
     if ((l.shown || l.held) && !l.out.failed && !hdr.failed) {
@@ -2823,6 +2983,15 @@ static bool parse_since_u64(const char *s, uint64_t *out) {
     return true;
 }
 
+static int wait_command(const options *o, void (*pause)(void *user, const char *stage), void *pause_user) {
+    uint64_t seconds = WAIT_SECONDS;
+    if (o->all) return fail("wait takes no --all", 2);
+    if (o->timeout_flag && (!parse_since_u64(o->timeout_word, &seconds) || !seconds || seconds > WAIT_MOST_SECONDS))
+        return fail("--timeout is 1 to 86400 seconds", 2);
+    actor me = {.lane = o->me, .session = o->session, .repository = o->here.found ? o->here.repository : ""};
+    return wait_for_work(o->folder, o->from_default, me, &o->here, o->since, seconds * 1000, pause, pause_user);
+}
+
 static int feed_command(options *o) {
     feed_result fr = {0};
     s_result r = feed_collect(o->folder, &o->here, o->since, p_now(), reply.on, &fr);
@@ -3173,7 +3342,7 @@ static int run(options *o, void (*pause)(void *user, const char *stage), void *p
             return setup_check_command(o->words[1]);
         }
         if (o->unknown_opt || o->me_flag || o->session_flag || o->for_session_flag || o->kind_flag ||
-            o->due_flag || o->since_flag || o->all || o->about_flag || o->key_flag || o->urgency_flag)
+            o->due_flag || o->since_flag || o->timeout_flag || o->all || o->about_flag || o->key_flag || o->urgency_flag)
             return fail("setup takes only --project, --lane, --repository, --agents, --store and --json", 2);
         if (o->dup_setup_opt) return fail("duplicate setup option", 2);
         if (o->count != 2 || o->extra_words) return fail("setup needs one folder", 2);
@@ -3182,7 +3351,8 @@ static int run(options *o, void (*pause)(void *user, const char *stage), void *p
     }
     if (o->project_flag || o->repository_flag || o->agents_flag)
         return fail("--project, --repository and --agents are only for setup", 2);
-    if (o->since_flag && !same(command, "feed")) return fail("--since is only for feed", 2);
+    if (o->since_flag && !same(command, "feed") && !same(command, "wait")) return fail("--since is only for feed and wait", 2);
+    if (o->timeout_flag && !same(command, "wait")) return fail("--timeout is only for wait", 2);
     if (o->check_flag && !same(command, "setup")) return fail("--check is only for setup", 2);
     if (same(command, "version")) { /* first: a version reads no folder and no store, and announces nothing */
         if (o->count != command_named("version")->least) return fail("version takes no words", 2);
@@ -3203,7 +3373,7 @@ static int run(options *o, void (*pause)(void *user, const char *stage), void *p
         return fail(same(command, "take") ? "a job id cannot come with --kind or --lane" : "--kind and --lane are only for take", 2);
     if (take_queue && o->kind_flag && !same(o->kind, "request") && !same(o->kind, "handoff")) return fail("--kind is request or handoff: only those are jobs", 2);
     static const char *const structured[] = {"inbox", "log", "check", "show", "take", "release", "done", "refuse", "landed", "hello",
-                                             "init", "working", "archive", "ask", "hand", "tell", "find", "answer", "summary", "lanes", "feed", "setup"};
+                                             "init", "working", "archive", "ask", "hand", "tell", "find", "answer", "summary", "lanes", "feed", "wait", "given", "setup"};
     for (size_t i = 0; i < sizeof structured / sizeof *structured; i++)
         if (same(command, structured[i])) reply.key = NULL;
     if (same(command, "help")) {
@@ -3314,7 +3484,6 @@ static int run(options *o, void (*pause)(void *user, const char *stage), void *p
     if (which == 18 && (o->me_flag || o->me_env != NULL || *o->me)) return fail("lanes is the operator's command: it takes no lane", 2);
     if (which == 19 && (o->me_flag || o->me_env != NULL || *o->me)) return fail("feed is the operator's command: it takes no lane", 2);
     if (o->since_flag) {
-        if (which != 19) return fail("--since is only for feed", 2);
         if (!parse_since_u64(o->since_word, &o->since)) return fail("--since must be a time in microseconds", 2);
     }
     if (which != 1 && which != 2 && which != 17 && which != 18 && which != 19 && !address_ok(o->me, false)) return fail("say who you are: --as project/lane or HELIO_AS", 2);
@@ -3338,6 +3507,11 @@ static int run(options *o, void (*pause)(void *user, const char *stage), void *p
     if (which == 17) return summary_command(o, pause, pause_user);
     if (which == 18) return lanes_command(o, pause, pause_user);
     if (which == 19) return feed_command(o);
+    if (which == 20 || which == 21) {
+        if (!*o->session) return fail("say which session this is: --session or HELIO_SESSION", 2);
+        if (!session_ok(o->session)) return fail("the session name is invalid or too long", 2);
+    }
+    if (which == 20) return wait_command(o, pause, pause_user); /* apart from the rest: it writes nothing */
 
     store s;
     if (store_open(&s, o->folder) != S_OK) {
@@ -3448,6 +3622,7 @@ static int run(options *o, void (*pause)(void *user, const char *stage), void *p
         code = result == S_OK ? 0 : fail(s.why, result);
         break;
     }
+    case 21: code = given_command(&s, o->words[1], me); break;
     case 16:
         result = store_landed(&s, o->words[1], o->words[2], me);
         code = result == S_OK ? 0 : fail(s.why, result);
@@ -3472,7 +3647,7 @@ static int run(options *o, void (*pause)(void *user, const char *stage), void *p
 
 /* True when --json is one of the call's words, not the value of an option that takes one. */
 static bool json_flag(int count, char **args) {
-    static const char *const valued[] = {"--as", "--session", "--for-session", "--key", "--due", "--about", "--store", "--kind", "--lane", "--since", "--project", "--repository", "--agents"};
+    static const char *const valued[] = {"--as", "--session", "--for-session", "--key", "--due", "--about", "--store", "--kind", "--lane", "--since", "--timeout", "--project", "--repository", "--agents"};
     for (int i = 1; i < count; i++) {
         bool takes = false;
         for (size_t k = 0; k < sizeof valued / sizeof *valued; k++) takes = takes || same(args[i], valued[k]);
@@ -3486,7 +3661,7 @@ static bool json_flag(int count, char **args) {
 /* The command word of a call, found before the words are read in full, so that a refusal while reading them already
    has the command's shape: the first word that is not an option or an option's value ("inbox" when there is none). */
 static const char *command_word(int count, char **args) {
-    static const char *const valued[] = {"--as", "--session", "--for-session", "--key", "--due", "--about", "--store", "--kind", "--lane", "--since", "--project", "--repository", "--agents"};
+    static const char *const valued[] = {"--as", "--session", "--for-session", "--key", "--due", "--about", "--store", "--kind", "--lane", "--since", "--timeout", "--project", "--repository", "--agents"};
     for (int i = 1; i < count; i++) {
         bool takes = false;
         for (size_t k = 0; k < sizeof valued / sizeof *valued; k++) takes = takes || same(args[i], valued[k]);
@@ -3501,7 +3676,7 @@ static const char *command_word(int count, char **args) {
    the commands with fields of their own none, any other word the plain text. */
 static const char *reply_key_for(const char *command) {
     static const char *const structured[] = {"inbox", "log", "check", "show", "take", "release", "done", "refuse", "landed", "hello",
-                                             "init", "working", "archive", "ask", "hand", "tell", "find", "answer", "summary", "lanes", "feed", "version", "setup"};
+                                             "init", "working", "archive", "ask", "hand", "tell", "find", "answer", "summary", "lanes", "feed", "wait", "given", "version", "setup"};
     if (same(command, "help")) return "help";
     if (same(command, "hook")) return "context";
     for (size_t i = 0; i < sizeof structured / sizeof *structured; i++)

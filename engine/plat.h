@@ -87,6 +87,8 @@ p_result p_list_times(const char *path, bool (*each)(void *user, const char *nam
 p_result p_input(size_t most, char **data, size_t *length);
 uint64_t p_now(void); /* microseconds since 1970 */
 uint64_t p_tick(void); /* differs between programs started together */
+uint64_t p_ms(void); /* milliseconds on a clock nobody can set, for how long something took */
+void p_sleep(unsigned ms);
 char *p_env(const char *name); /* new memory or NULL */
 /* Distinguishes present (P_OK, sets *value_out), absent (P_MISSING), and allocation failure (P_FAILED). */
 p_result p_env_checked(const char *name, char **value_out);

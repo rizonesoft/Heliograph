@@ -871,6 +871,17 @@ uint64_t p_tick(void) {
     return ((uint64_t)t.tv_nsec ^ (uint64_t)getpid() << 32) * 0x9E3779B97F4A7C15ull;
 }
 
+uint64_t p_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
+}
+
+void p_sleep(unsigned ms) {
+    struct timespec left = {(time_t)(ms / 1000), (long)(ms % 1000) * 1000000};
+    while (nanosleep(&left, &left) < 0 && errno == EINTR) {}
+}
+
 char *p_env(const char *name) {
     const char *value = getenv(name);
     if (!value) return NULL;

@@ -12961,7 +12961,7 @@ class DocsMatchProgram(Base):
     """D01 T01 §13: the help, the README and the design say what the program does, and what they show runs."""
 
     PLACEHOLDERS = {"<project/lane>": "os/apps", "<to>": "os/all", "<subject>": "Subject", "<commit>": "abcdef1", "<paths>": "ui/",
-                    "<agent>": "claude", "<request|handoff>": "request", "<lane>": "apps", "<project>": "os", "<us>": "0"}
+                    "<agent>": "claude", "<request|handoff>": "request", "<lane>": "apps", "<project>": "os", "<us>": "0", "<seconds>": "1"}
     DESIGN = ROOT / "docs/specs/2026-11-23-heliograph-design.md"
     README = ROOT / "README.md"
 
@@ -13029,12 +13029,12 @@ class DocsMatchProgram(Base):
             setup_folder.mkdir(exist_ok=True)
             tokens = [job if t == "<id>" else (str(setup_folder) if t == "<folder>" else t) for t in tokens]
         else:
-            tokens = [job if t == "<id>" else (str(self.store) if t == "<folder>" else t) for t in tokens]
+            tokens = [job if t in ("<id>", "<ids>") else (str(self.store) if t == "<folder>" else t) for t in tokens]
         if word in ("release", "done", "refuse", "landed"):
             self.assertEqual(self.helio("take", job, me="os/apps").returncode, 0)
         if word == "version":  # it takes no option, so it runs without the --store every other call is given
             return subprocess.run([str(PROGRAM), *tokens], capture_output=True, timeout=60, cwd=self.store)
-        extra = ["--session", "s1"] if word in ("hello", "landed") else []
+        extra = ["--session", "s1"] if word in ("hello", "landed", "wait", "given") else []
         me = None if word in ("summary", "lanes", "feed", "init", "help", "setup") or "--kind" in tokens else "os/apps"
         if "--as" in tokens:
             me = None
@@ -13058,7 +13058,7 @@ class DocsMatchProgram(Base):
             self.assertEqual((where, sorted(" ".join(s.split()) for s in signatures)), (where, sorted(program)))
 
         def counts(usage):
-            bare = re.sub(r"\[--lane <lane>\]|--kind <[^>]*>|--as <[^>]*>|\[--since <us>\]|--check|--project <[^>]*>|--lane <[^>]*>", "", usage)
+            bare = re.sub(r"\[--lane <lane>\]|--kind <[^>]*>|--as <[^>]*>|\[--since <us>\]|\[--timeout <seconds>\]|--check|--project <[^>]*>|--lane <[^>]*>", "", usage)
             words = [w for w in bare.split()[1:] if w not in ("[options]", "<", "body")]
             return set(range(sum(1 for w in words if not w.startswith("[")), len(words) + 1))
 
@@ -19919,6 +19919,328 @@ class SetupWrites(Base):
             rc, res = self._replace(unc_repo, "../outside.txt", None, b"escape\n")
             self.assertEqual(rc, 2, res)
             self.assertFalse((Path(td) / "outside.txt").exists())
+
+
+class InboxWait(Base):
+    """D01 T02 §16: helio wait blocks until work this session was not given, helio given records it, and the hook agrees."""
+
+    ME = "os/apps"
+    DAY = 86_400_000_000
+
+    def wait(self, *more, session="s1", me=None, timeout="1"):
+        return self.helio("wait", "--session", session, "--timeout", timeout, *more, me=me or self.ME)
+
+    def waiting(self, *more, session="s1", timeout="60"):
+        """A wait that runs beside the test, ended with it."""
+        env = {k: v for k, v in os.environ.items() if not k.startswith("HELIO_") and k != "CLAUDE_CODE_SESSION_ID"}
+        child = subprocess.Popen([str(PROGRAM), "wait", "--json", "--as", self.ME, "--session", session, "--timeout", timeout, *more, "--store", str(self.store)],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.store, env=env)
+
+        def end():
+            if child.poll() is None:
+                child.kill()
+            child.communicate(timeout=30)
+        self.addCleanup(lambda: None if child.stdout.closed else end())
+        return child
+
+    def ids(self, result, code=0):
+        self.assertEqual(result.returncode, code, (result.stdout, result.stderr))
+        return [m["id"] for m in json.loads(result.stdout)["messages"]]
+
+    def given(self, *words, session="s1", me=None, code=0):
+        result = self.helio("given", ",".join(words), "--json", "--session", session, me=me or self.ME)
+        self.assertEqual(result.returncode, code, (result.stdout, result.stderr))
+        return json.loads(result.stdout)
+
+    def hook(self, *more, session="s1", me=None):
+        result = self.helio("hook", "claude", "--session", session, *more, me=me or self.ME)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.decode()
+
+    def records(self):
+        folder = self.store / "given"
+        return sorted(p.name for p in folder.iterdir()) if folder.is_dir() else []
+
+    def whole_store(self):
+        return {str(p.relative_to(self.store)): (p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else None) for p in sorted(self.store.rglob("*"))}
+
+    def test_wait_blocks_until_work_lands(self):
+        child = self.waiting()
+        time.sleep(3)
+        self.assertIsNone(child.poll())
+        self.send("tell", to="os/userland", subject="not yours")
+        time.sleep(3)
+        self.assertIsNone(child.poll())
+        sent = self.send("ask", to=self.ME, subject="yours")
+        out, err = child.communicate(timeout=10)
+        self.assertEqual(child.returncode, 0, err)
+        reply = json.loads(out)
+        self.assertEqual([(m["id"], m["receipt"], m["state"]) for m in reply["messages"]], [(sent, f"{sent}@0", "open")])
+        self.assertEqual((reply["held"], reply["more"]), (0, False))
+        text = self.wait().stdout.decode()
+        rows, trailer = unframe(self, text)
+        self.assertEqual((rows[0].split()[0], len(rows), trailer), (sent, 1, None))
+
+    def test_unacknowledged_work_comes_back(self):
+        job, note = self.send(to=self.ME), self.send("tell", to=self.ME)
+        self.assertEqual(self.ids(self.wait("--json")), [job, note])
+        self.assertEqual(self.ids(self.wait("--json")), [job, note])
+        self.assertEqual(self.records(), [])
+        self.given(job, note)
+        self.assertEqual(self.ids(self.wait("--json"), code=1), [])
+        self.assertEqual(self.ids(self.wait("--json", session="s2")), [job, note])
+        # A receipt from before another session took and released the job does not hide the new opening.
+        self.assertEqual(self.helio("take", job, "--session", "s2", me=self.ME).returncode, 0)
+        self.assertEqual(self.helio("release", job, "--session", "s2", me=self.ME).returncode, 0)
+        self.given(f"{job}@0")
+        again = json.loads(self.wait("--json").stdout)["messages"]
+        self.assertEqual([m["receipt"] for m in again], [f"{job}@2"])
+        self.given(again[0]["receipt"])
+        self.assertEqual(self.wait().returncode, 1)
+
+    def test_wait_takes_only_new_work(self):
+        seen = self.send("tell", to=self.ME, subject="seen")
+        self.assertEqual(self.helio("show", seen, "--session", "s1", me=self.ME).returncode, 0)
+        self.send("tell", "os/apps", "os/main", "other session", "b", "--for-session", "s9")
+        taken = self.send(to=self.ME, subject="taken")
+        self.assertEqual(self.helio("take", taken, "--session", "s1", me=self.ME).returncode, 0)
+        # An overdue job this lane sent is a report in the inbox, not new work.
+        now = int(time.time() * 1e6)
+        sent = run_at(self.store, now - 2 * 3_600_000_000, "ask", "os/userland", "late", "--due", "1", me=self.ME, body=b"b").stdout.decode().strip()
+        self.assertIn(sent, self.helio(me=self.ME).stdout.decode())
+        self.assertEqual(self.wait().returncode, 1)
+        mine = self.send("tell", "os/apps", "os/main", "this session", "b", "--for-session", "s1")
+        self.assertEqual(self.ids(self.wait("--json")), [mine])
+        # An alert on a silent session of the project reaches its owner's inbox, never a wait.
+        alert = run_at(self.store, now - 8 * 3_600_000_000, "tell", "os/userland", "gone", "--for-session", "s-gone", me="os/main", body=b"b").stdout.decode().strip()
+        self.assertIn(alert, self.helio(me="os/owner").stdout.decode())
+        self.assertEqual(self.wait(me="os/owner").returncode, 1)
+        # --since counts the bound itself, and a job by when it was last opened.
+        us = int(mine.split("-")[0])
+        self.assertEqual(self.ids(self.wait("--json", "--since", str(us))), [mine])
+        self.assertEqual(self.ids(self.wait("--json", "--since", str(us + 1)), code=1), [])
+        self.assertEqual(self.helio("release", taken, "--session", "s1", me=self.ME).returncode, 0)
+        self.assertEqual(self.ids(self.wait("--json", "--since", str(us + 1))), [taken])
+
+    def test_wait_drains_a_full_inbox(self):
+        t0 = int(time.time() * 1e6) - 3_600_000_000
+        ids = [f"{t0 + i * 1000}-{i:06x}" for i in range(120)]
+        for i, mid in enumerate(ids):
+            put_post(self.store, mid, f"note {i}", to=self.ME, time_iso=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t0 / 1e6)))
+        first = json.loads(self.wait("--json").stdout)
+        self.assertEqual([m["id"] for m in first["messages"]], ids[:20:-1])
+        self.assertEqual((first["held"], first["held_notes"], first["held_jobs"], first["more"]), (21, 21, 0, True))
+        self.given(*(m["receipt"] for m in first["messages"]))
+        self.assertEqual(self.ids(self.wait("--json")), ids[20::-1])
+
+    def test_wait_refusals(self):
+        for words, why in (((), "say which session"), (("--session", "a\nb"), "session name"),
+                           (("--session", "s", "--since", "x"), "--since must be a time"),
+                           (("--session", "s", "--timeout", "0"), "--timeout is 1 to 86400"), (("--session", "s", "--timeout", "86401"), "--timeout is 1 to 86400"),
+                           (("--session", "s", "--timeout", "ten"), "--timeout is 1 to 86400"), (("--session", "s", "--all"), "no --all"),
+                           (("extra", "--session", "s"), "other words")):
+            result = self.helio("wait", *words, me=self.ME)
+            self.assertEqual(result.returncode, 2, (words, result.stderr))
+            self.assertIn(why, result.stderr.decode())
+        nobody = self.helio("wait", "--session", "s", me=None)
+        self.assertEqual((nobody.returncode, "say who you are" in nobody.stderr.decode()), (2, True))
+        for command in (("inbox",), ("feed",), ("help",), ("given", "x")):
+            result = self.helio(*command, "--timeout", "5", me=None if command == ("feed",) else self.ME)
+            self.assertEqual((result.returncode, "--timeout is only for wait" in result.stderr.decode()), (2, True), command)
+        bare = subprocess.run([str(PROGRAM), "wait", "--as", self.ME, "--store", str(self.store), "--timeout"], stdin=subprocess.DEVNULL, capture_output=True, timeout=30, cwd=self.store)
+        self.assertEqual((bare.returncode, "an option has no value" in bare.stderr.decode()), (2, True))
+        began = time.monotonic()
+        quiet = self.wait("--json")
+        self.assertTrue(1 <= time.monotonic() - began < 3)
+        self.assertEqual((quiet.returncode, json.loads(quiet.stdout)["messages"]), (1, []))
+
+    def test_wait_rereads_without_a_changed_time(self):
+        """A post in the clock tick of a read moves no time: the wait reads once more by itself."""
+        folder = self.store / "messages"
+        self.send("tell", to="os/userland")
+        before = folder.stat()
+        child = self.waiting()
+        time.sleep(1)  # the first read is over, and the second look comes at 2 seconds
+        sent = self.send("tell", to=self.ME)
+        os.utime(folder, ns=(before.st_atime_ns, before.st_mtime_ns))
+        out, err = child.communicate(timeout=10)
+        self.assertEqual((child.returncode, [m["id"] for m in json.loads(out)["messages"]]), (0, [sent]), err)
+
+    def test_wait_reads_every_minute(self):
+        """Nor does a change whose time stays the same for good: the wait reads every minute whatever the time says."""
+        folder = self.store / "messages"
+        self.send("tell", to="os/userland")
+        before = folder.stat()
+        child = self.waiting(timeout="90")
+        time.sleep(5)  # past the second read
+        sent = self.send("tell", to=self.ME)
+        os.utime(folder, ns=(before.st_atime_ns, before.st_mtime_ns))
+        out, err = child.communicate(timeout=80)
+        self.assertEqual((child.returncode, [m["id"] for m in json.loads(out)["messages"]]), (0, [sent]), err)
+
+    @unittest.skipIf(ON_WINDOWS, "reads the child's processor time from /proc")
+    def test_wait_is_idle_between_looks(self):
+        child = self.waiting()
+        time.sleep(5)
+        fields = Path(f"/proc/{child.pid}/stat").read_text().rsplit(")", 1)[1].split()
+        self.assertLess((int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK"), 0.5)
+
+    def test_wait_writes_nothing(self):
+        self.send("tell", to="os/userland")
+        before = self.whole_store()
+        self.assertEqual(self.wait().returncode, 1)
+        self.assertEqual(self.whole_store(), before)
+        self.send(to=self.ME)
+        before = self.whole_store()
+        self.assertEqual(self.wait().returncode, 0)
+        self.assertEqual(self.whole_store(), before)
+        put(self.store / "messages/1800000000000000-abcdef.post", "damaged\n")
+        before = self.whole_store()
+        self.assertEqual(self.wait().returncode, 3)
+        self.assertEqual(self.whole_store(), before)
+
+    def test_wait_damage_and_holds(self):
+        sent = self.send(to=self.ME)
+        bad = self.store / "messages/1800000000000000-abcdef.post"
+        put(bad, "damaged\n")
+        self.assertEqual(self.ids(self.wait("--json"), code=3), [sent])
+        self.given(sent)
+        self.assertEqual(self.ids(self.wait("--json"), code=3), [])  # never an empty inbox
+        bad.unlink()
+        gone = subprocess.run([str(PROGRAM), "wait", "--as", self.ME, "--session", "s", "--timeout", "5", "--store", str(self.store / "gone")], stdin=subprocess.DEVNULL, capture_output=True, timeout=30, cwd=self.store)
+        self.assertEqual((gone.returncode, "there is no store here" in gone.stderr.decode()), (3, True))
+        if not ON_WINDOWS:
+            return
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        k32.CreateFileW.restype = ctypes.c_void_p
+        post = next((self.store / "messages").glob("*.post"))
+        other = self.send("tell", to=self.ME)
+        handle = k32.CreateFileW(str(self.store / f"messages/{other}.post"), 0x80000000, 0, None, 3, 0x80, None)
+        self.assertNotEqual(handle, ctypes.c_void_p(-1).value, post)
+        try:
+            held = self.wait("--json", timeout="3")
+            self.assertEqual((held.returncode, json.loads(held.stdout)["error"]), (3, "a store folder is held by another program; try again"))
+            child = self.waiting()
+            time.sleep(5)
+            self.assertIsNone(child.poll())
+        finally:
+            k32.CloseHandle(ctypes.c_void_p(handle))
+        out, err = child.communicate(timeout=20)
+        self.assertEqual((child.returncode, [m["id"] for m in json.loads(out)["messages"]]), (0, [other]), err)
+
+    def test_given_records(self):
+        job, note = self.send(to=self.ME), self.send("tell", to="os/all")
+        with ThreadPoolExecutor(2) as pool:
+            self.assertEqual(sorted(r["given"][0] for r in pool.map(self.given, (job, note))), sorted((f"{job}@0", f"{note}@0")))
+        self.assertEqual(len(self.records()), 2)
+        self.assertEqual(self.wait().returncode, 1)
+        # The same session name in another lane is another reader.
+        self.assertEqual(self.ids(self.wait("--json", me="os/userland")), [note])
+        folder = self.store / "given"
+        name = self.records()[0]
+        put(folder / f"{name}.1.part", "half")  # left by a writer that died
+        self.assertEqual(self.wait().returncode, 1)
+        self.assertEqual(self.helio("check", me=None).returncode, 0)
+        whole = (folder / name).read_bytes()
+        for damage in (whole[:-4], b"", b"x" * 40000, b"no receipt\nend: yes\n", whole.replace(b"@0", b"@x"), whole.replace(b"\n", b"\0", 1)):
+            (folder / name).write_bytes(damage)
+            self.assertEqual(self.wait().returncode, 3, damage[:40])
+            report = self.helio("check", me=None)
+            self.assertEqual((report.returncode, name in report.stdout.decode()), (3, True), damage[:40])
+            self.assertIn(name, " ".join(json.loads(self.helio("check", "--json", me=None).stdout)["problems"]))
+        (folder / name).unlink()
+        self.assertEqual(self.helio("check", me=None).returncode, 0)
+        # 30 days: an older record no longer counts and the next write removes it, whoever wrote it.
+        for p in folder.iterdir():
+            p.unlink()
+        now = int(time.time() * 1e6)
+        reader = name.split(".")[0]
+        stranger = reader.replace("apps", "userland")
+        put(folder / f"{reader}.{now - 31 * self.DAY}-1", f"{job}@0\nend: yes\n")
+        put(folder / f"{stranger}.{now - 31 * self.DAY}-1", f"{note}@0\nend: yes\n")
+        put(folder / f"{reader}.{now - 29 * self.DAY}-1", f"{note}@0\nend: yes\n")
+        self.assertEqual(self.ids(self.wait("--json")), [job])
+        self.given(job)
+        left = self.records()
+        self.assertEqual((len(left), f"{reader}.{now - 29 * self.DAY}-1" in left), (2, True))
+        self.assertEqual(self.wait().returncode, 1)
+        if not ON_WINDOWS:  # a link in the folder's place is refused
+            folder.rename(self.store / "elsewhere")
+            folder.symlink_to(self.store / "elsewhere")
+            self.assertEqual(self.wait().returncode, 3)
+            self.assertEqual(self.helio("given", job, "--session", "s3", me=self.ME).returncode, 3)
+
+    def test_given_refusals_write_nothing(self):
+        job, note = self.send(to=self.ME), self.send("tell", to=self.ME)
+        private = self.helio("tell", "other/a", "s", me="other/b", body="b").stdout.decode().strip()
+        for words in ("", ",", f"{note},", f",{note}", "nope", f"{note},{'1' * 16}-abcdef", f"{note},{private}", f"{note}@", f"{note}@x", f"{note}@1", f"{job}@1", "@0",
+                      ",".join([note] * 501)):
+            result = self.helio("given", words, "--session", "s1", me=self.ME)
+            self.assertEqual(result.returncode, 2, (words[:60], result.stdout, result.stderr))
+            self.assertEqual(self.records(), [], words[:60])
+        for arguments, me in ((("given", note), self.ME), (("given", note, "--session", "s1"), None), (("given", "--session", "s1"), self.ME)):
+            self.assertEqual(self.helio(*arguments, me=me).returncode, 2, arguments)
+        self.assertEqual(self.records(), [])
+
+    def test_given_batches(self):
+        job, note = self.send(to=self.ME), self.send("tell", to=self.ME)
+        t0 = int(time.time() * 1e6) - 40 * self.DAY
+        old = run_at(self.store, t0, "ask", self.ME, "old", me="os/main", body=b"b").stdout.decode().strip()
+        run_at(self.store, t0 + 1000, "take", old, "--session", "s2", me=self.ME)
+        run_at(self.store, t0 + 2000, "done", old, "--session", "s2", me=self.ME)
+        self.assertEqual(self.helio("archive", me=None).returncode, 0)
+        inbox = [m["seen"] for m in json.loads(self.helio("inbox", "--json", "--session", "s1", me=self.ME).stdout)["messages"]]
+        want = {"given": [f"{job}@0", f"{note}@0", f"{note}@0"], "archived": [old]}
+        self.assertEqual(self.given(job, old, note, f"{note}@0"), want)
+        self.assertEqual(len(self.records()), 1)
+        self.assertEqual(self.given(job, old, note, note), want)
+        self.assertEqual(len(self.records()), 1)
+        self.assertEqual(self.given(old, session="s3"), {"given": [], "archived": [old]})
+        self.assertEqual(len(self.records()), 1)
+        self.assertEqual(self.hook(), "")
+        after = json.loads(self.helio("inbox", "--json", "--session", "s1", me=self.ME).stdout)["messages"]
+        self.assertEqual(([m["id"] for m in after], [m["seen"] for m in after]), ([job, note], inbox))
+        text = self.helio("given", note, "--session", "s1", me=self.ME)
+        self.assertEqual((text.returncode, text.stdout), (0, b""))
+
+    def test_given_write_failure(self):
+        note = self.send("tell", to=self.ME)
+        for flag in ("--fail-write-flush-cli", "--fail-flush-cli"):
+            failed = run_at(self.store, int(time.time() * 1e6), flag, "given", note, "--session", "s1", me=self.ME)
+            self.assertEqual(failed.returncode, 3, (flag, failed.stdout, failed.stderr))
+            self.assertIn("what was given cannot be recorded", failed.stderr.decode())
+            self.assertEqual(self.records(), [], flag)
+            self.assertIn(note, self.hook())
+
+    def test_hook_leaves_out_what_was_given(self):
+        job, note = self.send(to=self.ME), self.send("tell", to=self.ME)
+        for more in ((), ("--json",)):
+            self.assertIn(job, self.hook(*more))
+            self.assertIn(note, self.hook(*more))
+        self.given(job, note)
+        self.assertEqual(self.hook(), "")
+        self.assertIsNone(json.loads(self.hook("--json"))["context"])
+        for shown in (self.hook(session="s2"), self.helio("inbox", "--session", "s1", me=self.ME).stdout.decode()):
+            self.assertIn(job, shown)
+            self.assertIn(note, shown)
+        self.assertEqual(self.helio("take", job, "--session", "s1", me=self.ME).returncode, 0)
+        self.assertEqual(self.hook(), "")
+        self.assertEqual(self.helio("release", job, "--session", "s1", me=self.ME).returncode, 0)
+        self.assertEqual([row.split()[0] for row in unframe(self, self.hook().split("\n", 1)[1])[0]], [job])
+        self.given(job)
+        # Held counts leave out what was given too.
+        more = [self.send("tell", to=self.ME, subject="a subject long enough to fill the hook " + "x" * 60) for _ in range(60)]
+        self.given(*more[:20])
+        rows, trailer = unframe(self, self.hook().split("\n", 1)[1])
+        self.assertEqual(int(trailer.split()[1]) + len(rows), 40)
+        self.assertRegex(trailer, r"^and \d+ more \(\d+ notes\)")
+        self.assertFalse({row.split()[0] for row in rows} & {job, note, *more[:20]})
+        # Unreadable records hide nothing.
+        put(self.store / "given" / self.records()[0], "damaged")
+        shown = self.hook()
+        self.assertIn(HOOK_DAMAGE, shown)
+        self.assertIn(job, shown)
 
 
 if __name__ == "__main__":
