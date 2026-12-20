@@ -108,7 +108,7 @@ Sections: 9 | Checklist items: 75
 | [x]    | D01 T02 §17 | Claude Code mod: wake on new work and message pane    | none         | 14    |
 | [ ]    | D01 T02 §18 | Job taken over from an ended session of the same lane | none         | 8     |
 | [x]    | D01 T02 §19 | Windows launcher that does not run its arguments      | windows-host | 8     |
-| [ ]    | D01 T02 §20 | Windows reads of a large store under WSL in seconds   | windows-host | 15    |
+| [x]    | D01 T02 §20 | Windows reads of a large store under WSL in seconds   | windows-host | 15    |
 
 ### Phase 6: Console foundation
 
@@ -177,6 +177,6 @@ Sections: 1 | Checklist items: 3
 | ------ | ----------- | ------------------------------------- | -------- | ----- |
 | [ ]    | D02 T01 §15 | Operator check of drag, snap and tray | operator | 3     |
 
-Progress: 58/108 verified sections, 4 ready to run now.
+Progress: 59/108 verified sections, 3 ready to run now.
 
-Checklist: 389/615 items completed (includes Commit items).
+Checklist: 390/615 items completed (includes Commit items).

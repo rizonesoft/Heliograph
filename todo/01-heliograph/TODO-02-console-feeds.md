@@ -60,7 +60,7 @@ title: "TODO-02 -- Console feeds and setup in the engine"
 | 17 | §17 | Claude Code mod: wake on new work and message pane | §16 | [x] |
 | 18 | §18 | Job taken over from an ended session of the same lane | -- | [ ] |
 | 19 | §19 | Windows launcher that does not run its arguments | -- | [x] |
-| 20 | §20 | Windows reads of a large store under WSL in seconds | -- | [ ] |
+| 20 | §20 | Windows reads of a large store under WSL in seconds | -- | [x] |
 
 ## 1. Program and wiring version command
 
@@ -692,9 +692,12 @@ Found 2026-12-20 while enabling the mod of §17 on Windows; the operator ordered
 - [x] Delete the cache with the install, in `win_remove` of `tools/win_install.py`. Done when: tests of `tests/test_install.py` remove an install with a filled `cache` folder and find the folder gone, find `other.cache` and `other.part` and their folder kept in a second one, and find a junction in its place and what it points to untouched, and find the same after a removal stopped half way and recovered, with a held cache file first refused with exit 3 and gone after the next call. Cheaper substitute: leaving copies of messages behind.
 - [x] State `HELIO_CACHE` (a folder, `off`, the default per system), what is kept where, how it is removed, and the measured times with an empty and a full cache in `README.md`, the help of `engine/helio.c` and `docs/specs/2026-11-23-heliograph-design.md`. Done when: `DocsMatchProgram.test_cache_contract` finds each of these in the README and the design and the setting, its default and the removal in the output of `helio help`, and that the first read over a network path may outlast `--timeout` where `helio wait` is described, and `docs/phase-runs/2026-12-19-phase-5.md` holds the commands and times measured from Windows on the live store. Cheaper substitute: a measurement on a local disk.
 - [x] Install it on Windows, enable the mod with `claude plugin enable heliograph@heliograph` and wake one ordinary window on the live store. Done when: `docs/phase-runs/2026-12-19-phase-5.md` quotes, for an idle window nobody typed in, the prompt the mod submitted with the message's id from that session's transcript and the receipt of the same id and session in `given/`, both at most 10 s after the message. Cheaper substitute: the receipt alone, which a typed prompt also makes, or a window on a scratch store, which hid this fault in §17.
-- [ ] Commit: `store: a Windows reader takes each unchanging message over the WSL share once`
+- [x] Commit: `store: a Windows reader takes each unchanging message over the WSL share once`
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` and `python3 ../SDK/tools/prove.py .` exit 0, `ShareCache` fails when the time or the length of a file is not compared and when `live_post` is answered from the cache, and a second `helio inbox` from Windows on the live store takes under 2 s.
+
+> **Verified:** 2026-12-20 | §20 | 4dbf5a8f046453600abed964bc57d1feeeffced0
+> **Review:** `docs/reviews/d01-t02-s20.json`
 
 ## Verification
 

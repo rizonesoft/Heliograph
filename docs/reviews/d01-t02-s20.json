@@ -1,0 +1,111 @@
+{
+  "ref": "D01 T02 \u00a720",
+  "title": "Windows reads of a large store under WSL in seconds",
+  "implementation_sha": "4dbf5a8f046453600abed964bc57d1feeeffced0",
+  "date": "2026-12-20",
+  "reviews": [
+    {
+      "round": 1,
+      "report": "docs/reviews/01-heliograph/D01-T02-s20.md",
+      "verdict": "fixed",
+      "writer_model": "claude-opus-5-5"
+    }
+  ],
+  "checks": [
+    "python3 ../SDK/tools/app_build.py . inside tools/install.py --windows on a97bebf (only docs, todo and one test assertion since) -> Ran 462 tests OK (skipped=61), installed",
+    "python3 ../SDK/tools/prove.py . on a97bebf -> Ran 462 tests OK (skipped=52), proved on Windows, rc 0",
+    "python3 -m unittest test_helio with HELIO_CACHE set, WSL -> Ran 408 tests OK (skipped=47)",
+    "helio inbox from Windows on the live store, full cache -> 166 ms (34 to 64 s before); an idle window woken 1.3 s after the message",
+    "CI build.yml run 50573331817 on 4dbf5a8 -> success on Linux and Windows"
+  ],
+  "completion": {
+    "report": "docs/reviews/01-heliograph/D01-T02-s20.md",
+    "verdict": "reconciled",
+    "candidate": "4dbf5a8f046453600abed964bc57d1feeeffced0",
+    "reviewer": "astra",
+    "model": "gpt-6.3-astra",
+    "filed": [],
+    "writer_model": "claude-opus-5-5"
+  },
+  "rounds_spent": 1,
+  "round_cap": 33,
+  "plan": {
+    "report": "docs/reviews/01-heliograph/D01-T02-s20.md",
+    "candidate": "3aa52ab870a4f56bba406affca5c2af079e55eb1",
+    "reviewer": "astra",
+    "model": "gpt-6.3-astra",
+    "effort": "medium",
+    "lenses": [
+      "plan"
+    ],
+    "writer_model": "claude-opus-5-5"
+  },
+  "schedule_sha": "3aa52ab870a4f56bba406affca5c2af079e55eb1",
+  "schedule": {
+    "policy": "three-pass",
+    "pass_cap": 33,
+    "blocking": [
+      "P1",
+      "P2"
+    ],
+    "finding_classes": true,
+    "recurrence_cap": 3,
+    "replan_cap": 2,
+    "threat_model": true,
+    "plan": {
+      "effort": "medium",
+      "lenses": [
+        "plan"
+      ]
+    },
+    "rounds": [
+      {
+        "effort": "medium",
+        "lenses": [
+          "adversarial",
+          "integration",
+          "source-defect",
+          "consistency",
+          "quality",
+          "optimization",
+          "design"
+        ]
+      }
+    ],
+    "completion": {
+      "effort": "low",
+      "lenses": [
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "reconciliation": {
+      "effort": "low",
+      "lenses": [
+        "adversarial",
+        "integration",
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "lenses": {
+      "thread-safety": "Which state is reached from two threads (UI, worker, callback, timer) without one lock or atomic owning it, and which lock order, wait, cancellation or teardown can deadlock or run after its owner is gone?",
+      "memory-safety": "Which pointer, reference, view, handle or iterator can outlive what it refers to, and which size, index or cast is trusted unchecked?"
+    }
+  },
+  "passes_spent": 5,
+  "pass_cap": 33,
+  "writer_model": "claude-opus-5-5",
+  "reconciliations": [
+    {
+      "run": "2026-12-20T02:35:35Z",
+      "candidate": "f6c6be1aff00821f3e4031fc9583ab890029e196",
+      "writer_model": "claude-opus-5-5"
+    },
+    {
+      "run": "2026-12-20T03:01:44Z",
+      "candidate": "4dbf5a8f046453600abed964bc57d1feeeffced0",
+      "writer_model": "claude-opus-5-5"
+    }
+  ]
+}
