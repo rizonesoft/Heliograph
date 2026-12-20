@@ -35,6 +35,8 @@ claude plugin marketplace add <path to the Heliograph checkout>
 claude plugin install heliograph@heliograph --scope user
 ```
 
+On Windows, with the checkout in WSL, Claude Code refuses the folder because it is on a network path: add `rizonesoft/Heliograph` in its place, and fetch a newer version with `claude plugin marketplace update heliograph`.
+
 To try it in one window only: `claude --plugin-dir mods/heliograph`.
 
 ## How do I check it?

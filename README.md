@@ -206,7 +206,7 @@ The `--lane` form needs a repository with a `helio.conf`, because `--lane` names
 
 ### How does an open Claude window hear of new work?
 
-The Claude Code mod in [`mods/heliograph`](mods/heliograph/README.md) waits with `helio wait`, prompts the window once for what arrived and records it with `helio given`. `/heliograph` opens a pane with the lane's jobs and messages. Install it on each host with `claude plugin marketplace add <path to this checkout>` and `claude plugin install heliograph@heliograph --scope user`; `HELIO_MOD_NO_WAKE=1` turns the waking off in a window. Nothing else depends on it.
+The Claude Code mod in [`mods/heliograph`](mods/heliograph/README.md) waits with `helio wait`, prompts the window once for what arrived and records it with `helio given`. `/heliograph` opens a pane with the lane's jobs and messages. Install it on each host with `claude plugin marketplace add <path to this checkout>` (on Windows, with the checkout in WSL, `claude plugin marketplace add rizonesoft/Heliograph`: Claude Code refuses a folder on a network path, and `claude plugin marketplace update heliograph` then fetches a newer one) and `claude plugin install heliograph@heliograph --scope user`; `HELIO_MOD_NO_WAKE=1` turns the waking off in a window. Nothing else depends on it.
 
 ## How does a job get only one taker?
 
