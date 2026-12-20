@@ -111,11 +111,12 @@ typedef struct {
 
 static bool held_refusal(DWORD error);
 static unsigned long holds_held = 0, holds_at_call = 0; /* one call at a time: Heliograph runs no threads */
+static bool quiet; /* p_quiet: nothing is waited for */
 static bool call_held(void) { return holds_held != holds_at_call; } /* this call has met a held file or folder already */
 
 static bool passing_win(p_wait *wait, DWORD error) {
     if (error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED && error != ERROR_LOCK_VIOLATION) return false;
-    if (wait->once && held_refusal(error)) return false;
+    if (quiet || (wait->once && held_refusal(error))) return false;
     if (!wait->refused++) wait->first = ms_now();
     if (ms_now() - wait->first >= HOLD_BUDGET_MS) return false;
     Sleep(4);
@@ -182,8 +183,10 @@ static p_result read_handle_ex(HANDLE h, p_wait *wait, size_t most, bool head_on
 #ifdef HELIO_TEST_HOOKS
 size_t plat_read_calls = 0;
 const char *plat_read_log_path = NULL;
+unsigned plat_read_delay_ms = 0; /* each read takes this much longer, as over a slow share */
 static void log_read_name_win(const char *path, size_t bytes) {
     plat_read_calls++;
+    if (plat_read_delay_ms) Sleep(plat_read_delay_ms);
     if (!plat_read_log_path) return;
     wchar_t *wlog = im_wide(plat_read_log_path);
     if (!wlog) return;
@@ -248,6 +251,33 @@ static bool held_refusal(DWORD error) { return error == ERROR_SHARING_VIOLATION 
 
 unsigned long p_holds_held(void) { return holds_held; }
 void p_holds_call(void) { holds_at_call = holds_held; }
+
+void p_quiet(bool on) {
+    static bool oom_before;
+    static unsigned long held_before;
+    if (on) oom_before = oom_seen, held_before = holds_held;
+    else oom_seen = oom_before, holds_held = held_before;
+    quiet = on;
+}
+
+static bool any_slash(char c) { return c == '\\' || c == '/'; }
+
+bool p_remote(const char *path) {
+    if (!any_slash(path[0]) || !any_slash(path[1])) return false;
+    if ((path[2] != '?' && path[2] != '.') || !any_slash(path[3])) return path[2] && !any_slash(path[2]);
+    const char *u = path + 4; /* \\?\UNC\server\share; any other \\?\ or \\.\ is this computer's */
+    return (u[0] == 'U' || u[0] == 'u') && (u[1] == 'N' || u[1] == 'n') && (u[2] == 'C' || u[2] == 'c') && any_slash(u[3]);
+}
+
+bool p_replaceable(const char *path) {
+    wchar_t *wide = wide_alloc(path);
+    if (!wide) return false;
+    HANDLE h = CreateFileW(wide, DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    DWORD error = h == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+    im_free(wide);
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    return !error || error == ERROR_FILE_NOT_FOUND;
+}
 #ifdef HELIO_TEST_HOOKS
 void p_test_note_hold(void) { holds_held++; }
 #endif
@@ -672,7 +702,7 @@ uint64_t p_tick(void) {
 uint64_t p_ms(void) { return ms_now(); }
 void p_sleep(unsigned ms) { Sleep(ms); }
 
-p_result p_list_times(const char *path, bool (*each)(void *user, const char *name, uint64_t mtime_us), void *user) {
+p_result p_list_files(const char *path, bool (*each)(void *user, const char *name, uint64_t mtime_us, uint64_t size), void *user) {
     im_text pattern = {0};
     im_add(&pattern, path), im_add(&pattern, "\\*");
     if (pattern.failed) {
@@ -723,7 +753,7 @@ p_result p_list_times(const char *path, bool (*each)(void *user, const char *nam
             plat_list_entries++;
             if (plat_now_override && plat_list_step) plat_now_override += plat_list_step;
 #endif
-            bool keep = each(user, name, mtime_us);
+            bool keep = each(user, name, mtime_us, (uint64_t)found.nFileSizeHigh << 32 | found.nFileSizeLow);
             im_free(name);
             if (!keep) break;
         }
@@ -748,6 +778,21 @@ p_result p_list_times(const char *path, bool (*each)(void *user, const char *nam
     }
     FindClose(search);
     return result;
+}
+
+typedef struct {
+    bool (*each)(void *user, const char *name, uint64_t mtime_us);
+    void *user;
+} times_only;
+
+static bool without_size(void *user, const char *name, uint64_t mtime_us, uint64_t size) {
+    const times_only *t = user;
+    (void)size;
+    return t->each(t->user, name, mtime_us);
+}
+
+p_result p_list_times(const char *path, bool (*each)(void *user, const char *name, uint64_t mtime_us), void *user) {
+    return p_list_files(path, without_size, &(times_only){each, user});
 }
 
 p_result p_list(const char *path, bool (*each)(void *user, const char *name), void *user) {
@@ -1604,6 +1649,20 @@ static bool win_prefix_has_reparse(const wchar_t *wpath) {
     }
     p_free(buf);
     return false;
+}
+
+bool p_inside(const char *outer, const char *inner) {
+    wchar_t *raw = wide_alloc(inner), *o = NULL, *i = NULL;
+    size_t o_root = 0, i_root = 0;
+    bool in = !raw || win_prefix_has_reparse(raw) || !win_norm_abs_wide(outer, &o, &o_root) || !win_norm_abs_wide(inner, &i, &i_root)
+        || win_prefix_has_reparse(o) || win_prefix_has_reparse(i); /* a link may lead anywhere */
+    if (!in) {
+        size_t on = win_wlen(o), n = win_wlen(i);
+        while (on && o[on - 1] == L'\\') on--;
+        in = n >= on && win_weq_ci_n(i, o, on) && (n == on || i[on] == L'\\');
+    }
+    im_free(raw), p_free(o), p_free(i);
+    return in;
 }
 
 bool p_contained(const char *folder, const char *path) {

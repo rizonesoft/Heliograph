@@ -25,6 +25,7 @@ typedef struct store {
     void *pause_user;
     bool read_snapshot;
     bool no_archive;
+    struct cache *cache; /* of messages/, or NULL: see cache.h */
 } store;
 
 /* Who acts. A lane may have several sessions after each other; when both the
@@ -48,6 +49,8 @@ bool address_ok(const char *address, bool may_be_all); /* project/lane, or proje
 bool repo_ok(const char *repo);                        /* valid non-empty repository name (same grammar as lane, not "all") */
 bool session_ok(const char *session); /* empty, or 1..64 bytes unchanged by clean(..., true) */
 s_result store_open(store *s, const char *folder);
+/* The same with the cache of cache.h, for a command that reads the whole store and changes no job. */
+s_result store_open_cached(store *s, const char *folder);
 void store_close(store *s);
 s_result store_message(store *s, const char *id, message *out);
 s_result store_message_live(store *s, const char *id, message *out);

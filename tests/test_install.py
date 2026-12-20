@@ -3127,6 +3127,63 @@ class TestWindowsLauncherGone(unittest.TestCase):
         self.assertEqual(self.installed(), self.new_layout(self.exe_b, self.new_store, self.exe_a))
         self.assertEqual(self.status()[0], 0, self.status())
 
+    def test_the_copies_of_messages_go_with_the_install(self) -> None:
+        """D01 T02 §20: what helio.exe keeps in its cache folder is deleted, and nothing else is."""
+        name = "helio-" + "0a" * 16 + ".cache"
+        folder = self.win_to / "cache"
+
+        def lay(*names: str) -> None:
+            self.install(self.exe_a, self.old_store, "a")
+            folder.mkdir(exist_ok=True)
+            for n in names:
+                (folder / n).write_bytes(b"a message")
+
+        def remove(**more) -> bool:
+            return self.win_mod.win_remove(win_to=self.win_to, reg_key=self.reg_key, **more)
+
+        def stop(stage: str) -> None:
+            if stage == "after_path":
+                raise SimulatedCrash(stage)
+
+        foreign = ("other.cache", "other.part", "helio-notes.cache", name + ".x.part")
+        for stopped in (False, True):
+            with self.subTest(stopped=stopped):
+                lay(name, name + ".12.part")
+                if stopped:
+                    with self.assertRaises(SimulatedCrash):
+                        remove(on_boundary=stop)
+                self.assertTrue(remove())
+                self.assertFalse(self.win_to.exists())
+
+                lay(name, *foreign)
+                if stopped:
+                    with self.assertRaises(SimulatedCrash):
+                        remove(on_boundary=stop)
+                self.assertTrue(remove())
+                self.assertEqual(sorted(p.name for p in folder.iterdir()), sorted(foreign))
+                self.assertEqual([p.name for p in self.win_to.iterdir()], ["cache"])
+                shutil.rmtree(self.win_to)
+
+                outside = self.root / "outside"
+                outside.mkdir(exist_ok=True)
+                (outside / name).write_bytes(b"not ours")
+                self.install(self.exe_a, self.old_store, "a")
+                subprocess.run(["cmd", "/c", "mklink", "/J", str(folder), str(outside)], check=True, capture_output=True)
+                if stopped:
+                    with self.assertRaises(SimulatedCrash):
+                        remove(on_boundary=stop)
+                self.assertTrue(remove())
+                self.assertTrue(folder.exists() and (outside / name).is_file())
+                folder.rmdir()
+                shutil.rmtree(self.win_to)
+        lay(name)
+        with open(folder / name, "rb"):  # Python shares it for reading and writing, not for deleting
+            with self.assertRaises(self.win_mod.WinInstallError) as ctx:
+                remove()
+            self.assertEqual(ctx.exception.code, 3)
+        self.assertTrue(remove())
+        self.assertFalse(self.win_to.exists())
+
     def test_either_layout_is_removed_whole(self) -> None:
         self.lay_old()
         self.assertTrue(self.win_mod.win_remove(win_to=self.win_to, reg_key=self.reg_key))

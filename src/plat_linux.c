@@ -93,8 +93,10 @@ static bool passing_linux(int attempt, int err) {
 #ifdef HELIO_TEST_HOOKS
 size_t plat_read_calls = 0;
 const char *plat_read_log_path = NULL;
+unsigned plat_read_delay_ms = 0; /* each read takes this much longer, as over a slow share */
 static void log_read_name(const char *path, size_t bytes) {
     plat_read_calls++;
+    if (plat_read_delay_ms) p_sleep(plat_read_delay_ms);
     if (!plat_read_log_path) return;
     int fd = open(plat_read_log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
     if (fd >= 0) {
@@ -433,7 +435,7 @@ static p_result list_at(int dir, const char *path, bool (*each)(void *user, cons
 
 p_result p_list(const char *path, bool (*each)(void *user, const char *name), void *user) { return list_at(AT_FDCWD, path, each, user); }
 
-static p_result list_times_at(int dir, const char *path, bool (*each)(void *user, const char *name, uint64_t mtime_us), void *user) {
+static p_result list_files_at(int dir, const char *path, bool (*each)(void *user, const char *name, uint64_t mtime_us, uint64_t size), void *user) {
     int fd = openat(dir, path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return why();
     DIR *folder = fdopendir(fd);
@@ -466,16 +468,56 @@ static p_result list_times_at(int dir, const char *path, bool (*each)(void *user
         plat_list_entries++;
         if (plat_now_override && plat_list_step) plat_now_override += plat_list_step;
 #endif
-        if (!each(user, entry->d_name, mtime_us)) break;
+        if (!each(user, entry->d_name, mtime_us, (uint64_t)st.st_size)) break;
     }
     p_result result = errno ? why() : P_OK;
     closedir(folder);
     return result;
 }
 
+typedef struct {
+    bool (*each)(void *user, const char *name, uint64_t mtime_us);
+    void *user;
+} times_only;
+
+static bool without_size(void *user, const char *name, uint64_t mtime_us, uint64_t size) {
+    const times_only *t = user;
+    (void)size;
+    return t->each(t->user, name, mtime_us);
+}
+
+static p_result list_times_at(int dir, const char *path, bool (*each)(void *user, const char *name, uint64_t mtime_us), void *user) {
+    return list_files_at(dir, path, without_size, &(times_only){each, user});
+}
+
 p_result p_list_times(const char *path, bool (*each)(void *user, const char *name, uint64_t mtime_us), void *user) {
     return list_times_at(AT_FDCWD, path, each, user);
 }
+
+p_result p_list_files(const char *path, bool (*each)(void *user, const char *name, uint64_t mtime_us, uint64_t size), void *user) {
+    return list_files_at(AT_FDCWD, path, each, user);
+}
+
+static bool oom_before;
+void p_quiet(bool on) {
+    if (on) oom_before = oom_seen;
+    else oom_seen = oom_before;
+}
+
+bool p_remote(const char *path) { return (void)path, false; }
+
+bool p_inside(const char *outer, const char *inner) {
+    char *o = realpath(outer, NULL), *i = realpath(inner, NULL);
+    bool in = true;
+    if (o && i) {
+        size_t n = strlen(o);
+        in = !strncmp(o, i, n) && (!i[n] || i[n] == '/' || (n && o[n - 1] == '/'));
+    }
+    free(o), free(i);
+    return in;
+}
+
+bool p_replaceable(const char *path) { return (void)path, true; }
 
 /* A folder held by its descriptor. Each folder of rel is opened from the one before with O_NOFOLLOW, so
    a symlink anywhere below root is refused, and every name inside is then reached through the held

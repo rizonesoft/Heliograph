@@ -10,6 +10,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -13587,6 +13588,18 @@ exec {shlex.quote(str(PROGRAM))} "$@"
             self.assertIn("`--store` wins over `HELIO_STORE`, and `HELIO_STORE` wins over `HELIO_DEFAULT_STORE`, which wins over `HELIO_DEFAULT_STORE_HEX`, which wins over `helio.store`", text)
             self.assertIn("reads it from `helio.store`, the file the installer writes beside it, when a call names no store", text)
 
+    def test_cache_contract(self):
+        """D01 T02 §20: the setting, its default, what is kept where, how it goes, and what the first read may do."""
+        for where, text in (("README", self.readme()), ("design", self.design())):
+            with self.subTest(where=where):
+                for words in ("`HELIO_CACHE=off`", "full path of a folder", "network path", "beside `helio.exe`", "--windows --remove` deletes", "may outlast", "34 to 64 s", "23 s",
+                              "same name, time and length" if where == "design" else "same time and length", "`messages/`"):
+                    self.assertIn(words, text)
+                self.assertIn("mapped", text)
+        told = run(self.store, "help", me=None).stdout.decode()
+        for words in ("HELIO_CACHE=off", "HELIO_CACHE=<folder>", "the folder cache beside helio.exe", "network path", "may outlast --timeout", "--remove"):
+            self.assertIn(words, told)
+
     def test_the_docs_name_the_windows_program_and_the_rule_for_a_shell(self):
         console = (ROOT / "docs/specs/2026-11-30-heliograph-console-design.md").read_text(encoding="utf-8")
         spec = (ROOT / "design/SPEC.md").read_text(encoding="utf-8")
@@ -20466,6 +20479,447 @@ class DefaultStoreFile(unittest.TestCase):
                            (("check",), {"HELIO_STORE": good}), (("check",), {"HELIO_DEFAULT_STORE": good}), (("check",), {"HELIO_DEFAULT_STORE_HEX": good.encode().hex()})):
             with self.subTest(words=words, env=sorted(env)):
                 self.assertFalse(opened(*words, env=env))
+
+
+class ShareCache(unittest.TestCase):
+    """D01 T02 §20: a reader of a store on a network path keeps a local copy of messages/, whose files never change, and
+    answers as a reader of the store itself does. HELIO_CACHE turns it on for any store, so both systems test it."""
+
+    NAMED = ("HELIO_AS", "HELIO_STORE", "HELIO_DEFAULT_STORE", "HELIO_DEFAULT_STORE_HEX", "HELIO_SESSION", "HELIO_CACHE",
+             "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID")
+    SESSION = "11111111-2222-3333-4444-555555555555"
+    READERS = (("inbox",), ("inbox", "--json"), ("log",), ("log", "--json"), ("log", "--all"), ("log", "--all", "--json"),
+               ("hook", "claude"), ("wait", "--timeout", "1"), ("wait", "--timeout", "1", "--json"))
+
+    def setUp(self):
+        made = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(made.cleanup)
+        self.root = Path(made.name).resolve()
+        self.store, self.folder, self.log = self.root / "store", self.root / "cache", self.root / "reads.log"
+        self.env = {k: v for k, v in os.environ.items() if k not in self.NAMED}
+        self.assertEqual(self.call("init").returncode, 0)
+
+    def command(self, *arguments, racer=(), me="os/userland"):
+        session = ["--session", self.SESSION] if arguments[0] in ("wait", "given") else []
+        return [str(RACER if racer else PROGRAM), *racer, *arguments, "--store", str(self.store), *session, *(["--as", me] if me else [])]
+
+    def call(self, *arguments, cache=None, racer=(), me="os/userland", body=b"b"):
+        return subprocess.run(self.command(*arguments, racer=racer, me=me), input=body, capture_output=True, cwd=self.root, timeout=120,
+                              env={**self.env, "HELIO_CACHE": str(cache or self.folder)})
+
+    def good(self, *arguments, **more):
+        done = self.call(*arguments, cache="off", **more)
+        self.assertEqual(done.returncode, 0, (arguments, done.stderr))
+        return done.stdout.decode().strip()
+
+    def probe(self, *arguments, cache=None, racer=()):
+        return subprocess.run([str(RACER), *racer, "--cache-probe", *map(str, arguments)], capture_output=True, cwd=self.root, timeout=60,
+                              env={**self.env, "HELIO_CACHE": str(cache or self.folder)})
+
+    def reads(self, *arguments, cache=None, racer=(), me="os/userland"):
+        """The names of the files in messages/ one call read, and the call."""
+        self.log.unlink(missing_ok=True)
+        done = self.call(*arguments, cache=cache, racer=("--log-reads", str(self.log), *racer), me=me)
+        lines = self.log.read_text(encoding="utf-8").splitlines() if self.log.exists() else []
+        paths = [line.split("\t", 1)[1].replace("\\", "/") for line in lines]
+        self.cache_reads = [p for p in paths if p.endswith(".cache")]
+        return [p.rsplit("/", 1)[1] for p in paths if "/messages/" in p], done
+
+    def file(self):
+        at = self.probe("path", self.store)
+        self.assertEqual(at.returncode, 0, at.stderr)
+        return Path(at.stdout.decode("utf-8").strip())
+
+    def seed(self):
+        """A store with every kind of file in messages/, and the ids of its jobs."""
+        for i in range(4):
+            self.good("tell", "os/userland", f"Note {i}", me="os/main")
+            self.good("tell", "web/site", f"Elsewhere {i}", me="web/main")
+        jobs = {name: self.good("ask", "os/userland", f"Job {name}", me="os/main") for name in ("open", "taken", "done", "refused", "landed")}
+        for name in ("taken", "done", "refused", "landed"):
+            self.good("take", jobs[name])
+        self.good("done", jobs["done"], "finished")
+        self.good("refuse", jobs["refused"], "no")
+        self.good("landed", jobs["landed"], "abcdef1234567")
+        self.good("show", self.good("tell", "os/userland", "Seen", me="os/main"))
+        self.good("find", "os/userland", "Found", me="os/main")
+        return jobs
+
+    def steady(self, said, *arguments):
+        """The output without the times a call takes from the clock."""
+        return said.returncode, re.sub(rb'"silent_since":[^,}]*', b"", said.stdout), said.stderr
+
+    def same_as_off(self, *arguments, racer=(), me="os/userland"):
+        off = self.call(*arguments, cache="off", me=me)
+        cached = self.call(*arguments, racer=racer, me=me)
+        self.assertEqual(self.steady(cached), self.steady(off), arguments)
+        return cached
+
+    def test_round_trip(self):
+        for text in ("a", "two\nlines \u00e9\u4e2d", "x" * 30000):
+            with self.subTest(text=text[:10]):
+                name = f"{len(text)}.post"
+                self.assertEqual(self.probe("get", self.store, name, 5, text).returncode, 1)
+                self.assertEqual(self.probe("put", self.store, name, 5, text).returncode, 0)
+                self.assertEqual(self.probe("get", self.store, name, 5, text).returncode, 0)
+                self.assertEqual(self.probe("get", self.store, name, 6, text).returncode, 1, "another time")
+                self.assertEqual(self.probe("put", self.store, name, 5, text).returncode, 0)
+                self.assertEqual(self.probe("get", self.store, name, 5, text + "y").returncode, 1, "another length")
+                self.assertEqual(self.probe("put", self.store, name, 5, text).returncode, 0)
+                self.assertEqual(self.probe("get", str(self.store) + "2", name, 5, text).returncode, 1, "another store")
+        self.assertEqual(len(list(self.folder.iterdir())), 1, "what was not read is not saved")
+
+    def test_where(self):
+        remote = ["\\\\wsl.localhost\\x\\y", "//server/share/x", "\\\\?\\UNC\\server\\share"]
+        local = ["C:\\x", "\\\\?\\C:\\x", "\\\\.\\pipe\\x", "/home/x", "x", "\\x", ""]
+        for path, want in [(p, ON_WINDOWS) for p in remote] + [(p, False) for p in local]:
+            with self.subTest(path=path):
+                self.assertEqual(bool(self.probe("remote", path).returncode), want)
+        unset = subprocess.run([str(RACER), "--cache-probe", "path", str(self.store)], capture_output=True, env=self.env, cwd=self.root)
+        self.assertEqual(unset.returncode, 1, "a store on a local disk has no cache")
+        self.seed()
+        inside = [self.store, self.store / "messages", self.store / "messages" / "new", self.store / "messages" / ".." / "feed", self.root / "x" / ".." / "store"]
+        (self.root / "x").mkdir()
+        link = self.root / "link"
+        if ON_WINDOWS:
+            inside.append(str(self.store / "messages").upper())
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(self.store)], check=True, capture_output=True)
+        else:
+            link.symlink_to(self.store, target_is_directory=True)
+        inside += [link, link / "messages"]
+        before = sorted(p.name for p in (self.store / "messages").iterdir())
+        for chosen in (*inside, "off", "cache", "", self.root / "no" / "parent"):
+            with self.subTest(chosen=str(chosen)):
+                self.assertEqual(subprocess.run([str(RACER), "--cache-probe", "path", str(self.store)], capture_output=True, cwd=self.root,
+                                                env={**self.env, "HELIO_CACHE": str(chosen)}).returncode, 1)
+                if str(chosen):
+                    self.assertEqual(self.call("inbox", cache=chosen).returncode, 0)
+        self.assertEqual(sorted(p.name for p in (self.store / "messages").iterdir()), before)
+        self.assertEqual(self.call("check", cache="off").returncode, 0)
+        self.assertFalse((self.root / "cache").exists())
+        self.assertEqual(self.call("inbox").returncode, 0)
+        self.assertEqual([p.parent for p in (self.root / "cache").iterdir()], [self.folder])
+
+    def test_second_read(self):
+        jobs = self.seed()
+        posts = sorted(p.name for p in (self.store / "messages").glob("*.post"))
+        plain = [p for p in posts if p[:-5] not in jobs.values()]
+        self.call("inbox", cache="off")  # the day's summary and the first archive are done
+        first, _ = self.reads("inbox")
+        self.assertEqual([first.count(p) for p in plain], [1] * len(plain))
+        second, said = self.reads("inbox")
+        self.assertEqual([p for p in second if p in plain], [])
+        self.assertIn(b"Job open", said.stdout)
+        for name, job in jobs.items():
+            with self.subTest(job=name):
+                self.assertEqual(second.count(f"{job}.post"), first.count(f"{job}.post") - 1)  # live_post alone
+        victim = self.store / "messages" / plain[0]
+        whole, when = victim.read_bytes(), victim.stat().st_mtime_ns
+        for name, data, moved in (("truncated", whole[:-1], 0), ("lengthened", whole + b"x", 0), ("replaced", whole.replace(b"Note 0", b"Note 9"), 5_000_000_000)):
+            with self.subTest(change=name):
+                victim.write_bytes(data)
+                os.utime(victim, ns=(when + moved, when + moved))
+                again, _ = self.reads("inbox")
+                self.assertIn(plain[0], again)
+                self.same_as_off("inbox")
+                self.same_as_off("inbox", "--json")
+                victim.write_bytes(whole)
+                os.utime(victim, ns=(when, when))
+                self.assertEqual(self.same_as_off("inbox").returncode, 0)
+
+    def test_same_answers(self):
+        self.seed()
+        day = list((self.store / "summary").glob("*"))
+        for reader in self.READERS:
+            for me in ("os/userland", "os/main"):
+                with self.subTest(reader=reader, me=me):
+                    shutil.rmtree(self.folder, ignore_errors=True)
+                    self.same_as_off(*reader, me=me)  # an empty cache, then a full one
+                    self.assertEqual(self.folder.is_dir() and any(self.folder.iterdir()), reader != ("log", "--all", "--json"))
+                    self.same_as_off(*reader, me=me)
+        self.assertTrue(day)
+        for p in day:
+            p.unlink()
+        self.assertEqual(self.call("inbox").returncode, 0)
+        self.assertTrue(list((self.store / "summary").glob("*")), "the day's summary is written from the cache too")
+        self.assertEqual(self.call("summary", me=None).returncode, 0)
+
+    def test_hits_per_command(self):
+        jobs = self.seed()
+        posts = {p.name for p in (self.store / "messages").glob("*.post")}
+        live = {f"{job}.post" for job in jobs.values()}
+        every, _ = self.reads("log", "--all", "--json", cache="off")
+        for reader in (("inbox",), ("log",), ("log", "--all"), ("hook", "claude"), ("wait", "--timeout", "1")):
+            with self.subTest(reader=reader):
+                bare, _ = self.reads(*reader, cache="off")
+                every += bare
+                self.assertTrue((posts - live) & set(bare) and [n for n in bare if ".link." in n], bare)
+                self.call(*reader)
+                full, _ = self.reads(*reader)
+                self.assertLessEqual({n for n in full if ".landed." not in n and (self.store / "messages" / n).exists()}, live, "only live_post asks the store")
+        self.assertTrue(any(".seen." in n for n in every) and any(".landed." in n for n in every), "every kind of file was read without the cache")
+        kept = self.file()
+        mark = kept.read_bytes(), kept.stat().st_mtime_ns
+        others = (("check",), ("show", jobs["open"]), ("working", "src/a.c"), ("given", jobs["open"]), ("hello", "claude"), ("ask", "os/main", "More"),
+                  ("tell", "os/main", "Hi"), ("answer", jobs["open"], "Re"), ("take", jobs["open"]), ("release", jobs["open"]), ("take", jobs["open"]),
+                  ("done", jobs["open"]), ("landed", jobs["done"], "1234567"), ("log", "--all", "--json"), ("lanes",), ("summary",), ("feed",), ("archive",))
+        for there in (True, False):
+            if not there:
+                kept.unlink()
+                self.good("release", jobs["taken"])
+                jobs = dict.fromkeys(jobs, jobs["taken"])
+                others = [(w[0], *(jobs["open"] if x in live or len(x) == 23 else x for x in w[1:])) for w in others]
+            for words in others:
+                with self.subTest(words=words, there=there):
+                    if words[0] == "working":
+                        put(self.root / "helio.conf", "project: os\nlane: userland\nrepository: r\n")
+                    _, done = self.reads(*words, me=None if words[0] in ("lanes", "summary", "feed") else "os/userland")
+                    (self.root / "helio.conf").unlink(missing_ok=True)
+                    self.assertIn(done.returncode, (0, 1) if words[0] == "archive" else (0,), done.stderr)  # 1: nothing to archive
+                    self.assertEqual(self.cache_reads, [])
+                    if there:
+                        self.assertEqual((kept.read_bytes(), kept.stat().st_mtime_ns), mark)
+                    else:
+                        self.assertFalse(kept.exists())
+
+    def test_changes_seen(self):
+        jobs = self.seed()
+        job = jobs["open"]
+        self.call("inbox")
+        for words, me in ((("take", job), "os/userland"), (("release", job), "os/userland"), (("take", job), "os/userland"),
+                          (("landed", job, "abcdef7"), "os/userland"), (("done", job, "yes"), "os/userland")):
+            with self.subTest(words=words):
+                self.good(*words, me=me)
+                self.same_as_off("log", "--json")
+                self.same_as_off("inbox", "--json")
+        new = self.good("tell", "os/userland", "Brand new", me="os/main")
+        self.assertIn(b"Brand new", self.same_as_off("inbox").stdout)
+        self.good("show", new)
+        self.same_as_off("inbox", "--json")
+        later = str(int(time.time() + 60 * 86400) * 1_000_000)
+        self.assertEqual(self.call("archive", cache="off", racer=("--now", later)).returncode, 0)
+        self.assertFalse((self.store / f"messages/{job}.post").exists())
+        self.same_as_off("log", "--all", "--json")
+        self.same_as_off("inbox", "--json")
+
+    def test_a_job_archived_meanwhile_is_never_shown_as_open(self):
+        for taken_before in (False, True):
+            with self.subTest(taken_before=taken_before):
+                self.archived_meanwhile(taken_before)
+
+    def archived_meanwhile(self, taken_before):
+        job = self.good("ask", "os/userland", "Passing", me="os/main")
+        if taken_before:
+            self.good("take", job)
+        self.call("inbox")
+        pause = ("--pause-cli", "before-read", str(self.root))
+        proc = subprocess.Popen(self.command("inbox", racer=pause), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                cwd=self.root, env={**self.env, "HELIO_CACHE": str(self.folder)})
+        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        limit = time.monotonic() + 60
+        while not (self.root / "paused.before-read").exists():
+            self.assertLess(time.monotonic(), limit)
+            time.sleep(0.02)
+        if not taken_before:
+            self.good("take", job)
+        self.good("done", job)
+        later = str(int(time.time() + 60 * 86400) * 1_000_000)
+        self.assertEqual(self.call("archive", cache="off", racer=("--now", later)).returncode, 0)
+        self.assertFalse((self.store / f"messages/{job}.post").exists())
+        put(self.root / "resume.before-read", "go")
+        out, err = proc.communicate(timeout=120)
+        for name in ("paused.before-read", "resume.before-read"):
+            (self.root / name).unlink(missing_ok=True)
+        self.assertEqual((proc.returncode, b"Passing" in out), (1, False), (out, err))
+
+    def test_failures(self):
+        self.seed()
+        self.call("log", "--all")
+        kept = self.file()
+        whole = kept.read_bytes()
+        bad = {"empty": b"", "one byte changed": whole[:len(whole) // 2] + bytes([whole[len(whole) // 2] ^ 1]) + whole[len(whole) // 2 + 1:],
+               "another format": whole.replace(b"helio cache 1", b"helio cache 9", 1), "noise": bytes(range(256)) * 40}
+        bad.update({f"cut at {at}": whole[:at] for at in (5, 14, 78, 79, 90, len(whole) // 2, len(whole) - 1)})
+        body = whole[79:].replace(str(self.store).encode(), str(self.store).encode() + b"2", 1)
+        bad["another store"] = whole[:14] + hashlib.sha256(body).hexdigest().encode() + b"\n" + body
+        victim = next((self.store / "messages").glob("*.post"))
+        for state in ("healthy", "damaged"):
+            if state == "damaged":
+                victim.write_bytes(b"not a message")
+            for name, data in bad.items():
+                with self.subTest(state=state, name=name):
+                    kept.write_bytes(data)
+                    self.same_as_off("inbox", "--json")
+                    self.same_as_off("log", "--all")
+                    self.assertEqual(self.file().read_bytes()[:14], b"helio cache 1\n", "it is written anew")
+            for option in (("--cache-limits", "10", "200000"), ("--cache-limits", "67108864", "0"), ("--fail-cache-alloc",), ("--fail-cache-write",)):
+                for start in (b"", whole):
+                    with self.subTest(state=state, option=option, start=len(start)):
+                        kept.write_bytes(start)
+                        self.same_as_off("inbox", "--json", racer=option)
+                        self.same_as_off("log", "--all", racer=option)
+            for name in ("a file", "a link"):
+                with self.subTest(state=state, folder=name):
+                    shutil.rmtree(self.folder)
+                    elsewhere = self.root / f"elsewhere {state}"
+                    if name == "a file":
+                        self.folder.write_bytes(b"x")
+                    else:
+                        elsewhere.mkdir()
+                        if ON_WINDOWS:
+                            subprocess.run(["cmd", "/c", "mklink", "/J", str(self.folder), str(elsewhere)], check=True, capture_output=True)
+                        else:
+                            self.folder.symlink_to(elsewhere, target_is_directory=True)
+                    self.same_as_off("inbox", "--json")
+                    if name == "a file":
+                        self.folder.unlink()
+                    else:
+                        self.assertEqual(list(elsewhere.iterdir()), [])
+                        self.folder.rmdir() if ON_WINDOWS else self.folder.unlink()
+                    self.folder.mkdir()
+            if not ON_WINDOWS and os.geteuid() != 0:
+                with self.subTest(state=state, folder="read-only"):
+                    self.folder.chmod(0o500)
+                    self.same_as_off("inbox", "--json")
+                    self.folder.chmod(0o700)
+            self.call("log", "--all")
+
+    def test_eight_at_once_leave_one_whole_file(self):
+        self.seed()
+        off = self.steady(self.call("log", "--all", cache="off"))
+        with ThreadPoolExecutor(8) as pool:
+            said = list(pool.map(lambda _: self.steady(self.call("log", "--all")), range(24)))
+        self.assertEqual(said, [off] * 24)
+        self.assertEqual([p.name for p in self.folder.iterdir()], [self.file().name])
+        again, _ = self.reads("log", "--all")
+        self.assertFalse([n for n in again if ".link." in n and (self.store / "messages" / n).exists()], again)
+
+    def hold(self, path, share=0):
+        """Opens a file the way a program does that lets nobody else in, and gives the closing call."""
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateFileW.restype, k.CloseHandle.argtypes = wintypes.HANDLE, (wintypes.HANDLE,)
+        handle = k.CreateFileW(str(path), 0x80000000, share, None, 3, 0, None)
+        self.assertNotIn(handle, (None, wintypes.HANDLE(-1).value), ctypes.get_last_error())
+        closed = []
+
+        def close():
+            if not closed:
+                closed.append(k.CloseHandle(handle))
+        self.addCleanup(close)
+        return close
+
+    @unittest.skipUnless(ON_WINDOWS, "a file held without sharing: Windows only")
+    def test_a_held_cache_costs_no_wait(self):
+        jobs = self.seed()
+        self.call("inbox")
+        bare = min(self.timed("inbox", cache="off")[0] for _ in range(3))
+        for share in (0, 1 | 2):  # nobody may open it; it may be read and not replaced
+            with self.subTest(share=share):
+                free = self.hold(self.file(), share)
+                self.good("tell", "os/userland", f"More {share}", me="os/main")
+                took, said = self.timed("inbox", "--json")
+                self.assertEqual(self.steady(said), self.steady(self.call("inbox", "--json", cache="off")))
+                self.assertLess(took, bare + 1, "a held cache is not waited for")
+                job = self.hold(self.store / f"messages/{jobs['open']}.post")
+                threading.Timer(1.0, job).start()
+                self.assertEqual(self.call("inbox").returncode, 0, "the store's own hold keeps its two seconds")
+                free()
+
+    def timed(self, *arguments, **more):
+        start = time.monotonic()
+        said = self.call(*arguments, **more)
+        return time.monotonic() - start, said
+
+    @unittest.skipUnless(ON_WINDOWS, "a file held without sharing: Windows only")
+    def test_held_source(self):
+        job = self.good("ask", "os/userland", "Held job", me="os/main")
+        note = self.good("tell", "os/userland", "Held note", me="os/main")
+        self.call("inbox")
+        free = self.hold(self.store / f"messages/{note}.post")
+        for reader in (("inbox",), ("hook", "claude"), ("wait", "--timeout", "1")):
+            with self.subTest(reader=reader):
+                said = self.call(*reader)
+                self.assertEqual((said.returncode, b"Held note" in said.stdout), (0, True), said)
+        free()
+        self.hold(self.store / f"messages/{job}.post")
+        off, cached = (self.call("inbox", "--json", cache=c) for c in ("off", None))
+        self.assertEqual((off.returncode, cached.returncode), (3, 3))
+        off, cached = json.loads(off.stdout), json.loads(cached.stdout)
+        self.assertIn("held by another program", off["error"])
+        self.assertEqual((cached["error"], cached["problems"]), (off["error"], off["problems"]))
+        shown = {m["id"]: m for m in cached["messages"]}
+        self.assertEqual({m["id"] for m in off["messages"]}, {note})
+        self.assertEqual((set(shown), shown[job]["state"]), ({note, job}, None), "the copy names the job, whose state nobody can tell")
+
+    def test_bounds(self):
+        for i in range(12):
+            self.good("tell", "os/userland", f"Note {i}", me="os/main")
+        posts = sorted(p.name for p in (self.store / "messages").glob("*.post"))
+        for limits in (("--cache-limits", "67108864", "5"), ("--cache-limits", "1500", "200000")):
+            with self.subTest(limits=limits):
+                shutil.rmtree(self.folder, ignore_errors=True)
+                self.same_as_off("inbox", racer=limits)
+                parts = []
+                for _ in range(3):
+                    again, said = self.reads("inbox", racer=limits)
+                    self.assertEqual(self.steady(said), self.steady(self.call("inbox", cache="off")))
+                    parts.append(sorted(set(posts) - set(again)))
+                self.assertEqual(parts, [parts[0]] * 3)
+                self.assertTrue(0 < len(parts[0]) < len(posts), parts[0])
+
+    def test_archived(self):
+        job = self.good("ask", "os/userland", "Secret subject", me="os/main")
+        self.good("tell", "os/userland", "Stays", me="os/main")
+        self.call("inbox")
+        kept = self.file()
+        self.assertTrue(job.encode() in kept.read_bytes() and b"Secret subject" in kept.read_bytes())
+        old, new = kept.with_name(kept.name + ".123.part"), kept.with_name(kept.name + ".456.part")
+        foreign = [self.folder / n for n in ("other.cache", "other.part", "helio-notes.cache", kept.name + ".x.part")]
+        for p in (old, new, *foreign):
+            p.write_bytes(b"x")
+        for p in (old, *foreign):
+            os.utime(p, (time.time() - 7200,) * 2)
+        self.good("take", job)
+        self.good("done", job)
+        later = str(int(time.time() + 60 * 86400) * 1_000_000)
+        self.assertEqual(self.call("archive", cache="off", racer=("--now", later)).returncode, 0)
+        self.assertFalse((self.store / f"messages/{job}.post").exists())
+        self.good("tell", "os/userland", "Newer", me="os/main")
+        self.assertEqual(self.call("inbox").returncode, 0)
+        self.assertFalse(job.encode() in kept.read_bytes() or b"Secret subject" in kept.read_bytes())
+        self.assertEqual((old.exists(), new.exists(), [p.exists() for p in foreign]), (False, True, [True] * 4))
+
+    def test_killed_reader(self):
+        for i in range(60):
+            put_post(self.store, f"{1800000000000000 + i}-aaaaaa", f"Note {i}")
+        self.call("inbox", cache="off")  # the day's summary and the first archive are done
+        shutil.rmtree(self.folder, ignore_errors=True)
+        start = time.monotonic()
+        proc = subprocess.Popen(self.command("inbox", racer=("--read-delay", "200")), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, cwd=self.root, env={**self.env, "HELIO_CACHE": str(self.folder)})
+        self.addCleanup(lambda: (proc.kill(), proc.wait()))
+        sizes, seen_at = [], []
+        kept = self.folder / self.file().name
+        while len(sizes) < 2:
+            self.assertLess(time.monotonic() - start, 60)
+            self.assertIsNone(proc.poll(), "it ended before its second save")
+            size = kept.stat().st_size if kept.exists() else 0
+            if size and (not sizes or size > sizes[-1]):
+                sizes.append(size), seen_at.append(time.monotonic() - start)
+            time.sleep(0.02)
+        proc.kill()
+        proc.wait()
+        self.assertLess(seen_at[0], 8)  # every 2 s of reading, on a busy machine too; the whole read takes over 12 s
+        self.assertLess(seen_at[1] - seen_at[0], 6)
+        held = set(re.findall(rb"^(\S+\.post) \d+ \d+$", kept.read_bytes(), re.M))
+        self.assertTrue(len(held) >= 8, held)
+        (self.folder / (kept.name + ".7.part")).write_bytes(kept.read_bytes()[:500])  # a save killed before its rename
+        again, said = self.reads("inbox")
+        self.assertEqual(said.returncode, 0, said.stderr)
+        self.assertFalse(held & {n.encode() for n in again})
+        self.assertTrue(again)
 
 
 if __name__ == "__main__":

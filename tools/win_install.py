@@ -602,6 +602,34 @@ def _normalize_retired_map(raw: Any) -> dict[str, str]:
     return out
 
 
+WIN_CACHE_SUBDIR = "cache"
+WIN_CACHE_RE = re.compile(r"helio-[0-9a-f]{32}\.cache(?:\.[0-9]+\.part)?")
+
+
+def _drop_cache(dest: Path) -> None:
+    """Delete the copies of messages helio.exe keeps beside itself for a store on a network path (engine/cache.c), and
+    nothing else: the folder goes only when it is left empty."""
+    folder = dest / WIN_CACHE_SUBDIR
+    if _is_reparse_or_symlink(folder) or not folder.is_dir():
+        return
+    held = []
+    for p in sorted(folder.iterdir()):
+        if WIN_CACHE_RE.fullmatch(p.name) and not _is_reparse_or_symlink(p) and p.is_file():
+            try:
+                _patiently(p.unlink)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                held.append(p.name)
+    if held:
+        raise WinInstallError(
+            f"copies of messages are still in use in {folder}: {', '.join(held)}; rerun --windows --remove after the program that holds them exits",
+            code=3,
+        )
+    with contextlib.suppress(OSError):  # something of another program is in it
+        folder.rmdir()
+
+
 def _sweep_retired_exes(bin_dir: Path, retired_map: dict[str, str]) -> dict[str, str]:
     remaining: dict[str, str] = {}
     if not bin_dir.is_dir():
@@ -850,6 +878,7 @@ def recover_win_if_needed(win_to: Path, reg_key: str) -> bool:
                 f"remove recovery paused: retired executable(s) still in use: {', '.join(sorted(still_busy))}",
                 code=3,
             )
+        _drop_cache(win_to)
         jp.unlink()
         _prune_empty_win_dirs(win_to)
         return True
@@ -1753,6 +1782,7 @@ def win_remove(
                         "rerun --windows --remove after they exit",
                         code=3,
                     )
+                _drop_cache(dest)
                 (dest / WIN_JOURNAL_NAME).unlink()
             except BaseException as exc:
                 _handle_win_failure(exc, dest, reg_key)

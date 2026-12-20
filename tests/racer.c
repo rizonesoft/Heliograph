@@ -6,6 +6,7 @@
    prints s.why to stderr on non-OK, and exits with s_result.
    racer --pause-cli <stages> <store> <helio-args...>: runs helio_paused. */
 #include "archive.h"
+#include "cache.h"
 #include "helio.h"
 #include "place.h"
 #include "store.h"
@@ -59,6 +60,7 @@ extern size_t helio_fail_inbox_append_at;
 extern bool helio_fail_hook_out;
 extern size_t plat_read_calls;
 extern const char *plat_read_log_path;
+extern unsigned plat_read_delay_ms;
 #endif
 
 typedef struct {
@@ -321,7 +323,58 @@ static int parse_small_int(const char *s) {
     return v;
 }
 
+static size_t parse_size(const char *s) {
+    size_t v = 0;
+    while (*s >= '0' && *s <= '9') v = v * 10 + (size_t)(*s++ - '0');
+    return v;
+}
+
+int racer(int count, char **args);
+
+/* The rest of a call: more options of this program, or the helio call. */
+static int rest(int count, char **args) {
+    static const char *const more[] = {"--log-reads", "--now", "--pause-cli", "--read-delay", "--cache-limits", "--fail-cache-alloc", "--fail-cache-write"};
+    for (size_t i = 0; count >= 2 && i < sizeof more / sizeof *more; i++)
+        if (same(args[1], more[i])) return racer(count, args);
+    return helio(count, args);
+}
+
+/* --cache-probe remote <path>: whether a path is a network path, as the exit code (1: it is).
+   --cache-probe path <store>: prints the file the store's cache is in; exit 1 when it has none.
+   --cache-probe put|get <store> <name> <time> <text>: one file put and saved, or got and compared (exit 0: the same
+   bytes, 1: not answered, 2: other bytes). */
+static int cache_probe(int count, char **args) {
+    if (count == 4 && same(args[2], "remote")) return p_remote(args[3]);
+    if (count == 4 && same(args[2], "path")) {
+        text at = {0};
+        bool has = cache_path(args[3], &at);
+        if (has) add(&at, "\n"), p_print(at.data);
+        text_free(&at);
+        return !has;
+    }
+    if (count != 7) return 99;
+    uint64_t when = parse_size(args[5]);
+    size_t n = len(args[6]), got = 0;
+    cache *c = cache_open(args[3]);
+    cache_listed(c, args[4], when, n);
+    cache_listing_done(c);
+    int code = 1;
+    if (same(args[2], "put")) cache_put(c, args[4], args[6], n), code = !c;
+    else {
+        char *data = NULL;
+        if (cache_get(c, args[4], &data, &got)) code = got == n && same(data, args[6]) ? 0 : 2;
+        p_free(data);
+    }
+    cache_close(c);
+    return code;
+}
+
 int racer(int count, char **args) {
+    if (count >= 3 && same(args[1], "--cache-probe")) return cache_probe(count, args);
+    if (count >= 4 && same(args[1], "--read-delay")) return plat_read_delay_ms = (unsigned)parse_size(args[2]), rest(count - 2, args + 2);
+    if (count >= 5 && same(args[1], "--cache-limits")) return cache_most_bytes = parse_size(args[2]), cache_most_files = parse_size(args[3]), rest(count - 3, args + 3);
+    if (count >= 3 && same(args[1], "--fail-cache-alloc")) return cache_fail_alloc = true, rest(count - 1, args + 1);
+    if (count >= 3 && same(args[1], "--fail-cache-write")) return cache_fail_write = true, rest(count - 1, args + 1);
     if (count >= 3 && same(args[1], "--remove")) return (int)p_remove(args[2]);
     /* --hold-probe <root> <rel>...: one p_dir_open of each <rel> under <root>, in one process; prints
        "<p_result> <error> <tries> <ms>" for each call on its own line and exits with the last p_result. */
@@ -512,7 +565,7 @@ int racer(int count, char **args) {
         plat_read_log_path = args[2];
         plat_read_calls = 0;
         if (same(args[3], "--now") || same(args[3], "--pause-cli") || same(args[3], "--wiring-classify")) return racer(count - 2, args + 2);
-        return helio(count - 2, args + 2);
+        return rest(count - 2, args + 2);
     }
     if (count >= 4 && (same(args[1], "--fail-env") || same(args[1], "--fail-env-cli"))) {
         plat_fail_env = args[2];

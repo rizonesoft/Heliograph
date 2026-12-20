@@ -84,6 +84,19 @@ void p_test_note_hold(void);
 p_result p_cwd(char **path_out);
 p_result p_list(const char *path, bool (*each)(void *user, const char *name), void *user);
 p_result p_list_times(const char *path, bool (*each)(void *user, const char *name, uint64_t mtime_us), void *user);
+/* With the length too, from the listing itself: on Windows no file is opened for it. */
+p_result p_list_files(const char *path, bool (*each)(void *user, const char *name, uint64_t mtime_us, uint64_t size), void *user);
+/* Between p_quiet(true) and p_quiet(false) a refusal is not waited for, and neither a held file nor a failed allocation
+   is counted: for work that may fail without a word. It does not nest. */
+void p_quiet(bool on);
+/* Whether path is on another computer or behind a network path (\\server\share, \\wsl.localhost), by its spelling
+   alone. Always false on Linux. */
+bool p_remote(const char *path);
+/* Whether the existing folder inner is outer or lies in it, however it is spelled. True when that cannot be told, on
+   Windows also when a link is on the way. */
+bool p_inside(const char *outer, const char *inner);
+/* Whether a file there could be replaced now: false when another program holds it. True when there is none, and on Linux. */
+bool p_replaceable(const char *path);
 p_result p_input(size_t most, char **data, size_t *length);
 uint64_t p_now(void); /* microseconds since 1970 */
 uint64_t p_tick(void); /* differs between programs started together */

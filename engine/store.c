@@ -1,4 +1,5 @@
 #include "archive.h"
+#include "cache.h"
 #include "json.h"
 #include "store.h"
 #include "unicode_word.h"
@@ -93,6 +94,8 @@ static bool gather(void *user, const char *name) {
     return true;
 }
 
+static s_result open_store(store *s);
+
 static void sift(char **a, size_t i, size_t n) {
     for (size_t child; (child = 2 * i + 1) < n; i = child) {
         if (child + 1 < n && compare(a[child], a[child + 1]) < 0) child++;
@@ -102,13 +105,30 @@ static void sift(char **a, size_t i, size_t n) {
     }
 }
 
+static bool gather_file(void *user, const char *name, uint64_t mtime_us, uint64_t size) {
+    store *s = user;
+    cache_listed(s->cache, name, mtime_us, size);
+    return gather(user, name);
+}
+
+s_result store_open_cached(store *s, const char *folder) {
+    *s = (store){.folder = folder, .cache = cache_open(folder)};
+    return open_store(s);
+}
+
 s_result store_open(store *s, const char *folder) {
     *s = (store){.folder = folder};
+    return open_store(s);
+}
+
+static s_result open_store(store *s) {
+    const char *folder = s->folder;
     text at = {0};
     add(&at, folder), add(&at, "/messages");
     if (at.failed) return say(s, S_DAMAGED, "out of memory");
-    p_result result = p_list(at.data, gather, s);
+    p_result result = s->cache ? p_list_files(at.data, gather_file, s) : p_list(at.data, gather, s);
     text_free(&at);
+    if (result == P_OK && !s->failed) cache_listing_done(s->cache);
     if (result == P_MISSING) return say(s, S_DAMAGED, "there is no store here: run helio init");
     if (result != P_OK || s->failed) return say(s, S_DAMAGED, s->count >= store_max_names ? "the store is too full: archive it" : "the store cannot be read");
     for (size_t i = s->count / 2; i-- > 0;) sift(s->names, i, s->count);
@@ -124,6 +144,7 @@ void store_close(store *s) {
     for (size_t i = 0; i < s->count; i++) p_free(s->names[i]);
     p_free(s->names);
     s->names = NULL, s->count = s->capacity = 0;
+    cache_close(s->cache), s->cache = NULL;
 }
 
 void message_free(message *m) {
@@ -209,15 +230,28 @@ s_result store_parse_post(char *data, size_t length, const char *id, message *ou
     return S_OK;
 }
 
+/* A file of messages/, from the cache when that has it. Never a landed mark: that it is gone is how a reader learns
+   that the job was archived meanwhile, and there are few. */
+static p_result read_file(store *s, const char *id, const char *event, char **data, size_t *length) {
+    text at = {0};
+    path(s, &at, id, event);
+    p_result result = P_FAILED;
+    if (!at.failed) {
+        const char *name = at.data + at.length - len(id) - 1 - len(event);
+        struct cache *kept = starts(event, "landed.") ? NULL : s->cache;
+        if (cache_get(kept, name, data, length)) result = P_OK;
+        else if ((result = p_read(at.data, MOST_FILE, data, length)) == P_OK) cache_put(kept, name, *data, *length);
+    }
+    text_free(&at);
+    return result;
+}
+
 s_result store_message_live(store *s, const char *id, message *out) {
     *out = (message){0};
     if (!store_id_ok(id)) return say(s, S_REFUSED, "that is not a message id");
-    text at = {0};
-    path(s, &at, id, "post");
     char *data = NULL;
     size_t length = 0;
-    p_result result = at.failed ? P_FAILED : p_read(at.data, MOST_FILE, &data, &length);
-    text_free(&at);
+    p_result result = read_file(s, id, "post", &data, &length);
     if (result == P_MISSING) return say(s, S_REFUSED, "there is no such message");
     if (result != P_OK) return say(s, S_DAMAGED, "the message cannot be read");
     return store_parse_post(data, length, id, out, &s->why);
@@ -453,11 +487,8 @@ static s_result event_of_len(store *s, const char *id, const char *event, char *
         if (length_out) *length_out = 0;
         return S_NOTHING;
     }
-    text at = {0};
-    path(s, &at, id, event);
     size_t length = 0;
-    p_result result = at.failed ? P_FAILED : p_read(at.data, MOST_FILE, data, &length);
-    text_free(&at);
+    p_result result = read_file(s, id, event, data, &length);
     if (length_out) *length_out = length;
     return result == P_OK ? S_OK : result == P_MISSING ? S_NOTHING : say(s, S_DAMAGED, result == P_HELD ? FOLDER_HELD : "an event cannot be read");
 }
@@ -466,9 +497,13 @@ static s_result event_of(store *s, const char *id, const char *event, char **dat
     return event_of_len(s, id, event, data, NULL);
 }
 
+/* Asks the store itself, never the cache: a copy cannot tell that the message was archived meanwhile. */
 static s_result live_post(store *s, const char *id) {
     char *data = NULL;
+    struct cache *kept = s->cache;
+    s->cache = NULL;
     s_result result = event_of(s, id, "post", &data);
+    s->cache = kept;
     p_free(data);
     if (result == S_OK) return S_OK;
     if (result == S_NOTHING) return say(s, S_REFUSED, "it was archived");

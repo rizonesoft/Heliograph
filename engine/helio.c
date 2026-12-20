@@ -64,6 +64,9 @@ static const char help_tail[] =
     "helio summary [--json] is the operator's: it holds every project, so it runs with no lane and any lane is refused. --json gives\n{\"day\", \"at\", \"format\", \"overdue\", \"silent\", \"open\", \"taken\", \"done\", \"refused\", \"held_unseen\", \"overlaps\", \"damaged\"}.\n"
     "helio lanes [--json] is the operator's: it runs with no lane and lists every lane with its sessions and counts.\n"
     "helio feed [--since <us>] [--json] is the operator's: it runs with no lane and gives changes newer than the cursor with an overlapping next cursor.\n"
+    "Windows opens the files of a store in WSL, or on another network path, one by one and slowly. inbox, log, hook and wait keep a copy of\n"
+    "its messages in the folder cache beside helio.exe, so only the first read is slow: it may outlast --timeout. The store decides; the copy\n"
+    "goes with the installer's --remove. HELIO_CACHE=off keeps none, and HELIO_CACHE=<folder> keeps it there, for any store.\n"
     "helio wait prints new messages and open jobs for this session as the inbox does and exits 0, or exits 1 at its timeout. It records nothing:\n"
     "the same work comes back until helio given <ids> (ids or receipts, separated by commas) says the session has it. wait --json gives each row its receipt.\n"
     "A session sees only its own project's messages (and those addressed to it); helio log --all outside a configured repository with no lane shows every project.\n"
@@ -1710,7 +1713,7 @@ static int wait_for_work(const char *folder, bool from_default, actor me, const 
                          .given = &given, .wait = true, .since = since};
             const char *why = NULL;
             size_t damaged = 0;
-            if (store_open(&s, folder) != S_OK) why = s.why;
+            if (store_open_cached(&s, folder) != S_OK) why = s.why;
             else {
                 if (given_load(&s, me, p_now(), &given) != S_OK) l.damaged = true; /* what a damaged record names comes back */
                 s.pause = pause, s.pause_user = pause_user;
@@ -3561,7 +3564,10 @@ static int run(options *o, void (*pause)(void *user, const char *stage), void *p
     if (which == 20) return wait_command(o, pause, pause_user); /* apart from the rest: it writes nothing */
 
     store s;
-    if (store_open(&s, o->folder) != S_OK) {
+    /* The inbox, the log and the hook go through every message. Not so the console's form of the log: like lanes, it says
+       of each job whether it is archived now. */
+    bool reads_all = which == 0 || which == 8 || (which == 1 && !(reply.on && o->all));
+    if ((reads_all ? store_open_cached : store_open)(&s, o->folder) != S_OK) {
         store_close(&s);
         if (o->from_default && fail_wsl_store(o->folder)) return 3;
         return fail(s.why, 3);

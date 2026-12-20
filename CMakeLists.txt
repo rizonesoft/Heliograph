@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 4.0)
 project(Heliograph LANGUAGES C)
 include("${IMPOSSIBLE_SDK_DIR}/cmake/ImpossibleSDK.cmake")
 include_directories(engine)
-set(STORE engine/base.c engine/store.c engine/archive.c)
+set(STORE engine/base.c engine/cache.c engine/store.c engine/archive.c)
 set(CORE ${STORE} engine/given.c engine/json.c engine/jsonread.c engine/place.c engine/watch.c engine/feed.c engine/wiring.c engine/helio.c)
 
 # helio version names the version of app.json and the wiring version helio setup writes (wiring 1 is every folder wired
