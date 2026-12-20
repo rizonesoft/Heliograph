@@ -133,6 +133,34 @@ def run_group(command, input=None, stdout=None, cwd=None, env=None, timeout=60):
     return subprocess.CompletedProcess(command, proc.returncode, out, err)
 
 
+def run_measured(command, timeout=60):
+    """One call, and the processor time it used in seconds."""
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=err)
+        if ON_WINDOWS:
+            import ctypes
+            from ctypes import wintypes
+            try:
+                proc.wait(timeout)
+            finally:
+                proc.kill()
+            times = [wintypes.FILETIME() for _ in range(4)]
+            if not ctypes.WinDLL("kernel32").GetProcessTimes(wintypes.HANDLE(int(proc._handle)), *map(ctypes.byref, times)):
+                raise ctypes.WinError()
+            used = sum((t.dwHighDateTime << 32 | t.dwLowDateTime) for t in times[2:]) / 1e7
+        else:
+            timer = threading.Timer(timeout, proc.kill)
+            timer.start()
+            try:
+                _, status, usage = os.wait4(proc.pid, 0)
+            finally:
+                timer.cancel()
+            proc.returncode = os.waitstatus_to_exitcode(status)
+            used = usage.ru_utime + usage.ru_stime
+        out.seek(0), err.seek(0)
+        return subprocess.CompletedProcess(command, proc.returncode, out.read(), err.read()), used
+
+
 SNAPSHOT_TITLES = ("Overdue", "Silent", "Open", "Taken", "Done in the last day", "Refused in the last day", "Held unseen", "Overlaps")
 
 
@@ -5326,7 +5354,7 @@ class Archive(Base):
         self.assertLessEqual(cmps_400, cmps_200 * 2.5, f"log --all emitted_cmps grew quadratically: {cmps_200} -> {cmps_400}")
 
     def test_archive_time_grows_linearly(self):
-        """D01 T01 §38: archiving across 40,000 valid store files (with proportionally scaled eligible backlog) takes at most 2.5x the time of 20,000."""
+        """D01 T01 §38: archiving across 40,000 valid store files (with proportionally scaled eligible backlog) takes at most 2.5x the time of 20,000: the processor time of the program itself, since a busy machine stretches the clock on the wall."""
         old_us = 1739577600_000_000  # 2025-02-15T00:00:00Z
         old_iso = "2025-02-15T00:00:00Z"
         keep_iso = "2099-01-01T00:00:00Z"
@@ -5353,18 +5381,14 @@ class Archive(Base):
                         f"id: {mid}\ntime: {old_iso}\nfrom: os/main\nto: os/userland\nkind: headsup\nabout: \nurgency: next\nre: \ndue: \nlength: 2\nsubject: s\n\nok".encode("utf-8")
                     )
                     (msg_dir / f"{mid}.seen.os+userland").write_bytes(b"seen\n")
-                t0 = time.monotonic()
-                r = subprocess.run([str(RACER), "--count-list-cli", "archive", "--store", str(st)],
-                                   stdin=subprocess.DEVNULL, capture_output=True, timeout=600)
-                elapsed = time.monotonic() - t0
+                r, used = run_measured([str(RACER), "--count-list-cli", "archive", "--store", str(st)], timeout=600)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual(len(os.listdir(msg_dir)), n_keep, "only ineligible files should remain in messages/")
                 self.assertEqual(set(os.listdir(st / "archive/2025-02")), expected_moved, "exact eligible IDs must move")
                 _, entries = self._parse_list_counts(r.stderr)
-                return elapsed, entries
+                return used, entries
 
-        # Take 1 pair on clean runs; if a single-sample OS/AV hiccup pushes the ratio over 2.5x, always collect both
-        # remaining pairs (3 total) and compare the true medians.
+        # One pair on a clean run. Over the bound, two more, and the least of each three: what else runs only adds.
         t_20k, e_20k = run_scale(20_000, 20)
         t_40k, e_40k = run_scale(40_000, 40)
         self.assertLessEqual(e_40k, e_20k * 2.1, f"40,000 files visited {e_40k} entries vs {e_20k} for 20,000 files (non-linear)")
@@ -5376,9 +5400,8 @@ class Archive(Base):
                 self.assertLessEqual(e40, e20 * 2.1, f"40,000 files visited {e40} entries vs {e20} for 20,000 files (non-linear)")
                 t20_samples.append(s20)
                 t40_samples.append(s40)
-            t_20k = sorted(t20_samples)[1]
-            t_40k = sorted(t40_samples)[1]
-        self.assertLessEqual(t_40k, t_20k * 2.5, f"40,000 files median ({t_40k:.3f}s) exceeded 2.5x of 20,000 files median ({t_20k:.3f}s)")
+            t_20k, t_40k = min(t20_samples), min(t40_samples)
+        self.assertLessEqual(t_40k, t_20k * 2.5, f"40,000 files ({t_40k:.3f}s of processor time) exceeded 2.5x of 20,000 files ({t_20k:.3f}s)")
 
     def test_orphan_pub_after_retirement_is_cleaned(self):
         """D01 T01 §42: live .closing protects .pub, post-retirement orphan survives <60s and sweeps at >=60s,
