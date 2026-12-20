@@ -13615,7 +13615,7 @@ exec {shlex.quote(str(PROGRAM))} "$@"
         """D01 T02 §20: the setting, its default, what is kept where, how it goes, and what the first read may do."""
         for where, text in (("README", self.readme()), ("design", self.design())):
             with self.subTest(where=where):
-                for words in ("`HELIO_CACHE=off`", "full path of a folder", "network path", "beside `helio.exe`", "--windows --remove` deletes", "may outlast", "34 to 64 s", "23 s",
+                for words in ("`HELIO_CACHE=off`", "full path of a folder", "network path", "beside `helio.exe`", "--windows --remove` deletes", "may outlast", "34 to 64 s", "23 s", "0.15 to 0.32 s for the next" if where == "design" else "an inbox takes about 0.2 s",
                               "same name, time and length" if where == "design" else "same time and length", "`messages/`"):
                     self.assertIn(words, text)
                 self.assertIn("mapped", text)
