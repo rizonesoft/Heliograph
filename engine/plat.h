@@ -95,8 +95,9 @@ bool p_remote(const char *path);
 /* Whether the existing folder inner is outer or lies in it, however it is spelled. True when that cannot be told, on
    Windows also when a link is on the way. */
 bool p_inside(const char *outer, const char *inner);
-/* Whether a file there could be replaced now: false when another program holds it. True when there is none, and on Linux. */
-bool p_replaceable(const char *path);
+/* Writes a file that may be lost: to temp, which must not exist, then one rename over path, with no wait and no flush.
+   False when either fails; path is then as it was and temp is gone. */
+bool p_put(const char *path, const char *temp, const char *data, size_t length);
 p_result p_input(size_t most, char **data, size_t *length);
 uint64_t p_now(void); /* microseconds since 1970 */
 uint64_t p_tick(void); /* differs between programs started together */

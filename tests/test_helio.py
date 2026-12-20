@@ -20587,6 +20587,14 @@ class ShareCache(unittest.TestCase):
         else:
             link.symlink_to(self.store, target_is_directory=True)
         inside += [link, link / "messages"]
+        outside = self.root / "outside"
+        outside.mkdir()
+        other = self.root / "other link"
+        if ON_WINDOWS:
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(other), str(outside)], check=True, capture_output=True)
+        else:
+            other.symlink_to(outside, target_is_directory=True)
+        inside += [other, f"{other}{os.sep}", f"{other}{os.sep}{os.sep}"]
         before = sorted(p.name for p in (self.store / "messages").iterdir())
         for chosen in (*inside, "off", "cache", "", self.root / "no" / "parent"):
             with self.subTest(chosen=str(chosen)):
@@ -20597,6 +20605,7 @@ class ShareCache(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in (self.store / "messages").iterdir()), before)
         self.assertEqual(self.call("check", cache="off").returncode, 0)
         self.assertFalse((self.root / "cache").exists())
+        self.assertEqual(list(outside.iterdir()), [])
         self.assertEqual(self.call("inbox").returncode, 0)
         self.assertEqual([p.parent for p in (self.root / "cache").iterdir()], [self.folder])
 
@@ -20635,7 +20644,7 @@ class ShareCache(unittest.TestCase):
                 with self.subTest(reader=reader, me=me):
                     shutil.rmtree(self.folder, ignore_errors=True)
                     self.same_as_off(*reader, me=me)  # an empty cache, then a full one
-                    self.assertEqual(self.folder.is_dir() and any(self.folder.iterdir()), reader != ("log", "--all", "--json"))
+                    self.assertEqual(self.folder.is_dir() and any(self.folder.iterdir()), reader[0] != "log")
                     self.same_as_off(*reader, me=me)
         self.assertTrue(day)
         for p in day:
@@ -20649,7 +20658,7 @@ class ShareCache(unittest.TestCase):
         posts = {p.name for p in (self.store / "messages").glob("*.post")}
         live = {f"{job}.post" for job in jobs.values()}
         every, _ = self.reads("log", "--all", "--json", cache="off")
-        for reader in (("inbox",), ("log",), ("log", "--all"), ("hook", "claude"), ("wait", "--timeout", "1")):
+        for reader in (("inbox",), ("hook", "claude"), ("wait", "--timeout", "1")):
             with self.subTest(reader=reader):
                 bare, _ = self.reads(*reader, cache="off")
                 every += bare
@@ -20660,15 +20669,19 @@ class ShareCache(unittest.TestCase):
         self.assertTrue(any(".seen." in n for n in every) and any(".landed." in n for n in every), "every kind of file was read without the cache")
         kept = self.file()
         mark = kept.read_bytes(), kept.stat().st_mtime_ns
+        mine = self.good("ask", "os/userland", "For refusing", me="os/main")
+        self.good("take", mine)
         others = (("check",), ("show", jobs["open"]), ("working", "src/a.c"), ("given", jobs["open"]), ("hello", "claude"), ("ask", "os/main", "More"),
                   ("tell", "os/main", "Hi"), ("answer", jobs["open"], "Re"), ("take", jobs["open"]), ("release", jobs["open"]), ("take", jobs["open"]),
-                  ("done", jobs["open"]), ("landed", jobs["done"], "1234567"), ("log", "--all", "--json"), ("lanes",), ("summary",), ("feed",), ("archive",))
+                  ("done", jobs["open"]), ("landed", jobs["done"], "1234567"), ("refuse", mine, "no"), ("log",), ("log", "--all"), ("log", "--all", "--json"), ("lanes",), ("summary",), ("feed",), ("archive",))
         for there in (True, False):
             if not there:
                 kept.unlink()
                 self.good("release", jobs["taken"])
                 jobs = dict.fromkeys(jobs, jobs["taken"])
-                others = [(w[0], *(jobs["open"] if x in live or len(x) == 23 else x for x in w[1:])) for w in others]
+                again = self.good("ask", "os/userland", "For refusing again", me="os/main")
+                self.good("take", again)
+                others = [("refuse", again, "no") if w[0] == "refuse" else (w[0], *(jobs["open"] if x in live or len(x) == 23 else x for x in w[1:])) for w in others]
             for words in others:
                 with self.subTest(words=words, there=there):
                     if words[0] == "working":
@@ -20734,13 +20747,13 @@ class ShareCache(unittest.TestCase):
 
     def test_failures(self):
         self.seed()
-        self.call("log", "--all")
+        self.call("inbox")
         kept = self.file()
         whole = kept.read_bytes()
         bad = {"empty": b"", "one byte changed": whole[:len(whole) // 2] + bytes([whole[len(whole) // 2] ^ 1]) + whole[len(whole) // 2 + 1:],
                "another format": whole.replace(b"helio cache 1", b"helio cache 9", 1), "noise": bytes(range(256)) * 40}
         bad.update({f"cut at {at}": whole[:at] for at in (5, 14, 78, 79, 90, len(whole) // 2, len(whole) - 1)})
-        body = whole[79:].replace(str(self.store).encode(), str(self.store).encode() + b"2", 1)
+        body = whole[79:].replace(str(self.store).encode(), str(self.store).encode()[:-1] + b"X", 1).replace(b"Note ", b"Fake ")
         bad["another store"] = whole[:14] + hashlib.sha256(body).hexdigest().encode() + b"\n" + body
         victim = next((self.store / "messages").glob("*.post"))
         for state in ("healthy", "damaged"):
@@ -20750,14 +20763,14 @@ class ShareCache(unittest.TestCase):
                 with self.subTest(state=state, name=name):
                     kept.write_bytes(data)
                     self.same_as_off("inbox", "--json")
-                    self.same_as_off("log", "--all")
+                    self.same_as_off("inbox")
                     self.assertEqual(self.file().read_bytes()[:14], b"helio cache 1\n", "it is written anew")
             for option in (("--cache-limits", "10", "200000"), ("--cache-limits", "67108864", "0"), ("--fail-cache-alloc",), ("--fail-cache-write",)):
                 for start in (b"", whole):
                     with self.subTest(state=state, option=option, start=len(start)):
                         kept.write_bytes(start)
                         self.same_as_off("inbox", "--json", racer=option)
-                        self.same_as_off("log", "--all", racer=option)
+                        self.same_as_off("inbox", racer=option)
             for name in ("a file", "a link"):
                 with self.subTest(state=state, folder=name):
                     shutil.rmtree(self.folder)
@@ -20782,16 +20795,16 @@ class ShareCache(unittest.TestCase):
                     self.folder.chmod(0o500)
                     self.same_as_off("inbox", "--json")
                     self.folder.chmod(0o700)
-            self.call("log", "--all")
+            self.call("inbox")
 
     def test_eight_at_once_leave_one_whole_file(self):
         self.seed()
-        off = self.steady(self.call("log", "--all", cache="off"))
+        off = self.steady(self.call("inbox", cache="off"))
         with ThreadPoolExecutor(8) as pool:
-            said = list(pool.map(lambda _: self.steady(self.call("log", "--all")), range(24)))
+            said = list(pool.map(lambda _: self.steady(self.call("inbox")), range(24)))
         self.assertEqual(said, [off] * 24)
         self.assertEqual([p.name for p in self.folder.iterdir()], [self.file().name])
-        again, _ = self.reads("log", "--all")
+        again, _ = self.reads("inbox")
         self.assertFalse([n for n in again if ".link." in n and (self.store / "messages" / n).exists()], again)
 
     def hold(self, path, share=0):
@@ -20915,7 +20928,10 @@ class ShareCache(unittest.TestCase):
         self.assertLess(seen_at[1] - seen_at[0], 6)
         held = set(re.findall(rb"^(\S+\.post) \d+ \d+$", kept.read_bytes(), re.M))
         self.assertTrue(len(held) >= 8, held)
-        (self.folder / (kept.name + ".7.part")).write_bytes(kept.read_bytes()[:500])  # a save killed before its rename
+        before = kept.read_bytes()
+        cut = self.call("inbox", racer=("--die-in-put",))  # ends between the temporary file and the rename
+        self.assertEqual((cut.returncode, kept.read_bytes()), (9, before))
+        self.assertEqual(len([p for p in self.folder.iterdir() if p.name.endswith(".part")]), 1)
         again, said = self.reads("inbox")
         self.assertEqual(said.returncode, 0, said.stderr)
         self.assertFalse(held & {n.encode() for n in again})

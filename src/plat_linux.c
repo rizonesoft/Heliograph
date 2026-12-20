@@ -83,8 +83,10 @@ static p_result all_ex(int file, size_t most, bool head_only, char **data, size_
 
 static p_result all(int file, size_t most, char **data, size_t *length) { return all_ex(file, most, false, data, length); }
 
+static bool quiet; /* p_quiet: nothing is waited for */
+
 static bool passing_linux(int attempt, int err) {
-    if (attempt >= 8 || (err != EACCES && err != EBUSY && err != EPERM && err != ESTALE && err != EIO)) return false;
+    if (quiet || attempt >= 8 || (err != EACCES && err != EBUSY && err != EPERM && err != ESTALE && err != EIO)) return false;
     struct timespec ts = {0, (long)(1000000u << attempt)};
     nanosleep(&ts, NULL);
     return true;
@@ -502,6 +504,7 @@ static bool oom_before;
 void p_quiet(bool on) {
     if (on) oom_before = oom_seen;
     else oom_seen = oom_before;
+    quiet = on;
 }
 
 bool p_remote(const char *path) { return (void)path, false; }
@@ -517,7 +520,27 @@ bool p_inside(const char *outer, const char *inner) {
     return in;
 }
 
-bool p_replaceable(const char *path) { return (void)path, true; }
+#ifdef HELIO_TEST_HOOKS
+bool plat_die_in_put;
+#endif
+
+bool p_put(const char *path, const char *temp, const char *data, size_t length) {
+    int file = open(temp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (file < 0) return false;
+    size_t done = 0;
+    for (ssize_t wrote; done < length; done += (size_t)wrote) {
+        wrote = write(file, data + done, length - done);
+        if (wrote < 0 && errno == EINTR) wrote = 0;
+        else if (wrote <= 0) break;
+    }
+    bool good = !close(file) && done == length;
+#ifdef HELIO_TEST_HOOKS
+    if (plat_die_in_put) _exit(9);
+#endif
+    good = good && !rename(temp, path);
+    if (!good) unlink(temp);
+    return good;
+}
 
 /* A folder held by its descriptor. Each folder of rel is opened from the one before with O_NOFOLLOW, so
    a symlink anywhere below root is refused, and every name inside is then reached through the held

@@ -116,12 +116,13 @@ static bool in_store(const char *store_folder, const char *folder) {
     return false;
 }
 
-static bool chosen_folder(const char *store_folder, const char *chosen) {
+static bool chosen_folder(const char *store_folder, char *chosen) {
+    size_t end = len(chosen);
+    while (end > 1 && slash(chosen[end - 1]) && chosen[end - 2] != ':') chosen[--end] = 0; /* "link/" would be what the link leads to */
     p_result there = p_real_dir(chosen);
     if (there == P_OK) return !in_store(store_folder, chosen);
     if (there != P_MISSING) return false;
-    size_t n = len(chosen);
-    while (n && slash(chosen[n - 1])) n--;
+    size_t n = end;
     while (n && !slash(chosen[n - 1])) n--;
     char *parent = n ? copy(chosen, n) : NULL;
     bool good = parent && !in_store(store_folder, parent) && p_folder(chosen) == P_OK;
@@ -136,7 +137,7 @@ static bool where(const char *store_folder, text *out) {
     bool good = false;
     p_result set = p_env_checked("HELIO_CACHE", &folder);
     if (set == P_OK) good = full_path(folder) && chosen_folder(store_folder, folder);
-    else if (set == P_MISSING && p_remote(store_folder)) good = p_beside_program("cache", &folder) == P_OK && p_folder(folder) == P_OK;
+    else if (set == P_MISSING && p_remote(store_folder)) good = p_beside_program("cache", &folder) == P_OK && !p_remote(folder) /* as slow, and perhaps in the store */ && p_folder(folder) == P_OK;
     if (good) {
         text digest = {0};
         add_sha256_hex(&digest, store_folder, len(store_folder));
@@ -284,7 +285,7 @@ static bool sweep_part(void *user, const char *name, uint64_t mtime_us) {
 
 static void save(cache *c) {
     if (c->broken || c->no_save || !c->complete || !c->changed) return;
-    text all = {0}, unique = {0}, digest = {0};
+    text all = {0}, temp = {0}, digest = {0};
     add(&all, FIRST);
     for (int i = 0; i < DIGEST; i++) add(&all, "0");
     add(&all, "\n");
@@ -297,13 +298,13 @@ static void save(cache *c) {
         add_bytes(&all, e->data, (size_t)e->size), add(&all, "\n");
     }
     if (!all.failed) add_sha256_hex(&digest, all.data + head, all.length - head);
-    add_number(&unique, p_tick(), 0);
-    bool good = !all.failed && !digest.failed && !unique.failed;
+    add(&temp, c->path), add(&temp, "."), add_number(&temp, p_tick(), 0), add(&temp, ".part");
+    bool good = !all.failed && !digest.failed && !temp.failed;
     if (good) memcpy(all.data + len(FIRST), digest.data, DIGEST);
 #ifdef HELIO_TEST_HOOKS
     if (cache_fail_write) good = false;
 #endif
-    if (good) good = p_replaceable(c->path) && p_write(c->path, all.data, all.length, true, unique.data) == P_OK;
+    if (good) good = p_put(c->path, temp.data, all.data, all.length);
     if (good && !c->swept) {
         size_t n = len(c->path);
         while (n && !slash(c->path[n - 1])) n--;
@@ -315,7 +316,7 @@ static void save(cache *c) {
     }
     if (good) c->changed = false;
     else c->no_save = true; /* one refusal is enough */
-    text_free(&all), text_free(&unique), text_free(&digest);
+    text_free(&all), text_free(&temp), text_free(&digest);
     c->saved_at = p_ms();
 }
 

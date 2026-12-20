@@ -61,6 +61,7 @@ extern bool helio_fail_hook_out;
 extern size_t plat_read_calls;
 extern const char *plat_read_log_path;
 extern unsigned plat_read_delay_ms;
+extern bool plat_die_in_put;
 #endif
 
 typedef struct {
@@ -333,7 +334,7 @@ int racer(int count, char **args);
 
 /* The rest of a call: more options of this program, or the helio call. */
 static int rest(int count, char **args) {
-    static const char *const more[] = {"--log-reads", "--now", "--pause-cli", "--read-delay", "--cache-limits", "--fail-cache-alloc", "--fail-cache-write"};
+    static const char *const more[] = {"--log-reads", "--now", "--pause-cli", "--read-delay", "--cache-limits", "--fail-cache-alloc", "--fail-cache-write", "--die-in-put"};
     for (size_t i = 0; count >= 2 && i < sizeof more / sizeof *more; i++)
         if (same(args[1], more[i])) return racer(count, args);
     return helio(count, args);
@@ -374,6 +375,7 @@ int racer(int count, char **args) {
     if (count >= 4 && same(args[1], "--read-delay")) return plat_read_delay_ms = (unsigned)parse_size(args[2]), rest(count - 2, args + 2);
     if (count >= 5 && same(args[1], "--cache-limits")) return cache_most_bytes = parse_size(args[2]), cache_most_files = parse_size(args[3]), rest(count - 3, args + 3);
     if (count >= 3 && same(args[1], "--fail-cache-alloc")) return cache_fail_alloc = true, rest(count - 1, args + 1);
+    if (count >= 3 && same(args[1], "--die-in-put")) return plat_die_in_put = true, rest(count - 1, args + 1);
     if (count >= 3 && same(args[1], "--fail-cache-write")) return cache_fail_write = true, rest(count - 1, args + 1);
     if (count >= 3 && same(args[1], "--remove")) return (int)p_remove(args[2]);
     /* --hold-probe <root> <rel>...: one p_dir_open of each <rel> under <root>, in one process; prints

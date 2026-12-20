@@ -269,14 +269,27 @@ bool p_remote(const char *path) {
     return (u[0] == 'U' || u[0] == 'u') && (u[1] == 'N' || u[1] == 'n') && (u[2] == 'C' || u[2] == 'c') && any_slash(u[3]);
 }
 
-bool p_replaceable(const char *path) {
-    wchar_t *wide = wide_alloc(path);
-    if (!wide) return false;
-    HANDLE h = CreateFileW(wide, DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
-    DWORD error = h == INVALID_HANDLE_VALUE ? GetLastError() : 0;
-    im_free(wide);
-    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
-    return !error || error == ERROR_FILE_NOT_FOUND;
+#ifdef HELIO_TEST_HOOKS
+bool plat_die_in_put;
+#endif
+
+bool p_put(const char *path, const char *temp, const char *data, size_t length) {
+    wchar_t *to = wide_alloc(path), *from = wide_alloc(temp);
+    HANDLE file = to && from ? CreateFileW(from, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL) : INVALID_HANDLE_VALUE;
+    bool made = file != INVALID_HANDLE_VALUE, good = made;
+    for (size_t done = 0; good && done < length;) {
+        DWORD wrote = 0, part = length - done > 1u << 20 ? 1u << 20 : (DWORD)(length - done);
+        good = WriteFile(file, data + done, part, &wrote, NULL) && wrote;
+        done += wrote;
+    }
+    if (made) CloseHandle(file);
+#ifdef HELIO_TEST_HOOKS
+    if (plat_die_in_put) ExitProcess(9);
+#endif
+    good = good && MoveFileExW(from, to, MOVEFILE_REPLACE_EXISTING);
+    if (made && !good) DeleteFileW(from);
+    im_free(to), im_free(from);
+    return good;
 }
 #ifdef HELIO_TEST_HOOKS
 void p_test_note_hold(void) { holds_held++; }
