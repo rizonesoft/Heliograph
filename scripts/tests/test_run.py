@@ -682,7 +682,7 @@ class RunTest(unittest.TestCase):
         with unittest.mock.patch.dict(os.environ, {"STUB_RESUME_FAILS": "1"}), \
                 unittest.mock.patch.object(run, "_end_guard", return_value=refused):
             with self.assertRaises(run.RunError) as caught:
-                run.start(self.root, out=open(os.devnull, "w"), supervise=False)
+                run.start(self.root, out=io.StringIO(), supervise=False)
         self.assertIn("could not be ended", str(caught.exception))
         self.assertFalse(self.tmux_has("demo-run"), "a fresh session started beside the crashed run's guard")
         self.assertEqual(self.marker()["session"], first, "the marker lost the crashed session")
@@ -786,7 +786,7 @@ class RunTest(unittest.TestCase):
         run = self.run_module()
         with unittest.mock.patch.object(run.lib, "write_claim", side_effect=OSError(28, "No space left on device")):
             with self.assertRaises(run.RunError) as caught:
-                run.start(self.root, out=open(os.devnull, "w"), supervise=False)
+                run.start(self.root, out=io.StringIO(), supervise=False)
         self.assertIn("could not be written", str(caught.exception))
         self.assertFalse(self.tmux_has("demo-run"))
         self.assertTrue(gone(self.wait_child()), "the started agent's child outlived the failed start")
@@ -802,7 +802,7 @@ class RunTest(unittest.TestCase):
             return real(*args, check=check)
         with unittest.mock.patch.object(run, "tmux", failing):
             with self.assertRaises(run.RunError):
-                run.start(self.root, out=open(os.devnull, "w"), supervise=False)
+                run.start(self.root, out=io.StringIO(), supervise=False)
         self.assertFalse(self.tmux_has("demo-run"))
         self.assertFalse((self.root / "build" / "unattended-run.json").exists())
 
@@ -1903,6 +1903,7 @@ class HeartbeatTickTest(unittest.TestCase):
     """The heartbeat's decisions, with an injected clock and tmux answers, on any system."""
 
     def setUp(self):
+        self.enterContext(unittest.mock.patch.dict(os.environ, host_env(), clear=True))
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
@@ -3179,6 +3180,9 @@ class HostEnvTest(unittest.TestCase):
 
 
 class WriterModelLaunchAndResumeTest(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(unittest.mock.patch.dict(os.environ, host_env(), clear=True))
+
     def _make_root(self, tmp, model="claude-opus-4-6"):
         root = Path(tmp)
         (root / ".conclave").mkdir(parents=True, exist_ok=True)
@@ -3307,7 +3311,7 @@ class WriterModelLaunchAndResumeTest(unittest.TestCase):
         import io
         run = load_run_module()
         with tempfile.TemporaryDirectory() as tmp:
-            root = self._make_root(tmp, model="opus")
+            root = self._make_root(tmp, model="claude-latest")
             with self.assertRaisesRegex(run.lib.ProfileError, "exact non-moving model id"):
                 run.start(root, supervise=False, out=io.StringIO())
             # Heartbeat tick and stop both accept pre-upgrade alias profiles via strict_model=False.
@@ -3521,6 +3525,9 @@ class ConclaveHaveSanitizationTest(unittest.TestCase):
 
 class StopCheckoutScope(unittest.TestCase):
     """D06 T04 §9: tag started tmux sessions with resolved checkout root and scope stop/recovery by session_id."""
+
+    def setUp(self):
+        self.enterContext(unittest.mock.patch.dict(os.environ, host_env(), clear=True))
 
     def _seed_checkout(self, base: Path, name: str, profile_name: str = "demo") -> Path:
         root = base / name

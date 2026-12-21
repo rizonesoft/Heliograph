@@ -980,6 +980,18 @@ def update_kits(root: Path, out) -> bool:
     return committed
 
 
+def exact_model(profile: dict, out) -> dict:
+    """The profile with a tier (`opus`) replaced by the exact model it is now, for a fresh session."""
+    if not lib.is_claude_tier(profile["agent"], profile["model"]):
+        return profile
+    try:
+        exact = lib.resolve_model(profile["model"])
+    except lib.ProfileError as exc:
+        raise RunError(f"{exc}; nothing was started") from None
+    print(f"start: {profile['model']} is {exact} on this Claude Code", file=out)
+    return {**profile, "model": exact}
+
+
 def start(root: Path, out=None, supervise: bool = True, ships: int | None = None, agent: str | None = None,
           argv: list[str] | None = None) -> int:
     """Start the run, as the operator asked. `supervise` launches the heartbeat in its own tmux session when it is not
@@ -1010,6 +1022,12 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
             raise RunError(f"{problem}: stop the run (or remove {MARKER}) before starting another")
         if marker:
             run_session, heartbeat = marker["tmux_session"], marker["heartbeat_session"]
+        wanted = profile
+        if (marker and marker["writer"] == "claude" and lib.is_claude_tier(profile["agent"], profile["model"])
+                and lib.of_tier(profile["model"], marker.get("writer_model"))):
+            # A profile that names a tier (`opus`) continues a run on the exact model it started with, also when a
+            # newer one is out: one writer model per run. The next fresh run takes the newest.
+            profile = {**profile, "model": marker["writer_model"]}
         live = run_alive(marker) if marker else _alive(run_session)
         if live is None and marker and marker.get("tmux_socket") != lib.tmux_socket_path():
             raise RunError(f"run {marker['session']} lives on another tmux server "
@@ -1060,6 +1078,7 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
                       file=out)
                 prev_session = marker["tmux_session"]
                 marker = None
+                profile = wanted
                 run_session, heartbeat = names(profile)
                 if run_session != prev_session:
                     live = _alive(run_session)
@@ -1105,15 +1124,18 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
         # records, and without one (the agent died before it took the guard) the run starts fresh.
         guard = owned_guard(root, old)
         resume = (old["agent_session"] or (str(guard["session_id"]) if guard else None)) if old else None
-        if old and old.get("writer_model") is None and resume:
-            # Pre-D00-T06-s2 marker recorded no model: do not attribute an unknown-model session to the current profile.
-            print(f"start: the crashed run's marker recorded no model; its session is not resumed under "
+        if old and resume and (old.get("writer_model") is None
+                               or lib.is_claude_tier(old["writer"], old["writer_model"])):
+            # Pre-D00-T06-s2 marker recorded no model, and an older kit recorded a tier (`opus`), which names no model
+            # either: do not attribute an unknown-model session to the current profile.
+            print(f"start: the crashed run's marker recorded no {'exact ' if old.get('writer_model') else ''}model; its session is not resumed under "
                   f"{profile['model']}, and a fresh session starts", file=out)
             resume = None
         code = run_preflight(root, old["session"] if old else None, profile, out)
         if code != 0:
             print("start: the preflight refused the run (FAIL lines above); nothing was started", file=out)
             return 1
+        profile = exact_model(profile, out)
         started = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         try:
             head = lib.head_commit(root)
@@ -1134,6 +1156,7 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
             except RunError as exc:
                 print(f"start: the resume of session {resume} did not stay up ({exc}); starting a fresh session",
                       file=out)
+                profile = exact_model(wanted, out)  # a fresh session takes the newest model of its tier
                 _end_old_guard(root, old, out)
                 _LAST_LAUNCHED_REF.pop(old["session"], None)
         if session is None:

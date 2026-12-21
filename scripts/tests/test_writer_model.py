@@ -11,6 +11,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -32,6 +33,9 @@ def load_run_module():
 class OneWriterModelPerCampaignTests(unittest.TestCase):
     def setUp(self):
         self.run = load_run_module()
+        # This fixture calls stop as an external operator, even when the suite runs inside a campaign.
+        self.enterContext(unittest.mock.patch.dict(os.environ))
+        os.environ.pop(self.run.INSIDE, None)
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         (self.root / ".conclave").mkdir(parents=True, exist_ok=True)
@@ -313,6 +317,109 @@ class OneWriterModelPerCampaignTests(unittest.TestCase):
             self.assertNotEqual(fresh["session"], m1["session"])
             self.assertEqual(fresh["writer"], "claude")
             self.assertEqual(fresh["writer_model"], "claude-opus-4-6")
+
+    def test_a_tier_starts_on_its_newest_exact_model_and_a_resume_keeps_the_runs_own(self):
+        """2026-12-21: 50 projects pinned claude-opus-5-5 by hand, so every one missed Opus 5.6 the day it came out."""
+        self.write_profile(model="opus")
+        launched, cleaned, preflights = [], [], []
+        newest = unittest.mock.Mock(return_value="claude-opus-5-5")
+        with contextlib.ExitStack() as stack:
+            for p in self._base_patches(launched, cleaned, preflights):
+                stack.enter_context(p)
+            stack.enter_context(unittest.mock.patch.object(self.run.lib, "resolve_model", newest))
+            out = io.StringIO()
+            self.assertEqual(self.run.start(self.root, supervise=False, out=out), 0)
+            self.assertIn("opus is claude-opus-5-5", out.getvalue())
+            first = self.run.read_marker(self.root)[0]
+            self.assertEqual((first["model"], first["writer_model"]), ("claude-opus-5-5",) * 2)
+            self.assertEqual((launched[-1][0][:3], launched[-1][2]),
+                             (["claude", "--model", "claude-opus-5-5"], "claude-opus-5-5"))
+
+            newest.return_value = "claude-opus-5-6"  # a new model comes out: a crashed run resumes on its own
+            self.assertEqual(self.run.start(self.root, supervise=False, out=io.StringIO()), 0)
+            resumed = self.run.read_marker(self.root)[0]
+            self.assertEqual((resumed["resumed"], resumed["writer_model"]), (True, "claude-opus-5-5"))
+            self.assertEqual(launched[-1][0][2], "claude-opus-5-5")
+            self.assertEqual(newest.call_count, 1)
+
+            # The finished run's marker is retired, and the fresh run takes the newest model.
+            stack.enter_context(unittest.mock.patch.object(
+                self.run, "_read_finished", return_value=(True, {"reason": "plan-done"}, None, None)))
+            self.assertEqual(self.run.start(self.root, supervise=False, out=io.StringIO()), 0)
+            self.assertEqual(self.run.read_marker(self.root)[0]["writer_model"], "claude-opus-5-6")
+
+    def test_a_marker_that_recorded_a_tier_or_a_resume_that_dies_starts_fresh_on_the_newest_model(self):
+        self.write_profile(model="opus")
+        launched, cleaned, preflights = [], [], []
+        newest = unittest.mock.Mock(return_value="claude-opus-5-5")
+        with contextlib.ExitStack() as stack:
+            for p in self._base_patches(launched, cleaned, preflights):
+                stack.enter_context(p)
+            stack.enter_context(unittest.mock.patch.object(self.run.lib, "resolve_model", newest))
+            self.assertEqual(self.run.start(self.root, supervise=False, out=io.StringIO()), 0)
+            first = self.run.read_marker(self.root)[0]
+            newest.return_value = "claude-opus-5-6"
+
+            # An older kit recorded the tier itself, so which model wrote that session is not known.
+            (self.root / self.run.MARKER).write_text(json.dumps({**first, "model": "opus", "writer_model": "opus"}),
+                                                     encoding="utf-8")
+            out = io.StringIO()
+            self.assertEqual(self.run.start(self.root, supervise=False, out=out), 0)
+            fresh = self.run.read_marker(self.root)[0]
+            self.assertIn("recorded no exact model", out.getvalue())
+            self.assertEqual((fresh["resumed"], fresh["writer_model"]), (False, "claude-opus-5-6"))
+
+            (self.root / self.run.MARKER).write_text(json.dumps(first), encoding="utf-8")
+            tried = []
+
+            def dies_once(_root, _sess, argv, tag, writer_model=None):
+                tried.append(writer_model)
+                if len(tried) == 1:
+                    raise self.run.RunError("died on resume")
+                return 3000
+
+            stack.enter_context(unittest.mock.patch.object(self.run, "_launch", side_effect=dies_once))
+            self.assertEqual(self.run.start(self.root, supervise=False, out=io.StringIO()), 0)
+            self.assertEqual(tried, ["claude-opus-5-5", "claude-opus-5-6"])
+            self.assertEqual(self.run.read_marker(self.root)[0]["writer_model"], "claude-opus-5-6")
+
+    def test_a_tier_never_continues_another_tiers_run_and_an_unknown_model_starts_nothing(self):
+        launched, cleaned, preflights = [], [], []
+        with contextlib.ExitStack() as stack:
+            for p in self._base_patches(launched, cleaned, preflights):
+                stack.enter_context(p)
+            stack.enter_context(unittest.mock.patch.object(
+                self.run.lib, "resolve_model", side_effect=self.run.lib.ProfileError("cannot be told")))
+            self.write_profile(model="opus")
+            with self.assertRaisesRegex(self.run.RunError, "cannot be told.*nothing was started"):
+                self.run.start(self.root, supervise=False, out=io.StringIO())
+            self.assertEqual(launched, [])
+            self.assertFalse((self.root / self.run.MARKER).exists())
+            self.write_profile(model="claude-opus-5-5")
+            self.assertEqual(self.run.start(self.root, supervise=False, out=io.StringIO()), 0)
+            self.write_profile(model="sonnet")
+            with self.assertRaisesRegex(self.run.RunError, "used writer 'claude' model 'claude-opus-5-5'"):
+                self.run.start(self.root, supervise=False, out=io.StringIO())
+
+    def test_resolve_model_reads_the_one_model_of_the_tier_and_refuses_anything_else(self):
+        def answering(stdout, code=0):
+            return unittest.mock.patch.object(self.run.lib.subprocess, "run", return_value=unittest.mock.Mock(
+                returncode=code, stdout=stdout, stderr=""))
+
+        def usage(*names, **extra):
+            return json.dumps({"is_error": False, "modelUsage": {n: {} for n in names}, **extra})
+
+        with answering(usage("claude-haiku-5-5", "claude-opus-5-6")):
+            self.assertEqual(self.run.lib.resolve_model("opus"), "claude-opus-5-6")
+        for stdout, code in ((usage("claude-sonnet-5-6"), 0), (usage("claude-opus-5-5", "claude-opus-5-6"), 0),
+                             (usage("claude-opus-5-6"), 1), (usage("claude-opus-5-6", is_error=True), 0),
+                             (usage("claude-opus-latest"), 0), (usage(), 0), ("[]", 0), ("{}", 0), ("not signed in", 1)):
+            with self.subTest(stdout=stdout, code=code), answering(stdout, code):
+                with self.assertRaisesRegex(self.run.lib.ProfileError, "which model 'opus' is cannot be told"):
+                    self.run.lib.resolve_model("opus")
+        with unittest.mock.patch.object(self.run.lib.subprocess, "run", side_effect=OSError("no claude")):
+            with self.assertRaisesRegex(self.run.lib.ProfileError, "no claude"):
+                self.run.lib.resolve_model("opus")
 
     def test_final_report_heartbeat_and_status_report_exact_campaign_model(self):
         self.write_profile(agent="agy", model="gemini-4-neon-medium", effort="medium")

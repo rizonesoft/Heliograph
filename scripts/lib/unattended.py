@@ -52,6 +52,9 @@ MODEL_ALIASES = frozenset({
     "opus", "sonnet", "haiku", "claude", "gemini", "agy", "codex",
     "gpt", "o1", "o3", "o4", "default", "auto", "latest",
 })
+# Claude Code's own names for the newest model of a tier. A claude runner may name one, so a new model needs no edit in
+# any project: `resolve_model` turns it into the exact id when a run starts, and only that id is launched and recorded.
+CLAUDE_TIERS = ("opus", "sonnet", "haiku", "fable")
 MODEL_MOVING_SUFFIXES = ("-latest", ":latest", "/latest", "-current", "-default", "-auto")
 
 
@@ -60,6 +63,41 @@ def is_agy_orchestrator(model: object) -> bool:
     return (isinstance(model, str) and not any(c.isspace() for c in model) and "\0" not in model
             and (model == "gemini-pro-orchestrator"
                  or (model.startswith("gemini-pro-orchestrator-") and model != "gemini-pro-orchestrator-")))
+
+
+def is_claude_tier(agent: object, model: object) -> bool:
+    """A claude runner that names a tier (`opus`), not an exact model: it runs on the newest model of that tier."""
+    return agent == "claude" and model in CLAUDE_TIERS
+
+
+def of_tier(tier: str, model: object) -> bool:
+    """Whether an exact id belongs to a tier: `claude-opus-5-6` is an `opus`."""
+    return isinstance(model, str) and bool(re.fullmatch(rf"claude-{tier}-[0-9]+(-[0-9]+)*(\[[0-9]+[kKmM]\])?", model))
+
+
+def resolve_model(tier: str) -> str:
+    """The exact model the installed Claude Code runs for a tier, from the model its answer to one short prompt was
+    billed to: the CLI has no command that names it, and the answer changes with the CLI's version. Raises ProfileError
+    when it cannot be told, so no run is ever recorded under a moving name."""
+    def fault(what: str) -> ProfileError:
+        return ProfileError(f"which model '{tier}' is cannot be told ({what}); check 'claude -p --model {tier}', or name "
+                            f"an exact model id in {PROFILE}")
+
+    try:
+        done = subprocess.run(["claude", "-p", "--safe-mode", "--model", tier, "--effort", "low", "--tools", "",
+                               "--no-session-persistence", "--output-format", "json", "Reply OK"],
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=90, cwd=tempfile.gettempdir(), creationflags=windowless())
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise fault(str(exc)) from None
+    try:
+        answer = json.loads(done.stdout)
+        found = [name for name in answer["modelUsage"] if of_tier(tier, name)]
+    except (ValueError, KeyError, TypeError):
+        raise fault(f"exit {done.returncode}, no usable answer") from None
+    if done.returncode != 0 or answer.get("is_error") or len(found) != 1:
+        raise fault(f"exit {done.returncode}, models {', '.join(answer['modelUsage']) or 'none'}")
+    return found[0]
 
 
 def load_profile(root, *, strict_model: bool = True) -> dict:
@@ -71,7 +109,7 @@ def load_profile(root, *, strict_model: bool = True) -> dict:
     def fault(key: str, what: str) -> ProfileError:
         return ProfileError(f"{PROFILE}: {key}: {what}")
 
-    def check_model(where: str, model: object) -> str:
+    def check_model(where: str, agent: str, model: object) -> str:
         if isinstance(model, str) and "\0" in model:
             raise fault(where, "must not contain a NUL character")
         if not isinstance(model, str) or not model.strip():
@@ -80,7 +118,7 @@ def load_profile(root, *, strict_model: bool = True) -> dict:
             raise fault(where, "must not contain whitespace")
         if model == "gemini-pro-orchestrator-":
             raise fault(where, "gemini-pro-orchestrator- needs a non-empty suffix")
-        if strict_model:
+        if strict_model and not is_claude_tier(agent, model):
             if not MODEL_ID_RE.fullmatch(model):
                 raise fault(where, f"must be an ASCII model id of at most 128 characters (got {model!r})")
             base = MODEL_CONTEXT_SUFFIX.sub("", model)
@@ -142,7 +180,7 @@ def load_profile(root, *, strict_model: bool = True) -> dict:
         raise fault("name", "must match [a-z0-9][a-z0-9-]{1,40}")
     if data["agent"] not in AGENTS:
         raise fault("agent", f"must be one of {', '.join(AGENTS)}")
-    check_model("model", data["model"])
+    check_model("model", data["agent"], data["model"])
     check_effort("effort", data["agent"], data["model"], data["effort"])
     if not isinstance(data["branch"], str) or not data["branch"].strip():
         raise fault("branch", "must be a non-empty string")
@@ -184,7 +222,7 @@ def load_profile(root, *, strict_model: bool = True) -> dict:
             raise fault(where, "is the profile's own agent, whose model and effort are the profile's")
         if not isinstance(runner, dict) or set(runner) != RUNNER_KEYS:
             raise fault(where, "needs exactly model and effort")
-        model = check_model(f"{where}.model", runner["model"])
+        model = check_model(f"{where}.model", agent, runner["model"])
         check_effort(f"{where}.effort", agent, model, runner["effort"])
     if not isinstance(data["preflight"], list):
         raise fault("preflight", "must be a list of checks")

@@ -370,7 +370,7 @@
     },
     "docs/unattended-run.md": {
       "kit": "unattended",
-      "sha256": "396f8b7028a6cf541b29766a5420e3ab4ad851e91e0bdcd9f5fece39891983a1"
+      "sha256": "4e8dd763d23a92de06a29d2dce5fdb2689be421aebcd3864888a281b1915a310"
     },
     "scripts/campaign-icon.py": {
       "kit": "launchers",
@@ -414,7 +414,7 @@
     },
     "scripts/lib/unattended.py": {
       "kit": "unattended",
-      "sha256": "c8c770a50764ade5098c6dd8ab67bed4d8278e95f2d12cd6b9f5b4b3bf313078"
+      "sha256": "a24c5300ced093541cef2a545cae9ab1c9829f1fe5d54a3dbb83db90cae5f171"
     },
     "scripts/merge_prs.py": {
       "kit": "todo",
@@ -494,7 +494,7 @@
     },
     "scripts/tests/test_run.py": {
       "kit": "unattended",
-      "sha256": "cdc8402f88140b4373be1120de8e127ccb09417a60b7931b8d497a97aa0f10cd"
+      "sha256": "7a7125d5f4c86bc925af637c0fe51ff791f364067562820c5cf16fa2c0178c11"
     },
     "scripts/tests/test_shortcut.py": {
       "kit": "unattended",
@@ -510,7 +510,7 @@
     },
     "scripts/tests/test_writer_model.py": {
       "kit": "unattended",
-      "sha256": "72130afcfa8d1a62b03253d89fc7b83cd9dc65436c45c396ad7246d837b38c77"
+      "sha256": "1dee6062242c41ed359d1d244477f7b7d4c6d2784610679a0af9ed4b9189568e"
     },
     "scripts/tests/test_writer_scorecard.py": {
       "kit": "reviewer",
@@ -526,7 +526,7 @@
     },
     "scripts/unattended-run.py": {
       "kit": "unattended",
-      "sha256": "27919a0a454a15eb15e4fa5487f85b724b058df72adedf7c64bc2a40bfffbe21"
+      "sha256": "317ca1d0c8bf29509127f000db7a37eda09ddbac9ec386bafcfc210c48f8760b"
     },
     "scripts/unattended-shortcut.ps1": {
       "kit": "unattended",
@@ -605,7 +605,7 @@
         "codex"
       ],
       "host": null,
-      "sdk_commit": "42cda31ae531e1770f906789bb84b222a6402afc"
+      "sdk_commit": "eb3920245d4a91546e254f97a00baa388f41e80d"
     }
   },
   "schema_version": 1
