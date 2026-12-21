@@ -58,7 +58,7 @@
     },
     ".agents/skills/process-todo-section/SKILL.md": {
       "kit": "todo",
-      "sha256": "06462f9b43d063d6e713379497a6014a411ba19283569f24d3448874fbdb9897"
+      "sha256": "2a0c9d4f65d2f29241e3186dc56a3f14af7a354561fa92ccf6dda9a4384cca11"
     },
     ".agents/skills/project-launchers/SKILL.md": {
       "kit": "launchers",
@@ -150,7 +150,7 @@
     },
     ".claude/skills/process-todo-section/SKILL.md": {
       "kit": "todo",
-      "sha256": "71b3144f3caad96e7c4fdab7cdc096affb78938668d4b591afbfcb370641989e"
+      "sha256": "b9016281a9ae833d5d665de3c17a4a9af1dde055b95e52540518aac4690b9de8"
     },
     ".claude/skills/project-launchers/SKILL.md": {
       "kit": "launchers",
@@ -258,7 +258,7 @@
     },
     ".codex/skills/process-todo-section/SKILL.md": {
       "kit": "todo",
-      "sha256": "be6ef9a0135cfeaad4773fd5482c4d6f959561655137576f0d8e96d94ad3063e"
+      "sha256": "fa827999935486d5373cd26ea47f1011e9f4835396fe4f608c817949f53a9c6c"
     },
     ".codex/skills/process-todo-section/agents/openai.yaml": {
       "kit": "todo",
@@ -342,7 +342,7 @@
     },
     "docs/design-check-prompt.md": {
       "kit": "todo",
-      "sha256": "2252b9562da5811ddd11978828ca0cf38d790f53664927866d901a139027ca62"
+      "sha256": "2fdb4252fbce9e229af8a065a9d40222e78b6bec59e00b2042fd4be4082c378b"
     },
     "docs/launchers.md": {
       "kit": "launchers",
@@ -410,7 +410,7 @@
     },
     "scripts/lib/todo_graph.py": {
       "kit": "todo",
-      "sha256": "1d23a810cdb8df90e09b132411bbd0a5ddb3f40e7630c2e88f12eb0202527216"
+      "sha256": "8da2369f8658aef5d0ca0bb0f19c8f0261c8a401fb85b23b029bd68e98dd8c0b"
     },
     "scripts/lib/unattended.py": {
       "kit": "unattended",
@@ -596,7 +596,7 @@
         "codex"
       ],
       "host": null,
-      "sdk_commit": "42cda31ae531e1770f906789bb84b222a6402afc"
+      "sdk_commit": "eb3920245d4a91546e254f97a00baa388f41e80d"
     },
     "unattended": {
       "agents": [
