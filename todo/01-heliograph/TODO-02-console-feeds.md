@@ -61,6 +61,7 @@ title: "TODO-02 -- Console feeds and setup in the engine"
 | 18 | §18 | Job taken over from an ended session of the same lane | -- | [ ] |
 | 19 | §19 | Windows launcher that does not run its arguments | -- | [x] |
 | 20 | §20 | Windows reads of a large store under WSL in seconds | -- | [x] |
+| 21 | §21 | Speed and resource limits | -- | [ ] |
 
 ## 1. Program and wiring version command
 
@@ -698,6 +699,38 @@ Found 2026-12-20 while enabling the mod of §17 on Windows; the operator ordered
 
 > **Verified:** 2026-12-20 | §20 | 4dbf5a8f046453600abed964bc57d1feeeffced0
 > **Review:** `docs/reviews/d01-t02-s20.json`
+
+## 21. Speed and resource limits
+
+Operator, 2026-12-22 20:44: "Speed tests and low resource usage tests should be build into all Impossible repos."
+
+Impossible SDK owns the shared check in `tools/app_build.py` and its first limits. It has no window to watch here, so this section measures the work itself. When the pinned SDK has no such check, move the pin; when no SDK commit has it, ask `impossible/apps` and go on with the next row.
+
+| Limit | At most |
+| --- | --- |
+| `helio send` and `helio show` on a store of 10,000 messages | 200 ms |
+| `helio status` on the same store | 500 ms |
+| Processor time of a waiting inbox | under 0.1 s in ten minutes |
+| Memory of a waiting inbox | what it was after its first minute |
+| Size of each program | as measured, plus a tenth |
+
+**Phase:** 4
+**Needs:** wsl-windows-interop
+**Surface:** no
+**Threat model:** other programs that use the computer; a store on a slow disk or across Windows and WSL; many senders at once; a missing or absurd limit.
+
+**Build order:**
+
+1. Write the limits. Done when: a missing one fails the build.
+2. Measure on a made store. Done when: each passes and each planted fault fails.
+
+- [ ] Write the limits in `app.json`. Done when: a missing, a misspelt and a negative one are refused by name. Cheaper substitute: numbers in a document.
+- [ ] Measure sending, showing, status and a waiting inbox in `tests/test_limits.py`, on Linux and on Windows, on a store made for the test. Done when: each passes, and a computer too busy to tell says "not measured" and does not pass. Cheaper substitute: an empty store.
+- [ ] Count files opened and bytes read for each command. Done when: `helio show` of one message opens no other message. Cheaper substitute: times alone.
+- [ ] Prove the check with planted faults: a read of the whole store, an inbox that never sleeps, a leaked file. Done when: each fails with the name of its limit. Cheaper substitute: a check that only passes.
+- [ ] Commit: `tests: speed and resource limits`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0 and each planted fault fails.
 
 ## Verification
 
