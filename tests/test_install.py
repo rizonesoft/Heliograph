@@ -5848,8 +5848,12 @@ class TestPhaseInstaller(unittest.TestCase):
                 os.symlink(real_sdk, root / "SDK")
                 checkout = root / "Heliograph"
                 checkout.mkdir()
-                for name in ("CMakeLists.txt", "app.json", "sdk.json", ".gitignore"):
+                for name in ("CMakeLists.txt", "sdk.json", ".gitignore"):
                     shutil.copy2(REPO / name, checkout / name)
+                # Without its public page: the README leads to files all over the repository, and this checkout is a part of it.
+                described = json.loads((REPO / "app.json").read_text(encoding="utf-8"))
+                del described["page"]
+                (checkout / "app.json").write_text(json.dumps(described), encoding="utf-8")
                 for folder in ("engine", "src", "brand"):
                     if (REPO / folder).is_dir():
                         shutil.copytree(REPO / folder, checkout / folder)

@@ -128,10 +128,9 @@ class Brand(unittest.TestCase):
                                      wordmark=lambda font, light: ("<svg/>", 0), banner=lambda light, social: "", badge=lambda light: ""), \
                     mock.patch.object(tool.subprocess, "run", draw), mock.patch("sys.argv", ["brand.py", "--os", str(root / "os"), "--font", "font"]):
                 tool.main()
-            made = {str(p.relative_to(root)) for p in root.rglob("*.png") if p.parent.name != "png"}
-        self.assertEqual({Path(p).name for p in made if Path(p).parts[0] == "identity"}, BANNERS)
-        self.assertEqual({Path(p).name for p in made if Path(p).parts[0] == "brand"},
-                         {"wordmark-dark.png", "wordmark-light.png", "badge-dark.png", "badge-light.png", "social-preview.png"})
+            made = {p.relative_to(root).as_posix() for p in root.rglob("*.png") if p.parent != root / "brand/png"}
+        self.assertEqual(made, {f"identity/{name}" for name in BANNERS} | {f"brand/{name}.png" for name in
+                                ("wordmark-dark", "wordmark-light", "badge-dark", "badge-light", "social-preview")})
 
 
 if __name__ == "__main__":

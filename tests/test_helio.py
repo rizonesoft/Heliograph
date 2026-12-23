@@ -2507,6 +2507,16 @@ class ArchivingGuards(Base):
 
 
 class Archive(Base):
+    def test_a_mark_of_the_first_moment_of_1970(self):
+        """Its time is a time as any other, on both hosts: the archive keeps it."""
+        job = self.make_aged_closed_job(with_seen=True)
+        os.utime(self.store / f"messages/{job}.seen.os+userland", (0, 0))
+        r = self.helio("archive", me=None)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        kept = list((self.store / "feed").glob(f"{job}.aseen.*"))
+        self.assertEqual(len(kept), 1)
+        self.assertIn(b"\ntime: 0\n", kept[0].read_bytes())
+
     def make_aged_closed_job(self, *, created_us=None, closed_iso="2025-04-15T12:00:00Z", state="done", subject="old-job", key=None, with_seen=False):
         extra = ("--key", key) if key else ()
         if created_us is None:
@@ -9113,6 +9123,11 @@ class NoWindowsHeader(unittest.TestCase):
 class WindowsStorage(Base):
     """Every write, flush and rename of one message fails once, in the SDK's own calls below src/plat_windows.c."""
     FAULTS = BUILD / "storage_faults.exe"
+    # What a failure at each call of "ask" leaves, in the order of its calls: the session's record, the message, what is
+    # flushed once it is there, and the records beside it. "none": exit 3 and no message; "stands": exit 3 and the whole
+    # message; "sent": exit 0 with the failure said; "sent unsaid": the flushes of a folder after the last record.
+    EACH_FILE = ["sent", "none", "stands", "sent", "sent"]
+    EACH_FLUSH = ["sent"] * 3 + ["none"] + ["stands"] * 5 + ["sent"] * 7 + ["sent unsaid"] * 2
 
     @staticmethod
     def shapes(store):
@@ -9157,7 +9172,7 @@ class WindowsStorage(Base):
         self.assertIn(b"\n| Do it", told.stdout.replace(b"\r", b""), where)
         return "sent unsaid" if r.returncode == 0 and len(said) < 3 else "sent" if r.returncode == 0 else "stands" if posts else "none"
 
-    def sweep(self, kind):
+    def sweep(self, kind, expected):
         from concurrent.futures import ThreadPoolExecutor
         store = self.store / "healthy"
         store.mkdir()
@@ -9166,28 +9181,28 @@ class WindowsStorage(Base):
         self.healthy = self.shapes(store)
         whole = self.lasting(next((store / "messages").glob("*.post")))
         ends = []
-        with ThreadPoolExecutor(3) as pool:
+        with ThreadPoolExecutor(2) as pool:
             while None not in ends:
                 self.assertLess(len(ends), 60, "a command that never ends its writes")
-                ends += pool.map(lambda at: self.one(kind, at, whole), range(len(ends) + 1, len(ends) + 4))
-        ends = ends[:ends.index(None)]
-        # Each failure is said on standard error, but for the flush of the folder after the very last record of the command
-        while kind == "flush" and ends[-1] == "sent unsaid":
-            ends.pop()
-        # before the message is published, after it, and beside it: each of them is among the calls that failed
-        self.assertEqual(set(ends), {"none", "stands", "sent"}, ends)
+                ends += pool.map(lambda at: self.one(kind, at, whole), range(len(ends) + 1, len(ends) + 3))
+        self.assertEqual(ends[:ends.index(None)], expected)
 
     def test_a_write_that_fails(self):
-        self.sweep("write")
+        self.sweep("write", self.EACH_FILE)
 
     def test_a_disk_that_fills_during_a_write(self):
-        self.sweep("full")
+        self.sweep("full", self.EACH_FILE)
 
     def test_a_flush_that_fails(self):
-        self.sweep("flush")
+        self.sweep("flush", self.EACH_FLUSH)
 
     def test_a_rename_that_fails(self):
-        self.sweep("move")
+        self.sweep("move", self.EACH_FILE)
+
+    def test_a_position_is_a_whole_number(self):
+        for at in ("", "0", "1junk", "-1", "10001", "18446744073709551617"):
+            r = subprocess.run([str(self.FAULTS), "write", at, "help"], stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+            self.assertEqual((r.returncode, r.stdout), (104, b""), at)
 
 
 @unittest.skipUnless(ON_WINDOWS, "junctions and sharing modes: Windows")

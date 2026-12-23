@@ -285,7 +285,7 @@ An optional `wiring: <n>` line in `helio.conf` accepts a whole number from 1 to 
 | `src/` | Windows and Linux, each in one file, and the program's entry |
 | `tests/` | What must stay true, with a racer for both systems |
 | `mods/` | The [Claude Code mod](mods/heliograph/README.md); nothing else depends on it |
-| `brand/`, `identity/`, `tools/` | The [identity](brand/README.md), the banners above and the script that renders them |
+| `brand/`, `identity/`, `tools/` | The [identity](brand/README.md), the banners and the script that renders them |
 | `todo/`, `docs/` | The work list, the design, and how it is worked on |
 
 ## FAQ

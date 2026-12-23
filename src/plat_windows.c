@@ -519,12 +519,9 @@ p_result p_create_excl(const char *path, const char *data, size_t length) {
 }
 
 p_result p_file_mtime(const char *path, uint64_t *mtime_us) {
-    uint64_t us;
-    im_result error = im_file_modified(path, &us);
-    if (error != IM_OK) return error == IM_MISSING ? P_MISSING : P_FAILED;
-    if (!us) return P_FAILED; /* before 1970 */
-    *mtime_us = us;
-    return P_OK;
+    /* The SDK gives 0 for the first moment of 1970 and for anything before it: both are read as that moment. */
+    im_result error = im_file_modified(path, mtime_us);
+    return error == IM_OK ? P_OK : error == IM_MISSING ? P_MISSING : P_FAILED;
 }
 
 p_result p_claim_remove(const char *path, const char *unique, uint64_t min_us, uint64_t max_us) {

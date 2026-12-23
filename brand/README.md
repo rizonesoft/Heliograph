@@ -9,7 +9,7 @@ Handoff: two sessions make an H, and one beam of light passes between them, as a
 | `icon/glyph.svg` | One colour, in the text colour around it |
 | `icon.ico`, `png/` | `helio.exe` and everything that takes a picture |
 | `wordmark-dark`, `wordmark-light` | The name, as SVG outlines and PNG; the mark is its H |
-| `../identity/banner-dark.png`, `../identity/banner-light.png` | The head of the README, where Impossible SDK looks for them |
+| `../identity/banner-dark.png`, `../identity/banner-light.png` | The head of the README; Impossible SDK reads them |
 | `social-preview.png` | GitHub, Settings, Social preview |
 | `badge-dark.png`, `badge-light.png` | Projects whose sessions use Heliograph |
 
