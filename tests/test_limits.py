@@ -228,14 +228,17 @@ def until(true, what, seconds=HANG):
 
 
 def rest_of(process, messages, limit, seconds=65):
-    """The processor time of a wait in the 65 seconds after its first two looks. They hold one minute's look, which is seen
-    by its reads. Over the limit is over, so nothing waits on after that."""
-    until(lambda: reads(process) >= 2 * messages, "the first two looks")
-    seen, used = -1, cpu_ms(process)
-    while seen != (seen := reads(process)):
-        if cpu_ms(process) - used > limit:  # it never rests
+    """The processor time of a wait in the 65 seconds after its first looks. They hold one minute's look, which is seen by
+    its reads. Over the limit is over, so nothing waits on after that. The first looks are 2 seconds apart and as many as
+    the store needs to be seen at rest, so they are over when nothing was read for 5 seconds."""
+    until(lambda: reads(process) >= messages, "the first look")
+    seen, used, quiet = -1, cpu_ms(process), time.monotonic()
+    while time.monotonic() - quiet < 5:
+        if seen != (seen := reads(process)):
+            quiet = time.monotonic()
+        if cpu_ms(process) - used > limit * 5:  # it never rests
             return cpu_ms(process) - used
-        time.sleep(1)
+        time.sleep(0.5)
     used, read, end = cpu_ms(process), reads(process), time.monotonic() + seconds
     while (time.monotonic() < end or reads(process) - read < messages) and cpu_ms(process) - used <= limit:
         if process.poll() is not None or time.monotonic() > end + HANG:
