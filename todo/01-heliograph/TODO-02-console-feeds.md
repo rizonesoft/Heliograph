@@ -853,6 +853,8 @@ Impossible SDK asks every program to move its pin to `8a4589b77903a2ba00a62b12b8
 
 ## 24. Windows files through the SDK, without `windows.h`
 
+> **Started:** 2026-12-23T16:00Z
+
 **Requested-by:** impossible/apps 1798015428879636-101851
 
 `src/plat_windows.c` includes `windows.h` and calls 19 functions of `kernel32` itself: `CreateFileW`, `ReadFile`, `WriteFile`, `FlushFileBuffers`, `CloseHandle`, `DeleteFileW`, `MoveFileExW`, `FindFirstFileW`, `FindNextFileW`, `FindClose`, `GetFileAttributesW`, `GetLastError`, `GetCurrentDirectoryW`, `GetEnvironmentVariableW`, `GetModuleFileNameW`, `GetStdHandle`, `QueryPerformanceCounter`, `QueryPerformanceFrequency` and `Sleep` (read from its object file with `llvm-nm -u`, 2026-12-23). Since SDK `350e6ad1` (2026-12-01) a shipping program links `generated/libim_win.a` alone, in which these names are private to the files of `windows_layer` in `parts.json`, so with the pin that `§23` asks for `helio.exe` and `racer.exe` do not link. Of the programs beside this one Heliograph alone is affected.
