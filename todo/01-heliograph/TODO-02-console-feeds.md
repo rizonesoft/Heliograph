@@ -58,11 +58,11 @@ title: "TODO-02 -- Console feeds and setup in the engine"
 | 15 | §15 | Inbox and hook: open requests first | -- | [x] |
 | 16 | §16 | Blocking inbox wait and session delivery ack | §15 | [x] |
 | 17 | §17 | Claude Code mod: wake on new work and message pane | §16 | [x] |
-| 18 | §18 | Job taken over from an ended session of the same lane | -- | [ ] |
+| 18 | §18 | Job taken over from an ended session of the same lane | -- | [x] |
 | 19 | §19 | Windows launcher that does not run its arguments | -- | [x] |
 | 20 | §20 | Windows reads of a large store under WSL in seconds | -- | [x] |
 | 21 | §21 | Speed and resource limits | -- | [ ] |
-| 22 | §22 | Open job of an ended session: lane fallback and withdraw | -- | [ ] |
+| 22 | §22 | Open job of an ended session: lane fallback and withdraw | -- | [x] |
 | 23 | §23 | Impossible SDK of 2026-12-23 and the generated README parts | §24 | [ ] |
 | 24 | §24 | Windows files through the SDK, without `windows.h` | -- | [ ] |
 
@@ -609,9 +609,12 @@ Order: the moment that decides is the read of the old session's last sign of lif
 - [x] Keep older readers honest: `helio feed`, `helio lanes`, `helio summary` and the archive read both steps, and `docs/specs/2026-11-23-heliograph-design.md` says both hosts need this program before the first takeover. Done when: `TakeOver.test_readers` finds both steps in the feed, one taken job and no silent or damaged one in the `summary` that the next day's first call writes, no more silent job in `lanes`, and an archived job that replays the same. Cheaper substitute: none.
 - [x] Update the help in `engine/helio.c`, `README.md` and `docs/specs/2026-11-23-heliograph-design.md` with the option, the threshold, a landed job, a stop between the steps, the owner's `release` as the other way and the two hosts. Done when: `DocsMatchProgram` passes on both hosts, with `test_who_frees_a_silent_job_is_what_the_readme_says` widened by the takeover. Cheaper substitute: none.
 - [x] Tell `impossible/iodine` and `impossible/watcher` the command for `1797981970121035-a087df` with `helio tell`, and that both hosts need the installed program first. Done when: both messages are in `helio log`. Cheaper substitute: closing that job under Iodine's name.
-- [ ] Commit: `jobs: take over a job whose taker session has ended`
+- [x] Commit: `jobs: take over a job whose taker session has ended`
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` and `python3 ../SDK/tools/prove.py .` exit 0, and `TakeOver` fails if a live taker's job can be taken over or if two takeovers of one job both succeed.
+
+> **Verified:** 2026-12-23 | §18 | 59cc0a15e5566d94534d6dc9f7a953ea33894fe1
+> **Review:** `docs/reviews/d01-t02-s18.json`
 
 ## 19. Windows launcher that does not run its arguments
 
@@ -803,9 +806,12 @@ Design: a take in place of an ended session writes the step `taken` with one mor
 - [x] Keep the other readers true: `helio feed`, `helio lanes`, `helio check` and the archive. Done when: `SessionFallback.test_readers` and `Withdraw.test_readers` find the take with the replacement's session in the feed and in the job's `steps`, the open count of `lanes` one lower, no damage in `check`, and an archived job that replays the same, `withdrawn` and `instead-of` among it. Cheaper substitute: none.
 - [x] Update the help in `engine/helio.c`, `README.md` and `docs/specs/2026-11-23-heliograph-design.md` with both and with the need for this program on both hosts. Done when: `DocsMatchProgram` passes on both hosts, with a case of its own that runs `withdraw` as the sender. Cheaper substitute: none.
 - [x] Tell `impossible/apps` and `impossible/watcher` with `helio tell` that `1796669281471848-5ec275` can be taken and closed as `done earlier: live job in build.yml` once the program is installed, and write in `docs/phase-runs/2026-12-23-on-call.md` that the phase closeout asks `impossible/watcher` with `helio ask` to use it from the installed commit. Done when: both messages are in `helio log` and the run file holds the line. Cheaper substitute: closing it from this lane under another lane's name.
-- [ ] Commit: `jobs: an open job of an ended session falls to its lane, and its sender can withdraw it`
+- [x] Commit: `jobs: an open job of an ended session falls to its lane, and its sender can withdraw it`
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` and `python3 ../SDK/tools/prove.py .` exit 0, and `SessionFallback` fails if a live session's job can be taken by another session or if the silence is not asked again after a release.
+
+> **Verified:** 2026-12-23 | §22 | 59cc0a15e5566d94534d6dc9f7a953ea33894fe1
+> **Review:** `docs/reviews/d01-t02-s22.json`
 
 ## 23. Impossible SDK of 2026-12-23 and the generated README parts
 

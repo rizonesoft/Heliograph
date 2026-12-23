@@ -1,0 +1,104 @@
+{
+  "ref": "D01 T02 \u00a722",
+  "title": "Open job of an ended session: lane fallback and withdraw",
+  "implementation_sha": "59cc0a15e5566d94534d6dc9f7a953ea33894fe1",
+  "date": "2026-12-23",
+  "reviews": [
+    {
+      "round": 1,
+      "report": "docs/reviews/01-heliograph/D01-T02-s22.md",
+      "verdict": "fixed",
+      "writer_model": "claude-opus-5-6"
+    }
+  ],
+  "checks": [
+    "bosun run -- python3 ../SDK/tools/app_build.py . -> exit 0 at 7137225, 518 run, 458 passed, 60 skipped; 59cc0a1 changes records only",
+    "bosun run -- python3 ../SDK/tools/prove.py . -> exit 0 at 7137225, 518 run on Windows, 463 passed, 55 skipped",
+    "GitHub Build 51374107009 of 59cc0a1 -> success on Linux and Windows"
+  ],
+  "completion": {
+    "report": "docs/reviews/01-heliograph/D01-T02-s22.md",
+    "verdict": "completed",
+    "candidate": "7137225e434c3cb511521c1876387aacf0d1ed0b",
+    "reviewer": "astra",
+    "model": "gpt-6.3-astra",
+    "filed": [],
+    "writer_model": "claude-opus-5-6"
+  },
+  "rounds_spent": 1,
+  "round_cap": 33,
+  "plan": {
+    "report": "docs/reviews/01-heliograph/D01-T02-s22.md",
+    "candidate": "14f14f64a735c13b2f7e77bbfe168c71ca0cbc24",
+    "reviewer": "astra",
+    "model": "gpt-6.3-astra",
+    "effort": "medium",
+    "lenses": [
+      "plan"
+    ],
+    "writer_model": "claude-opus-5-6"
+  },
+  "schedule_sha": "14f14f64a735c13b2f7e77bbfe168c71ca0cbc24",
+  "schedule": {
+    "policy": "three-pass",
+    "pass_cap": 33,
+    "blocking": [
+      "P1",
+      "P2"
+    ],
+    "finding_classes": true,
+    "recurrence_cap": 3,
+    "replan_cap": 2,
+    "threat_model": true,
+    "plan": {
+      "effort": "medium",
+      "lenses": [
+        "plan"
+      ]
+    },
+    "rounds": [
+      {
+        "effort": "medium",
+        "lenses": [
+          "adversarial",
+          "integration",
+          "source-defect",
+          "consistency",
+          "quality",
+          "optimization",
+          "design"
+        ]
+      }
+    ],
+    "completion": {
+      "effort": "low",
+      "lenses": [
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "reconciliation": {
+      "effort": "low",
+      "lenses": [
+        "adversarial",
+        "integration",
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "lenses": {
+      "thread-safety": "Which state is reached from two threads (UI, worker, callback, timer) without one lock or atomic owning it, and which lock order, wait, cancellation or teardown can deadlock or run after its owner is gone?",
+      "memory-safety": "Which pointer, reference, view, handle or iterator can outlive what it refers to, and which size, index or cast is trusted unchecked?"
+    }
+  },
+  "passes_spent": 4,
+  "pass_cap": 33,
+  "writer_model": "claude-opus-5-6",
+  "reconciliations": [
+    {
+      "run": "2026-12-23T15:51:19Z",
+      "candidate": "7137225e434c3cb511521c1876387aacf0d1ed0b",
+      "writer_model": "claude-opus-5-6"
+    }
+  ]
+}

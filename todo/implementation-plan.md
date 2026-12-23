@@ -106,11 +106,11 @@ Sections: 13 | Checklist items: 118
 | [ ]    | D01 T02 §13 | Feeds and setup docs reconciled                             | none                | 3     |
 | [x]    | D01 T02 §16 | Blocking inbox wait and session delivery ack                | none                | 12    |
 | [x]    | D01 T02 §17 | Claude Code mod: wake on new work and message pane          | none                | 14    |
-| [ ]    | D01 T02 §18 | Job taken over from an ended session of the same lane       | none                | 10    |
+| [x]    | D01 T02 §18 | Job taken over from an ended session of the same lane       | none                | 10    |
 | [x]    | D01 T02 §19 | Windows launcher that does not run its arguments            | windows-host        | 8     |
 | [x]    | D01 T02 §20 | Windows reads of a large store under WSL in seconds         | windows-host        | 15    |
 | [ ]    | D01 T02 §21 | Speed and resource limits                                   | wsl-windows-interop | 9     |
-| [ ]    | D01 T02 §22 | Open job of an ended session: lane fallback and withdraw    | none                | 14    |
+| [x]    | D01 T02 §22 | Open job of an ended session: lane fallback and withdraw    | none                | 14    |
 | [ ]    | D01 T02 §24 | Windows files through the SDK, without `windows.h`          | wsl-windows-interop | 8     |
 | [ ]    | D01 T02 §23 | Impossible SDK of 2026-12-23 and the generated README parts | none                | 10    |
 
@@ -181,6 +181,6 @@ Sections: 1 | Checklist items: 3
 | ------ | ----------- | ------------------------------------- | -------- | ----- |
 | [ ]    | D02 T01 §15 | Operator check of drag, snap and tray | operator | 3     |
 
-Progress: 59/112 verified sections, 6 ready to run now.
+Progress: 61/112 verified sections, 4 ready to run now.
 
-Checklist: 420/658 items completed (includes Commit items).
+Checklist: 422/658 items completed (includes Commit items).
