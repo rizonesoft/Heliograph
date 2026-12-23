@@ -88,9 +88,7 @@ static bool want_stage(const char *stages, const char *stage) {
     return false;
 }
 
-static void on_pause(void *user, const char *stage) {
-    pause_ctx *ctx = user;
-    if (!want_stage(ctx->stages, stage)) return;
+static void on_pause_only(pause_ctx *ctx, const char *stage) {
     text paused = {0}, resume = {0};
     add(&paused, ctx->folder), add(&paused, "/paused."), add(&paused, stage);
     add(&resume, ctx->folder), add(&resume, "/resume."), add(&resume, stage);
@@ -128,6 +126,23 @@ static void on_pause(void *user, const char *stage) {
     }
     text_free(&paused);
     text_free(&resume);
+}
+
+static void on_pause(void *user, const char *stage) {
+    pause_ctx *ctx = user;
+    if (!want_stage(ctx->stages, stage)) return;
+    on_pause_only(ctx, stage);
+    /* The file fail.<stage>, read when the stage goes on: from there on a write is not flushed ("flush") or fails ("write"). */
+    text at = {0};
+    char *how = NULL;
+    size_t n = 0;
+    add(&at, ctx->folder), add(&at, "/fail."), add(&at, stage);
+    if (!at.failed && p_read(at.data, 16, &how, &n) == P_OK && n) {
+        if (how[0] == 'f') plat_fail_write_flush = true;
+        else plat_fail_sync = true;
+    }
+    p_free(how);
+    text_free(&at);
 }
 
 #ifdef HELIO_TEST_HOOKS
@@ -607,27 +622,34 @@ int racer(int count, char **args) {
         return code;
     }
     /* --wait-times <look ms> <read ms> <stages> <folder> <none|handle|memory> <helio words>: helio wait with those times in
-       place of its own, paused at its looks look-<n>, each of which keeps nothing, an open folder or 4 KB. */
+       place of its own, paused at its looks look-<n>, each of which keeps nothing, an open folder or 4 KB.
+       Then "racer: N looks" on standard error. */
     if (count >= 8 && same(args[1], "--wait-times")) {
         helio_wait_look_ms = (unsigned)parse_size(args[2]), helio_wait_read_ms = (unsigned)parse_size(args[3]);
         look_ctx ctx = {.base = {args[5], args[4], false}, .leak = args[6]};
         int code = helio_paused(count - 6, args + 6, on_look, &ctx);
+        text out = {0};
+        add(&out, "racer: "), add_number(&out, ctx.looks, 0), add(&out, " looks\n");
+        if (!out.failed) p_error(out.data);
+        text_free(&out);
         return ctx.base.timed_out ? PAUSE_TIMED_OUT : code;
     }
-    /* --plant compute <helio words>, --plant reads <store> <helio words>: the call, after 500 million steps of arithmetic or
+    /* --plant compute <millions> <helio words>, --plant reads <store> <helio words>: the call, after that many million steps of
+       arithmetic, whose time the caller measures, or
        after a log that reads that whole store. */
     if (count >= 4 && same(args[1], "--plant")) {
-        if (same(args[2], "compute")) {
+        if (count >= 5 && same(args[2], "compute")) {
             uint64_t x = 1;
-            for (unsigned long i = 0; i < 500000000ul; i++) x = (x ^ (x >> 7)) * 6364136223846793005ull + 1;
+            for (uint64_t i = parse_size(args[3]) * 1000000ull; i; i--) x = (x ^ (x >> 7)) * 6364136223846793005ull + 1;
             volatile uint64_t kept = x;
             (void)kept;
+            return helio(count - 3, args + 3);
         } else if (count >= 5 && same(args[2], "reads")) {
             char *log[] = {args[0], "log", "--all", "--store", args[3]};
             helio(5, log);
             return helio(count - 3, args + 3);
-        } else return 104;
-        return helio(count - 2, args + 2);
+        }
+        return 104;
     }
     if (count >= 4 && (same(args[1], "--fail-env") || same(args[1], "--fail-env-cli"))) {
         plat_fail_env = args[2];

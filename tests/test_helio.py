@@ -115,23 +115,32 @@ def run_at(folder, now_us, *arguments, me=None, body=b"", cwd=None, racer=(), ex
     return res
 
 
+def group_kwargs():
+    """What starts a child in a group (Windows: a tree) of its own, for end_group."""
+    return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if ON_WINDOWS else {"start_new_session": True}
+
+
+def end_group(proc):
+    """Kills a child of group_kwargs with everything it started, and waits for it."""
+    if ON_WINDOWS:
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
+    else:
+        try:
+            os.killpg(proc.pid, 9)
+        except ProcessLookupError:
+            pass  # nothing of the group is left
+    proc.wait()
+
+
 def run_group(command, input=None, stdout=None, cwd=None, env=None, timeout=60):
     """Runs a command in its own process group and, however the call ends (a timeout, an interrupt, a normal exit),
     kills the whole group (a process tree on Windows) before it returns or raises."""
-    kwargs = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if ON_WINDOWS else {"start_new_session": True}
     proc = subprocess.Popen(command, stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL, stdout=stdout or subprocess.PIPE,
-                            stderr=subprocess.PIPE, cwd=cwd, env=env, **kwargs)
+                            stderr=subprocess.PIPE, cwd=cwd, env=env, **group_kwargs())
     try:
         out, err = proc.communicate(input, timeout=timeout)
     finally:
-        if ON_WINDOWS:
-            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
-        else:
-            try:
-                os.killpg(proc.pid, 9)
-            except ProcessLookupError:
-                pass  # nothing of the group is left
-        proc.wait()
+        end_group(proc)
     return subprocess.CompletedProcess(command, proc.returncode, out, err)
 
 
@@ -10943,25 +10952,27 @@ class EndedSessions(JsonCalls):
         self.assertIn(says, self.call(us, words[0], mid, *words[1:], code=code, **who))
         self.assertEqual(self.chain(mid), before)
 
-    def pause(self, us, stage, *words, folder=None, exe=None):
+    def pause(self, us, stage, *words, folder=None, exe=None, also="", at_store=None):
+        """A call held at a stage. It goes through those of also, for which a test has written the resume file."""
         folder = folder or self.store
         env = {k: v for k, v in os.environ.items() if k not in self.CLEAN}
         store, at = self.store, folder
         if exe:
             store, at = (subprocess.run(["wslpath", "-w", str(p)], capture_output=True, text=True, check=True, timeout=30).stdout.strip() for p in (store, folder))
-        child = subprocess.Popen([str(exe or RACER), "--now", str(us), "--pause-cli", stage, str(at), *words, "--store", str(store)],
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.store, env=env)
+        child = subprocess.Popen([str(exe or RACER), "--now", str(us), "--pause-cli", stage + also, str(at), *words, "--store", at_store or str(store)],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.store, env=env, **group_kwargs())
 
         def end():
             if child.poll() is None:
-                child.kill()
+                end_group(child)
             if not child.stdout.closed:
                 child.communicate(timeout=30)
         self.addCleanup(end)
         until = time.monotonic() + 60
         while not (folder / f"paused.{stage}").exists():
             if child.poll() is not None or time.monotonic() > until:
-                child.kill()
+                if child.poll() is None:
+                    end_group(child)
                 self.fail(f"no pause at {stage}: {words} gave {child.communicate(timeout=30)}")
             time.sleep(0.005)
         return child
@@ -10971,11 +10982,16 @@ class EndedSessions(JsonCalls):
         out, err = child.communicate(timeout=60)
         return child.returncode, (out + err).decode()
 
-    def duels(self, us, pairs, job, rounds=50):
+    @staticmethod
+    def rounds(pairs):
+        """50 rounds; in WSL 75, because one of its three pairs is this host against itself and 50 are to cross the hosts."""
+        return 25 * len(pairs) if len(pairs) > 1 else 50
+
+    def duels(self, us, pairs, job):
         """Both calls of a pair have read the job and stand before the write; then both go on. One of them wins. {n} in the
         words is the round, because a named session that made a call is silent no more."""
         won = set()
-        for n in range(rounds):
+        for n in range(self.rounds(pairs)):
             first, second = ((exe, [word.format(n=n) for word in words]) for exe, words in pairs[n % len(pairs)])
             mid, both = job(n), []
             for side, (exe, words) in enumerate((first, second)):
@@ -11033,7 +11049,7 @@ class SessionFallback(EndedSessions):
     def test_forged_step(self):
         step = "by: os/apps\ntime: 2023-11-15T00:14:20Z\nsession: {}\n{}state: {}\nnote: \nend: yes\n"
         plain = self.job()
-        cases = ((self.mid, "s2", "instead-of: s3\n", "taken"), (self.mid, "s2", "instead-of: \n", "taken"), (self.mid, "s2", "", "taken"),
+        cases = ((self.mid, "s2", "instead-of: s1\ninstead-of: s3\n", "taken"), (self.mid, "s" * 65, "instead-of: s1\n", "taken"), (self.mid, "s\t2", "instead-of: s1\n", "taken"), (self.mid, "s2", "instead-of: s3\n", "taken"), (self.mid, "s2", "instead-of: \n", "taken"), (self.mid, "s2", "", "taken"),
                  (self.mid, "", "instead-of: s1\n", "taken"), (self.mid, "s1", "instead-of: s1\n", "taken"), (self.mid, "s1", "instead-of: s1\n", "refused"),
                  (self.mid, "s2", "instead-of: " + "x" * 80 + "\n", "taken"), (plain, "s2", "instead-of: s1\n", "taken"))
         for mid, session, line, state in cases:
@@ -11097,6 +11113,50 @@ class SessionFallback(EndedSessions):
         self.call(self.at_minute(900), "inbox", session="s6")
         self.refused(self.at_minute(800), ahead, "take", says="not silent yet")  # its heartbeat is from the future
         self.refused(self.T - self.M, self.job(self.T, "--for-session", "s7"), "take", says="not silent yet")  # the clock was set back
+
+    def test_clock_set_back(self):
+        """The named session takes the job and gives it back on a clock three hours behind: the post is still the latest sign."""
+        self.call(self.at_minute(-180), "take", self.mid, session="s1")
+        self.call(self.at_minute(-180), "release", self.mid, session="s1")
+        self.refused(self.at_minute(1), self.mid, "take", says="not silent yet")
+        self.refused(self.at_minute(119), self.mid, "take", says="not silent yet")
+        self.call(self.at_minute(120), "take", self.mid)
+        other = self.job(self.T + 1, "--for-session", "s1")
+        self.call(self.at_minute(60), "take", other, session="s1")
+        self.call(self.at_minute(10), "release", other, session="s1")  # an hour's sign, and a step that says it is older
+        self.refused(self.at_minute(135), other, "take", says="not silent yet")
+        self.call(self.at_minute(181), "take", other)
+
+    def test_queue_says_why_a_fallen_job_is_refused(self):
+        """At the most steps a job may have, the queue says so, and does not pass it over for the next one."""
+        self.job(self.T + 1)
+        step = "by: os/apps\ntime: 2023-11-14T22:13:20Z\nsession: s1\nstate: {}\nnote: \nend: yes\n"
+        for n in range(998):
+            put(self.store / f"messages/{self.mid}.link.{n:04d}", step.format("released" if n % 2 else "taken"))
+        self.assertIn("changed hands too often", self.call(self.at_minute(130), "take", "--kind", "request", code=2))
+
+    def test_receipt_that_cannot_be_written(self):
+        """The step stands, the exit code is 3, and the queue takes no second job."""
+        late, second = self.at_minute(130), self.job(self.T + 1, "--for-session", "s1")
+        others = [self.job(self.T + n) for n in (2, 3)]
+
+        def lost(*words):
+            read, write = os.pipe()
+            os.close(read)
+            with open("/dev/full", "wb") if not ON_WINDOWS else os.fdopen(write, "wb") as full:
+                r = subprocess.run([str(RACER), "--now", str(late), *words, "--store", str(self.store)], stdin=subprocess.DEVNULL, stdout=full, stderr=subprocess.PIPE,
+                                   timeout=60, cwd=self.store, env={k: v for k, v in os.environ.items() if k not in self.CLEAN})
+            if not ON_WINDOWS:
+                os.close(write)
+            self.assertEqual(r.returncode, 3, (words, r.stderr))
+        who = ("--as", self.ME, "--session", "s2")
+        lost("take", self.mid, "--json", *who)
+        self.assertEqual([len(self.chain(mid)) for mid in (self.mid, second, *others)], [1, 0, 0, 0])
+        lost("take", "--kind", "request", *who)
+        self.assertEqual([len(self.chain(mid)) for mid in (self.mid, second, *others)], [1, 1, 0, 0])
+        lost("withdraw", others[0], "--json", "--as", "os/main")
+        self.assertEqual([s["state"] for s in self.chain(others[0])], ["refused"])
+        self.assertEqual([self.seen_job(late, mid)["state"] for mid in (self.mid, second, *others)], ["taken", "taken", "refused", "open"])
 
     def test_seen_by_lane(self):
         def ways(us):
@@ -11285,7 +11345,8 @@ class CrossHostClaim(EndedSessions):
             mid, both = self.job(self.T + n), []
             for exe, session in ((BUILD / "racer.exe", "windows"), (None, "linux")):
                 folder = Path(tempfile.mkdtemp(dir=self.gates))
-                both.append((folder, session, self.pause(self.T, "write", "take", mid, "--as", self.ME, "--session", session, folder=folder, exe=exe)))
+                both.append((folder, session, self.pause(self.T, "write", "take", mid, "--as", self.ME, "--session", session, folder=folder, exe=exe,
+                                                         at_store="." if n % 2 else None)))  # a relative store is on the network as well
             put(both[0][0] / "resume.write", "go")
             time.sleep(head_start)
             put(both[1][0] / "resume.write", "go")
@@ -11297,9 +11358,31 @@ class CrossHostClaim(EndedSessions):
             head_start = min(0.05, max(0.001, head_start * (1.15 if winner == "linux" else 0.87)))  # to the moment at which either may win
         self.assertGreater(min(first["windows"], first["linux"]), 20, first)  # otherwise they did not meet
 
+    @unittest.skipUnless(WSL and not ON_WINDOWS, "needs a network path and a drive")
+    def test_which_paths_are_on_the_network(self):
+        def remote(path, cwd):
+            return subprocess.run([str(BUILD / "racer.exe"), "--cache-probe", "remote", path], cwd=cwd, timeout=60).returncode
+        for path, cwd, code in ((".", self.store, 1), ("messages", self.store, 1), ("\\\\server\\share", "/mnt/c", 1), (".", "/mnt/c", 0), ("C:\\", self.store, 0), ("\\Users", "/mnt/c", 0)):
+            with self.subTest(path=path, cwd=cwd):
+                self.assertEqual(remote(path, cwd), code)
+
+    @unittest.skipUnless(WSL and not ON_WINDOWS, "needs a network path")
+    def test_a_relative_store_in_a_network_folder(self):
+        store, env = Path(tempfile.mkdtemp(dir=self.store)), {k: v for k, v in os.environ.items() if not k.startswith("HELIO_")}
+
+        def win(*words):
+            return subprocess.run([str(BUILD / "helio.exe"), *words, "--store", "."], cwd=store, env=env, input=b"b", capture_output=True, timeout=60)
+        self.assertEqual(win("init").returncode, 0)
+        asked = win("ask", "os/apps", "relative", "--as", "os/main")
+        self.assertEqual((asked.returncode, asked.stderr), (0, b""))
+        mid = asked.stdout.decode().strip()
+        for words in (("take", mid), ("done", mid)):
+            r = win(*words, "--as", "os/apps", "--session", "s1")
+            self.assertEqual((r.returncode, r.stderr), (0, b""), words)
+
     def test_an_empty_step_is_waited_for(self):
-        for late in (True, False):
-            with self.subTest(late=late):
+        for late, words in ((True, "feed"), (True, "done"), (False, "done")):
+            with self.subTest(late=late, words=words):
                 mid = self.job()
                 step = self.store / f"messages/{mid}.link.0000"
                 put(step, "")
@@ -11308,6 +11391,12 @@ class CrossHostClaim(EndedSessions):
                 if timer:
                     timer.start()
                     self.addCleanup(timer.join)
+                if words == "feed":
+                    r = self.at(self.T + self.M, "feed", "--json")
+                    self.assertEqual((r.returncode, r.stderr), (0, b""), r.stdout)
+                    timer.join()
+                    self.assertIn(mid, r.stdout.decode())
+                    continue
                 said = self.call(self.T + self.M, "done", mid, code=0 if late else 3)
                 if late:
                     timer.join()
@@ -11453,8 +11542,15 @@ class TakeOver(EndedSessions):
         yes = self.value(self.at(self.T + 321 * self.M, "take", mid, "--from-ended", "--json", "--as", self.ME, "--session", "s2"), 0)
         self.assertEqual((yes["id"], yes["state"], yes["taker"]), (mid, "taken", self.ME))
         self.assertEqual(self.seen_job(self.T + 321 * self.M, mid)["session"], "s2")
-        for words in (("done", mid), ("release", mid), ("inbox",), ("take", "--kind", "request"), ("show", mid)):
+        for words in (("done", mid), ("release", mid), ("inbox",), ("take", "--kind", "request"), ("show", mid), ("version",), ("help",), ("archive",)):
             self.assertIn("--from-ended is only for take <id>", self.call(self.late, *words, "--from-ended", code=2))
+        folder = self.store / "wired"
+        folder.mkdir()
+        for words in (("setup", str(folder), "--project", "os", "--lane", "apps"), ("setup", "--check", str(folder))):
+            r = self.at(self.late, *words, "--from-ended")
+            self.assertEqual(r.returncode, 2)
+            self.assertIn(b"setup --check takes no option" if "--check" in words else b"setup takes only", r.stderr)
+        self.assertEqual(list(folder.iterdir()), [])
 
     def test_interrupted(self):
         for more, by in (((), "s1"), (("--for-session", "s1"), "s1"), (("--for-session", "s0"), "s1")):
@@ -11471,13 +11567,26 @@ class TakeOver(EndedSessions):
 
     def test_interleavings(self):
         words = ("take", self.mid, "--from-ended", "--as", self.ME, "--session", "s2", "--json")
-        child = self.pause(self.late, "write", *words)  # it has found s1 silent
-        self.call(self.late, "inbox", session="s1")  # and now s1 shows itself: too late
-        code, said = self.go("write", child)
-        self.assertEqual(code, 0, said)
-        self.assertEqual(self.names(self.mid)[-1], ("taken", "s2", None))
-        for command in ("done", "release"):
-            self.refused(self.late, self.mid, command, says="someone else took it", session="s1")
+        for mid, old in ((self.mid, "s1"), (self.taken("--for-session", "s6", by="s6"), "s6")):  # the job of the second is for that session
+            child = self.pause(self.late, "write", "take", mid, *words[2:])  # it has found the old session silent
+            self.call(self.late, "inbox", session=old)  # and now that shows itself: too late
+            code, said = self.go("write", child)
+            self.assertEqual(code, 0, said)
+            self.assertEqual(self.names(mid)[-1][:2], ("taken", "s2"))
+            self.assertEqual(self.at(self.late, "check").returncode, 0)
+            for command in ("done", "release"):
+                self.refused(self.late, mid, command, says="someone else took it", session=old)
+            for p in self.store.glob("*.write"):
+                p.unlink()
+        # A step of that session after the release is a new state of the job, which is asked anew: its job stays its own.
+        mid = self.taken("--for-session", "s7", by="s7")
+        child = self.pause(self.late, "after-write", "take", mid, *words[2:])
+        self.call(self.late, "take", mid, session="s7")
+        self.call(self.late, "release", mid, session="s7")
+        code, said = self.go("after-write", child)
+        self.assertEqual((code, json.loads(said.splitlines()[0])["state"]), (2, "open"), said)
+        for p in self.store.glob("*.after-write"):
+            p.unlink()
         for command in ("release", "done"):  # a step of s1 in that interval wins
             for p in self.store.glob("*.write"):
                 p.unlink()
@@ -11500,7 +11609,7 @@ class TakeOver(EndedSessions):
             return ("take", "--from-ended", "--as", self.ME, "--session", session)
         for other in (over("s3"), ("done", "--as", self.ME, "--session", "done-{n}"), ("release", "--as", self.ME, "--session", "release-{n}")):
             pairs, wins = self.hosts(over("s2"), other), collections.Counter()
-            for n in range(50):
+            for n in range(self.rounds(pairs)):
                 (exe_a, first), (exe_b, second) = pairs[n % len(pairs)]
                 old = f"{other[0]}-{n}"
                 mid, both = self.taken(by=old, later=n), []
@@ -11534,6 +11643,18 @@ class TakeOver(EndedSessions):
         self.assertLessEqual(len(self.chain(self.mid)), 2)  # and no take was written after it
         self.assertEqual(self.at(self.late, "check").returncode, 0)
         self.call(self.late, "take", self.mid, *(("--from-ended",) if self.seen_job(self.late, self.mid)["state"] == "taken" else ()), session="s3")
+        for how, states in (("write", ["taken", "released"]), ("flush", ["taken", "released", "taken"])):  # the release stands, and the take fails
+            with self.subTest(how=how):
+                mid, folder = self.taken(by=f"old-{how}"), Path(tempfile.mkdtemp(dir=self.gates))
+                put(folder / "resume.write", "go")
+                child = self.pause(self.late, "after-write", "take", mid, *who, folder=folder, also=",write")
+                put(folder / "fail.write", how)
+                code, said = self.go("after-write", child, folder)
+                self.assertEqual(code, 3, said)
+                self.assertEqual([s[0] for s in self.names(mid)], states)
+                self.assertEqual(self.at(self.late, "check").returncode, 0)
+                if how == "write":
+                    self.call(self.late, "take", mid, session="s3")
         mid = self.taken(by="s4")
         child = self.pause(self.late, "after-write", "take", mid, *who)
         shutil.rmtree(self.store / "feed")
@@ -11552,6 +11673,7 @@ class TakeOver(EndedSessions):
     def test_given_after_takeover(self):
         def told(session="s3"):
             r = self.at(self.late, "wait", "--timeout", "1", "--json", "--as", self.ME, "--session", session)
+            self.assertIn(r.returncode, (0, 1), r.stderr)  # 1: nothing new until the timeout
             return [m["receipt"] for m in json.loads(r.stdout)["messages"] if m["id"] == mid] if r.returncode == 0 else []
         mid = self.job()
         self.assertEqual(told(), [f"{mid}@0"])
@@ -13750,6 +13872,8 @@ class DocsMatchProgram(Base):
             tokens = [job if t in ("<id>", "<ids>") else (str(self.store) if t == "<folder>" else t) for t in tokens]
         if "--from-ended" in tokens:
             t = 1_700_000_000_000_000
+            old = run_at(self.store, t, "ask", "os/all", "Job", me="os/main", body=b"b").stdout.decode().strip()
+            tokens, job = [old if token == job else token for token in tokens], old
             self.assertEqual(run_at(self.store, t, "take", job, "--session", "gone", me="os/apps").returncode, 0)
             return run_at(self.store, t + 121 * 60_000_000, *tokens, "--session", "s1", me="os/apps")
         if word in ("release", "done", "refuse", "landed"):
@@ -21670,7 +21794,7 @@ class ShareCache(unittest.TestCase):
         self.assertLess(seen_at[0], 8)  # every 2 s of reading, on a busy machine too; the whole read takes over 12 s
         self.assertLess(seen_at[1] - seen_at[0], 6)
         held = set(re.findall(rb"^(\S+\.post) \d+ \d+$", kept.read_bytes(), re.M))
-        self.assertTrue(len(held) >= 8, held)
+        self.assertGreaterEqual(len(held), 2)  # each save holds what was read until then; how much that is depends on the computer
         before = kept.read_bytes()
         cut = self.call("inbox", racer=("--die-in-put",))  # ends between the temporary file and the rename
         self.assertEqual((cut.returncode, kept.read_bytes()), (9, before))

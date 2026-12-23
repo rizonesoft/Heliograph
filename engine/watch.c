@@ -223,8 +223,9 @@ bool watch_taker_last(store *s, const place *here, const message *m, const job *
     uint64_t silent_us = 0;
     if (cached_silent_us(s, here, sc, proj, &silent_us) != P_OK) return false;
     if (!ensure_session_loaded(s, sc, now->by, now->session, now->repository)) return false;
-    *last_out = taker_last(sc->items, sc->count, now);
-    *silent_out = is_silent(sc->items, sc->count, now, clock_now, silent_us);
+    uint64_t last = taker_last(sc->items, sc->count, now), since = job_since(m, now); /* since: a clock set back makes a take look old */
+    *last_out = last = since > last ? since : last;
+    *silent_out = silent_us && clock_now > last && clock_now - last >= silent_us;
     return true;
 }
 

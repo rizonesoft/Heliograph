@@ -2128,7 +2128,6 @@ typedef struct {
     char *id;
     unsigned rank;
     uint64_t when;
-    bool fallen; /* for another session, which is silent */
 } candidate;
 
 typedef struct {
@@ -2173,7 +2172,7 @@ static bool collect_candidate(store *s, const message *m, void *user) {
     }
     char *id = copy(m->id, len(m->id));
     if (!id) return q->failed = true, false;
-    q->items[q->count++] = (candidate){.id = id, .rank = same(m->urgency, "now") ? 0 : same(m->urgency, "next") ? 1 : 2, .when = message_time(m), .fallen = replace};
+    q->items[q->count++] = (candidate){.id = id, .rank = same(m->urgency, "now") ? 0 : same(m->urgency, "next") ? 1 : 2, .when = message_time(m)};
     return true;
 }
 
@@ -2226,7 +2225,7 @@ static int take_next(store *s, const options *o, actor me) {
         /* A lost race: the job is no longer open (taken, closed or archived by another), or the session it names came back, and this call wrote nothing. A refusal
            after this call's own step was published is never one: it stops, and claims nothing more. */
         bool lost = !changed.published && r == S_REFUSED &&
-                    ((changed.has_job && (changed.now.state != OPEN || q.items[i].fallen)) || same(s->why, "it was archived") || same(s->why, "there is no such message"));
+                    ((changed.has_job && (changed.now.state != OPEN || changed.waits)) || same(s->why, "it was archived") || same(s->why, "there is no such message"));
         if (lost) continue;
         text why = {0};
         add(&why, s->why ? s->why : "it failed"), add(&why, ": "), add(&why, q.items[i].id);
@@ -3450,7 +3449,7 @@ static int run(options *o, void (*pause)(void *user, const char *stage), void *p
             return setup_check_command(o->words[1]);
         }
         if (o->unknown_opt || o->me_flag || o->session_flag || o->for_session_flag || o->kind_flag ||
-            o->due_flag || o->since_flag || o->timeout_flag || o->keep || o->all || o->about_flag || o->key_flag || o->urgency_flag)
+            o->due_flag || o->since_flag || o->timeout_flag || o->keep || o->from_ended || o->all || o->about_flag || o->key_flag || o->urgency_flag)
             return fail("setup takes only --project, --lane, --repository, --agents, --store and --json", 2);
         if (o->dup_setup_opt) return fail("duplicate setup option", 2);
         if (o->count != 2 || o->extra_words) return fail("setup needs one folder", 2);
@@ -3461,6 +3460,7 @@ static int run(options *o, void (*pause)(void *user, const char *stage), void *p
         return fail("--project, --repository and --agents are only for setup", 2);
     if (o->since_flag && !same(command, "feed") && !same(command, "wait")) return fail("--since is only for feed and wait", 2);
     if (o->timeout_flag && !same(command, "wait")) return fail("--timeout is only for wait", 2);
+    if (o->from_ended && (!same(command, "take") || o->count == 1)) return fail("--from-ended is only for take <id>", 2);
     if (o->keep && !same(command, "show")) return fail("--keep is only for show", 2);
     if (o->check_flag && !same(command, "setup")) return fail("--check is only for setup", 2);
     if (same(command, "version")) { /* first: a version reads no folder and no store, and announces nothing */
@@ -3481,7 +3481,6 @@ static int run(options *o, void (*pause)(void *user, const char *stage), void *p
     bool take_queue = same(command, "take") && o->count == 1;
     if ((o->kind_flag || o->lane_flag) && !take_queue)
         return fail(same(command, "take") ? "a job id cannot come with --kind or --lane" : "--kind and --lane are only for take", 2);
-    if (o->from_ended && (!same(command, "take") || take_queue)) return fail("--from-ended is only for take <id>", 2);
     if (take_queue && o->kind_flag && !same(o->kind, "request") && !same(o->kind, "handoff")) return fail("--kind is request or handoff: only those are jobs", 2);
     static const char *const structured[] = {"inbox", "log", "check", "show", "take", "release", "done", "refuse", "withdraw", "landed", "hello",
                                              "init", "working", "archive", "ask", "hand", "tell", "find", "answer", "summary", "lanes", "feed", "wait", "given", "setup"};

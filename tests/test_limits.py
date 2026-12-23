@@ -22,8 +22,9 @@ HOST = "windows" if ON_WINDOWS else "linux"
 LIMITS = Path(__file__).with_name("limits.json")
 MESSAGES, HANG = 10_000, 300  # seconds: it only ends a call that hangs
 ME, OTHER = "os/userland", "os/apps"
-# Ten times what the design allows: a limit above it checks nothing.
-MOST = {"single_cpu_ms": 2_000, "single_files": 400, "inbox_cpu_ms": 10_000, "inbox_files": 120_000, "wait_cpu_ms": 10_000, "wait_memory_kb": 2_560, "wait_handles": 0}
+# Ten times what the design allows on each host: a limit above it checks nothing.
+SAME = {"single_cpu_ms": 2_000, "single_files": 400, "inbox_files": 120_000, "wait_memory_kb": 2_560, "wait_handles": 0}
+MOST = {"linux": {**SAME, "inbox_cpu_ms": 5_000, "wait_cpu_ms": 5_000}, "windows": {**SAME, "inbox_cpu_ms": 20_000, "wait_cpu_ms": 20_000}}
 
 
 class LimitsError(ValueError):
@@ -47,7 +48,7 @@ def read_limits(path=LIMITS):
     faults += [f"{name}: missing" for name in ("linux", "windows", "size") if not isinstance(data.get(name), dict)] + [f"{name}: no such limit" for name in data if name not in ("linux", "windows", "size")]
     if not faults:
         for host in ("linux", "windows"):
-            check(host, data[host], MOST, MOST.get)
+            check(host, data[host], MOST[host], MOST[host].get)
         faults += [f"size.{name}: missing" for name in ("helio.exe", "linux/helio") if name not in data["size"]]
         for name, size in data["size"].items():
             recorded = size.get("recorded") if isinstance(size, dict) else None
@@ -56,6 +57,7 @@ def read_limits(path=LIMITS):
             elif type(recorded) is not int or recorded <= 0 or not re.fullmatch(r"[0-9a-f]{7,40}", str(size.get("commit"))):
                 faults.append(f"size.{name}: must say the size that was recorded and its commit")
             else:
+                faults += [f"size.{name}.{key}: no such limit" for key in size if key not in ("recorded", "commit", "limit")]
                 check(f"size.{name}", {"limit": size["limit"]} if "limit" in size else {}, ("limit",), lambda _: recorded * 11 // 10)
     if faults:
         raise LimitsError("\n".join(faults))
@@ -129,9 +131,21 @@ else:
 Done = collections.namedtuple("Done", "code out err cpu")
 
 
+def kill_tree(process):
+    """Kills a program of start() with everything it started."""
+    if ON_WINDOWS:
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], capture_output=True)
+    else:
+        try:
+            os.killpg(process.pid, 9)
+        except ProcessLookupError:
+            pass  # nothing of the group is left
+
+
 def start(program, *words, **pipes):
     clean = {k: v for k, v in os.environ.items() if not k.startswith("HELIO_") and k not in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID")}
-    return subprocess.Popen([str(program), *map(str, words)], env=clean, cwd=tempfile.gettempdir(), **pipes)
+    group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if ON_WINDOWS else {"start_new_session": True}
+    return subprocess.Popen([str(program), *map(str, words)], env=clean, cwd=tempfile.gettempdir(), **group, **pipes)
 
 
 def call(program, *words, body=b"b"):
@@ -139,12 +153,15 @@ def call(program, *words, body=b"b"):
     with tempfile.TemporaryFile() as given, tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         given.write(body), given.seek(0)
         process = start(program, *words, stdin=given, stdout=out, stderr=err)
-        watchdog = threading.Timer(HANG, process.kill)
+        watchdog = threading.Timer(HANG, kill_tree, [process])
         watchdog.start()
         try:
             used = ended_cpu_ms(process)
         finally:
             watchdog.cancel()
+            if process.returncode is None:  # the measuring failed: the program does not outlive it
+                kill_tree(process)
+                process.wait()
         out.seek(0), err.seek(0)
         return Done(process.returncode, out.read().decode("utf-8"), err.read().decode("utf-8"), used)
 
@@ -215,7 +232,7 @@ class Waiting:
         return self.process
 
     def __exit__(self, *_):
-        self.process.kill()
+        kill_tree(self.process)
         self.process.wait()
 
 
@@ -227,9 +244,9 @@ def until(true, what, seconds=HANG):
         time.sleep(0.05)
 
 
-def rest_of(process, messages, limit, seconds=65):
+def rest_of(process, messages, limit, every=60):
     """The processor time of a wait in the 65 seconds after its first looks. They hold one minute's look, which is seen by
-    its reads. Over the limit is over, so nothing waits on after that. The first looks are 2 seconds apart and as many as
+    its reads and may come half a minute late on a busy computer, not a whole one. Over the limit is over, so nothing waits on after that. The first looks are 2 seconds apart and as many as
     the store needs to be seen at rest, so they are over when nothing was read for 5 seconds."""
     until(lambda: reads(process) >= messages, "the first look")
     seen, used, quiet = -1, cpu_ms(process), time.monotonic()
@@ -239,12 +256,18 @@ def rest_of(process, messages, limit, seconds=65):
         if cpu_ms(process) - used > limit * 5:  # it never rests
             return cpu_ms(process) - used
         time.sleep(0.5)
-    used, read, end = cpu_ms(process), reads(process), time.monotonic() + seconds
+    used, read, end = cpu_ms(process), reads(process), time.monotonic() + every + 5
     while (time.monotonic() < end or reads(process) - read < messages) and cpu_ms(process) - used <= limit:
-        if process.poll() is not None or time.monotonic() > end + HANG:
+        if process.poll() is not None or time.monotonic() > end + every / 2:
             raise AssertionError("the minute's look did not come")
         time.sleep(0.5)
     return cpu_ms(process) - used
+
+
+def settled(process):
+    """One count of the handles. The least of many is what is kept: the pause has its own folder open for a moment."""
+    time.sleep(0.01)
+    return handles(process)
 
 
 def kept(leak):
@@ -255,7 +278,7 @@ def kept(leak):
     with Waiting(RACER, folder / "store", "--wait-times", 1, 0, "look-20,look-220", folder, leak) as process:
         for look in ("look-20", "look-220"):
             until(lambda: (folder / f"paused.{look}").exists() or process.poll() is not None, look)
-            at.append((memory_kb(process), handles(process)))
+            at.append((memory_kb(process), min(settled(process) for _ in range(20))))
             (folder / f"resume.{look}").write_text("x", encoding="ascii")
     return {"wait_memory_kb": at[1][0] - at[0][0], "wait_handles": at[1][1] - at[0][1]}
 
@@ -267,21 +290,21 @@ def sizes(build=BUILD):
 
 class LimitsFile(unittest.TestCase):
     def test_the_limits_are_read(self):
-        self.assertEqual(set(read_limits()), {*MOST, "size of helio.exe", "size of linux/helio"})
+        self.assertEqual(set(read_limits()), {*MOST[HOST], "size of helio.exe", "size of linux/helio"})
 
     def test_refused_by_name(self):
         good = json.loads(LIMITS.read_text(encoding="utf-8"))
         cases = []
         for host in ("linux", "windows"):
-            for name in MOST:
-                for value, says in ((None, "missing"), (-1, "whole number"), ("5", "whole number"), (1.5, "whole number"), (True, "whole number"), (MOST[name] + 1, "checks nothing")):
+            for name in MOST[host]:
+                for value, says in ((None, "missing"), (-1, "whole number"), ("5", "whole number"), (1.5, "whole number"), (True, "whole number"), (good[host][name] * 10 + 1, "checks nothing")):
                     cases.append(((host, name), value, f"{host}.{name}: .*{says}"))
                 cases.append(((host, name + "s"), 1, f"{host}.{name}s: no such limit"))
         for name in ("helio.exe", "linux/helio"):
             recorded = good["size"][name]["recorded"]
             for value, says in ((None, "missing"), (-1, "whole number"), ("5", "whole number"), (recorded * 11 // 10 + 1, "checks nothing")):
                 cases.append((("size", name, "limit"), value, rf"size.{name}.limit: .*{says}"))
-            cases += [(("size", name), None, f"size.{name}: missing"), (("size", name, "recorded"), 0, f"size.{name}: must say"), (("size", name, "commit"), "", f"size.{name}: must say")]
+            cases += [(("size", name), None, f"size.{name}: missing"), (("size", name, "recorded"), 0, f"size.{name}: must say"), (("size", name, "commit"), "", f"size.{name}: must say"), (("size", name, "limti"), 42, f"size.{name}.limti: no such limit")]
         cases += [(("size", "helio"), {}, "size.helio: no such limit"), (("linux",), None, "linux: missing"), (("macos",), {}, "macos: no such limit")]
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder, "limits.json")
@@ -316,9 +339,13 @@ class Limits(unittest.TestCase):
 
         def shown(done, job):
             self.assertIn(f"| {job}  ", done.out)
+            self.assertIn("\n| b\n", done.out)
 
         def step(number, what):
-            return lambda done, job: self.assertIn(f"{what}\n".encode(), (store / f"messages/{job}.link.{number:04d}").read_bytes())
+            def good(done, job):
+                self.assertIn(f"{what}\n".encode(), (store / f"messages/{job}.link.{number:04d}").read_bytes())
+                self.assertEqual(done.out, "")  # these two print nothing
+            return good
         single = {"tell": (("tell", OTHER, "a new one"), sent), "show": (("show", None), shown), "take": (("take", None), step(0, "taken")), "done": (("done", None), step(1, "done"))}
 
         def measure():
@@ -456,19 +483,38 @@ class PlantedFaults(unittest.TestCase):
     def test_a_command_that_reads_the_whole_store(self):
         store, ids = self.small()
         ends = ("show", ids[0], "--store", store, "--as", ME)
-        self.assertEqual(over(self.limits, {"single_files": len(files_read(FOLDER, *ends)[1])}), [])
-        self.assertEqual(over(self.limits, {"single_files": len(files_read(FOLDER, "--plant", "reads", store, *ends)[1])}), ["single_files"])
+        plain, names = files_read(FOLDER, *ends)
+        self.assertEqual((plain.code, over(self.limits, {"single_files": len(names)})), (0, []))
+        self.assertIn(f"| {ids[0]}  ", plain.out)
+        planted, names = files_read(FOLDER, "--plant", "reads", store, *ends)
+        self.assertEqual((planted.code, over(self.limits, {"single_files": len(names)})), (0, ["single_files"]))
+        self.assertTrue(planted.out.endswith(plain.out), planted.out[-500:])  # the message itself was shown after the reads
 
     def test_a_command_that_computes(self):
         store, ids = self.small()
-        words = ("--plant", "compute", "show", ids[0], "--store", store, "--as", ME)
-        done, names = files_read(FOLDER, *words)
+        for millions in (100 * 2 ** n for n in range(8)):  # as much as this processor needs for 300 ms
+            done, names = files_read(FOLDER, "--plant", "compute", millions, "show", ids[0], "--store", store, "--as", ME)
+            if done.cpu >= 300:
+                break
+        self.assertGreaterEqual(done.cpu, 300)
+        self.assertEqual(done.code, 0, done)
         self.assertEqual(over(self.limits, {"single_cpu_ms": done.cpu, "single_files": len(names)}), ["single_cpu_ms"])
 
     def test_a_wait_that_never_sleeps(self):
         store, ids = self.small()
         with Waiting(RACER, store, "--wait-times", 0, 0, "", FOLDER, "none") as process:
             self.assertEqual(over(self.limits, {"wait_cpu_ms": rest_of(process, len(ids), self.limits["wait_cpu_ms"])}), ["wait_cpu_ms"])
+
+    def test_a_wait_that_looks_too_seldom(self):
+        store, ids = self.small()
+        with Waiting(RACER, store, "--wait-times", 200, 60_000, "", FOLDER, "none") as process, self.assertRaisesRegex(AssertionError, "look did not come"):
+            rest_of(process, len(ids), self.limits["wait_cpu_ms"], every=20)
+
+    def test_the_looks_are_counted(self):
+        store, _ = self.small()
+        done = call(RACER, "--wait-times", 1, 0, "", FOLDER, "none", "wait", "--session", "counts", "--since", time.time_ns() // 1000 + 86_400_000_000, "--timeout", "5", "--store", store, "--as", ME)
+        self.assertEqual(done.code, 1, done)
+        self.assertGreater(int(re.search(r"^racer: (\d+) looks$", done.err, re.M)[1]), 1)
 
     def test_a_look_that_keeps_a_file_open(self):
         self.assertEqual(over(self.limits, kept("handle")), ["wait_handles"])

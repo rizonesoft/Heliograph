@@ -481,6 +481,19 @@ static void handle_seen(feed_ctx *c, const char *id, const char *ev, char *data,
     text_free(&ident), text_free(&pay);
 }
 
+/* Reads a file of messages/. An empty step was claimed by a caller that is writing it (p_claim) and has 200 ms, as in store.c. */
+static p_result read_live(feed_ctx *c, const char *name, char **data, size_t *length) {
+    const char *event = name;
+    while (*event && *event != '.') event++;
+    p_result r = p_dir_read(c->msg_d, name, MOST_FILE, data, length);
+    for (int tries = 0; r == P_OK && !*length && tries < 20 && starts(event, ".link."); tries++) {
+        p_free(*data), *data = NULL;
+        p_sleep(10);
+        r = p_dir_read(c->msg_d, name, MOST_FILE, data, length);
+    }
+    return r;
+}
+
 static void scan_message_entry(feed_ctx *c, const char *name, uint64_t mtime_us, bool from_live, p_dir *arch_dir) {
     if (starts(name, "key.") || ends_with(name, ".part")) return;
     const char *dot = name;
@@ -545,7 +558,7 @@ static void scan_message_entry(feed_ctx *c, const char *name, uint64_t mtime_us,
     size_t length = 0;
     p_result rr;
     if (from_live) {
-        rr = c->msg_d ? p_dir_read(c->msg_d, name, MOST_FILE, &data, &length) : P_FAILED;
+        rr = c->msg_d ? read_live(c, name, &data, &length) : P_FAILED;
     } else {
         rr = p_dir_read(arch_dir, name, MOST_FILE, &data, &length);
     }
@@ -960,7 +973,7 @@ static bool read_msg_link_step(feed_ctx *c, const char *id, unsigned k, uint64_t
     if (!has_msg_name(c, lp.data)) { text_free(&lp); return true; }
     char *ldata = NULL;
     size_t llen = 0;
-    p_result rr = c->msg_d ? p_dir_read(c->msg_d, lp.data, MOST_FILE, &ldata, &llen) : P_MISSING;
+    p_result rr = c->msg_d ? read_live(c, lp.data, &ldata, &llen) : P_MISSING;
     text_free(&lp);
     if (rr == P_MISSING) return true;
     if (rr != P_OK) { feed_note_damage(c, rr == P_HELD ? FOLDER_HELD : "a step of this job cannot be read"); return false; }

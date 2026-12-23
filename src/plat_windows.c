@@ -262,12 +262,23 @@ void p_quiet(bool on) {
 
 static bool any_slash(char c) { return c == '\\' || c == '/'; }
 
-bool p_remote(const char *path) {
+static bool network_path(const char *path) {
     if (!any_slash(path[0]) || !any_slash(path[1])) return false;
     if ((path[2] != '?' && path[2] != '.') || !any_slash(path[3])) return path[2] && !any_slash(path[2]);
     const char *u = path + 4; /* \\?\UNC\server\share; any other \\?\ or \\.\ is this computer's */
     return (u[0] == 'U' || u[0] == 'u') && (u[1] == 'N' || u[1] == 'n') && (u[2] == 'C' || u[2] == 'c') && any_slash(u[3]);
 }
+
+/* What judge says of the place of a path: a path without a drive or a server is the current folder's. */
+static bool place_is(const char *path, bool (*judge)(const char *), bool unknown) {
+    if ((any_slash(path[0]) && any_slash(path[1])) || (path[0] && path[1] == ':')) return judge(path);
+    char *here = NULL;
+    bool is = p_cwd(&here) == P_OK ? judge(here) : unknown;
+    p_free(here);
+    return is;
+}
+
+bool p_remote(const char *path) { return place_is(path, network_path, true); }
 
 #ifdef HELIO_TEST_HOOKS
 bool plat_die_in_put;
@@ -321,7 +332,7 @@ static void note_hold(DWORD error, unsigned long refused, const p_wait *wait, bo
     }
 }
 #endif
-static bool is_wsl_unc(const char *path) {
+static bool wsl_path(const char *path) {
     static const char p1[] = "\\\\wsl.localhost\\";
     static const char p2[] = "\\\\wsl$\\";
     const char *prefixes[] = {p1, p2};
@@ -336,6 +347,8 @@ static bool is_wsl_unc(const char *path) {
     }
     return false;
 }
+
+static bool is_wsl_unc(const char *path) { return place_is(path, wsl_path, false); }
 
 static bool settle_win_ex(const char *path, bool allow_unc_enosys) {
 #ifdef HELIO_TEST_HOOKS

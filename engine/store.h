@@ -70,6 +70,7 @@ s_result store_post(store *s, const message *m, const char *key, text *id);
 typedef struct job_change {
     bool has_job;
     job now;
+    bool waits;     /* refused because the session it is for, or that took it, has not ended */
     bool published; /* this call's own step reached the store, whatever came after (a refusal then is not a lost race) */
 } job_change;
 s_result store_take(store *s, const char *id, actor me, job_change *jc);
@@ -79,7 +80,8 @@ typedef s_result (*session_ended)(store *s, const message *m, const job *now, vo
 s_result store_take_ended(store *s, const char *id, actor me, session_ended ended, void *user, job_change *jc);
 /* A named session of the lane that holds the take takes the job over from the session that took it, when taker_gone says that
    it has ended. Two steps: a release that names the ended session in its instead-of line, and a take by the rules of
-   store_take_ended. A stop between them leaves an open job. taker_gone may set s->why to the words of a refusal. */
+   store_take_ended. The first decides for both: when the job is for that same
+   session, a sign of life after the release does not undo it. A stop between them leaves an open job. taker_gone may set s->why to the words of a refusal. */
 s_result store_take_over(store *s, const char *id, actor me, session_ended taker_gone, session_ended ended, void *user, job_change *jc);
 /* The sender's lane closes its own job while it is open, from any of its sessions. */
 s_result store_withdraw(store *s, const char *id, actor me, const char *note, job_change *jc);

@@ -546,6 +546,17 @@ static field_state keep_opt(char *to, size_t room, char *data, const char *name)
     return FIELD_MISSING;
 }
 
+/* Whether a step names this field twice, which no program writes. */
+static bool twice(const char *data, const char *name) {
+    unsigned found = 0;
+    for (const char *line = data; *line;) {
+        if (starts(line, name) && line[len(name)] == ':') found++;
+        while (*line && *line != '\n') line++;
+        if (*line) line++;
+    }
+    return found > 1;
+}
+
 /* The value of a field that must be there. */
 static bool keep(char *to, size_t room, char *data, const char *name) {
     return keep_opt(to, room, data, name) == FIELD_OK;
@@ -586,7 +597,7 @@ bool store_apply_step_info(const message *m, job *now, char *data, char what_out
     bool good = keep(what, sizeof what, data, "state") && keep(by, sizeof by, data, "by") && address_ok(by, false)
                 && keep(session, sizeof session, data, "session") && repo_valid && keep(when, sizeof when, data, "time")
                 && read_time(when, &now->when) && keep(end, sizeof end, data, "end") && same(end, "yes")
-                && (is == FIELD_MISSING || (is == FIELD_OK && *instead && (same(what, "taken") || same(what, "released"))));
+                && (is == FIELD_MISSING || (is == FIELD_OK && *instead && !twice(data, "instead-of") && session_ok(session) && (same(what, "taken") || same(what, "released"))));
     int step = 0;
     while (good && step < 4 && !same(what, states[step])) step++;
     if (!good || step == 4) return false;
@@ -594,7 +605,7 @@ bool store_apply_step_info(const message *m, job *now, char *data, char what_out
     bool withdrawn = step == REFUSE && !objection(m, now, who, WITHDRAW, NULL);
     bool replaced = step == RELEASE && is == FIELD_OK;
     if (!withdrawn && objection(m, now, who, replaced ? REPLACE : (change)step, is == FIELD_OK ? instead : NULL)) return false;
-    if (!replaced) now->since = now->when;
+    if (!replaced && now->when > now->since) now->since = now->when; /* the clock may have been set back */
     now->withdrawn = withdrawn;
     now->state = after[step];
     if (step == 0) copy_to(now->taker, by), copy_to(now->taker_session, session);
@@ -610,7 +621,10 @@ bool store_apply_step_info(const message *m, job *now, char *data, char what_out
     return true;
 }
 
-uint64_t job_since(const message *m, const job *now) { return now->links ? now->since : message_time(m); }
+uint64_t job_since(const message *m, const job *now) {
+    uint64_t sent = message_time(m);
+    return now->since > sent ? now->since : sent;
+}
 
 bool store_apply_step(const message *m, job *now, char *data) {
     return store_apply_step_info(m, now, data, NULL, NULL, NULL, NULL);
@@ -1421,7 +1435,8 @@ static s_result change_job(store *s, const char *id, actor me, change what, cons
                 break;
             }
             if (gone == S_OK) why = NULL, instead = named;
-            else why = s->why ? s->why : what == REPLACE ? "the session that took it is not silent yet" : "it is for another session, which is not silent yet";
+            else if (jc) jc->waits = true;
+            if (gone != S_OK) why = s->why ? s->why : what == REPLACE ? "the session that took it is not silent yet" : "it is for another session, which is not silent yet";
         }
         if (why) {
             result = say(s, S_REFUSED, why);
@@ -1499,9 +1514,33 @@ s_result store_take(store *s, const char *id, actor me, job_change *jc) { return
 s_result store_take_ended(store *s, const char *id, actor me, session_ended ended, void *user, job_change *jc) {
     return change_job(s, id, me, TAKE, "", ended, user, jc);
 }
+/* A takeover keeps which session it found ended, for its second step. */
+typedef struct {
+    session_ended taker_gone, ended;
+    void *user;
+    char gone[72];
+    unsigned links; /* the steps up to its own release */
+} takeover;
+
+static s_result over_taker(store *s, const message *m, const job *now, void *user) {
+    takeover *over = user;
+    copy_to(over->gone, now->session);
+    return over->taker_gone(s, m, now, over->user);
+}
+
+static s_result over_target(store *s, const message *m, const job *now, void *user) {
+    takeover *over = user;
+    if (now->links == over->links && same(m->for_session, over->gone)) return S_OK;
+    return over->ended(s, m, now, over->user);
+}
+
 s_result store_take_over(store *s, const char *id, actor me, session_ended taker_gone, session_ended ended, void *user, job_change *jc) {
-    s_result r = change_job(s, id, me, REPLACE, "", taker_gone, user, jc);
-    return r == S_OK ? store_take_ended(s, id, me, ended, user, jc) : r;
+    job_change released = {0};
+    takeover over = {.taker_gone = taker_gone, .ended = ended, .user = user};
+    s_result r = change_job(s, id, me, REPLACE, "", over_taker, &over, &released);
+    if (r == S_OK) over.links = released.now.links, r = change_job(s, id, me, TAKE, "", over_target, &over, jc);
+    else if (jc) *jc = released;
+    return r;
 }
 s_result store_withdraw(store *s, const char *id, actor me, const char *note, job_change *jc) { return change_job(s, id, me, WITHDRAW, note, NULL, NULL, jc); }
 s_result store_release(store *s, const char *id, actor me, job_change *jc) { return change_job(s, id, me, RELEASE, "", NULL, NULL, jc); }
