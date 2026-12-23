@@ -589,7 +589,9 @@ Order: the moment that decides is the read of the old session's last sign of lif
 **Phase:** 5
 **Needs:** none
 **Surface:** no
-**Threat model:** Platforms: Linux/WSL and Windows native `helio` (`engine/store.c`, `engine/helio.c`) under Python 3 on both hosts, sharing one store. Concurrent writers: two sessions taking over at once, and the old taker coming back with a heartbeat, `done` or `release` while a takeover is being decided; each step is the next link of the job's chain, claimed by one caller (`p_claim`), so one writer wins and the other decides again. Failures: a full disk, a held file, or a stop between the two steps leaves the job taken or open, and a call that does not know whether its step is stored exits 3 and writes no second one. A Windows program killed between the name and the text of a step on the network path leaves an empty step, which every reader reports as damage and none continues from. Hostile or special filesystem objects: the session records and the chain are read through the store's existing readers, and a session record that cannot be read refuses the takeover. Input origin: untrusted IDs, session names and recorded times, a heartbeat dated in the future among them.
+**Threat model:** Platforms: Linux/WSL and Windows native `helio` (`engine/store.c`, `engine/helio.c`) under Python 3 on both hosts, sharing one store. Concurrent writers: two sessions taking over at once, and the old taker coming back with a heartbeat, `done` or `release` while a takeover is being decided; each step is the next link of the job's chain, claimed by one caller (`p_claim`), so one writer wins and the other decides again. Failures: a full disk, a held file, or a stop between the two steps leaves the job taken or open, and a call that does not know whether its step is stored exits 3. Hostile or special filesystem objects: the session records and the chain are read through the store's existing readers, and a session record that cannot be read refuses the takeover. Input origin: untrusted IDs, session names and recorded times, a heartbeat dated in the future among them.
+
+**Failures (added after the plan review):** a full disk, a held file, or a stop between the two steps leaves the job taken or open, and a call that does not know whether its step is stored exits 3 and writes no second one. Each step is claimed by one caller (`p_claim`). A Windows program killed between the name and the text of a step on the network path leaves an empty step, which every reader reports as damage and none continues from.
 
 **Build order:**
 
@@ -737,7 +739,9 @@ Measured 2026-12-23 at `95860c8` in WSL, on a made store of 10,000 messages of w
 **Phase:** 5
 **Needs:** wsl-windows-interop
 **Surface:** no
-**Threat model:** Platforms: WSL and Windows native `helio` under Python 3 on both hosts, and GitHub's runners. Concurrent writers: other programs that use the computer, which is why no limit is a wall time; the made store has one user. Hostile or special filesystem objects: none, the store is made for the test in a folder of its own. Input origin: `tests/limits.json` is ours; a missing, misspelt, negative or absurd limit in it is refused by name. Failures: a full disk or a held file while the read log or the made store is written makes a command look cheap, so the count kept in memory must equal the lines of the log, and a command counts only when it did its work.
+**Threat model:** Platforms: WSL and Windows native `helio` under Python 3 on both hosts, and GitHub's runners. Concurrent writers: other programs that use the computer, which is why no limit is a wall time; the made store has one user. Hostile or special filesystem objects: none, the store is made for the test in a folder of its own. Input origin: `tests/limits.json` is ours; a missing, misspelt, negative or absurd limit in it is refused by name.
+
+**Failures (added after the plan review):** a full disk or a held file while the read log or the made store is written makes a command look cheap, so the count kept in memory must equal the lines of the log, and a command counts only when it did its work.
 
 **Build order:**
 
@@ -774,7 +778,9 @@ Design: a take in place of an ended session writes the step `taken` with one mor
 **Phase:** 5
 **Needs:** none
 **Surface:** no
-**Threat model:** Platforms: Linux/WSL and Windows native `helio` (`engine/store.c`, `engine/helio.c`) under Python 3 on both hosts, sharing one store. Concurrent writers: two sessions of the lane taking at once, the named session coming back and taking while another does, and the sender withdrawing while a session takes; each is the next link of one chain, so one writer wins and the other decides again. A heartbeat that lands between the silence check and the step does not undo it: the job was open, and the chain holds one taker. Hostile or special filesystem objects: the session records and the chain are read through the store's existing readers, and a session record that cannot be read refuses the take. Failures: a full disk, a held file, a stop between the step and the reply, and a receipt that cannot be written; the step is one file made once, so the chain holds the old state or the new, the exit code is 3 when it is not known to the caller, and a queue call that published its step claims no other job. Input origin: untrusted IDs, session names, notes and recorded times, a heartbeat dated in the future and a forged `instead-of:` line among them.
+**Threat model:** Platforms: Linux/WSL and Windows native `helio` (`engine/store.c`, `engine/helio.c`) under Python 3 on both hosts, sharing one store. Concurrent writers: two sessions of the lane taking at once, the named session coming back and taking while another does, and the sender withdrawing while a session takes; each is the next link of one chain, so one writer wins and the other decides again. A heartbeat that lands between the silence check and the step does not undo it: the job was open, and the chain holds one taker. Hostile or special filesystem objects: the session records and the chain are read through the store's existing readers, and a session record that cannot be read refuses the take. Input origin: untrusted IDs, session names, notes and recorded times, a heartbeat dated in the future and a forged `instead-of:` line among them.
+
+**Failures (added after the plan review):** a full disk, a held file, a stop between the step and the reply, and a receipt that cannot be written; the step is one file made once, so the chain holds the old state or the new, the exit code is 3 when it is not known to the caller, and a queue call that published its step claims no other job.
 
 **Build order:**
 
@@ -819,7 +825,9 @@ Impossible SDK asks every program to move its pin to `8a4589b77903a2ba00a62b12b8
 **Phase:** 5
 **Needs:** none
 **Surface:** no
-**Threat model:** Platforms: WSL and Windows builds under Python 3.12 or newer, and GitHub's runners. Concurrent writers: the daily repair pushes to main while a run commits here; each pulls before it pushes, and neither forces. Hostile or special filesystem objects: `tools/program_pages.py` refuses files that lead out of the program. Input origin: the text of `app.json` and `README.md` is ours, and no message text is put in either; the workflows called are those of `rizonesoft/ImpossibleSDK`, with only the rights `tools/new_app.py` gives them. Failures: a full disk, a held file or a stop while `README.md` is written leaves the old file, which `test_readme_stays_whole_when_the_disk_is_full_or_the_file_is_held` of the SDK proves; `tools/brand.py` writes pictures that git holds, and a run that stops is repeated.
+**Threat model:** Platforms: WSL and Windows builds under Python 3.12 or newer, and GitHub's runners. Concurrent writers: the daily repair pushes to main while a run commits here; each pulls before it pushes, and neither forces. Hostile or special filesystem objects: `tools/program_pages.py` refuses files that lead out of the program. Input origin: the text of `app.json` and `README.md` is ours, and no message text is put in either; the workflows called are those of `rizonesoft/ImpossibleSDK`, with only the rights `tools/new_app.py` gives them.
+
+**Failures (added after the plan review):** a full disk, a held file or a stop while `README.md` is written leaves the old file, which `test_readme_stays_whole_when_the_disk_is_full_or_the_file_is_held` of the SDK proves; `tools/brand.py` writes pictures that git holds, and a run that stops is repeated.
 
 **Build order:**
 

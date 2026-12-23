@@ -11138,7 +11138,7 @@ class SessionFallback(EndedSessions):
 
     def test_one_winner(self):
         def job(n):
-            return self.job(self.T, "--for-session", f"named-{n}")
+            return self.job(self.T + n, "--for-session", f"named-{n}")  # an id is a microsecond and a random part: each job has its own
         late = self.at_minute(130)
 
         def take(session):
@@ -11243,7 +11243,7 @@ class Withdraw(EndedSessions):
 
     def test_against_take(self):
         first, second = ("withdraw", "--as", "os/main", "--session", "s9"), ("take", "--as", self.ME, "--session", "s2")
-        self.duels(self.T + self.M, self.hosts(first, second), lambda n: self.job())
+        self.duels(self.T + self.M, self.hosts(first, second), lambda n: self.job(self.T + n))
 
     def test_failures(self):
         us, who = self.T + self.M, ("--as", "os/main", "--session", "s9")
@@ -11282,7 +11282,7 @@ class CrossHostClaim(EndedSessions):
     def test_one_taker(self):
         head_start, first = 0.006, collections.Counter()
         for n in range(200):
-            mid, both = self.job(), []
+            mid, both = self.job(self.T + n), []
             for exe, session in ((BUILD / "racer.exe", "windows"), (None, "linux")):
                 folder = Path(tempfile.mkdtemp(dir=self.gates))
                 both.append((folder, session, self.pause(self.T, "write", "take", mid, "--as", self.ME, "--session", session, folder=folder, exe=exe)))
@@ -11328,9 +11328,9 @@ class TakeOver(EndedSessions):
         self.mid = self.taken()
         self.late = self.T + 121 * self.M
 
-    def taken(self, *more, by="s1", **who):
+    def taken(self, *more, by="s1", later=0, **who):
         """A job that a session took in the minute it was sent, or, when it was for another session, once that was silent."""
-        mid = self.job(self.T, *more, **who)
+        mid = self.job(self.T + later, *more, **who)
         self.call(self.T + (120 * self.M if "--for-session" in more and by not in more else 0), "take", mid, session=by)
         return mid
 
@@ -11429,11 +11429,8 @@ class TakeOver(EndedSessions):
         record.unlink(), record.mkdir()
         self.no_takeover(self.late, held, "cannot be read", code=3)
         record.rmdir(), record.write_bytes(kept)
-        silent = self.store / "silent"
-        aside = self.store / "silent.kept"
-        if silent.exists():
-            silent.rename(aside)
-        put(silent, "not a folder")
+        (self.store / "silent").mkdir(exist_ok=True)
+        put(self.store / "silent/os", "soon\n")
         self.no_takeover(self.late, held, "cannot be read", code=3, me=self.ME)
 
     def test_command(self):
@@ -11506,7 +11503,7 @@ class TakeOver(EndedSessions):
             for n in range(50):
                 (exe_a, first), (exe_b, second) = pairs[n % len(pairs)]
                 old = f"{other[0]}-{n}"
-                mid, both = self.taken(by=old), []
+                mid, both = self.taken(by=old, later=n), []
                 for exe, words in ((exe_a, first), (exe_b, second)):
                     words = [w.format(n=n) for w in words]
                     folder = Path(tempfile.mkdtemp(dir=self.gates))
