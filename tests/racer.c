@@ -58,6 +58,7 @@ extern bool plat_fail_alloc_in_reply;
 extern size_t helio_inbox_budget_override;
 extern size_t helio_fail_inbox_append_at;
 extern bool helio_fail_hook_out;
+extern unsigned helio_wait_look_ms, helio_wait_read_ms;
 extern size_t plat_read_calls;
 extern const char *plat_read_log_path;
 extern unsigned plat_read_delay_ms;
@@ -332,9 +333,35 @@ static size_t parse_size(const char *s) {
 
 int racer(int count, char **args);
 
+#ifdef HELIO_TEST_HOOKS
+typedef struct {
+    pause_ctx base;
+    const char *leak;
+    uint64_t looks;
+} look_ctx;
+
+/* Counts each look of helio wait that read the store, keeps what it is told to keep, and pauses at the stage look-<n>. */
+static void on_look(void *user, const char *stage) {
+    look_ctx *ctx = user;
+    if (!same(stage, "after-pass")) return;
+    ctx->looks++;
+    if (same(ctx->leak, "handle")) {
+        p_dir *kept = NULL;
+        p_dir_open(ctx->base.folder, ".", &kept);
+    } else if (same(ctx->leak, "memory")) {
+        volatile char *kept = p_alloc(4096);
+        for (size_t i = 0; kept && i < 4096; i += 512) kept[i] = 1;
+    }
+    text name = {0};
+    add(&name, "look-"), add_number(&name, ctx->looks, 0);
+    if (!name.failed) on_pause(&ctx->base, name.data);
+    text_free(&name);
+}
+#endif
+
 /* The rest of a call: more options of this program, or the helio call. */
 static int rest(int count, char **args) {
-    static const char *const more[] = {"--log-reads", "--now", "--pause-cli", "--read-delay", "--cache-limits", "--fail-cache-alloc", "--fail-cache-write", "--die-in-put"};
+    static const char *const more[] = {"--log-reads", "--now", "--pause-cli", "--read-delay", "--cache-limits", "--fail-cache-alloc", "--fail-cache-write", "--die-in-put", "--count-reads", "--plant"};
     for (size_t i = 0; count >= 2 && i < sizeof more / sizeof *more; i++)
         if (same(args[1], more[i])) return racer(count, args);
     return helio(count, args);
@@ -568,6 +595,39 @@ int racer(int count, char **args) {
         plat_read_calls = 0;
         if (same(args[3], "--now") || same(args[3], "--pause-cli") || same(args[3], "--wiring-classify")) return racer(count - 2, args + 2);
         return rest(count - 2, args + 2);
+    }
+    /* --count-reads <words>: the call, then "racer: N reads" on standard error, counted in memory: a read log that could
+       not be written is shorter, so a test does not take it for a cheap call. */
+    if (count >= 3 && same(args[1], "--count-reads")) {
+        int code = rest(count - 1, args + 1);
+        text out = {0};
+        add(&out, "racer: "), add_number(&out, plat_read_calls, 0), add(&out, " reads\n");
+        if (!out.failed) p_error(out.data);
+        text_free(&out);
+        return code;
+    }
+    /* --wait-times <look ms> <read ms> <stages> <folder> <none|handle|memory> <helio words>: helio wait with those times in
+       place of its own, paused at its looks look-<n>, each of which keeps nothing, an open folder or 4 KB. */
+    if (count >= 8 && same(args[1], "--wait-times")) {
+        helio_wait_look_ms = (unsigned)parse_size(args[2]), helio_wait_read_ms = (unsigned)parse_size(args[3]);
+        look_ctx ctx = {.base = {args[5], args[4], false}, .leak = args[6]};
+        int code = helio_paused(count - 6, args + 6, on_look, &ctx);
+        return ctx.base.timed_out ? PAUSE_TIMED_OUT : code;
+    }
+    /* --plant compute <helio words>, --plant reads <store> <helio words>: the call, after 500 million steps of arithmetic or
+       after a log that reads that whole store. */
+    if (count >= 4 && same(args[1], "--plant")) {
+        if (same(args[2], "compute")) {
+            uint64_t x = 1;
+            for (unsigned long i = 0; i < 500000000ul; i++) x = (x ^ (x >> 7)) * 6364136223846793005ull + 1;
+            volatile uint64_t kept = x;
+            (void)kept;
+        } else if (count >= 5 && same(args[2], "reads")) {
+            char *log[] = {args[0], "log", "--all", "--store", args[3]};
+            helio(5, log);
+            return helio(count - 3, args + 3);
+        } else return 104;
+        return helio(count - 2, args + 2);
     }
     if (count >= 4 && (same(args[1], "--fail-env") || same(args[1], "--fail-env-cli"))) {
         plat_fail_env = args[2];

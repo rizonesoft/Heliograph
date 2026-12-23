@@ -837,7 +837,6 @@ static bool op_audience_lane_in_repo(store *s, op_audience *a, const char *lane,
 typedef struct {
     text out;
     actor me;
-    const char *urgency;
     const place *here;
     uint64_t clock_now;
     session_cache sessions;
@@ -1347,7 +1346,6 @@ static bool inbox_oom(store *s, listing *l) {
 
 static bool into_inbox(store *s, const message *m, void *user) {
     listing *l = user;
-    if (!same(m->urgency, l->urgency)) return true;
     if (!may_see(m, l->me.lane)) return true;
     job now = {0};
     bool good = true, overdue = false, silent = false, have_seen = false, seen_err = false;
@@ -1587,22 +1585,16 @@ static int finish(listing *l, size_t damaged) {
     return (l->shown || l->held) ? 0 : 1;
 }
 
+/* Goes through the store once: a row takes its place from sort_inbox_items, never from when it was read. */
 static size_t fill_inbox(store *s, listing *l) {
-    static const char *const order[] = {"now", "next", "whenever"};
     p_clear_oom();
     l->clock_now = p_now();
-    size_t damaged = 0;
-    for (int i = 0; i < 3 && !l->out.failed; i++) {
-        l->urgency = order[i];
-        bool scan_oom = false;
-        damaged += every_named_ex(s, into_inbox, l, NULL, &scan_oom);
-        if (scan_oom || p_oom()) {
-            l->out.failed = true;
-            l->damaged = true;
-            break;
-        }
-        if (s->pause && i == 0) s->pause(s->pause_user, "after-urgent-pass");
-    }
+    bool scan_oom = false;
+    size_t damaged = every_named_ex(s, into_inbox, l, NULL, &scan_oom);
+    if (scan_oom || p_oom()) {
+        l->out.failed = true;
+        l->damaged = true;
+    } else if (s->pause) s->pause(s->pause_user, "after-pass");
     if (!l->out.failed && (!sort_inbox_items(l->items, l->item_count) || p_oom())) {
         l->out.failed = true;
         l->damaged = true;
@@ -1687,7 +1679,14 @@ static int inbox(store *s, actor me, const place *here, bool all) {
 static bool fail_wsl_store(const char *folder);
 static bool parse_since_u64(const char *s, uint64_t *out);
 
-enum { WAIT_LOOK_MS = 2000, WAIT_READ_MS = 60000, WAIT_SECONDS = 3600, WAIT_MOST_SECONDS = 86400, WAIT_HELD_LOOKS = 15 };
+#ifdef HELIO_TEST_HOOKS
+unsigned helio_wait_look_ms = 2000, helio_wait_read_ms = 60000; /* a test makes the looks of an hour in seconds */
+#define WAIT_LOOK_MS helio_wait_look_ms
+#define WAIT_READ_MS helio_wait_read_ms
+#else
+enum { WAIT_LOOK_MS = 2000, WAIT_READ_MS = 60000 };
+#endif
+enum { WAIT_SECONDS = 3600, WAIT_MOST_SECONDS = 86400, WAIT_HELD_LOOKS = 15 };
 
 /* Blocks until work waits that this session was not given, and prints it as the inbox does. It writes nothing: an idle
    window that waits must not pass for a live taker. Windows is told nothing of a change under \\wsl.localhost, so it

@@ -128,6 +128,20 @@ Exit 3 can follow a change that is already stored: a job step is written, then a
 
 The queue example runs in a repository with a `helio.conf`, where `--lane` names a lane of its project (only the `--lane` form needs it; without `--lane` the caller is `--as` or `HELIO_AS`, else the `lane:` of the checkout's `helio.conf`). A claim exits 0 and prints the job (`{"id": ..., "state": "taken", ...}` with `--json`). An empty queue exits 1 and prints `null`: no open job of that kind is one this caller may take, though other jobs may be open. A refused call exits 2: no `helio.conf` for `--lane`, `--kind` other than `request` or `handoff`, or a job id beside `--kind`.
 
+## How fast and how small must it stay?
+
+**Added 2026-12-23:** `tests/test_limits.py` holds these, and `tests/limits.json` has the numbers. The store is made for the test: 10,000 messages of one day, 1,000 of them jobs, 500 of those open for the reader, with the day's archive and summary already made.
+
+| What | At most |
+| --- | --- |
+| `tell`, `show`, `take`, `done`, each | 200 ms of processor time and 40 files read |
+| `inbox`, `hook claude`, each | 12,000 files read, and 500 ms of processor time on Linux, 1,000 ms on Windows |
+| `wait`, in the 65 seconds after its first two looks | the processor time of one inbox: it holds one minute's look |
+| `wait`, kept by looks 21 to 220 | 256 KB of private memory and no handle |
+| `helio.exe`, `linux/helio` | the recorded size and a tenth |
+
+No limit is a wall time: that says how busy the computer is, and at a load of 30 on 6 cores `show` took 133 to 237 ms of it for 10 ms of work. Processor time is the least of three calls. Windows has its own limits because it takes about 45 microseconds of processor time to open a file, measured on 2026-12-23. The inbox goes through the store once: until then it did so once for each urgency, and took 1,450 ms there. A program that grows past its limit for a good reason gets a new recorded size, with its commit, in the change that made it grow.
+
 ## Limits
 
 - The sender's name is not proof: any program running as the user can write to the store.

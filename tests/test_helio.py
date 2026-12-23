@@ -11667,23 +11667,23 @@ class FixedMarks(Base):
             rows_over, tr_over = unframe(self, "\n".join(hl_over[1:]) + "\n")
             self.assertEqual((len(rows_over), tr_over), (2, "and 1 more (1 job (1 open)): helio --all"))
 
-    def test_closed_pipe_write_errors_and_transient_first_pass_damage(self):
-        # 1. Transient first-pass-only damage (cleared at after-urgent-pass): hook MUST still report HOOK_DAMAGE!
+    def test_closed_pipe_write_errors_and_transient_damage(self):
+        # 1. Damage that is gone again before a row is written (cleared at after-pass): hook MUST still report HOOK_DAMAGE!
         clean_env = {k: v for k, v in os.environ.items() if k not in ("HELIO_AS", "HELIO_STORE", "HELIO_SESSION", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID")}
         bad = self.store / "messages/0000000000000001-trans0.post"
         put(bad, "corrupt\n")
         p_h = subprocess.Popen(
-            [str(RACER), "--pause-cli", "after-urgent-pass", str(self.store), "hook", "claude", "--as", "os/apps", "--store", str(self.store)],
+            [str(RACER), "--pause-cli", "after-pass", str(self.store), "hook", "claude", "--as", "os/apps", "--store", str(self.store)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=clean_env,
         )
         try:
             for _ in range(200):
-                if (self.store / "paused.after-urgent-pass").exists():
+                if (self.store / "paused.after-pass").exists():
                     break
                 time.sleep(0.02)
-            self.assertTrue((self.store / "paused.after-urgent-pass").exists())
+            self.assertTrue((self.store / "paused.after-pass").exists())
             bad.unlink()
-            put(self.store / "resume.after-urgent-pass", "x")
+            put(self.store / "resume.after-pass", "x")
             out_h, _ = p_h.communicate(timeout=30)
             self.assertEqual(p_h.returncode, 0)
             self.assertEqual(out_h.decode(), HOOK_DAMAGE + "\n")
@@ -11695,7 +11695,7 @@ class FixedMarks(Base):
                 p_h.stdout.close()
             if p_h.stderr:
                 p_h.stderr.close()
-            for f in ("paused.after-urgent-pass", "resume.after-urgent-pass"):
+            for f in ("paused.after-pass", "resume.after-pass"):
                 if (self.store / f).exists():
                     (self.store / f).unlink()
             if bad.exists():
@@ -18084,7 +18084,7 @@ class InboxOrdering(Base):
                 if s:
                     s.close()
 
-        # Concurrent landing between watch_classify_job (urgent pass) and JSON row emission must NEVER emit silent=True alongside landed:
+        # Concurrent landing between watch_classify_job (the pass) and JSON row emission must NEVER emit silent=True alongside landed:
         # store_open snapshots s->names[] once so the in-flight inbox sees a consistent pre-land snapshot (silent=True, landed=[]),
         # and the next call sees silent=False, landed=["1234567"].
         st_race = self.store / "land_race_due"
@@ -18094,18 +18094,18 @@ class InboxOrdering(Base):
         run_at(st_race, t0 + 2000, "take", j_race, "--session", "s-apps", me="os/apps")
         self.assertEqual(run_at(st_race, t_next_day, "summary", me=None).returncode, 0)
         p_race = subprocess.Popen(
-            [str(RACER), "--now", str(t_next_day + 1000), "--pause-cli", "after-urgent-pass", str(st_race),
+            [str(RACER), "--now", str(t_next_day + 1000), "--pause-cli", "after-pass", str(st_race),
              "inbox", "--json", "--as", "os/main", "--store", str(st_race)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=st_race, env=clean_env,
         )
         try:
             for _ in range(200):
-                if (st_race / "paused.after-urgent-pass").exists():
+                if (st_race / "paused.after-pass").exists():
                     break
                 time.sleep(0.02)
-            self.assertTrue((st_race / "paused.after-urgent-pass").exists())
+            self.assertTrue((st_race / "paused.after-pass").exists())
             self.assertEqual(run_at(st_race, t_next_day + 500, "landed", j_race, "1234567", "--session", "s-apps", me="os/apps").returncode, 0)
-            put(st_race / "resume.after-urgent-pass", "x")
+            put(st_race / "resume.after-pass", "x")
             out_rc, err_rc = p_race.communicate(timeout=30)
             self.assertEqual(p_race.returncode, 0, (p_race.returncode, out_rc, err_rc))
             j_rc = json.loads(out_rc.decode())
