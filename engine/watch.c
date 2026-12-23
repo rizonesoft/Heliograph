@@ -29,8 +29,8 @@ bool watch_classify_stale(const message *m, const job *now, uint64_t clock_now) 
     return sent > 0 && clock_now > sent && (clock_now - sent) > bound;
 }
 
-bool is_silent(const session_info *sessions, size_t session_count, const job *now, uint64_t clock_now, uint64_t silent_us) {
-    if (!now || now->state != TAKEN || !*now->by || !silent_us) return false;
+/* The later of the take and the last heartbeat of the session (or lane, if it named none) that holds it. */
+static uint64_t taker_last(const session_info *sessions, size_t session_count, const job *now) {
     uint64_t last = now->when;
     if (*now->session) {
         for (size_t i = 0; i < session_count; i++) {
@@ -47,6 +47,12 @@ bool is_silent(const session_info *sessions, size_t session_count, const job *no
             }
         }
     }
+    return last;
+}
+
+bool is_silent(const session_info *sessions, size_t session_count, const job *now, uint64_t clock_now, uint64_t silent_us) {
+    if (!now || now->state != TAKEN || !*now->by || !silent_us) return false;
+    uint64_t last = taker_last(sessions, session_count, now);
     return clock_now > last && (clock_now - last) >= silent_us;
 }
 
@@ -207,6 +213,18 @@ bool watch_classify_job(store *s, const place *here, const message *m, const job
         return false;
     }
     if (lr == S_OK && !has_landed) *silent_out = true;
+    return true;
+}
+
+bool watch_taker_last(store *s, const place *here, const message *m, const job *now, uint64_t clock_now, session_cache *sc,
+                      uint64_t *last_out, bool *silent_out) {
+    char proj[36];
+    job_project(m->to, proj, sizeof proj);
+    uint64_t silent_us = 0;
+    if (cached_silent_us(s, here, sc, proj, &silent_us) != P_OK) return false;
+    if (!ensure_session_loaded(s, sc, now->by, now->session, now->repository)) return false;
+    *last_out = taker_last(sc->items, sc->count, now);
+    *silent_out = is_silent(sc->items, sc->count, now, clock_now, silent_us);
     return true;
 }
 

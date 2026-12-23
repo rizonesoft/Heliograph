@@ -12,7 +12,7 @@ bool store_fail_landed_oom;
 #define store_max_names MOST_NAMES
 #endif
 
-typedef enum { TAKE, RELEASE, FINISH, REFUSE, WITHDRAW } change; /* a withdrawal is stored as a refusal: see job.withdrawn */
+typedef enum { TAKE, RELEASE, FINISH, REFUSE, WITHDRAW, REPLACE } change; /* a withdrawal is stored as a refusal (job.withdrawn), a takeover as a release with instead-of, then a take */
 
 static const char *nz(const char *s) { return s ? s : ""; }
 
@@ -586,13 +586,15 @@ bool store_apply_step_info(const message *m, job *now, char *data, char what_out
     bool good = keep(what, sizeof what, data, "state") && keep(by, sizeof by, data, "by") && address_ok(by, false)
                 && keep(session, sizeof session, data, "session") && repo_valid && keep(when, sizeof when, data, "time")
                 && read_time(when, &now->when) && keep(end, sizeof end, data, "end") && same(end, "yes")
-                && (is == FIELD_MISSING || (is == FIELD_OK && *instead && same(what, "taken")));
+                && (is == FIELD_MISSING || (is == FIELD_OK && *instead && (same(what, "taken") || same(what, "released"))));
     int step = 0;
     while (good && step < 4 && !same(what, states[step])) step++;
     if (!good || step == 4) return false;
     actor who = {.lane = by, .session = session, .repository = repo};
     bool withdrawn = step == REFUSE && !objection(m, now, who, WITHDRAW, NULL);
-    if (!withdrawn && objection(m, now, who, (change)step, is == FIELD_OK ? instead : NULL)) return false;
+    bool replaced = step == RELEASE && is == FIELD_OK;
+    if (!withdrawn && objection(m, now, who, replaced ? REPLACE : (change)step, is == FIELD_OK ? instead : NULL)) return false;
+    if (!replaced) now->since = now->when;
     now->withdrawn = withdrawn;
     now->state = after[step];
     if (step == 0) copy_to(now->taker, by), copy_to(now->taker_session, session);
@@ -607,6 +609,8 @@ bool store_apply_step_info(const message *m, job *now, char *data, char what_out
     if (when_out) copy_to(when_out, when);
     return true;
 }
+
+uint64_t job_since(const message *m, const job *now) { return now->links ? now->since : message_time(m); }
 
 bool store_apply_step(const message *m, job *now, char *data) {
     return store_apply_step_info(m, now, data, NULL, NULL, NULL, NULL);
@@ -1303,8 +1307,8 @@ bool may_replace(const message *m, actor me) {
     return is_job(m) && *for_s && *my_s && !same(for_s, my_s) && same(m->to, nz(me.lane));
 }
 
-/* Why me may not make this change, or NULL. instead is the session that a take names as ended, and NULL for one that names
-   none: whether it had ended was decided when the step was written, and is not asked of a replay. */
+/* Why me may not make this change, or NULL. instead is the session that a take or a takeover's release names as ended, and
+   NULL for one that names none: whether it had ended was decided when the step was written, and is not asked of a replay. */
 static const char *objection(const message *m, const job *now, actor me, change what, const char *instead) {
     const char *for_s = nz(m->for_session);
     const char *my_s = nz(me.session);
@@ -1319,6 +1323,11 @@ static const char *objection(const message *m, const job *now, actor me, change 
     case RELEASE: return now->state != TAKEN ? "it is not taken" : taker || owns(me.lane, m) ? NULL : "someone else took it";
     case FINISH: return now->state != TAKEN ? "take it first" : taker ? NULL : "someone else took it";
     case WITHDRAW: return !same(m->from, me.lane) ? "only its sender withdraws a job" : now->state != OPEN ? "it is taken: only an open job can be withdrawn" : NULL;
+    case REPLACE:
+        return now->state != TAKEN ? "it is not taken: helio take takes an open job" : !same(now->by, me.lane) ? "another lane took it"
+               : wrong_repo ? "it is for another repository" : !*now->session ? "its taker named no session: any session of the lane may finish it"
+               : !*my_s ? "say which session you are: --session" : same(now->session, my_s) ? "this session took it"
+               : !instead || !same(instead, now->session) ? "it names another session than the taker's" : NULL;
     default:
         if (taker || (now->state == OPEN && is_for(m, me))) return NULL;
         if (!wrong_dest_session && (same(m->from, me.lane) || owns(me.lane, m))) return NULL;
@@ -1351,10 +1360,10 @@ static s_result read_back_step(store *s, const message *m, const job *now, job_c
     return S_OK;
 }
 
-/* ended, when given, says whether the session that an open job names has ended, as S_OK; S_NOTHING when it has not. It is
-   asked of each state of the chain, so a release meanwhile counts. */
+/* ended, when given, says whether the session that an open job names has ended, or for REPLACE the one that took it, as S_OK;
+   S_NOTHING when it has not. It is asked of each state of the chain, so a release meanwhile counts. */
 static s_result change_job(store *s, const char *id, actor me, change what, const char *note, session_ended ended, void *user, job_change *jc) {
-    static const char *const states[] = {"taken", "released", "done", "refused", "refused"};
+    static const char *const states[] = {"taken", "released", "done", "refused", "refused", "released"};
     if (jc) *jc = (job_change){0};
     if (s->pause) s->pause(s->pause_user, "change"); /* test pause: an attempt to change a job is being made */
     if (!address_ok(me.lane, false)) return say(s, S_REFUSED, "say who you are: --as project/lane");
@@ -1401,16 +1410,18 @@ static s_result change_job(store *s, const char *id, actor me, change what, cons
             break;
         }
         before = now.links;
-        const char *why = objection(&m, &now, me, what, NULL), *instead = NULL;
-        if (why && what == TAKE && ended && !objection(&m, &now, me, what, m.for_session)) {
+        const char *named = what == REPLACE ? now.session : what == TAKE ? m.for_session : NULL, *instead = NULL;
+        const char *why = objection(&m, &now, me, what, what == REPLACE ? named : NULL);
+        if (what == REPLACE ? !why : why && what == TAKE && ended && !objection(&m, &now, me, what, named)) {
+            s->why = NULL;
             s_result gone = ended(s, &m, &now, user);
             if (gone == S_DAMAGED) {
-                result = say(s, S_DAMAGED, "whether the session it names has ended cannot be read");
+                result = say(s, S_DAMAGED, what == REPLACE ? "whether the session that took it has ended cannot be read" : "whether the session it names has ended cannot be read");
                 if (jc) jc->has_job = true, jc->now = now;
                 break;
             }
-            if (gone == S_OK) why = NULL, instead = m.for_session;
-            else why = "it is for another session, which is not silent yet";
+            if (gone == S_OK) why = NULL, instead = named;
+            else why = s->why ? s->why : what == REPLACE ? "the session that took it is not silent yet" : "it is for another session, which is not silent yet";
         }
         if (why) {
             result = say(s, S_REFUSED, why);
@@ -1487,6 +1498,10 @@ static s_result change_job(store *s, const char *id, actor me, change what, cons
 s_result store_take(store *s, const char *id, actor me, job_change *jc) { return change_job(s, id, me, TAKE, "", NULL, NULL, jc); }
 s_result store_take_ended(store *s, const char *id, actor me, session_ended ended, void *user, job_change *jc) {
     return change_job(s, id, me, TAKE, "", ended, user, jc);
+}
+s_result store_take_over(store *s, const char *id, actor me, session_ended taker_gone, session_ended ended, void *user, job_change *jc) {
+    s_result r = change_job(s, id, me, REPLACE, "", taker_gone, user, jc);
+    return r == S_OK ? store_take_ended(s, id, me, ended, user, jc) : r;
 }
 s_result store_withdraw(store *s, const char *id, actor me, const char *note, job_change *jc) { return change_job(s, id, me, WITHDRAW, note, NULL, NULL, jc); }
 s_result store_release(store *s, const char *id, actor me, job_change *jc) { return change_job(s, id, me, RELEASE, "", NULL, NULL, jc); }

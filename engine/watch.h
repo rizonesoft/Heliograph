@@ -55,8 +55,9 @@ bool watch_classify_stale(const message *m, const job *now, uint64_t clock_now);
 bool is_silent(const session_info *sessions, size_t session_count, const job *now, uint64_t clock_now, uint64_t silent_us);
 
 /* Pure function of the loaded sessions, a targeted lane+session, a reference time
-   (send time or release time), and the clock: true when that session has shown no
-   sign of life since since_us for at least silent_us microseconds. */
+   (send time or release time), and the clock: the microsecond at which that session had
+   shown no sign of life for silent_us, counted from since_us or its last heartbeat after
+   that, or 0 when it is not silent yet. */
 uint64_t session_silent_at(const session_info *sessions, size_t session_count, const char *lane, const char *session,
                        uint64_t since_us, uint64_t clock_now, uint64_t silent_us);
 
@@ -66,6 +67,11 @@ uint64_t session_silent_at(const session_info *sessions, size_t session_count, c
    and preserving s->why). */
 bool watch_classify_job(store *s, const place *here, const message *m, const job *now, uint64_t clock_now,
                         session_cache *sc, bool *overdue_out, bool *silent_out);
+
+/* When the taker of a taken job was last heard from (its take counts), and whether that is a silence of the project's
+   threshold. A landed commit does not matter here, unlike above. False when the sessions or threshold cannot be read. */
+bool watch_taker_last(store *s, const place *here, const message *m, const job *now, uint64_t clock_now, session_cache *sc,
+                      uint64_t *last_out, bool *silent_out);
 
 /* Targeted-session silence classifier using the destination project's threshold.
    Returns false when liveness or threshold could not be read (leaving *silent_out false). */

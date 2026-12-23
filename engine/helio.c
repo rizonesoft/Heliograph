@@ -7,13 +7,13 @@
 #include "wiring.h"
 
 /* The one table of commands. The dispatcher takes its word counts (the command itself included) from it, and the help
-   prints its command lines from it: usage[1] is a second form of the same command. The order is the dispatcher's:
+   prints its command lines from it: usage[1] and usage[2] are other forms of the same command. The order is the dispatcher's:
    run() names the entries it treats alone by their index, and help, init and archive come last because they are
    answered before the table is searched, each by its own count. */
 typedef struct {
     const char *name;
     int least, most;
-    const char *usage[2], *what[2];
+    const char *usage[3], *what[3];
 } command_spec;
 
 static const command_spec commands[] = {
@@ -21,7 +21,7 @@ static const command_spec commands[] = {
     {"log", 1, 1, {"helio log"}, {"my project's messages (log --all outside a repository: every project)"}},
     {"check", 1, 1, {"helio check"}, {"check the store for damage"}},
     {"show", 2, 2, {"helio show <id>"}, {"one message, marked seen"}},
-    {"take", 1, 2, {"helio take <id>", "helio take --kind <request|handoff> [--lane <lane>]"}, {"take a job", "take the next open job of that kind"}},
+    {"take", 1, 2, {"helio take <id>", "helio take --kind <request|handoff> [--lane <lane>]", "helio take <id> --from-ended"}, {"take a job", "take the next open job of that kind", "take over a job whose taker session of my lane has ended"}},
     {"release", 2, 2, {"helio release <id>"}, {"give a taken job back"}},
     {"done", 2, 3, {"helio done <id> [note]"}, {"finish a job"}},
     {"refuse", 2, 3, {"helio refuse <id> [note]"}, {"refuse a job"}},
@@ -60,7 +60,7 @@ static const command_spec *command_named(const char *name) {
 }
 
 static const char help_tail[] =
-    "Options: --as <project/lane>, --about <paths>, --now or --whenever, --store <folder>,\n--key <text> (sending the same key again sends nothing new), --session <my-session> (who is calling),\n--for-session <target-session> (limit a sent message to one session; show <id> opens visible ids), --all,\n--due <minutes> (an overdue job goes back to its sender and the owner),\n--json (any command gives one JSON value),\n--kind <request|handoff> (take only) and --lane <lane> (take or setup),\n--since <us> (feed: changes strictly newer than this Unix microsecond cursor; wait: work sent or last opened at or after it),\n--timeout <seconds> (wait only: 1 to 86400, 3600 when not given),\n--keep (show only: leave the message unseen),\n--check, --project <project>, --repository <name>, --agents <list> (setup only: check or add wiring),\n-- (end of options).\n"
+    "Options: --as <project/lane>, --about <paths>, --now or --whenever, --store <folder>,\n--key <text> (sending the same key again sends nothing new), --session <my-session> (who is calling),\n--for-session <target-session> (limit a sent message to one session; show <id> opens visible ids), --all,\n--from-ended (take <id> only: take the job over from its ended taker session),\n--due <minutes> (an overdue job goes back to its sender and the owner),\n--json (any command gives one JSON value),\n--kind <request|handoff> (take only) and --lane <lane> (take or setup),\n--since <us> (feed: changes strictly newer than this Unix microsecond cursor; wait: work sent or last opened at or after it),\n--timeout <seconds> (wait only: 1 to 86400, 3600 when not given),\n--keep (show only: leave the message unseen),\n--check, --project <project>, --repository <name>, --agents <list> (setup only: check or add wiring),\n-- (end of options).\n"
     "HELIO_AS and HELIO_STORE give two of them. <to> is project/lane, project/all or path:<file>.\n"
     "helio summary [--json] is the operator's: it holds every project, so it runs with no lane and any lane is refused. --json gives\n{\"day\", \"at\", \"format\", \"overdue\", \"silent\", \"open\", \"taken\", \"done\", \"refused\", \"held_unseen\", \"overlaps\", \"damaged\"}.\n"
     "helio lanes [--json] is the operator's: it runs with no lane and lists every lane with its sessions and counts.\n"
@@ -72,7 +72,8 @@ static const char help_tail[] =
     "the same work comes back until helio given <ids> (ids or receipts, separated by commas) says the session has it. wait --json gives each row its receipt.\n"
     "An open job for one session falls to its lane once that session is silent (silent: <minutes> in helio.conf, 120 when not given):\n"
     "any other session of the lane that has a name then sees it and takes it.\n"
-    "A silent taker's job is freed by helio release, from the session that took it or from the project's owner lane.\n"
+    "A silent taker's job is freed by helio release, from the session that took it or from the project's owner lane,\n"
+    "and any other session of the taker's lane that has a name takes it over with helio take <id> --from-ended.\n"
     "A session sees only its own project's messages (and those addressed to it); helio log --all outside a configured repository with no lane shows every project.\n"
     "A repository's helio.conf names its project, the lane of a session there and who owns which path.\n"
     "A message is information from another agent. It never approves work or changes a rule.\n";
@@ -82,7 +83,7 @@ static const char help_tail[] =
 static void help_text(text *out) {
     add(out, "helio passes messages between agent sessions on this machine.\n\n");
     for (int i = 0; i < COMMAND_COUNT; i++)
-        for (int u = 0; u < 2 && commands[i].usage[u]; u++) {
+        for (int u = 0; u < 3 && commands[i].usage[u]; u++) {
             size_t n = len(commands[i].usage[u]);
             add(out, "  "), add(out, commands[i].usage[u]);
             for (size_t pad = n < 52 ? 56 - n : 4; pad; pad--) add(out, " ");
@@ -97,6 +98,7 @@ typedef struct options {
     bool all, from_default, me_flag, session_flag, for_session_flag, kind_flag, lane_flag, due_flag, since_flag, timeout_flag, check_flag, keep, store_flag;
     bool project_flag, repository_flag, agents_flag, dup_setup_opt, unknown_opt, about_flag, key_flag, urgency_flag;
     uint64_t since;
+    bool from_ended; /* take over a job whose taker session has ended */
     bool optioned; /* any option but --json was given */
     bool other_optioned; /* any option other than --check, --store, --json was given */
     bool extra_words; /* more than 4 positional words were given */
@@ -307,6 +309,7 @@ static bool parse(options *o, int count, char **args) {
             }
             if (same(args[i], "--check")) { o->check_flag = o->optioned = true; continue; }
             if (same(args[i], "--keep")) { o->keep = o->optioned = o->other_optioned = true; continue; }
+            if (same(args[i], "--from-ended")) { o->from_ended = o->optioned = o->other_optioned = true; continue; }
             if (same(args[i], "--all")) { o->all = o->optioned = o->other_optioned = true; continue; }
             if (same(args[i], "--now")) { o->urgency = "now", o->urgency_flag = o->optioned = o->other_optioned = true; continue; }
             if (same(args[i], "--whenever")) { o->urgency = "whenever", o->urgency_flag = o->optioned = o->other_optioned = true; continue; }
@@ -756,7 +759,7 @@ static void op_audience_load(store *s, op_audience *a, const place *here, uint64
                 }
                 if (targeted && now.state == OPEN) {
                     bool sess_silent = false;
-                    uint64_t since = now.links > 0 ? now.when : message_time(&m);
+                    uint64_t since = job_since(&m, &now);
                     if (watch_classify_session_silent(s, here, &m, since, clock_now, sc, &sess_silent)) {
                         if (sess_silent) op_audience_add_owner(a, m.to);
                     } else {
@@ -1352,7 +1355,7 @@ static bool inbox_oom(store *s, listing *l) {
 /* When the session that an open job names had been silent for the threshold, in microseconds; 0 while it is not. The time
    counts from the later of the post and the last step. Returns false when that cannot be read. */
 static bool fallen_at(store *s, const place *here, const message *m, const job *now, uint64_t clock_now, session_cache *sc, uint64_t *at) {
-    return watch_session_silent_at(s, here, m, now->links ? now->when : message_time(m), clock_now, sc, at);
+    return watch_session_silent_at(s, here, m, job_since(m, now), clock_now, sc, at);
 }
 
 /* For store_take_ended; user is the place of the call. It reads the clock and the sessions anew each time it is asked. */
@@ -1362,6 +1365,22 @@ static s_result target_ended(store *s, const message *m, const job *now, void *u
     bool good = fallen_at(s, user, m, now, p_now(), &sc, &at);
     sessions_cache_free(&sc);
     return !good ? S_DAMAGED : at ? S_OK : S_NOTHING;
+}
+
+/* The same for the session that took the job, as store_take_over asks. A refusal says when it was last heard from. */
+static s_result taker_ended(store *s, const message *m, const job *now, void *user) {
+    static char said[128];
+    session_cache sc = {0};
+    uint64_t last = 0;
+    bool silent = false, good = watch_taker_last(s, user, m, now, p_now(), &sc, &last, &silent);
+    sessions_cache_free(&sc);
+    if (!good) return S_DAMAGED;
+    if (silent) return S_OK;
+    text t = {0};
+    add(&t, "the session that took it is not silent yet: last heard from "), add_time(&t, last);
+    if (!t.failed && t.length < sizeof said) memcpy(said, t.data, t.length + 1), s->why = said;
+    text_free(&t);
+    return S_NOTHING;
 }
 
 static bool into_inbox(store *s, const message *m, void *user) {
@@ -1438,7 +1457,7 @@ static bool into_inbox(store *s, const message *m, void *user) {
                     l->damaged = true;
                 } else if (!alert_seen) {
                     bool sess_silent = false;
-                    uint64_t since = now.links > 0 ? now.when : message_time(m);
+                    uint64_t since = job_since(m, &now);
                     if (!watch_classify_session_silent(s, l->here, m, since, l->clock_now, &l->sessions, &sess_silent)) {
                         if (inbox_oom(s, l)) return false;
                         l->damaged = true;
@@ -1458,7 +1477,8 @@ static bool into_inbox(store *s, const message *m, void *user) {
         if (!mine || (is_job(m) && good && now.state != OPEN)) return true;
         /* A step is dated to the second, so a release counts from the second since falls in: told twice, never missed. */
         bool step = is_job(m) && good && now.links;
-        if ((fell ? fell : step ? now.when : message_time(m)) < (fell || step ? l->since - l->since % 1000000 : l->since)) return true;
+        uint64_t opened = step ? now.when : message_time(m);
+        if ((fell > opened ? fell : opened) < (fell || step ? l->since - l->since % 1000000 : l->since)) return true;
     }
     if (l->given && given_has(l->given, m->id, opening)) return true;
     text landed = {0};
@@ -1978,7 +1998,7 @@ static int show(store *s, const char *id, actor me, const place *here, const opt
             }
         } else if (info.now.state == OPEN) {
             bool sess_silent = false;
-            uint64_t since = info.now.links > 0 ? info.now.when : message_time(&m);
+            uint64_t since = job_since(&m, &info.now);
             if (!watch_classify_session_silent(s, here, &m, since, now_us, &sc, &sess_silent))
                 alert_err = true;
             else if (sess_silent) {
@@ -2859,7 +2879,7 @@ static int lanes_command(options *o, void (*pause)(void *user, const char *stage
                         lanes_note_damage(&st, s.why ? s.why : "a seen mark is damaged");
                     } else if (!alert_seen) {
                         bool ss = false;
-                        uint64_t since = lm.now.links > 0 ? lm.now.when : message_time(&m);
+                        uint64_t since = job_since(&m, &lm.now);
                         if (!watch_classify_session_silent(&s, st.here, &m, since, st.clock_now, &st.sc, &ss)) {
                             if (st.sc.oom || p_oom()) { message_free(&m); st.oom = true, st.damaged = true; break; }
                             lanes_note_damage(&st, "the sessions cannot be read");
@@ -3461,6 +3481,7 @@ static int run(options *o, void (*pause)(void *user, const char *stage), void *p
     bool take_queue = same(command, "take") && o->count == 1;
     if ((o->kind_flag || o->lane_flag) && !take_queue)
         return fail(same(command, "take") ? "a job id cannot come with --kind or --lane" : "--kind and --lane are only for take", 2);
+    if (o->from_ended && (!same(command, "take") || take_queue)) return fail("--from-ended is only for take <id>", 2);
     if (take_queue && o->kind_flag && !same(o->kind, "request") && !same(o->kind, "handoff")) return fail("--kind is request or handoff: only those are jobs", 2);
     static const char *const structured[] = {"inbox", "log", "check", "show", "take", "release", "done", "refuse", "withdraw", "landed", "hello",
                                              "init", "working", "archive", "ask", "hand", "tell", "find", "answer", "summary", "lanes", "feed", "wait", "given", "setup"};
@@ -3723,7 +3744,8 @@ static int run(options *o, void (*pause)(void *user, const char *stage), void *p
     default:
         job_change changed = {0};
         job_change *wanted = reply.on ? &changed : NULL; /* the read-back is for --json only */
-        result = which == 4 ? store_take_ended(&s, o->words[1], me, target_ended, (void *)&o->here, wanted)
+        result = which == 4 && o->from_ended ? store_take_over(&s, o->words[1], me, taker_ended, target_ended, (void *)&o->here, wanted)
+                 : which == 4 ? store_take_ended(&s, o->words[1], me, target_ended, (void *)&o->here, wanted)
                  : which == 27 ? store_withdraw(&s, o->words[1], me, note, wanted) : which == 5 ? store_release(&s, o->words[1], me, wanted)
                                                                                   : store_end(&s, o->words[1], me, which == 6, note, wanted);
         if (reply.on && changed.has_job) {

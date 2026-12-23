@@ -138,6 +138,7 @@ helio: it is already taken
 | `helio show <id>` | Shows one message and marks it seen |
 | `helio take <id>` | Takes a job |
 | `helio take --kind <request\|handoff> [--lane <lane>]` | Takes the next open job of that kind |
+| `helio take <id> --from-ended` | Takes over a job whose taker session of your lane has ended |
 | `helio release <id>` | Gives a taken job back |
 | `helio done <id> [note]` | Finishes a job |
 | `helio refuse <id> [note]` | Refuses a job |
@@ -173,6 +174,7 @@ When `--session` is omitted, `HELIO_SESSION` is unset or empty, and only one non
 | `--session <my-session>` | Which session is calling |
 | `--for-session <target-session>` | Limits a sent message to one session |
 | `--all` | Shows everything, not only what is new |
+| `--from-ended` | For `take <id>` only: takes the job over from the session that took it, once that is silent |
 | `--kind <request\|handoff>`, `--lane <lane>` | For `take` without an id (and `--lane` for `setup`): job kind or lane |
 | `--since <us>` | `feed`: changes strictly newer than this microsecond time; `wait`: work sent or opened since |
 | `--keep` | For `show` only: leaves the message unseen |
@@ -185,7 +187,9 @@ When `--session` is omitted, `HELIO_SESSION` is unset or empty, and only one non
 
 A taker is silent when it has shown no sign of life for `silent: <minutes>` (a line of `helio.conf`, 120 by default), unless the job already carries a valid landed commit. The inbox shows a silent job to its sender and the owner as SILENT. It is freed by `helio release`, from the session that took it or from the project's `owner` lane, and from no other session.
 
-An open job sent with `--for-session` falls to its lane when that session has been silent for the same time. Any other session of the lane that has a name (`--session`, or the one its agent gives) then sees it in its inbox and takes it with `helio take <id>`. Both Windows and WSL need this version before the first such take: an older one reads the step as damage.
+Another session of the taker's lane that has a name takes a silent job over with `helio take <id> --from-ended`, also one with a landed commit, and then finishes it with `helio done`. While the taker is not silent the call is refused with exit 2 and says when it was last heard from. The log keeps both sessions: a release that names the old one, then the new take. If the call stops between the two, the job is open, and a plain `helio take <id>` takes it at once.
+
+An open job sent with `--for-session` falls to its lane when that session has been silent for the same time. Any other session of the lane that has a name (`--session`, or the one its agent gives) then sees it in its inbox and takes it with `helio take <id>`. Both Windows and WSL need this version before the first such take or takeover: an older one reads the step as damage.
 
 An inbox row is marked `stale` in text and `hook claude` (`"stale":true` in `--json`, `false` when fresh) when it is an overdue job (past `--due`), a taken job more than 7 days after its take time, or an open job or unseen heads-up, finding or answer more than 3 days after it was sent. Closed jobs and unreadable rows are never marked stale, and staleness never archives a message.
 

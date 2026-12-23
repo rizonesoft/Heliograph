@@ -41,9 +41,14 @@ typedef struct job {
     char taker[72], taker_session[72];        /* who holds the take in force (a release clears it); empty when none */
     char closer[72];                          /* the lane of the done or refuse step; empty while the job is not closed */
     uint64_t when;                            /* of the last step */
+    uint64_t since;                           /* of the last step that is no takeover's release: see job_since */
     bool from_archive;                        /* true when replayed from archive/<YYYY-MM>/ */
     bool withdrawn;                           /* refused by its sender's lane while it was open */
 } job;
+
+/* The time from which the silence of the session that a job is for counts, with its heartbeats: the post, or the last step.
+   A release in place of an ended session does not count, because it says nothing of the session the job is for. */
+uint64_t job_since(const message *m, const job *now);
 
 bool store_id_ok(const char *id); /* 8..40 of 0-9, a-f and a dash that is not first */
 bool address_ok(const char *address, bool may_be_all); /* project/lane, or project/all */
@@ -72,6 +77,10 @@ s_result store_take(store *s, const char *id, actor me, job_change *jc);
    S_NOTHING: it has not, S_DAMAGED: that cannot be read). The step names that session in its instead-of line. */
 typedef s_result (*session_ended)(store *s, const message *m, const job *now, void *user);
 s_result store_take_ended(store *s, const char *id, actor me, session_ended ended, void *user, job_change *jc);
+/* A named session of the lane that holds the take takes the job over from the session that took it, when taker_gone says that
+   it has ended. Two steps: a release that names the ended session in its instead-of line, and a take by the rules of
+   store_take_ended. A stop between them leaves an open job. taker_gone may set s->why to the words of a refusal. */
+s_result store_take_over(store *s, const char *id, actor me, session_ended taker_gone, session_ended ended, void *user, job_change *jc);
 /* The sender's lane closes its own job while it is open, from any of its sessions. */
 s_result store_withdraw(store *s, const char *id, actor me, const char *note, job_change *jc);
 s_result store_release(store *s, const char *id, actor me, job_change *jc);

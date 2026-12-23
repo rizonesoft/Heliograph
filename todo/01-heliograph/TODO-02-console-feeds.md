@@ -572,6 +572,8 @@ A small Claude Code plugin in `mods/heliograph/` (`claude --plugin-dir mods/heli
 
 ## 18. Job taken over from an ended session of the same lane
 
+> **Started:** 2026-12-23T10:14Z
+
 **Requested-by:** impossible/main 1797457246731914-ff2452, impossible/watcher 1798018784797887-0c61b5
 
 On 2026-12-16 the SDK's runner could not close 11 requests its lane had taken between 2026-11-30 and 2026-12-09: each was taken by an earlier session of `impossible/apps` that no longer existed, and only the taker's own session may finish or release a job (`objection` in `engine/store.c`). The work was shipped or planned, but the log said "taken". Checked 2026-12-19 on the installed program: a second session of the lane is still refused `done` and `release` ("someone else took it") and `take` ("it is already taken"); only the project's `owner` lane can release it. Those 11 are closed by now, the limit is not.

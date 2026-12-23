@@ -1,5 +1,6 @@
 """Messages are not lost, a job has one taker, and Windows and Linux share one store."""
 import collections
+import datetime
 import hashlib
 import importlib.util
 import json
@@ -11317,6 +11318,279 @@ class CrossHostClaim(EndedSessions):
                     self.assertEqual(step.read_bytes(), b"")
 
 
+class TakeOver(EndedSessions):
+    """D01 T02 §18: a session takes over a job of its lane whose taker session has ended."""
+
+    OVER = ("take", "{}", "--from-ended")
+
+    def setUp(self):
+        super().setUp()
+        self.mid = self.taken()
+        self.late = self.T + 121 * self.M
+
+    def taken(self, *more, by="s1", **who):
+        """A job that a session took in the minute it was sent, or, when it was for another session, once that was silent."""
+        mid = self.job(self.T, *more, **who)
+        self.call(self.T + (120 * self.M if "--for-session" in more and by not in more else 0), "take", mid, session=by)
+        return mid
+
+    def over(self, us, mid, **who):
+        return self.call(us, "take", mid, "--from-ended", **who)
+
+    def no_takeover(self, us, mid, says, code=2, **who):
+        self.refused(us, mid, "take", "--from-ended", says=says, code=code, **who)
+
+    def names(self, mid):
+        return [(s["state"], s["session"], s.get("instead-of")) for s in self.chain(mid)]
+
+    def test_steps_name_both_sessions(self):
+        self.over(self.late, self.mid)
+        self.assertEqual(self.names(self.mid), [("taken", "s1", None), ("released", "s2", "s1"), ("taken", "s2", None)])
+        self.assertEqual([(s["what"], s["session"]) for s in self.steps(self.late, self.mid)][-3:], [("taken", "s1"), ("released", "s2"), ("taken", "s2")])
+        self.assertEqual(self.at(self.late, "check").returncode, 0)
+
+    def test_forged_step(self):
+        step = "by: {}\ntime: 2023-11-15T00:14:20Z\nsession: {}\n{}instead-of: {}\nstate: {}\nnote: \nend: yes\n"
+        unnamed = self.taken(by=None)
+        cases = [(self.mid, self.ME, "s2", "", "s3", "released"), (self.mid, self.ME, "s1", "", "s1", "released"), (self.mid, self.ME, "", "", "s1", "released"),
+                 (self.mid, "os/main", "s2", "", "s1", "released"), (self.mid, "os/owner", "s2", "", "s1", "released"), (self.mid, self.ME, "s2", "", "s1", "done"), (self.mid, self.ME, "s2", "repository: Bad Name\n", "s1", "released"),
+                 (unnamed, self.ME, "s2", "", "s1", "released"), (self.mid, self.ME, "s2", "", "", "released")]
+        for mid, by, session, line, instead, state in cases:
+            with self.subTest(by=by, session=session, instead=instead, state=state, named=mid == self.mid):
+                path = self.store / f"messages/{mid}.link.0001"
+                put(path, step.format(by, session, line, instead, state))
+                self.assertEqual(self.at(self.late, "check").returncode, 3)
+                self.call(self.late, "take", mid, code=3)
+                path.unlink()
+        put(self.store / f"messages/{self.mid}.link.0001", step.format(self.ME, "s2", "", "s1", "released"))
+        self.assertEqual(self.at(self.late, "check").returncode, 0)
+        self.assertEqual(self.seen_job(self.late, self.mid)["state"], "open")
+
+    def test_repositories(self):
+        """A job for one repository of the project is taken over from there; one sent to the lane, from any of them."""
+        roots = [self.store / name for name in ("repo-a", "repo-b")]
+        for root in roots:
+            root.mkdir()
+            put(root / "helio.conf", f"project: os\nrepository: {root.name}\n")
+
+        def at(us, root, *words, session, code=0):
+            r = self.at(us, *words, "--as", self.ME, "--session", session, cwd=root)
+            self.assertEqual(r.returncode, code, (words, r.stdout, r.stderr))
+            return r.stderr.decode()
+        at(self.T, roots[0], "hello", "claude", session="s1")
+        scoped = self.sent(self.T, "ask", "path:docs/x.md", "work", "--as", "os/main", cwd=roots[0])
+        self.assertIn("repository: repo-a\n", (self.store / f"messages/{scoped}.post").read_text())
+        at(self.T, roots[0], "take", scoped, session="s1")
+        for root, code in ((roots[1], 2), (self.store, 2), (roots[0], 0)):
+            said = at(self.late, root, "take", scoped, "--from-ended", session="s2", code=code)
+            if code:
+                self.assertIn("it is for another repository", said)
+                self.assertEqual(len(self.chain(scoped)), 1)
+        path = self.store / f"messages/{scoped}.link.0001"
+        path.write_text(path.read_text().replace("repository: repo-a", "repository: repo-b"), newline="\n")
+        self.assertEqual(self.at(self.late, "check").returncode, 3)
+        at(self.T, roots[0], "take", direct := self.job(), session="s1")
+        at(self.late, roots[1], "take", direct, "--from-ended", session="s2")
+
+    def test_refusals(self):
+        def edge(mid, last, silent=120):
+            before = last + silent * self.M - 1_000_000
+            said = datetime.datetime.fromtimestamp(last // 1_000_000, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            self.no_takeover(before, mid, f"not silent yet: last heard from {said}")
+            self.over(last + silent * self.M, mid)
+        edge(self.mid, self.T)
+        beat = self.taken(by="s3")
+        self.call(self.T + 50 * self.M, "inbox", session="s3")
+        edge(beat, self.T + 50 * self.M)
+        old = self.job()  # its taker's heartbeat is older than its take
+        self.call(self.T, "inbox", session="s4", code=0)
+        self.call(self.T + 30 * self.M, "take", old, session="s4")
+        edge(old, self.T + 30 * self.M)
+        other = self.taken(by="s5")
+        self.no_takeover(self.late, other, "another lane took it", me="os/main")
+        self.no_takeover(self.late, other, "another lane took it", me="os/owner")
+        self.no_takeover(self.late, other, "say which session you are", session=None)
+        self.no_takeover(self.late, other, "this session took it", session="s5")
+        self.no_takeover(self.late, self.taken(by=None), "named no session")
+        opened = self.job()
+        self.no_takeover(self.late, opened, "it is not taken")
+        self.call(self.late, "done", other, session="s5")
+        self.no_takeover(self.late, other, "already closed")
+        self.no_takeover(self.late, self.job(kind="tell"), "only a request or a handoff")
+        ahead = self.taken(by="s6")
+        self.call(self.T + 900 * self.M, "inbox", session="s6")
+        self.no_takeover(self.T + 800 * self.M, ahead, "not silent yet")
+        conf, held = self.store / "helio.conf", self.taken(by="s7")
+        put(conf, "project: os\nsilent: 5\n")
+        edge(self.taken(by="s8"), self.T, silent=5)
+        conf.unlink()  # the threshold now comes from the store
+        record = next(p for p in (self.store / "sessions").iterdir() if b"s7" in p.read_bytes())
+        kept = record.read_bytes()
+        record.unlink(), record.mkdir()
+        self.no_takeover(self.late, held, "cannot be read", code=3)
+        record.rmdir(), record.write_bytes(kept)
+        silent = self.store / "silent"
+        aside = self.store / "silent.kept"
+        if silent.exists():
+            silent.rename(aside)
+        put(silent, "not a folder")
+        self.no_takeover(self.late, held, "cannot be read", code=3, me=self.ME)
+
+    def test_command(self):
+        landed, named, replaced = self.taken(), self.taken("--for-session", "s1"), self.taken("--for-session", "s0", by="s6")
+        self.call(self.T, "landed", landed, "abcdef1", session="s1")
+        self.refused(self.late, self.mid, "take", says="already taken")  # a plain take takes nothing over
+        cases = ((self.mid, self.late, "s1"), (landed, self.late, "s1"), (named, self.late, "s1"), (replaced, self.T + 241 * self.M, "s6"))
+        for mid, us, _ in cases:
+            self.over(us, mid)
+        for mid, us, old in cases:
+            with self.subTest(mid=mid):
+                for command in ("done", "release"):
+                    self.refused(us, mid, command, says="someone else took it", session=old)
+                self.call(us, "done", mid)
+                self.assertEqual(self.seen_job(us, mid)["state"], "done")
+        mid = self.taken(by="s5")
+        self.call(self.T + 200 * self.M, "inbox", session="s5", code=0)
+        no = self.value(self.at(self.T + 201 * self.M, "take", mid, "--from-ended", "--json", "--as", self.ME, "--session", "s2"), 2)
+        self.assertEqual(no["state"], "taken")
+        yes = self.value(self.at(self.T + 321 * self.M, "take", mid, "--from-ended", "--json", "--as", self.ME, "--session", "s2"), 0)
+        self.assertEqual((yes["id"], yes["state"], yes["taker"]), (mid, "taken", self.ME))
+        self.assertEqual(self.seen_job(self.T + 321 * self.M, mid)["session"], "s2")
+        for words in (("done", mid), ("release", mid), ("inbox",), ("take", "--kind", "request"), ("show", mid)):
+            self.assertIn("--from-ended is only for take <id>", self.call(self.late, *words, "--from-ended", code=2))
+
+    def test_interrupted(self):
+        for more, by in (((), "s1"), (("--for-session", "s1"), "s1"), (("--for-session", "s0"), "s1")):
+            with self.subTest(more=more):
+                mid, us = self.taken(*more, by=by), self.T + 241 * self.M
+                child = self.pause(us, "after-write", "take", mid, "--from-ended", "--as", self.ME, "--session", "s2")
+                child.kill(), child.communicate(timeout=30)
+                (self.store / "paused.after-write").unlink()
+                self.assertEqual(self.names(mid)[-1], ("released", "s2", "s1"))
+                self.assertEqual(self.seen_job(us, mid)["state"], "open")
+                self.assertIn(mid, self.call(us, "inbox", session="s3"))
+                self.call(us, "take", mid, session="s3")
+                self.call(us, "done", mid, session="s3")
+
+    def test_interleavings(self):
+        words = ("take", self.mid, "--from-ended", "--as", self.ME, "--session", "s2", "--json")
+        child = self.pause(self.late, "write", *words)  # it has found s1 silent
+        self.call(self.late, "inbox", session="s1")  # and now s1 shows itself: too late
+        code, said = self.go("write", child)
+        self.assertEqual(code, 0, said)
+        self.assertEqual(self.names(self.mid)[-1], ("taken", "s2", None))
+        for command in ("done", "release"):
+            self.refused(self.late, self.mid, command, says="someone else took it", session="s1")
+        for command in ("release", "done"):  # a step of s1 in that interval wins
+            for p in self.store.glob("*.write"):
+                p.unlink()
+            mid, old = self.taken(by=f"old-{command}"), f"old-{command}"
+            child = self.pause(self.late + 200 * self.M, "write", "take", mid, *words[2:])
+            self.call(self.late + 200 * self.M, command, mid, session=old)
+            code, said = self.go("write", child)
+            self.assertEqual((code, json.loads(said.splitlines()[0])["state"]), (2, {"release": "open", "done": "done"}[command]), said)
+            self.assertEqual([s[0] for s in self.names(mid)], ["taken", {"release": "released", "done": "done"}[command]])
+        mid = self.taken(by="s8")
+        child = self.pause(self.late + 400 * self.M, "after-write", "take", mid, *words[2:])
+        self.call(self.late + 400 * self.M, "take", mid, session="s3")  # a third session between the two steps
+        code, said = self.go("after-write", child)
+        self.assertEqual((code, json.loads(said.splitlines()[0])["state"]), (2, "taken"), said)
+        self.assertIn("already taken", said)
+        self.assertEqual(self.names(mid), [("taken", "s8", None), ("released", "s2", "s8"), ("taken", "s3", None)])
+
+    def test_one_winner(self):
+        def over(session):
+            return ("take", "--from-ended", "--as", self.ME, "--session", session)
+        for other in (over("s3"), ("done", "--as", self.ME, "--session", "done-{n}"), ("release", "--as", self.ME, "--session", "release-{n}")):
+            pairs, wins = self.hosts(over("s2"), other), collections.Counter()
+            for n in range(50):
+                (exe_a, first), (exe_b, second) = pairs[n % len(pairs)]
+                old = f"{other[0]}-{n}"
+                mid, both = self.taken(by=old), []
+                for exe, words in ((exe_a, first), (exe_b, second)):
+                    words = [w.format(n=n) for w in words]
+                    folder = Path(tempfile.mkdtemp(dir=self.gates))
+                    both.append((folder, words, self.pause(self.late, "write", words[0], mid, *words[1:], folder=folder, exe=exe)))
+                for folder, _, _ in both:
+                    put(folder / "resume.write", "go")
+                ends = [(child.communicate(timeout=60)[1].decode(), child.returncode, words) for _, words, child in both]
+                self.assertEqual(sorted(code for _, code, _ in ends), [0, 2], ends)
+                words = next(w for _, code, w in ends if code == 0)
+                wins[words[0]] += 1
+                end = {"take": [("released", words[-1], old), ("taken", words[-1], None)], "done": [("done", old, None)], "release": [("released", old, None)]}[words[0]]
+                chain = self.names(mid)
+                if other[0] == "take":  # either may write the release, one of them the take
+                    self.assertEqual([(s[0], s[2]) for s in chain], [("taken", None), ("released", old), ("taken", None)], ends)
+                    self.assertEqual(chain[-1][1], words[-1], ends)
+                else:
+                    self.assertEqual(chain[1:], end, ends)
+                row = self.seen_job(self.late, mid)
+                self.assertEqual(row["state"], {"take": "taken", "done": "done", "release": "open"}[words[0]])
+                if words[0] == "take":
+                    self.assertEqual(row["session"], words[-1])
+            self.assertEqual(self.at(self.late, "check").returncode, 0)
+
+    def test_failures(self):
+        who = ("--from-ended", "--as", self.ME, "--session", "s2")
+        r = self.at(self.late, "--fail-write-flush-cli", "take", self.mid, *who)  # the release is not known to be stored
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertLessEqual(len(self.chain(self.mid)), 2)  # and no take was written after it
+        self.assertEqual(self.at(self.late, "check").returncode, 0)
+        self.call(self.late, "take", self.mid, *(("--from-ended",) if self.seen_job(self.late, self.mid)["state"] == "taken" else ()), session="s3")
+        mid = self.taken(by="s4")
+        child = self.pause(self.late, "after-write", "take", mid, *who)
+        shutil.rmtree(self.store / "feed")
+        put(self.store / "feed", "not a folder")
+        code, said = self.go("after-write", child)
+        self.assertEqual(code, 3, said)
+        self.assertEqual([s[0] for s in self.names(mid)], ["taken", "released"])
+        (self.store / "feed").unlink()
+        self.call(self.late, "take", mid, session="s3")
+        empty = self.taken(by="s5")
+        put(self.store / f"messages/{empty}.link.0001", "")  # what a Windows program leaves that ends between the name and the text
+        self.call(self.late, "take", empty, "--from-ended", code=3)
+        self.assertEqual(self.at(self.late, "check").returncode, 3)
+        self.assertFalse((self.store / f"messages/{empty}.link.0002").exists())
+
+    def test_given_after_takeover(self):
+        def told(session="s3"):
+            r = self.at(self.late, "wait", "--timeout", "1", "--json", "--as", self.ME, "--session", session)
+            return [m["receipt"] for m in json.loads(r.stdout)["messages"] if m["id"] == mid] if r.returncode == 0 else []
+        mid = self.job()
+        self.assertEqual(told(), [f"{mid}@0"])
+        self.call(self.T, "given", f"{mid}@0", session="s3")
+        self.assertEqual(told(), [])
+        self.call(self.T, "take", mid, session="s1")
+        self.over(self.late, mid)
+        self.assertEqual(told(), [])
+        self.call(self.late, "release", mid)
+        self.assertEqual(told(), [f"{mid}@4"])
+        self.call(self.late, "given", f"{mid}@4", session="s3")
+        self.assertEqual(told(), [])
+
+    def test_readers(self):
+        def lane():
+            return next(row for row in self.value(self.at(self.late, "lanes", "--json"), 0)["lanes"] if row["lane"] == "os/main")  # a silent job is its sender's row
+        self.assertEqual(lane()["silent"], 1)
+        self.over(self.late, self.mid)
+        self.assertEqual(lane()["silent"], 0)
+        feed = self.value(self.at(self.late, "feed", "--json"), 0)["changes"]
+        steps = [(c["payload"]["what"], c["payload"]["session"]) for c in feed if c["kind"] == "step" and c["payload"]["id"] == self.mid]
+        self.assertEqual(sorted(steps), sorted([("taken", "s1"), ("released", "s2"), ("taken", "s2")]))
+        self.call(self.T + 1500 * self.M, "inbox")
+        day = self.T + 1560 * self.M
+        self.call(day, "inbox")  # the first call of the next UTC day writes its snapshot
+        got = self.value(self.at(day, "summary", "--json"), 0)
+        self.assertEqual((got["taken"], got["silent"], got["open"], got["damaged"]), (1, 0, 0, 0))
+        self.call(day, "done", self.mid)
+        live, later = self.seen_job(day, self.mid), self.T + 60 * 1440 * self.M
+        self.assertEqual(self.at(later, "archive").returncode, 0)
+        kept = self.seen_job(later, self.mid)
+        self.assertTrue(kept["archived"])
+        self.assertEqual({k: v for k, v in kept.items() if k not in ("archived", "stale")}, {k: v for k, v in live.items() if k not in ("archived", "stale")})
+        self.assertEqual(self.at(later, "check").returncode, 0)
+
+
 class ProjectIsolation(Base):
     def test_may_see_truth_table(self):
         r = subprocess.run([str(RACER), "--test-may-see"], capture_output=True, timeout=30)
@@ -13477,6 +13751,10 @@ class DocsMatchProgram(Base):
             tokens = [job if t == "<id>" else (str(setup_folder) if t == "<folder>" else t) for t in tokens]
         else:
             tokens = [job if t in ("<id>", "<ids>") else (str(self.store) if t == "<folder>" else t) for t in tokens]
+        if "--from-ended" in tokens:
+            t = 1_700_000_000_000_000
+            self.assertEqual(run_at(self.store, t, "take", job, "--session", "gone", me="os/apps").returncode, 0)
+            return run_at(self.store, t + 121 * 60_000_000, *tokens, "--session", "s1", me="os/apps")
         if word in ("release", "done", "refuse", "landed"):
             self.assertEqual(self.helio("take", job, me="os/apps").returncode, 0)
         if word == "version":  # it takes no option, so it runs without the --store every other call is given
@@ -13505,7 +13783,7 @@ class DocsMatchProgram(Base):
             self.assertEqual((where, sorted(" ".join(s.split()) for s in signatures)), (where, sorted(program)))
 
         def counts(usage):
-            bare = re.sub(r"\[--lane <lane>\]|--kind <[^>]*>|--as <[^>]*>|\[--since <us>\]|\[--timeout <seconds>\]|--check|--project <[^>]*>|--lane <[^>]*>", "", usage)
+            bare = re.sub(r"--from-ended|\[--lane <lane>\]|--kind <[^>]*>|--as <[^>]*>|\[--since <us>\]|\[--timeout <seconds>\]|--check|--project <[^>]*>|--lane <[^>]*>", "", usage)
             words = [w for w in bare.split()[1:] if w not in ("[options]", "<", "body")]
             return set(range(sum(1 for w in words if not w.startswith("[")), len(words) + 1))
 
@@ -13625,6 +13903,21 @@ class DocsMatchProgram(Base):
                 self.assertIn(b"SILENT", run_at(self.store, t + silent, "inbox", me="os/main").stdout)
                 self.assertEqual(run_at(self.store, t + silent, "release", job, *who[1:], me=who[0]).returncode, code)
                 run_at(self.store, t + silent, "refuse", job, me="os/owner")
+
+    def test_the_takeover_is_what_the_readme_and_design_say(self):
+        for words in ("Another session of the taker's lane that has a name takes a silent job over with `helio take <id> --from-ended`, also one with a landed commit",
+                      "refused with exit 2 and says when it was last heard from", "a plain `helio take <id>` takes it at once",
+                      "Both Windows and WSL need this version before the first such take or takeover"):
+            self.assertIn(words, self.readme())
+        self.assertIn("both hosts need this one before the first takeover", self.design())
+        t = 1_700_000_000_000_000
+        job = run_at(self.store, t, "ask", "os/apps", "Job", me="os/main", body=b"b").stdout.decode().strip()
+        run_at(self.store, t, "take", job, "--session", "s1", me="os/apps")
+        self.assertEqual(run_at(self.store, t, "landed", job, "abcdef1", "--session", "s1", me="os/apps").returncode, 0)
+        early = run_at(self.store, t + 60_000_000, "take", job, "--from-ended", "--session", "s2", me="os/apps")
+        self.assertEqual((early.returncode, b"last heard from" in early.stderr), (2, True))
+        self.assertEqual(run_at(self.store, t + 121 * 60_000_000, "take", job, "--from-ended", "--session", "s2", me="os/apps").returncode, 0)
+        self.assertEqual(run_at(self.store, t + 121 * 60_000_000, "done", job, "--session", "s2", me="os/apps").returncode, 0)
 
     def test_a_signature_the_program_refuses_is_caught(self):
         r = self.run_signature("helio hook <agent> <event>")  # the old design line

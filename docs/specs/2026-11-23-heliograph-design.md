@@ -36,6 +36,7 @@ Agent sessions on this machine (Claude, Codex, Antigravity, on Windows and in WS
 - A lane may have several sessions after each other. When the taker named its session, only that session may finish the job.
 - Sending with a key can be repeated safely: the key stands for one message.
 - A taker that has shown no sign of life for a set time is reported. The job is never handed to someone else by itself: `helio release` does that.
+- **Added 2026-12-23:** A named session of the taker's own lane takes a silent job over with `helio take <id> --from-ended`, also one that carries a landed commit. It writes two steps: `released` with `instead-of: <session>`, naming the session that took it, then its own `taken`. The read of that session's last sign of life decides: a heartbeat after it comes too late. A stop between the steps leaves an open job, which any session of the lane takes at once, because such a release does not start the silence of a session the job is for again. A take that named no session is not taken over, because any session of the lane finishes it. The other way stays `helio release` by the project's `owner` lane. A program from before this day calls such a release damage, so both hosts need this one before the first takeover.
 - **Added 2026-12-23:** An open job for one session falls to its lane once that session has shown no sign of life for the project's silence threshold, counted from the later of the post, the last step and its heartbeats. Any other session of the lane that has a name then sees it and takes it, and its step says `instead-of: <session>`. The job is that session's from then on. When it gives the job back, the time starts again. A program from before this day calls such a step damage, so both hosts need this one before the first such take.
 - **Added 2026-12-23:** The lane that sent a job withdraws it with `helio withdraw` while nobody has taken it. That writes a `refused` step, and a job its sender's lane refused while it was open is shown as `withdrawn by`.
 - **Corrected 2026-12-23:** A step of a job and a key are names that callers on both systems claim at once, and on Windows a rename that may not replace is no claim over `\\wsl.localhost`: it looks first and renames after. In tuned races of `helio take` in WSL and on Windows, both were told four times in about 360 that they had the job, and one step replaced the other. There Windows now makes the name itself, which only one caller can, and writes the text into it. A reader that meets the empty file waits up to 200 ms for its text. A caller killed between the two leaves an empty step, which `helio check` reports.
@@ -82,6 +83,7 @@ helio answer <id> <subject> [options] < body             a reply to its sender
 helio show <id>                                         one message, marked seen
 helio take <id>                                         take a job
 helio take --kind <request|handoff> [--lane <lane>]     take the next open job of that kind
+helio take <id> --from-ended                            take over a job whose taker session of my lane has ended
 helio release <id>                                      give a taken job back
 helio done <id> [note]                                  finish a job
 helio refuse <id> [note]                                refuse a job
@@ -117,6 +119,7 @@ Options:
 --session <my-session>                    which session is calling
 --for-session <target-session>            limits a sent message to one session
 --all                                     everything, not only what is new
+--from-ended                              for take <id> only: take the job over from its ended taker session
 --kind <request|handoff> --lane <lane>    for take without an id (and --lane for setup)
 --since <us>                              feed: changes newer than this microsecond cursor; wait: work sent or opened since
 --timeout <seconds>                       for wait only: 1 to 86400 (the default is 3600)
