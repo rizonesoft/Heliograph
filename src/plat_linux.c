@@ -233,6 +233,8 @@ p_result p_write(const char *path, const char *data, size_t length, bool replace
     return write_at(AT_FDCWD, path, data, length, replace, unique);
 }
 
+p_result p_claim(const char *path, const char *data, size_t length, const char *unique) { return p_write(path, data, length, false, unique); }
+
 p_result p_create_excl(const char *path, const char *data, size_t length) {
     const int dir = AT_FDCWD;
 #ifdef HELIO_TEST_HOOKS

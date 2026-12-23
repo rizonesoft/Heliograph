@@ -36,6 +36,9 @@ Agent sessions on this machine (Claude, Codex, Antigravity, on Windows and in WS
 - A lane may have several sessions after each other. When the taker named its session, only that session may finish the job.
 - Sending with a key can be repeated safely: the key stands for one message.
 - A taker that has shown no sign of life for a set time is reported. The job is never handed to someone else by itself: `helio release` does that.
+- **Added 2026-12-23:** An open job for one session falls to its lane once that session has shown no sign of life for the project's silence threshold, counted from the later of the post, the last step and its heartbeats. Any other session of the lane that has a name then sees it and takes it, and its step says `instead-of: <session>`. The job is that session's from then on. When it gives the job back, the time starts again. A program from before this day calls such a step damage, so both hosts need this one before the first such take.
+- **Added 2026-12-23:** The lane that sent a job withdraws it with `helio withdraw` while nobody has taken it. That writes a `refused` step, and a job its sender's lane refused while it was open is shown as `withdrawn by`.
+- **Corrected 2026-12-23:** A step of a job and a key are names that callers on both systems claim at once, and on Windows a rename that may not replace is no claim over `\\wsl.localhost`: it looks first and renames after. In tuned races of `helio take` in WSL and on Windows, both were told four times in about 360 that they had the job, and one step replaced the other. There Windows now makes the name itself, which only one caller can, and writes the text into it. A reader that meets the empty file waits up to 200 ms for its text. A caller killed between the two leaves an empty step, which `helio check` reports.
 - Sizes and counts are limited, and closed messages are archived by month. A job done or refused moves 30 days after it closed. A heads-up, finding or answer moves 30 days after it was sent, once everyone it is for has seen it; one nobody has seen stays. A message goes to `archive/<YYYY-MM>`, the month of its own id. `helio archive` moves what is due, and the first inbox of the UTC day moves at most 200 messages. An archived message still opens with `helio show <id>`. **Corrected 2026-11-28:** the rules are as shipped (the former line said only "done messages"); only the inbox moves them by itself, not a call that sends or takes.
 
 ## How does it find the reader?
@@ -82,6 +85,7 @@ helio take --kind <request|handoff> [--lane <lane>]     take the next open job o
 helio release <id>                                      give a taken job back
 helio done <id> [note]                                  finish a job
 helio refuse <id> [note]                                refuse a job
+helio withdraw <id> [note]                              close a job I sent while nobody has taken it
 helio landed <id> <commit>                              link a commit to a job without closing it
 helio working <paths>                                   what I am touching, for the overlap warning
 helio hello <agent>                                     announce this session
@@ -136,7 +140,7 @@ The queue example runs in a repository with a `helio.conf`, where `--lane` names
 | --- | --- |
 | `tell`, `show`, `take`, `done`, each | 200 ms of processor time and 40 files read |
 | `inbox`, `hook claude`, each | 12,000 files read, and 500 ms of processor time on Linux, 2,000 ms on Windows |
-| `wait`, in the 65 seconds after its first two looks | the processor time of one inbox: it holds one minute's look |
+| `wait`, in the 65 seconds after its first looks, once it rests | the processor time of one inbox: it holds one minute's look |
 | `wait`, kept by looks 21 to 220 | 256 KB of private memory and no handle |
 | `helio.exe`, `linux/helio` | the recorded size and a tenth |
 

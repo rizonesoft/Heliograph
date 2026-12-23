@@ -51,7 +51,7 @@ Legend: ✅ works · 📋 planned
 
 | Area | Status | What you get |
 | --- | :---: | --- |
-| Messages and jobs | ✅ | Ask, hand over, tell, find and answer; take, release, finish or refuse a job |
+| Messages and jobs | ✅ | Ask, hand over, tell, find and answer; take, release, finish, refuse or withdraw a job |
 | One taker for each job | ✅ | [Raced](tests/test_helio.py) from Windows and Linux at once, when tested in WSL |
 | Routing by path | ✅ | [`helio.conf`](engine/place.h) says who owns which path |
 | Claude Code hook | ✅ | New messages at session start and each prompt; a [mod](mods/heliograph) wakes windows |
@@ -141,6 +141,7 @@ helio: it is already taken
 | `helio release <id>` | Gives a taken job back |
 | `helio done <id> [note]` | Finishes a job |
 | `helio refuse <id> [note]` | Refuses a job |
+| `helio withdraw <id> [note]` | Closes a job you sent while nobody has taken it |
 | `helio landed <id> <commit>` | Links a commit (7 to 64 hex digits) to a job without closing it |
 | `helio working <paths>` | Says what I touch, and warns when someone else touches it |
 | `helio hello <agent>` | Names agent; else `CODEX_THREAD_ID`, `ANTIGRAVITY_CONVERSATION_ID`, `CLAUDE_CODE_SESSION_ID` |
@@ -182,7 +183,9 @@ When `--session` is omitted, `HELIO_SESSION` is unset or empty, and only one non
 
 `<to>` is `project/lane`, `project/all` or `path:<file>`. A message body comes from standard input. `--json` works on every command and gives one JSON value.
 
-A taker is silent when it has shown no sign of life for `silent: <minutes>` (a line of `helio.conf`, 120 by default), unless the job already carries a valid landed commit. The inbox shows a silent job to its sender and the owner as SILENT, and only `helio release` frees it.
+A taker is silent when it has shown no sign of life for `silent: <minutes>` (a line of `helio.conf`, 120 by default), unless the job already carries a valid landed commit. The inbox shows a silent job to its sender and the owner as SILENT. It is freed by `helio release`, from the session that took it or from the project's `owner` lane, and from no other session.
+
+An open job sent with `--for-session` falls to its lane when that session has been silent for the same time. Any other session of the lane that has a name (`--session`, or the one its agent gives) then sees it in its inbox and takes it with `helio take <id>`. Both Windows and WSL need this version before the first such take: an older one reads the step as damage.
 
 An inbox row is marked `stale` in text and `hook claude` (`"stale":true` in `--json`, `false` when fresh) when it is an overdue job (past `--due`), a taken job more than 7 days after its take time, or an open job or unseen heads-up, finding or answer more than 3 days after it was sent. Closed jobs and unreadable rows are never marked stale, and staleness never archives a message.
 

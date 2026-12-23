@@ -12,7 +12,7 @@ bool store_fail_landed_oom;
 #define store_max_names MOST_NAMES
 #endif
 
-typedef enum { TAKE, RELEASE, FINISH, REFUSE } change;
+typedef enum { TAKE, RELEASE, FINISH, REFUSE, WITHDRAW } change; /* a withdrawal is stored as a refusal: see job.withdrawn */
 
 static const char *nz(const char *s) { return s ? s : ""; }
 
@@ -240,7 +240,7 @@ static p_result read_file(store *s, const char *id, const char *event, char **da
         const char *name = at.data + at.length - len(id) - 1 - len(event);
         struct cache *kept = starts(event, "landed.") ? NULL : s->cache;
         if (cache_get(kept, name, data, length)) result = P_OK;
-        else if ((result = p_read(at.data, MOST_FILE, data, length)) == P_OK) cache_put(kept, name, *data, *length);
+        else if ((result = p_read(at.data, MOST_FILE, data, length)) == P_OK && *length) cache_put(kept, name, *data, *length); /* an empty one is being written */
     }
     text_free(&at);
     return result;
@@ -435,7 +435,9 @@ static s_result make_ex(store *s, const char *id, const char *event, const char 
     text at = {0}, unique = {0};
     path(s, &at, id, event);
     add_number(&unique, p_tick(), 0);
-    p_result result = at.failed || unique.failed ? P_FAILED : p_write(at.data, data, len(data), false, unique.data);
+    bool contended = starts(event, "link.") || starts(event, "key."); /* several callers may make this very name */
+    p_result result = at.failed || unique.failed ? P_FAILED
+                      : contended ? p_claim(at.data, data, len(data), unique.data) : p_write(at.data, data, len(data), false, unique.data);
     text_free(&at);
     text_free(&unique);
     if (result == P_OK) {
@@ -489,6 +491,12 @@ static s_result event_of_len(store *s, const char *id, const char *event, char *
     }
     size_t length = 0;
     p_result result = read_file(s, id, event, data, &length);
+    /* An empty step or key was claimed by a caller that is writing it (p_claim): it has 200 ms, and is damage after that. */
+    for (int tries = 0; result == P_OK && !length && tries < 20 && (starts(event, "link.") || starts(event, "key.")); tries++) {
+        p_free(*data), *data = NULL;
+        p_sleep(10);
+        result = read_file(s, id, event, data, &length);
+    }
     if (length_out) *length_out = length;
     return result == P_OK ? S_OK : result == P_MISSING ? S_NOTHING : say(s, S_DAMAGED, result == P_HELD ? FOLDER_HELD : "an event cannot be read");
 }
@@ -547,7 +555,7 @@ static void copy_to(char *to, const char *from) { memcpy(to, from, len(from) + 1
 
 static void link_name(text *out, unsigned n) { add(out, "link."), add_number(out, n, 4); }
 
-static const char *objection(const message *m, const job *now, actor me, change what);
+static const char *objection(const message *m, const job *now, actor me, change what, const char *instead);
 
 /* A later step on the disk means that the one after the last we read is lost. */
 static bool gap(const store *s, const char *id, unsigned links) {
@@ -572,15 +580,20 @@ static bool gap(const store *s, const char *id, unsigned links) {
 bool store_apply_step_info(const message *m, job *now, char *data, char what_out[16], char by_out[72], char session_out[72], char when_out[24]) {
     static const char *const states[] = {"taken", "released", "done", "refused"};
     static const job_state after[] = {TAKEN, OPEN, DONE, REFUSED};
-    char what[16], by[72], session[72], repo[40] = {0}, end[8], when[24];
-    field_state rs = keep_opt(repo, sizeof repo, data, "repository");
+    char what[16], by[72], session[72], repo[40] = {0}, end[8], when[24], instead[72] = {0};
+    field_state rs = keep_opt(repo, sizeof repo, data, "repository"), is = keep_opt(instead, sizeof instead, data, "instead-of");
     bool repo_valid = rs == FIELD_MISSING || (rs == FIELD_OK && (!*repo || repo_ok(repo)));
     bool good = keep(what, sizeof what, data, "state") && keep(by, sizeof by, data, "by") && address_ok(by, false)
                 && keep(session, sizeof session, data, "session") && repo_valid && keep(when, sizeof when, data, "time")
-                && read_time(when, &now->when) && keep(end, sizeof end, data, "end") && same(end, "yes");
+                && read_time(when, &now->when) && keep(end, sizeof end, data, "end") && same(end, "yes")
+                && (is == FIELD_MISSING || (is == FIELD_OK && *instead && same(what, "taken")));
     int step = 0;
     while (good && step < 4 && !same(what, states[step])) step++;
-    if (!good || step == 4 || objection(m, now, (actor){.lane = by, .session = session, .repository = repo}, (change)step)) return false;
+    if (!good || step == 4) return false;
+    actor who = {.lane = by, .session = session, .repository = repo};
+    bool withdrawn = step == REFUSE && !objection(m, now, who, WITHDRAW, NULL);
+    if (!withdrawn && objection(m, now, who, (change)step, is == FIELD_OK ? instead : NULL)) return false;
+    now->withdrawn = withdrawn;
     now->state = after[step];
     if (step == 0) copy_to(now->taker, by), copy_to(now->taker_session, session);
     else if (step == 1) copy_to(now->taker, ""), copy_to(now->taker_session, "");
@@ -1242,7 +1255,7 @@ s_result store_post(store *s, const message *m, const char *key, text *id) {
 /* Adds one link. S_NOTHING when someone else made that link first. */
 /* Writes the next step. With after, the job as that very step leaves it: the written text applied by store_apply_step,
    the replay's own rules, never a second copy of them. */
-static s_result add_link(store *s, const char *id, const job *now, actor me, const char *state, const char *note, bool *published) {
+static s_result add_link(store *s, const char *id, const job *now, actor me, const char *state, const char *note, const char *instead, bool *published) {
     if (published) *published = false;
     if (now->links >= MOST_LINKS - 2 && !same(state, "done") && !same(state, "refused")) return say(s, S_REFUSED, "this job changed hands too often: close it and ask again");
     if (!session_ok(me.session)) return say(s, S_REFUSED, "the session name is invalid or too long");
@@ -1256,6 +1269,7 @@ static s_result add_link(store *s, const char *id, const job *now, actor me, con
     else {
         add(&out, "by: "), add(&out, me.lane), add(&out, "\ntime: "), add_time(&out, p_now()), add(&out, "\nsession: "), add(&out, me.session ? me.session : "");
         if (*repo) add(&out, "\nrepository: "), add(&out, repo);
+        if (instead) add(&out, "\ninstead-of: "), add(&out, instead);
         add(&out, "\nstate: "), add(&out, state), add(&out, "\nnote: "), add(&out, line.data ? line.data : ""), add(&out, "\nend: yes\n");
         bool full = out.failed || line.failed || name.failed;
         result = full ? say(s, S_DAMAGED, "out of memory") : make_ex(s, id, name.data, out.data, published);
@@ -1284,7 +1298,14 @@ bool owns(const char *lane, const message *m) {
     return false;
 }
 
-static const char *objection(const message *m, const job *now, actor me, change what) {
+bool may_replace(const message *m, actor me) {
+    const char *for_s = nz(m->for_session), *my_s = nz(me.session);
+    return is_job(m) && *for_s && *my_s && !same(for_s, my_s) && same(m->to, nz(me.lane));
+}
+
+/* Why me may not make this change, or NULL. instead is the session that a take names as ended, and NULL for one that names
+   none: whether it had ended was decided when the step was written, and is not asked of a replay. */
+static const char *objection(const message *m, const job *now, actor me, change what, const char *instead) {
     const char *for_s = nz(m->for_session);
     const char *my_s = nz(me.session);
     const char *m_repo = nz(m->repository);
@@ -1293,9 +1314,11 @@ static const char *objection(const message *m, const job *now, actor me, change 
     bool wrong_dest_session = *for_s && same(m->to, me.lane) && !same(for_s, my_s);
     if (now->state == DONE || now->state == REFUSED) return "it is already closed";
     switch (what) {
-    case TAKE: return now->state == TAKEN ? "it is already taken" : is_for(m, me) ? NULL : "it is not for you";
+    case TAKE: return now->state == TAKEN ? "it is already taken"
+                      : (instead ? may_replace(m, me) && same(instead, m->for_session) : is_for(m, me)) ? NULL : "it is not for you";
     case RELEASE: return now->state != TAKEN ? "it is not taken" : taker || owns(me.lane, m) ? NULL : "someone else took it";
     case FINISH: return now->state != TAKEN ? "take it first" : taker ? NULL : "someone else took it";
+    case WITHDRAW: return !same(m->from, me.lane) ? "only its sender withdraws a job" : now->state != OPEN ? "it is taken: only an open job can be withdrawn" : NULL;
     default:
         if (taker || (now->state == OPEN && is_for(m, me))) return NULL;
         if (!wrong_dest_session && (same(m->from, me.lane) || owns(me.lane, m))) return NULL;
@@ -1328,8 +1351,10 @@ static s_result read_back_step(store *s, const message *m, const job *now, job_c
     return S_OK;
 }
 
-static s_result change_job(store *s, const char *id, actor me, change what, const char *note, job_change *jc) {
-    static const char *const states[] = {"taken", "released", "done", "refused"};
+/* ended, when given, says whether the session that an open job names has ended, as S_OK; S_NOTHING when it has not. It is
+   asked of each state of the chain, so a release meanwhile counts. */
+static s_result change_job(store *s, const char *id, actor me, change what, const char *note, session_ended ended, void *user, job_change *jc) {
+    static const char *const states[] = {"taken", "released", "done", "refused", "refused"};
     if (jc) *jc = (job_change){0};
     if (s->pause) s->pause(s->pause_user, "change"); /* test pause: an attempt to change a job is being made */
     if (!address_ok(me.lane, false)) return say(s, S_REFUSED, "say who you are: --as project/lane");
@@ -1376,14 +1401,24 @@ static s_result change_job(store *s, const char *id, actor me, change what, cons
             break;
         }
         before = now.links;
-        const char *why = objection(&m, &now, me, what);
+        const char *why = objection(&m, &now, me, what, NULL), *instead = NULL;
+        if (why && what == TAKE && ended && !objection(&m, &now, me, what, m.for_session)) {
+            s_result gone = ended(s, &m, &now, user);
+            if (gone == S_DAMAGED) {
+                result = say(s, S_DAMAGED, "whether the session it names has ended cannot be read");
+                if (jc) jc->has_job = true, jc->now = now;
+                break;
+            }
+            if (gone == S_OK) why = NULL, instead = m.for_session;
+            else why = "it is for another session, which is not silent yet";
+        }
         if (why) {
             result = say(s, S_REFUSED, why);
             if (jc) jc->has_job = true, jc->now = now;
         } else {
             if (s->pause) s->pause(s->pause_user, "write");
             bool published = false;
-            result = add_link(s, id, &now, me, states[what], note, &published);
+            result = add_link(s, id, &now, me, states[what], note, instead, &published);
             if (!published && result == S_REFUSED && jc) jc->has_job = true, jc->now = now; /* refused before the write: as it stands */
             if (published && jc) jc->published = true;
             if (published) {
@@ -1449,10 +1484,14 @@ static s_result change_job(store *s, const char *id, actor me, change what, cons
     return result;
 }
 
-s_result store_take(store *s, const char *id, actor me, job_change *jc) { return change_job(s, id, me, TAKE, "", jc); }
-s_result store_release(store *s, const char *id, actor me, job_change *jc) { return change_job(s, id, me, RELEASE, "", jc); }
+s_result store_take(store *s, const char *id, actor me, job_change *jc) { return change_job(s, id, me, TAKE, "", NULL, NULL, jc); }
+s_result store_take_ended(store *s, const char *id, actor me, session_ended ended, void *user, job_change *jc) {
+    return change_job(s, id, me, TAKE, "", ended, user, jc);
+}
+s_result store_withdraw(store *s, const char *id, actor me, const char *note, job_change *jc) { return change_job(s, id, me, WITHDRAW, note, NULL, NULL, jc); }
+s_result store_release(store *s, const char *id, actor me, job_change *jc) { return change_job(s, id, me, RELEASE, "", NULL, NULL, jc); }
 s_result store_end(store *s, const char *id, actor me, bool done, const char *note, job_change *jc) {
-    return change_job(s, id, me, done ? FINISH : REFUSE, note, jc);
+    return change_job(s, id, me, done ? FINISH : REFUSE, note, NULL, NULL, jc);
 }
 
 bool store_normalize_commit(const char *in, char out[65]) {

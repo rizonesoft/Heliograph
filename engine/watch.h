@@ -57,7 +57,7 @@ bool is_silent(const session_info *sessions, size_t session_count, const job *no
 /* Pure function of the loaded sessions, a targeted lane+session, a reference time
    (send time or release time), and the clock: true when that session has shown no
    sign of life since since_us for at least silent_us microseconds. */
-bool is_session_silent(const session_info *sessions, size_t session_count, const char *lane, const char *session,
+uint64_t session_silent_at(const session_info *sessions, size_t session_count, const char *lane, const char *session,
                        uint64_t since_us, uint64_t clock_now, uint64_t silent_us);
 
 /* Shared overdue + silence classifier using one captured clock_now and lazy
@@ -69,6 +69,9 @@ bool watch_classify_job(store *s, const place *here, const message *m, const job
 
 /* Targeted-session silence classifier using the destination project's threshold.
    Returns false when liveness or threshold could not be read (leaving *silent_out false). */
+/* The same as the time in microseconds at which that session had been silent for the threshold, 0 when it is not silent. */
+bool watch_session_silent_at(store *s, const place *here, const message *m, uint64_t since_us, uint64_t clock_now,
+                             session_cache *sc, uint64_t *at_out);
 bool watch_classify_session_silent(store *s, const place *here, const message *m, uint64_t since_us, uint64_t clock_now,
                                    session_cache *sc, bool *silent_out);
 

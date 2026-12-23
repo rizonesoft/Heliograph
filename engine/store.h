@@ -42,6 +42,7 @@ typedef struct job {
     char closer[72];                          /* the lane of the done or refuse step; empty while the job is not closed */
     uint64_t when;                            /* of the last step */
     bool from_archive;                        /* true when replayed from archive/<YYYY-MM>/ */
+    bool withdrawn;                           /* refused by its sender's lane while it was open */
 } job;
 
 bool store_id_ok(const char *id); /* 8..40 of 0-9, a-f and a dash that is not first */
@@ -67,6 +68,12 @@ typedef struct job_change {
     bool published; /* this call's own step reached the store, whatever came after (a refusal then is not a lost race) */
 } job_change;
 s_result store_take(store *s, const char *id, actor me, job_change *jc);
+/* The same, and a named session of the lane also takes an open job limited to another one that ended says has ended (S_OK;
+   S_NOTHING: it has not, S_DAMAGED: that cannot be read). The step names that session in its instead-of line. */
+typedef s_result (*session_ended)(store *s, const message *m, const job *now, void *user);
+s_result store_take_ended(store *s, const char *id, actor me, session_ended ended, void *user, job_change *jc);
+/* The sender's lane closes its own job while it is open, from any of its sessions. */
+s_result store_withdraw(store *s, const char *id, actor me, const char *note, job_change *jc);
 s_result store_release(store *s, const char *id, actor me, job_change *jc);
 s_result store_end(store *s, const char *id, actor me, bool done, const char *note, job_change *jc);
 s_result store_landed(store *s, const char *id, const char *commit, actor me);
@@ -99,6 +106,8 @@ uint64_t message_time(const message *m); /* when it was sent: the id's microseco
 bool store_seen_event_name(text *out, actor me); /* the seen mark me writes, "seen.<proj>+<lane>[+<32-hex>]" */
 bool lane_is_for(const message *m, const char *lane);
 bool is_for(const message *m, actor me);
+/* Whether me may take this job once the session it names has ended: another session of its lane, with a name. */
+bool may_replace(const message *m, actor me);
 bool may_see(const message *m, const char *lane); /* same project on either side, or addressed to lane */
 s_result store_was_seen(store *s, const char *id, actor me, bool alert, unsigned alert_links, bool *seen_out);
 s_result store_job(store *s, const message *m, job *out);

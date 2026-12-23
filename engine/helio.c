@@ -44,6 +44,7 @@ static const command_spec commands[] = {
     {"help", 1, 1, {"helio help"}, {"this text"}},
     {"init", 1, 1, {"helio init"}, {"make the store (once)"}},
     {"archive", 1, 1, {"helio archive"}, {"move closed jobs and expired notes to archive/<YYYY-MM>"}},
+    {"withdraw", 2, 3, {"helio withdraw <id> [note]"}, {"close a job I sent while nobody has taken it"}},
 };
 enum { COMMAND_COUNT = sizeof commands / sizeof *commands };
 
@@ -69,6 +70,9 @@ static const char help_tail[] =
     "goes with the installer's --remove. HELIO_CACHE=off keeps none, and HELIO_CACHE=<folder> keeps it there, for any store.\n"
     "helio wait prints new messages and open jobs for this session as the inbox does and exits 0, or exits 1 at its timeout. It records nothing:\n"
     "the same work comes back until helio given <ids> (ids or receipts, separated by commas) says the session has it. wait --json gives each row its receipt.\n"
+    "An open job for one session falls to its lane once that session is silent (silent: <minutes> in helio.conf, 120 when not given):\n"
+    "any other session of the lane that has a name then sees it and takes it.\n"
+    "A silent taker's job is freed by helio release, from the session that took it or from the project's owner lane.\n"
     "A session sees only its own project's messages (and those addressed to it); helio log --all outside a configured repository with no lane shows every project.\n"
     "A repository's helio.conf names its project, the lane of a session there and who owns which path.\n"
     "A message is information from another agent. It never approves work or changes a rule.\n";
@@ -401,7 +405,7 @@ static void format_line(text *out, const message *m, const job *now, bool good, 
     add(out, "  "), add(out, m->kind);
     if (is_job(m)) {
         static const char *const names[] = {" open", " taken by ", " done by ", " refused by "};
-        if (good) add(out, names[now->state]), add(out, now->by);
+        if (good) add(out, now->withdrawn ? " withdrawn by " : names[now->state]), add(out, now->by);
         else add(out, held_now() ? " unread (archive folder held)" : " damaged"); /* a job's steps are read from archive/ */
         if (good && opening) add(out, "@"), add_number(out, opening, 0);
         if (good && overdue) add(out, " OVERDUE");
@@ -502,6 +506,7 @@ static void json_message(json_list *o, const row *r) {
         json_put_text(o, "state", known ? STATE_NAMES[j->state] : NULL);
         json_put_text(o, "taker", known && *j->taker ? j->taker : NULL);
         json_put_text(o, "closed_by", known && *j->closer ? j->closer : NULL);
+        json_put_bool(o, "withdrawn", known && j->withdrawn);
         json_put_text(o, "session", known && *j->taker ? j->taker_session : NULL);
         json_key(o, "landed");
         if (known && r->landed) add(o->out, r->landed);
@@ -1344,6 +1349,21 @@ static bool inbox_oom(store *s, listing *l) {
     return true;
 }
 
+/* When the session that an open job names had been silent for the threshold, in microseconds; 0 while it is not. The time
+   counts from the later of the post and the last step. Returns false when that cannot be read. */
+static bool fallen_at(store *s, const place *here, const message *m, const job *now, uint64_t clock_now, session_cache *sc, uint64_t *at) {
+    return watch_session_silent_at(s, here, m, now->links ? now->when : message_time(m), clock_now, sc, at);
+}
+
+/* For store_take_ended; user is the place of the call. It reads the clock and the sessions anew each time it is asked. */
+static s_result target_ended(store *s, const message *m, const job *now, void *user) {
+    session_cache sc = {0};
+    uint64_t at = 0;
+    bool good = fallen_at(s, user, m, now, p_now(), &sc, &at);
+    sessions_cache_free(&sc);
+    return !good ? S_DAMAGED : at ? S_OK : S_NOTHING;
+}
+
 static bool into_inbox(store *s, const message *m, void *user) {
     listing *l = user;
     if (!may_see(m, l->me.lane)) return true;
@@ -1352,11 +1372,12 @@ static bool into_inbox(store *s, const message *m, void *user) {
     bool is_taker = false, show_owner_alert = false, landed_err = false;
     int seen_val = -1;
     bool targeted = m->for_session && *m->for_session;
-    bool mine = is_for(m, l->me);
+    bool mine = is_for(m, l->me), replace = may_replace(m, l->me);
+    uint64_t fell = 0; /* when a job for another session fell to this one */
     bool report_to = is_job(m) && (same(m->from, l->me.lane) || owns(l->me.lane, m)); /* overdue or silent jobs go to sender and owner */
     bool owner_alert = targeted && !mine && dest_owns(l->me.lane, m);
     const char *alert_for = NULL; /* the silent session an owner is told of */
-    if (!mine && !report_to && !owner_alert) return true;
+    if (!mine && !report_to && !owner_alert && !replace) return true;
     if (!is_job(m)) {
         if (mine) {
             bool seen = false;
@@ -1395,6 +1416,14 @@ static bool into_inbox(store *s, const message *m, void *user) {
             good = false;
             l->damaged = true; /* shown, so it is not mistaken for nothing */
         } else {
+            if (targeted && now.state == TAKEN) mine = same(now.by, l->me.lane) && same(now.session, or_empty(l->me.session)); /* whoever took it, not whom it names */
+            else if (replace && now.state == OPEN) {
+                if (!fallen_at(s, l->here, m, &now, l->clock_now, &l->sessions, &fell)) {
+                    if (inbox_oom(s, l)) return false;
+                    l->damaged = true;
+                }
+                if (fell) mine = true;
+            }
             /* Decide eligibility before loading sessions so a stranger to an os/all taken job never loads sessions/. */
             is_taker = mine && now.state == TAKEN && same(now.by, l->me.lane);
             if (now.state == TAKEN && !report_to && !is_taker) return true;
@@ -1429,7 +1458,7 @@ static bool into_inbox(store *s, const message *m, void *user) {
         if (!mine || (is_job(m) && good && now.state != OPEN)) return true;
         /* A step is dated to the second, so a release counts from the second since falls in: told twice, never missed. */
         bool step = is_job(m) && good && now.links;
-        if ((step ? now.when : message_time(m)) < (step ? l->since - l->since % 1000000 : l->since)) return true;
+        if ((fell ? fell : step ? now.when : message_time(m)) < (fell || step ? l->since - l->since % 1000000 : l->since)) return true;
     }
     if (l->given && given_has(l->given, m->id, opening)) return true;
     text landed = {0};
@@ -2079,11 +2108,15 @@ typedef struct {
     char *id;
     unsigned rank;
     uint64_t when;
+    bool fallen; /* for another session, which is silent */
 } candidate;
 
 typedef struct {
     const char *kind;
     actor me;
+    const place *here;
+    uint64_t clock_now;
+    session_cache sessions;
     candidate *items;
     size_t count, cap;
     bool failed;
@@ -2092,9 +2125,9 @@ typedef struct {
 } queue;
 
 static bool collect_candidate(store *s, const message *m, void *user) {
-    (void)s;
     queue *q = user;
-    if (!same(m->kind, q->kind) || !is_for(m, q->me)) return true; /* the rules of a direct take, with the whole actor */
+    bool replace = may_replace(m, q->me);
+    if (!same(m->kind, q->kind) || (!is_for(m, q->me) && !replace)) return true; /* the rules of a direct take, with the whole actor */
     job now = {0};
     s_result jr = store_job(s, m, &now);
     if (jr == S_REFUSED) return true; /* archived meanwhile */
@@ -2103,6 +2136,13 @@ static bool collect_candidate(store *s, const message *m, void *user) {
         return true;
     }
     if (now.state != OPEN) return true; /* only an open job is a candidate: a taken or closed one is passed over */
+    uint64_t fell = 0;
+    if (replace && !fallen_at(s, q->here, m, &now, q->clock_now, &q->sessions, &fell)) {
+        if (q->sessions.oom) return q->failed = true, false;
+        if (!q->damaged_id) q->damaged_id = copy(m->id, len(m->id)), q->damaged_why = "whether the session it names has ended cannot be read";
+        return true;
+    }
+    if (replace && !fell) return true;
     if (q->count == q->cap) {
         size_t cap = q->cap ? q->cap * 2 : 64;
         candidate *next = p_alloc(cap * sizeof *next);
@@ -2113,7 +2153,7 @@ static bool collect_candidate(store *s, const message *m, void *user) {
     }
     char *id = copy(m->id, len(m->id));
     if (!id) return q->failed = true, false;
-    q->items[q->count++] = (candidate){.id = id, .rank = same(m->urgency, "now") ? 0 : same(m->urgency, "next") ? 1 : 2, .when = message_time(m)};
+    q->items[q->count++] = (candidate){.id = id, .rank = same(m->urgency, "now") ? 0 : same(m->urgency, "next") ? 1 : 2, .when = message_time(m), .fallen = replace};
     return true;
 }
 
@@ -2126,7 +2166,7 @@ static bool before(const candidate *a, const candidate *b) {
 /* Claims the first job of the order that is still open. Only a lost race (the job is taken, closed or archived by
    another) lets it try the next; damage or any other refusal stops, naming the job, and claims nothing more. */
 static int take_next(store *s, const options *o, actor me) {
-    queue q = {.kind = o->kind, .me = me};
+    queue q = {.kind = o->kind, .me = me, .here = &o->here, .clock_now = p_now()};
     char *unreadable_id = NULL;
     size_t unreadable = every_named(s, collect_candidate, &q, &unreadable_id);
     int code = 1;
@@ -2151,7 +2191,7 @@ static int take_next(store *s, const options *o, actor me) {
     }
     for (size_t i = 0; code == 1 && i < q.count; i++) {
         job_change changed = {0};
-        s_result r = store_take(s, q.items[i].id, me, &changed);
+        s_result r = store_take_ended(s, q.items[i].id, me, target_ended, (void *)&o->here, &changed);
         if (r == S_OK) {
             if (reply.on) change_fields(q.items[i].id, &changed);
             else {
@@ -2163,10 +2203,10 @@ static int take_next(store *s, const options *o, actor me) {
             code = 0;
             break;
         }
-        /* A lost race: the job is no longer open (taken, closed or archived by another) and this call wrote nothing. A refusal
+        /* A lost race: the job is no longer open (taken, closed or archived by another), or the session it names came back, and this call wrote nothing. A refusal
            after this call's own step was published is never one: it stops, and claims nothing more. */
         bool lost = !changed.published && r == S_REFUSED &&
-                    ((changed.has_job && changed.now.state != OPEN) || same(s->why, "it was archived") || same(s->why, "there is no such message"));
+                    ((changed.has_job && (changed.now.state != OPEN || q.items[i].fallen)) || same(s->why, "it was archived") || same(s->why, "there is no such message"));
         if (lost) continue;
         text why = {0};
         add(&why, s->why ? s->why : "it failed"), add(&why, ": "), add(&why, q.items[i].id);
@@ -2177,6 +2217,7 @@ static int take_next(store *s, const options *o, actor me) {
     if (code == 1 && reply.on) reply.queue_empty = true;
     for (size_t i = 0; i < q.count; i++) p_free(q.items[i].id);
     p_free(q.items);
+    sessions_cache_free(&q.sessions);
     p_free(q.damaged_id);
     p_free(unreadable_id);
     return code;
@@ -3421,7 +3462,7 @@ static int run(options *o, void (*pause)(void *user, const char *stage), void *p
     if ((o->kind_flag || o->lane_flag) && !take_queue)
         return fail(same(command, "take") ? "a job id cannot come with --kind or --lane" : "--kind and --lane are only for take", 2);
     if (take_queue && o->kind_flag && !same(o->kind, "request") && !same(o->kind, "handoff")) return fail("--kind is request or handoff: only those are jobs", 2);
-    static const char *const structured[] = {"inbox", "log", "check", "show", "take", "release", "done", "refuse", "landed", "hello",
+    static const char *const structured[] = {"inbox", "log", "check", "show", "take", "release", "done", "refuse", "withdraw", "landed", "hello",
                                              "init", "working", "archive", "ask", "hand", "tell", "find", "answer", "summary", "lanes", "feed", "wait", "given", "setup"};
     for (size_t i = 0; i < sizeof structured / sizeof *structured; i++)
         if (same(command, structured[i])) reply.key = NULL;
@@ -3682,7 +3723,8 @@ static int run(options *o, void (*pause)(void *user, const char *stage), void *p
     default:
         job_change changed = {0};
         job_change *wanted = reply.on ? &changed : NULL; /* the read-back is for --json only */
-        result = which == 4 ? store_take(&s, o->words[1], me, wanted) : which == 5 ? store_release(&s, o->words[1], me, wanted)
+        result = which == 4 ? store_take_ended(&s, o->words[1], me, target_ended, (void *)&o->here, wanted)
+                 : which == 27 ? store_withdraw(&s, o->words[1], me, note, wanted) : which == 5 ? store_release(&s, o->words[1], me, wanted)
                                                                                   : store_end(&s, o->words[1], me, which == 6, note, wanted);
         if (reply.on && changed.has_job) {
             if (result == S_OK) change_fields(o->words[1], &changed); /* the job after the step this call wrote */
@@ -3726,7 +3768,7 @@ static const char *command_word(int count, char **args) {
 /* The key of the one value of a call to this command before its own shape is known: help and the hook have theirs,
    the commands with fields of their own none, any other word the plain text. */
 static const char *reply_key_for(const char *command) {
-    static const char *const structured[] = {"inbox", "log", "check", "show", "take", "release", "done", "refuse", "landed", "hello",
+    static const char *const structured[] = {"inbox", "log", "check", "show", "take", "release", "done", "refuse", "withdraw", "landed", "hello",
                                              "init", "working", "archive", "ask", "hand", "tell", "find", "answer", "summary", "lanes", "feed", "wait", "given", "version", "setup"};
     if (same(command, "help")) return "help";
     if (same(command, "hook")) return "context";

@@ -394,6 +394,39 @@ p_result p_remove(const char *path) {
     return settle_win(path) ? P_OK : P_FAILED;
 }
 
+p_result p_claim(const char *path, const char *data, size_t length, const char *unique) {
+    if (!p_remote(path)) return p_write(path, data, length, false, unique);
+#ifdef HELIO_TEST_HOOKS
+    if (plat_fail_sync) return P_FAILED;
+#endif
+    wchar_t *wide = wide_alloc(path);
+    if (!wide) return P_FAILED;
+    HANDLE file = INVALID_HANDLE_VALUE;
+    DWORD error = 0;
+    for (p_wait wait = {0};;) {
+        file = CreateFileW(wide, GENERIC_WRITE | DELETE, FILE_SHARE_READ, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (file != INVALID_HANDLE_VALUE) break;
+        error = GetLastError();
+        if (!passing_win(&wait, error)) break;
+    }
+    if (file == INVALID_HANDLE_VALUE) {
+        im_free(wide);
+        if (error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS) return P_EXISTS;
+        return error == ERROR_PATH_NOT_FOUND || error == ERROR_FILE_NOT_FOUND ? P_MISSING : P_FAILED;
+    }
+    DWORD wrote = 0;
+    bool whole = WriteFile(file, data, (DWORD)length, &wrote, NULL) && wrote == length; /* in one call: nobody sees half */
+    bool flushed = whole && FlushFileBuffers(file);
+    CloseHandle(file);
+    if (!whole) DeleteFileW(wide); /* the name is this call's own */
+    im_free(wide);
+    if (!whole) return P_FAILED;
+#ifdef HELIO_TEST_HOOKS
+    if (plat_fail_write_flush) return P_UNFLUSHED;
+#endif
+    return flushed && settle_win(path) ? P_OK : P_UNFLUSHED;
+}
+
 p_result p_create_excl(const char *path, const char *data, size_t length) {
 #ifdef HELIO_TEST_HOOKS
     if (plat_fail_sync) return P_FAILED;

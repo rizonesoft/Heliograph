@@ -18,6 +18,11 @@ p_result p_read(const char *path, size_t most, char **data, size_t *length);
 p_result p_read_head(const char *path, size_t most, char **data, size_t *length);
 /* Complete or not at all. Without replace the second writer gets P_EXISTS. */
 p_result p_write(const char *path, const char *data, size_t length, bool replace, const char *unique);
+/* As p_write without replace, for a name that callers on both systems may claim at once: one of them gets P_OK. On a
+   network path Windows then makes the name first and writes its text into it, so a reader may find the file empty for a
+   moment, and a caller killed between the two leaves it empty. p_write is not enough there: over \\wsl.localhost a
+   rename that may not replace looks first and renames after, and two callers were both told that they made the file. */
+p_result p_claim(const char *path, const char *data, size_t length, const char *unique);
 /* Atomic exclusive create (O_CREAT|O_EXCL / CREATE_NEW); returns P_EXISTS if path already exists. */
 p_result p_create_excl(const char *path, const char *data, size_t length);
 /* Last-modified time in Unix microseconds. */

@@ -1,4 +1,5 @@
 """Messages are not lost, a job has one taker, and Windows and Linux share one store."""
+import collections
 import hashlib
 import importlib.util
 import json
@@ -10629,14 +10630,19 @@ class SessionTargeting(Base):
         self.assertEqual(self.helio("take", job_id, "--session", "s1", me="os/apps").returncode, 0)
         self.assertEqual(self.helio("done", job_id, "ok", "--session", "s1", me="os/apps").returncode, 0)
 
-        # 2. Self-addressed targeted job (os/apps -> os/apps --for-session s1): sibling/unnamed on os/apps cannot take or refuse; replay rejects forged refusal.
+        # 2. Self-addressed targeted job (os/apps -> os/apps --for-session s1): sibling/unnamed on os/apps cannot take or refuse. A refusal
+        # by the sender's lane is its withdrawal (D01 T02 §22), whatever its session; one by a stranger's lane is damage.
         self_job = self.send("ask", "os/apps", "os/apps", "Self job", "self", "--for-session", "s1")
         self.assertEqual(self.helio("take", self_job, "--session", "s2", me="os/apps").returncode, 2)
         self.assertEqual(self.helio("refuse", self_job, "no", "--session", "s2", me="os/apps").returncode, 2)
         self.assertEqual(self.helio("refuse", self_job, "no", me="os/apps").returncode, 2)
         put(self.store / f"messages/{self_job}.link.0000",
-            "by: os/apps\ntime: 2026-11-25T12:00:00Z\nsession: s2\nstate: refused\nnote: forged\nend: yes\n")
+            "by: os/userland\ntime: 2026-11-25T12:00:00Z\nsession: s2\nstate: refused\nnote: forged\nend: yes\n")
         self.assertEqual(self.helio("check", me=None).returncode, 3)
+        put(self.store / f"messages/{self_job}.link.0000",
+            "by: os/apps\ntime: 2026-11-25T12:00:00Z\nsession: s2\nstate: refused\nnote: mine\nend: yes\n")
+        self.assertEqual(self.helio("check", me=None).returncode, 0)
+        self.assertIn("withdrawn by os/apps", self.helio("log", me=None).stdout.decode())
         (self.store / f"messages/{self_job}.link.0000").unlink()
         self.assertEqual(self.helio("refuse", self_job, "ok", "--session", "s1", me="os/apps").returncode, 0)
 
@@ -10858,7 +10864,12 @@ class SessionTargeting(Base):
         own_targ = rc_at(t3b, "ask", "os/owner", "Owner targeted", "--as", "os/main", "--for-session", "s-own", body=b"ot").stdout.decode().strip()
         self.assertEqual(rc_at(t3b + 65 * M, "show", own_targ, "--as", "os/owner", "--session", "s-own").returncode, 0)
         self.assertTrue((self.store / f"messages/{own_targ}.seen.os+owner~alert").exists())
-        self.assertEqual(rc_at(t3b + 130 * M, "inbox", "--as", "os/owner", "--session", "other-own").returncode, 1)
+        # Its alert is acknowledged, but the job fell to the lane (D01 T02 §22): another session of it sees an open job of its own, with no alert.
+        fallen = rc_at(t3b + 130 * M, "inbox", "--as", "os/owner", "--session", "other-own")
+        self.assertEqual(fallen.returncode, 0)
+        self.assertIn(own_targ, fallen.stdout.decode())
+        self.assertNotIn("SILENT", fallen.stdout.decode())
+        self.assertEqual(rc_at(t3b + 130 * M, "inbox", "--as", "os/owner").returncode, 1)
 
         # Overdue + silent targeted job: owner show clears SILENT (~alert) but preserves OVERDUE!
         t4 = base_us + 800 * M
@@ -10896,6 +10907,414 @@ class SessionTargeting(Base):
         self.assertIn(b"Damaged seen", r_show_err.stdout)
         bad_target_seen.unlink()
         self.assertEqual(self.helio("check", me=None).returncode, 0)
+
+
+class EndedSessions(JsonCalls):
+    """What the tests of a job whose named session ended share: the job, the sessions and two calls at once."""
+
+    ME = "os/apps"
+    T = 1_700_000_000_000_000
+    CLEAN = ("HELIO_AS", "HELIO_STORE", "HELIO_SESSION", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID")
+
+    def job(self, us=T, *more, to=ME, kind="ask", me="os/main"):
+        return self.sent(us, kind, to, "work", *more, "--as", me)
+
+    def call(self, us, *words, session="s2", me=ME, code=0):
+        r = self.at(us, *words, "--as", me, *(["--session", session] if session else []))
+        self.assertEqual(r.returncode, code, (words, r.stdout, r.stderr))
+        return (r.stdout + r.stderr).decode()
+
+    def chain(self, mid):
+        """The steps of a job as their files hold them."""
+        return [dict(line.split(": ", 1) for line in p.read_text().splitlines()) for p in sorted(self.store.glob(f"messages/{mid}.link.*"))]
+
+    def seen_job(self, us, mid, root=None):
+        return next(m for m in self.value(self.at(us, "log", "--json", "--all"), 0)["messages"] if m["id"] == mid)
+
+    def steps(self, us, mid):
+        """The steps as the program tells them, which it does without a lane."""
+        with tempfile.TemporaryDirectory() as elsewhere:
+            return next(m for m in self.value(self.at(us, "log", "--all", "--json", cwd=elsewhere), 0)["messages"] if m["id"] == mid)["steps"]
+
+    def refused(self, us, mid, *words, says, code=2, **who):
+        """The call is refused with these words, and writes no step."""
+        before = self.chain(mid)
+        self.assertIn(says, self.call(us, words[0], mid, *words[1:], code=code, **who))
+        self.assertEqual(self.chain(mid), before)
+
+    def pause(self, us, stage, *words, folder=None, exe=None):
+        folder = folder or self.store
+        env = {k: v for k, v in os.environ.items() if k not in self.CLEAN}
+        store, at = self.store, folder
+        if exe:
+            store, at = (subprocess.run(["wslpath", "-w", str(p)], capture_output=True, text=True, check=True, timeout=30).stdout.strip() for p in (store, folder))
+        child = subprocess.Popen([str(exe or RACER), "--now", str(us), "--pause-cli", stage, str(at), *words, "--store", str(store)],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.store, env=env)
+
+        def end():
+            if child.poll() is None:
+                child.kill()
+            if not child.stdout.closed:
+                child.communicate(timeout=30)
+        self.addCleanup(end)
+        until = time.monotonic() + 60
+        while not (folder / f"paused.{stage}").exists():
+            if child.poll() is not None or time.monotonic() > until:
+                child.kill()
+                self.fail(f"no pause at {stage}: {words} gave {child.communicate(timeout=30)}")
+            time.sleep(0.005)
+        return child
+
+    def go(self, stage, child, folder=None):
+        put((folder or self.store) / f"resume.{stage}", "go")
+        out, err = child.communicate(timeout=60)
+        return child.returncode, (out + err).decode()
+
+    def duels(self, us, pairs, job, rounds=50):
+        """Both calls of a pair have read the job and stand before the write; then both go on. One of them wins. {n} in the
+        words is the round, because a named session that made a call is silent no more."""
+        won = set()
+        for n in range(rounds):
+            first, second = ((exe, [word.format(n=n) for word in words]) for exe, words in pairs[n % len(pairs)])
+            mid, both = job(n), []
+            for side, (exe, words) in enumerate((first, second)):
+                folder = Path(tempfile.mkdtemp(dir=self.gates))
+                both.append((folder, self.pause(us, "write", words[0], mid, *words[1:], folder=folder, exe=exe), words))
+            for folder, _, _ in both:
+                put(folder / "resume.write", "go")
+            ends = []
+            for _, child, words in both:
+                out, err = child.communicate(timeout=60)
+                ends.append((child.returncode, err.decode(), words))
+            self.assertEqual(sorted(code for code, _, _ in ends), [0, 2], ends)
+            winner = next(words for code, _, words in ends if code == 0)
+            loser = next(err for code, err, _ in ends if code == 2)
+            self.assertRegex(loser, "it is already taken|it is already closed|it is taken: only an open job can be withdrawn")
+            steps = self.chain(mid)
+            self.assertEqual([(s["state"], s["session"]) for s in steps], [("taken" if winner[0] == "take" else "refused", winner[-1])], ends)
+            self.assertEqual(self.seen_job(us, mid)["state"], steps[0]["state"])
+            won.add(both[0][2] == winner)
+        return won
+
+    @property
+    def gates(self):
+        folder = self.store / "gates"
+        folder.mkdir(exist_ok=True)
+        return folder
+
+    def hosts(self, first, second):
+        """The pair on this host, and in WSL also with either call made by the Windows program."""
+        pairs = [((None, first), (None, second))]
+        if WSL and not ON_WINDOWS:
+            pairs += [((BUILD / "racer.exe", first), (None, second)), ((None, first), (BUILD / "racer.exe", second))]
+        return pairs
+
+
+class SessionFallback(EndedSessions):
+    """D01 T02 §22: an open job for a session that ended falls to its lane."""
+
+    def setUp(self):
+        super().setUp()
+        self.mid = self.job(self.T, "--for-session", "s1")
+
+    def at_minute(self, minutes, seconds=0):
+        return self.T + minutes * self.M + seconds * 1_000_000
+
+    def test_step_names_the_ended_session(self):
+        self.call(self.at_minute(121), "take", self.mid)
+        self.assertEqual([(s["by"], s["session"], s.get("instead-of")) for s in self.chain(self.mid)], [(self.ME, "s2", "s1")])
+        row = self.seen_job(self.at_minute(122), self.mid)
+        self.assertEqual((row["state"], row["taker"], row["session"]), ("taken", self.ME, "s2"))
+        other = self.job()
+        self.call(self.at_minute(122), "take", other)
+        self.assertNotIn("instead-of", self.chain(other)[0])
+
+    def test_forged_step(self):
+        step = "by: os/apps\ntime: 2023-11-15T00:14:20Z\nsession: {}\n{}state: {}\nnote: \nend: yes\n"
+        plain = self.job()
+        cases = ((self.mid, "s2", "instead-of: s3\n", "taken"), (self.mid, "s2", "instead-of: \n", "taken"), (self.mid, "s2", "", "taken"),
+                 (self.mid, "", "instead-of: s1\n", "taken"), (self.mid, "s1", "instead-of: s1\n", "taken"), (self.mid, "s1", "instead-of: s1\n", "refused"),
+                 (self.mid, "s2", "instead-of: " + "x" * 80 + "\n", "taken"), (plain, "s2", "instead-of: s1\n", "taken"))
+        for mid, session, line, state in cases:
+            with self.subTest(session=session, line=line, state=state):
+                path = self.store / f"messages/{mid}.link.0000"
+                put(path, step.format(session, line, state))
+                self.assertEqual(self.at(self.at_minute(130), "check").returncode, 3)
+                self.call(self.at_minute(130), "done", mid, code=3)
+                path.unlink()
+        put(self.store / f"messages/{self.mid}.link.0000", step.format("s2", "instead-of: s1\n", "taken"))
+        self.assertEqual(self.at(self.at_minute(130), "check").returncode, 0)
+
+    def test_take(self):
+        self.refused(self.at_minute(119), self.mid, "take", says="another session, which is not silent yet")
+        self.call(self.at_minute(121), "take", self.mid)
+        self.call(self.at_minute(122), "done", self.mid, "all built")
+        self.assertEqual([s["state"] for s in self.chain(self.mid)], ["taken", "done"])
+
+    def test_refusals(self):
+        late = self.at_minute(130)
+        self.refused(late, self.mid, "take", says="not for you", me="os/userland")
+        self.refused(late, self.mid, "take", says="not for you", session=None)
+        self.refused(late, self.mid, "done", says="take it first")
+        self.refused(late, self.mid, "refuse", says="not yours to refuse")
+        self.call(self.at_minute(1), "inbox", session="s1")
+        record = next(p for p in (self.store / "sessions").iterdir() if b"s1" in p.read_bytes())
+        kept = record.read_bytes()
+        record.unlink(), record.mkdir()
+        self.refused(self.at_minute(300), self.mid, "take", says="cannot be read", code=3)
+        self.call(self.at_minute(300), "take", "--kind", "request", code=3)
+        self.assertEqual(self.chain(self.mid), [])
+        record.rmdir(), record.write_bytes(kept)
+        self.call(self.at_minute(300), "take", self.mid)
+
+    def test_release_starts_the_time_again(self):
+        """The replacement has found the session silent. Before it writes, that session takes the job and gives it back."""
+        late = self.at_minute(130)
+        child = self.pause(late, "write", "take", self.mid, "--as", self.ME, "--session", "s2")
+        self.call(late, "take", self.mid, session="s1")
+        self.call(late, "release", self.mid, session="s1")
+        code, said = self.go("write", child)
+        self.assertEqual(code, 2, said)
+        self.assertIn("not silent yet", said)
+        self.assertEqual([(s["state"], s["session"]) for s in self.chain(self.mid)], [("taken", "s1"), ("released", "s1")])
+
+    def test_clock(self):
+        def edge(mid, last, silent=120):
+            self.refused(last + silent * self.M - 1_000_000, mid, "take", says="not silent yet")
+            self.call(last + silent * self.M, "take", mid)
+        edge(self.mid, self.T)  # the post is the latest, and no session has ever shown itself
+        step = self.job(self.T, "--for-session", "s3")
+        self.call(self.at_minute(200), "take", step)
+        self.call(self.at_minute(210), "release", step)
+        edge(step, self.at_minute(210))
+        beat = self.job(self.T, "--for-session", "s4")
+        self.call(self.at_minute(50), "inbox", session="s4")
+        edge(beat, self.at_minute(50))
+        put(self.store / "helio.conf", "project: os\nsilent: 5\n")
+        edge(self.job(self.T, "--for-session", "s5"), self.T, silent=5)
+        ahead = self.job(self.T, "--for-session", "s6")
+        self.call(self.at_minute(900), "inbox", session="s6")
+        self.refused(self.at_minute(800), ahead, "take", says="not silent yet")  # its heartbeat is from the future
+        self.refused(self.T - self.M, self.job(self.T, "--for-session", "s7"), "take", says="not silent yet")  # the clock was set back
+
+    def test_seen_by_lane(self):
+        def ways(us):
+            hook = self.call(us, "hook", "claude")
+            waits = self.at(us, "wait", "--timeout", "1", "--as", self.ME, "--session", "s2")
+            return [self.mid in text for text in (self.at(us, "inbox", "--as", self.ME, "--session", "s2").stdout.decode(), hook, waits.stdout.decode())]
+        self.assertEqual(ways(self.at_minute(119)), [False] * 3)
+        self.call(self.at_minute(119), "take", "--kind", "request", code=1)
+        self.assertEqual(ways(self.at_minute(121)), [True] * 3)
+        self.assertEqual(self.at(self.at_minute(121), "inbox", "--as", self.ME).returncode, 1)  # a caller without a session cannot take it
+        self.assertEqual(self.at(self.at_minute(121), "inbox", "--as", "os/userland", "--session", "s2").returncode, 1)
+        # A wait that counts from a time after the post is told of a job that fell to it since then, and not of an older one.
+        for since, code in ((self.at_minute(119), 0), (self.at_minute(121), 1)):
+            r = self.at(self.at_minute(122), "wait", "--since", str(since), "--timeout", "1", "--as", self.ME, "--session", "s2")
+            self.assertEqual(r.returncode, code, r.stdout)
+        self.assertIn(self.mid, self.call(self.at_minute(122), "take", "--kind", "request"))
+
+    def test_queue_passes_over_a_session_that_came_back(self):
+        other = self.job(self.T + 1)
+        late = self.at_minute(130)
+        child = self.pause(late, "change", "take", "--kind", "request", "--as", self.ME, "--session", "s2")
+        self.call(late, "inbox", session="s1")
+        code, said = self.go("change", child)
+        self.assertEqual((code, said.strip()), (0, other))
+        self.assertEqual(self.chain(self.mid), [])
+
+    def test_owner_after(self):
+        late = self.at_minute
+        self.call(late(121), "take", self.mid)
+        self.assertIn(f"{self.mid}", self.call(late(122), "inbox"))
+        self.call(late(122), "inbox", session="s1", code=1)
+        for command in ("done", "release"):
+            self.refused(late(122), self.mid, command, says="someone else took it", session="s1")
+        self.call(late(123), "release", self.mid)
+        self.assertIn(self.mid, self.call(late(124), "inbox", session="s1"))
+        self.call(late(125), "inbox", code=1)
+        self.assertIn(self.mid, self.call(late(245), "inbox"))
+        self.call(late(245), "take", self.mid)
+
+    def test_one_winner(self):
+        def job(n):
+            return self.job(self.T, "--for-session", f"named-{n}")
+        late = self.at_minute(130)
+
+        def take(session):
+            return ("take", "--as", self.ME, "--session", session)
+        self.duels(late, self.hosts(take("s2"), take("s3")), job)
+        self.duels(late, self.hosts(take("s2"), take("named-{n}")), job)
+
+    def test_failures(self):
+        late = self.at_minute(130)
+        who = ("--as", self.ME, "--session", "s2")
+        r = self.at(late, "--fail-write-flush-cli", "take", self.mid, *who)
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn(self.seen_job(late, self.mid)["state"], ("open", "taken"))
+        killed = self.job(self.T, "--for-session", "s1")
+        child = self.pause(late, "after-write", "take", killed, *who)
+        child.kill(), child.communicate(timeout=30)
+        row = self.seen_job(late, killed)
+        self.assertEqual((row["state"], row["session"]), ("taken", "s2"))
+        self.call(late, "done", killed)
+        # A step that is written and whose record for the feed is not: exit 3, and the queue claims no second job.
+        waiting = [self.job(self.T + n, "--for-session", "s1") for n in (1, 2)]
+        for mid in (self.mid, killed):
+            for p in (*self.store.glob(f"messages/{mid}.*"),):
+                p.unlink()
+        shutil.rmtree(self.store / "feed")
+        put(self.store / "feed", "not a folder")
+        r = self.at(late, "take", "--kind", "request", *who)
+        self.assertEqual(r.returncode, 3, (r.stdout, r.stderr))
+        self.assertEqual([len(self.chain(mid)) for mid in waiting], [1, 0])
+
+    def test_readers(self):
+        def lane():
+            return next(row for row in self.value(self.at(self.at_minute(130), "lanes", "--json"), 0)["lanes"] if row["lane"] == self.ME)
+        before = lane()
+        self.call(self.at_minute(121), "take", self.mid)
+        after = lane()
+        self.assertEqual((before["open"], after["open"]), (1, 0))
+        feed = self.value(self.at(self.at_minute(130), "feed", "--json"), 0)["changes"]
+        self.assertIn((self.mid, "taken", "s2"), [(c["payload"]["id"], c["payload"]["what"], c["payload"]["session"]) for c in feed if c["kind"] == "step"])
+        self.assertIn(("taken", "s2"), [(s["what"], s["session"]) for s in self.steps(self.at_minute(130), self.mid)])
+        self.assertEqual(self.at(self.at_minute(130), "check").returncode, 0)
+        self.call(self.at_minute(131), "done", self.mid)
+        live = self.seen_job(self.at_minute(132), self.mid)
+        self.assertEqual(self.at(self.T + 60 * 1440 * self.M, "archive").returncode, 0)
+        self.assertEqual(self.chain(self.mid), [])
+        kept = self.seen_job(self.T + 60 * 1440 * self.M, self.mid)
+        self.assertEqual({k: v for k, v in kept.items() if k not in ("archived", "stale")}, {k: v for k, v in live.items() if k not in ("archived", "stale")})
+        self.assertTrue(kept["archived"])
+        self.assertIn(b"instead-of: s1\n", next(self.store.glob(f"archive/*/{self.mid}.link.0000")).read_bytes())
+        self.assertEqual(self.at(self.T + 60 * 1440 * self.M, "check").returncode, 0)
+
+
+class Withdraw(EndedSessions):
+    """D01 T02 §22: the sender's lane closes its own job while nobody has taken it."""
+
+    SENDER = {"me": "os/main"}
+
+    def test_command(self):
+        us = self.T + self.M
+        for more, to in (((), self.ME), (("--for-session", "gone"), self.ME), (("--for-session", "other"), "os/main")):
+            with self.subTest(more=more, to=to):
+                mid = self.job(self.T, *more, to=to)
+                self.call(us, "withdraw", mid, "not needed any more", session="s9", **self.SENDER)
+                self.assertEqual([(s["state"], s["by"], s["session"], s["note"]) for s in self.chain(mid)], [("refused", "os/main", "s9", "not needed any more")])
+                self.refused(us, mid, "withdraw", says="already closed", **self.SENDER)
+        mid = self.job()
+        reply = self.value(self.at(us, "withdraw", mid, "--json", "--as", "os/main"), 0)
+        self.assertEqual((reply["id"], reply["state"], reply["closed_by"]), (mid, "refused", "os/main"))
+        taken = self.job()
+        self.call(us, "take", taken)
+        reply = self.value(self.at(us, "withdraw", taken, "--json", "--as", "os/main"), 2)
+        self.assertEqual(reply["state"], "taken")
+
+    def test_refusals(self):
+        us, mid = self.T + self.M, self.job()
+        for me in (self.ME, "os/userland", "os/owner"):
+            self.refused(us, mid, "withdraw", says="only its sender withdraws a job", me=me)
+        self.refused(us, mid, "withdraw", says="no such message", me="other/main")
+        self.refused(us, mid, "withdraw", "n" * 3000, says="too long", **self.SENDER)
+        self.refused(us, mid, "withdraw", "ghp_" + "a" * 36, says="secret", **self.SENDER)
+        self.refused(us, self.job(kind="tell"), "withdraw", says="only a request or a handoff", **self.SENDER)
+        self.call(us, "take", mid)
+        self.refused(us, mid, "withdraw", says="only an open job can be withdrawn", **self.SENDER)
+        self.call(us, "refuse", mid, **self.SENDER)  # what refuse allows has not changed
+        self.refused(us, mid, "withdraw", says="already closed", **self.SENDER)
+
+    def test_shown(self):
+        us = self.T + self.M
+        gone, theirs, late = self.job(), self.job(), self.job()
+        self.call(us, "withdraw", gone, **self.SENDER)
+        self.call(us, "refuse", theirs)
+        self.call(us, "take", late)
+        self.call(us, "refuse", late, **self.SENDER)
+        for mid, words, flag in ((gone, "withdrawn by os/main", True), (theirs, "refused by os/apps", False), (late, "refused by os/main", False)):
+            with self.subTest(words=words):
+                self.assertIn(words, next(line for line in self.call(us, "log", **self.SENDER).splitlines() if mid in line))
+                self.assertIn(words, self.call(us, "show", mid, **self.SENDER))
+                for row in (self.seen_job(us, mid), self.shown(us, mid, me="os/main")):
+                    self.assertEqual((row["state"], row["withdrawn"]), ("refused", flag))
+        for me in ("os/main", self.ME):
+            self.call(us, "inbox", me=me, code=1)
+
+    def test_against_take(self):
+        first, second = ("withdraw", "--as", "os/main", "--session", "s9"), ("take", "--as", self.ME, "--session", "s2")
+        self.duels(self.T + self.M, self.hosts(first, second), lambda n: self.job())
+
+    def test_failures(self):
+        us, who = self.T + self.M, ("--as", "os/main", "--session", "s9")
+        mid = self.job()
+        r = self.at(us, "--fail-write-flush-cli", "withdraw", mid, *who)
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn(self.seen_job(us, mid)["state"], ("open", "refused"))
+        killed = self.job()
+        child = self.pause(us, "after-write", "withdraw", killed, *who)
+        child.kill(), child.communicate(timeout=30)
+        self.assertTrue(self.seen_job(us, killed)["withdrawn"])
+        last = self.job()
+        shutil.rmtree(self.store / "feed")
+        put(self.store / "feed", "not a folder")
+        self.assertEqual(self.at(us, "withdraw", last, *who).returncode, 3)
+        self.assertEqual([s["state"] for s in self.chain(last)], ["refused"])
+
+    def test_readers(self):
+        mid, us, later = self.job(), self.T + self.M, self.T + 60 * 1440 * self.M
+        self.call(us, "withdraw", mid, "too late", **self.SENDER)
+        feed = self.value(self.at(us, "feed", "--json"), 0)["changes"]
+        self.assertIn((mid, "refused", "os/main"), [(c["payload"]["id"], c["payload"]["what"], c["payload"]["lane"]) for c in feed if c["kind"] == "step"])
+        row = next(row for row in self.value(self.at(us, "lanes", "--json"), 0)["lanes"] if row["lane"] == self.ME)
+        self.assertEqual(row["open"], 0)
+        self.assertEqual(self.at(us, "check").returncode, 0)
+        self.assertEqual(self.at(later, "archive").returncode, 0)
+        kept = self.seen_job(later, mid)
+        self.assertEqual((kept["archived"], kept["state"], kept["withdrawn"], self.steps(later, mid)[-1]["what"]), (True, "refused", True, "refused"))
+        self.assertIn("withdrawn by os/main", self.call(later, "show", mid, **self.SENDER))
+
+
+class CrossHostClaim(EndedSessions):
+    """D01 T02 §22: a step is made by one caller, also when the other is a Windows program that writes over the network path."""
+
+    @unittest.skipUnless(WSL and not ON_WINDOWS, "needs both programs on one store")
+    def test_one_taker(self):
+        head_start, first = 0.006, collections.Counter()
+        for n in range(200):
+            mid, both = self.job(), []
+            for exe, session in ((BUILD / "racer.exe", "windows"), (None, "linux")):
+                folder = Path(tempfile.mkdtemp(dir=self.gates))
+                both.append((folder, session, self.pause(self.T, "write", "take", mid, "--as", self.ME, "--session", session, folder=folder, exe=exe)))
+            put(both[0][0] / "resume.write", "go")
+            time.sleep(head_start)
+            put(both[1][0] / "resume.write", "go")
+            ends = {session: (child.communicate(timeout=60)[1], child.returncode)[1] for _, session, child in both}
+            self.assertEqual(sorted(ends.values()), [0, 2], (n, head_start, ends))
+            winner = next(session for session, code in ends.items() if code == 0)
+            self.assertEqual([s["session"] for s in self.chain(mid)], [winner])
+            first[winner] += 1
+            head_start = min(0.05, max(0.001, head_start * (1.15 if winner == "linux" else 0.87)))  # to the moment at which either may win
+        self.assertGreater(min(first["windows"], first["linux"]), 20, first)  # otherwise they did not meet
+
+    def test_an_empty_step_is_waited_for(self):
+        for late in (True, False):
+            with self.subTest(late=late):
+                mid = self.job()
+                step = self.store / f"messages/{mid}.link.0000"
+                put(step, "")
+                text = "by: os/apps\ntime: 2023-11-14T22:13:20Z\nsession: s2\nstate: taken\nnote: \nend: yes\n"
+                timer = threading.Timer(0.05, lambda: step.write_text(text, newline="\n")) if late else None
+                if timer:
+                    timer.start()
+                    self.addCleanup(timer.join)
+                said = self.call(self.T + self.M, "done", mid, code=0 if late else 3)
+                if late:
+                    timer.join()
+                    self.assertEqual([s["state"] for s in self.chain(mid)], ["taken", "done"])
+                else:
+                    self.assertIn("a step of this job is damaged", said)
+                    self.assertEqual(self.at(self.T, "check").returncode, 3)
+                    self.assertEqual(step.read_bytes(), b"")
 
 
 class ProjectIsolation(Base):
@@ -13063,7 +13482,7 @@ class DocsMatchProgram(Base):
         if word == "version":  # it takes no option, so it runs without the --store every other call is given
             return subprocess.run([str(PROGRAM), *tokens], capture_output=True, timeout=60, cwd=self.store)
         extra = ["--session", "s1"] if word in ("hello", "landed", "wait", "given") else []
-        me = None if word in ("summary", "lanes", "feed", "init", "help", "setup") or "--kind" in tokens else "os/apps"
+        me = None if word in ("summary", "lanes", "feed", "init", "help", "setup") or "--kind" in tokens else "os/main" if word == "withdraw" else "os/apps"
         if "--as" in tokens:
             me = None
         return self.helio(*tokens, *extra, me=me, body="a body")
@@ -13195,6 +13614,17 @@ class DocsMatchProgram(Base):
                 with self.subTest(where=where, signature=signature):
                     r = self.run_signature(signature)
                     self.assertIn(r.returncode, (0, 1), (r.stdout, r.stderr))
+
+    def test_who_frees_a_silent_job_is_what_the_readme_says(self):
+        self.assertIn("It is freed by `helio release`, from the session that took it or from the project's `owner` lane, and from no other session.", self.readme())
+        t, silent = 1_700_000_000_000_000, 121 * 60_000_000
+        for who, code in ((("os/apps", "--session", "s2"), 2), (("os/apps",), 2), (("os/main",), 2), (("os/owner",), 0), (("os/apps", "--session", "s1"), 0)):
+            with self.subTest(who=who):
+                job = run_at(self.store, t, "ask", "os/apps", "Job", me="os/main", body=b"b").stdout.decode().strip()
+                self.assertEqual(run_at(self.store, t, "take", job, "--session", "s1", me="os/apps").returncode, 0)
+                self.assertIn(b"SILENT", run_at(self.store, t + silent, "inbox", me="os/main").stdout)
+                self.assertEqual(run_at(self.store, t + silent, "release", job, *who[1:], me=who[0]).returncode, code)
+                run_at(self.store, t + silent, "refuse", job, me="os/owner")
 
     def test_a_signature_the_program_refuses_is_caught(self):
         r = self.run_signature("helio hook <agent> <event>")  # the old design line

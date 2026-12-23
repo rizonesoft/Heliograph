@@ -50,15 +50,15 @@ bool is_silent(const session_info *sessions, size_t session_count, const job *no
     return clock_now > last && (clock_now - last) >= silent_us;
 }
 
-bool is_session_silent(const session_info *sessions, size_t session_count, const char *lane, const char *session,
-                       uint64_t since_us, uint64_t clock_now, uint64_t silent_us) {
-    if (!lane || !*lane || !session || !*session || !silent_us) return false;
+uint64_t session_silent_at(const session_info *sessions, size_t session_count, const char *lane, const char *session,
+                           uint64_t since_us, uint64_t clock_now, uint64_t silent_us) {
+    if (!lane || !*lane || !session || !*session || !silent_us) return 0;
     uint64_t last = since_us;
     for (size_t i = 0; i < session_count; i++) {
         if (same(sessions[i].lane, lane) && same(sessions[i].session, session) && place_session_repo_when(&sessions[i], "") > last)
             last = place_session_repo_when(&sessions[i], "");
     }
-    return clock_now > last && (clock_now - last) >= silent_us;
+    return clock_now > last && (clock_now - last) >= silent_us ? last + silent_us : 0;
 }
 
 typedef struct {
@@ -210,17 +210,25 @@ bool watch_classify_job(store *s, const place *here, const message *m, const job
     return true;
 }
 
-bool watch_classify_session_silent(store *s, const place *here, const message *m, uint64_t since_us, uint64_t clock_now,
-                                   session_cache *sc, bool *silent_out) {
-    *silent_out = false;
+bool watch_session_silent_at(store *s, const place *here, const message *m, uint64_t since_us, uint64_t clock_now,
+                             session_cache *sc, uint64_t *at_out) {
+    *at_out = 0;
     if (!m || !m->for_session || !*m->for_session || !sc) return true;
     char proj[36];
     job_project(m->to, proj, sizeof proj);
     uint64_t silent_us = 0;
     if (cached_silent_us(s, here, sc, proj, &silent_us) != P_OK) return false;
     if (!ensure_session_loaded(s, sc, m->to, m->for_session, "")) return false;
-    *silent_out = is_session_silent(sc->items, sc->count, m->to, m->for_session, since_us, clock_now, silent_us);
+    *at_out = session_silent_at(sc->items, sc->count, m->to, m->for_session, since_us, clock_now, silent_us);
     return true;
+}
+
+bool watch_classify_session_silent(store *s, const place *here, const message *m, uint64_t since_us, uint64_t clock_now,
+                                   session_cache *sc, bool *silent_out) {
+    uint64_t at = 0;
+    bool good = watch_session_silent_at(s, here, m, since_us, clock_now, sc, &at);
+    *silent_out = at != 0;
+    return good;
 }
 
 static const char *word(const char *at, const char **from, size_t *n) {
