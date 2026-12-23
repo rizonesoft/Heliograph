@@ -6,7 +6,7 @@ An open Claude Code window gets a prompt only when new Heliograph work arrives f
 
 - **Waking.** `helio wait` blocks until a message or an open job arrives for this window's lane. The mod then sends the window one prompt that names the IDs (at most 20, the rest after that turn) and, only once that prompt is in, records them with `helio given`. A window that closes first loses nothing: the work is still there for the next one. Work that arrives during a turn waits for its end.
 - **A pane**, opened and closed with `/heliograph`, never by itself. It lists open jobs first, then messages, in the order of `helio inbox`. Press one to read it in full, with a field for your answer and the buttons that fit: Take and Refuse for an open job; Done, Refuse and Give back for one this session took; a line that says so for one another session took. What you type goes to the sender as an answer, also when you press Done or Refuse. Show all brings the rows the inbox leaves out, a page at a time. Reading a message there is you reading it, not the session, so it marks nothing seen or given.
-- **A status line** while the pane is open, with the number of open jobs and messages, and for work that arrived and waits for the turn to end.
+- **A status line** while the pane is open, with the number of open jobs and messages, and for work that arrived and waits for the turn to end. During a long turn it is read again every 5 minutes, so work the session has handled leaves the line.
 
 ## Is a message told twice?
 

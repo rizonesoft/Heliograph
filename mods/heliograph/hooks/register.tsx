@@ -234,6 +234,16 @@ const rest = () => {
   for (const done of run.waiting.splice(0)) done()
 }
 
+// A turn can run for hours, and the session often handles the work within it: the status line says what still waits, by
+// the same question that found it, which also knows a job given back since and what came meanwhile.
+async function recount($: EngineInterface, env: Env, over: () => boolean) {
+  const ran = await helio($, ['wait', '--json', '--since', run.since, '--timeout', '1'], { env }).catch(() => undefined)
+  const rows = ran?.exitCode === 1 ? [] : ran?.exitCode === 0 ? parse(ran.stdout)?.messages : undefined
+  if (!rows || run.paneUp || over()) return // what cannot be read stays as it was said
+  const still = count(rows.filter(m => !run.told.has(receipt(m))))
+  $.ui.status(still ? `${still} arrived` : undefined)
+}
+
 // Prompts the window for this work and records it. False when it has to be tried again after a while.
 async function hand($: EngineInterface, all: readonly HelioMessage[], turn: number, env: Env): Promise<boolean> {
   const rows = all.slice(0, NAMED)
@@ -242,8 +252,14 @@ async function hand($: EngineInterface, all: readonly HelioMessage[], turn: numb
     else void look($)
     if (run.busy) {
       // By the end of the turn the hook may have told it, or another session taken it: helio wait is asked again.
-      await idle()
-      return true
+      const ended = idle()
+      let over = false
+      void ended.then(() => (over = true))
+      for (;;) {
+        await Promise.race([ended, $.clock.sleep(RETRY)])
+        if (over) return true
+        await Promise.race([ended, recount($, env, () => over)]) // a read that hangs must not hold the next prompt back
+      }
     }
     for (const m of rows) run.handing.add(receipt(m))
     const entered = await $.prompt.submit({ text: prompt(rows) })

@@ -341,6 +341,51 @@ test('work that arrives during a turn waits for its end, and is not told again w
   expect(w.order).toEqual([`given ${NOTE}@0`, 'prompt', `given ${JOB}@0`]) // asked again at the end of the turn
 })
 
+test('work handled within a long turn leaves the status line before the turn ends', async ($, on) => {
+  const clock = mock.clock(on)
+  let still: Answer = found(message(NOTE), job())
+  const w = world(on, { waits: [found(message(NOTE), job())], run: argv => (argv[1] === 'wait' ? still : undefined) })
+  await $.turn.start(TURN_BEGIN)
+  await $.session.start(START)
+  await clock.settle()
+  expect(w.lines.at(-1)).toBe('1 open job, 1 message arrived')
+  still = { exitCode: 3, stderr: 'the store is away' }
+  await clock.advance(300_000)
+  expect(w.lines.at(-1)).toBe('1 open job, 1 message arrived') // what cannot be read is not said to be gone
+  still = found(message(NOTE), job({ state: 'taken' }))
+  await clock.advance(300_000)
+  expect(w.lines.at(-1)).toBe('1 message arrived')
+  still = found(message('1797669607879999-00000b', { kind: 'request', state: 'open' })) // both handled, and another came meanwhile
+  await clock.advance(300_000)
+  expect(w.lines.at(-1)).toBe('1 open job arrived')
+  still = found(job({ receipt: `${JOB}@1` })) // an older one, given back
+  await clock.advance(300_000)
+  expect(w.lines.at(-1)).toBe('1 open job arrived')
+  still = { exitCode: 1 }
+  await clock.advance(300_000)
+  expect([w.lines.at(-1), w.prompts.length]).toEqual([undefined, 0])
+  expect(calls(w, 'wait')[0].argv).toEqual([...w.waits[0].slice(0, -1), '1']) // the question that found it; helio takes 1 s or more
+  await $.turn.complete(TURN)
+  await clock.settle()
+  const reads = calls(w, 'wait').length
+  await clock.advance(900_000)
+  expect(calls(w, 'wait').length).toBe(reads) // nothing reads on once the turn has ended
+})
+
+test('a read that hangs at the end of a long turn does not hold the next prompt back', async ($, on) => {
+  const clock = mock.clock(on)
+  let hangs = false
+  const w = world(on, { waits: [found(job()), found(job())], slow: () => (hangs ? new Promise<void>(() => {}) : Promise.resolve()) })
+  await $.turn.start(TURN_BEGIN)
+  await $.session.start(START)
+  await clock.settle()
+  hangs = true
+  await clock.advance(300_000)
+  await $.turn.complete(TURN)
+  await clock.settle()
+  expect(w.prompts.length).toBe(1)
+})
+
 test('and when the hook told all of it, there is no prompt at all', async ($, on) => {
   const clock = mock.clock(on)
   const w = world(on, { waits: [found(message(NOTE))] })
