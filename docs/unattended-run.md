@@ -50,6 +50,18 @@ python3 scripts/unattended-run.py shortcut --remove --dir ~/Desktop
 
 Both find the project's own shortcuts by a mark they carry, so removal works whatever the profile, the icon or the distro now are, and leaves other projects' shortcuts alone.
 
+### A run on another machine
+
+A run can live on another machine, such as a server, while you go on starting, watching and stopping it from this one. Say where in `.conclave/local.toml` on this machine (git ignores that file):
+
+```toml
+[unattended]
+host = "me@server"        # an ssh destination that signs in with a key
+root = "/home/me/project" # only when the project's folder there has another path
+```
+
+`start`, `status`, `attach` and `stop` then run there over ssh, and so do the desktop shortcuts, which use the same commands. Nothing starts here: a `start` is refused while a run is still marked on this machine. A `start` first brings the checkout there up to what was pushed (only on the profile's branch, and never under a marked run), so push your work before it. Closing the window, or losing the connection, leaves the run going.
+
 ## Watch it
 
 ```bash
@@ -58,7 +70,7 @@ python3 scripts/unattended-run.py attach
 python3 scripts/unattended-run.py attach --watch
 ```
 
-`status` says whether the run and its heartbeat are live, the run's session and start, its guard, the heartbeat's state, the health file (`build/unattended-health.json`: alive, sections shipped, the ship limit, the last ship and the hours since it) and any stall notice. `attach` gives you the run's terminal with keyboard and mouse: type to the agent, scroll its history with the mouse wheel (or Ctrl-b, then [, and q to leave), and drag to select. A right click opens no tmux menu there, so no slip of the mouse kills the run; your other tmux sessions keep the menu. `attach --watch` attaches read-only: you can neither type into the run nor scroll its history, with keys or the mouse. Detach with tmux's prefix and `d` (Ctrl-b, then d): the run goes on.
+`status` says whether the run and its heartbeat are live, the run's session and start, its guard, the heartbeat's state, the health file (`build/unattended-health.json`: alive, sections shipped, the ship limit, the last ship and the hours since it, the time a resumed run was down included) and any stall notice. `attach` gives you the run's terminal with keyboard and mouse: type to the agent, scroll its history with the mouse wheel (or Ctrl-b, then [, and q to leave), and drag to select. A right click opens no tmux menu there, so no slip of the mouse kills the run; your other tmux sessions keep the menu. `attach --watch` attaches read-only: you can neither type into the run nor scroll its history, with keys or the mouse. Detach with tmux's prefix and `d` (Ctrl-b, then d): the run goes on.
 
 ## Attach and stop it
 
@@ -79,7 +91,7 @@ The heartbeat runs in its own tmux session beside the run. Every `tick_seconds` 
 - for a live `agy` (Gemini) run with uncommitted work in the repository (ignoring heartbeat `- bookkeeping:` edits in the run file), watches output silence against optional `stall_minutes` (default `8`; remove the key to restore the default), nudges the live pane at most once per stall episode, rearms only after real post-echo output or tree changes, and logs each stall nudge to the owned run file (never restarting or reopening a dead session or pane);
 - counts the sections the run has shipped (rows turned `[x]` in each TODO file's Implementation Order table, commit by commit) and writes the health file;
 - ends a bounded run once it has shipped its `--ships` sections;
-- writes the stall notice `build/unattended-needs-operator.md` when nothing has shipped for `stall_hours`, at most once per `stall_hours`, and nudges the run to find out why;
+- writes the stall notice `build/unattended-needs-operator.md` when nothing has shipped for `stall_hours` (counted from the last ship, or from the last start or resume when that is later, so the time a run was down is no stall; a ship stamped ahead of the clock counts from when the heartbeat first saw it, and a ship already in the commit the start or resume found never counts), at most once per `stall_hours`, and nudges the run to find out why;
 - records a run whose session has died as ended and stops everything it started. It never restarts it.
 
 ## What you may see, and what to do

@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import signal
 import subprocess
@@ -1527,6 +1528,8 @@ class RunTest(unittest.TestCase):
 
     def test_fifty_ticks_with_nudges_write_only_the_heartbeat_state(self):
         # The run's own state files exist first, as in a real run (the Stop hook writes the guard's state file).
+        self.write_profile(stall_hours=24)  # fifty ticks span more than the profile's own limit
+        git(self.root, "commit", "-qam", "a longer stall limit")
         self.assertEqual(self.launcher("start").returncode, 0)
         marker = self.marker()
         self.calls(1)
@@ -1542,7 +1545,7 @@ class RunTest(unittest.TestCase):
                 state = run.read_state(self.root, marker["session"])
                 self.assertEqual(run.tick(self.root, clock["now"], state, out), 0, out.getvalue()[-1500:])
                 run.lib.write_atomic(self.root / "build" / "unattended-heartbeat.json", json.dumps(state))
-                clock["now"] += idle if i % 5 == 4 else 1  # a nudge every fifth tick: under the stall limit
+                clock["now"] += idle if i % 5 == 4 else 1  # a nudge every fifth tick
         self.assertGreaterEqual(out.getvalue().count("heartbeat: nudged"), 8)
         self.assertIn("heartbeat-still", out.getvalue())
         after = {p.name for p in (self.root / "build").iterdir()}
@@ -1580,6 +1583,7 @@ class RunTest(unittest.TestCase):
         head = git(self.root, "rev-parse", "HEAD").stdout.strip()
         self.assertEqual(self.launcher("start").returncode, 0)
         marker = self.marker()
+        self.assertEqual(marker["started_commit"], marker["start_commit"])
         self.assertEqual((marker["start_commit"], marker["run_started"], marker["ship_limit"]),
                          (head, marker["started"], None))
 
@@ -1630,6 +1634,7 @@ class RunTest(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         after = self.marker()
         self.assertTrue(after["resumed"])
+        self.assertEqual(after["started_commit"], git(self.root, "rev-parse", "HEAD").stdout.strip())
         self.assertEqual({k: after[k] for k in ("start_commit", "run_started", "ship_limit")},
                          {k: before[k] for k in ("start_commit", "run_started", "ship_limit")})
 
@@ -1729,7 +1734,8 @@ class RunTest(unittest.TestCase):
         self.calls(1)
         run = self.run_module()
         now = time.time()
-        marker = {**self.marker(), "run_started": run._iso(now - 7 * 3600)}  # nothing shipped for seven hours
+        marker = {**self.marker(), "started": run._iso(now - 7 * 3600),
+                  "run_started": run._iso(now - 7 * 3600)}  # started, and nothing shipped, for seven hours
         (self.root / "build" / "unattended-run.json").write_text(json.dumps(marker), encoding="utf-8")
         state = run.read_state(self.root, marker["session"])
         with unittest.mock.patch.object(run, "tmux", self.idle_tmux(run, PROFILE["idle_minutes"] * 60, lambda: now)):
@@ -2456,7 +2462,7 @@ class HeartbeatShipsTest(unittest.TestCase):
                        "heartbeat_session": "demo-heartbeat", "agent": "claude", "pgid": 4242,
                        "started": self.run._iso(T0), "resumed": False, "start_commit": self.base,
                        "run_started": self.run._iso(T0), "ship_limit": None,
-                       "tmux_socket": self.run.lib.tmux_socket_path()}  # a run on this kit's server
+                       "started_commit": self.base, "tmux_socket": self.run.lib.tmux_socket_path()}  # a run on this kit's server
         self.write_marker()
         self.alive, self.ended, self.out = True, [], __import__("io").StringIO()
 
@@ -2476,6 +2482,8 @@ class HeartbeatShipsTest(unittest.TestCase):
 
     def write_marker(self, **changes):
         (self.root / "build").mkdir(exist_ok=True)
+        if "started" in changes:  # a start or a resume records the HEAD it finds
+            changes.setdefault("started_commit", git(self.root, "rev-parse", "HEAD").stdout.strip())
         (self.root / "build" / "unattended-run.json").write_text(json.dumps({**self.marker, **changes}),
                                                                  encoding="utf-8")
 
@@ -2570,7 +2578,7 @@ class HeartbeatShipsTest(unittest.TestCase):
         self.assertEqual((health["ships"], health["hours_since_ship"]), (1, 0.5))
         self.assertEqual(health["last_ship"], {"commit": shipped, "at": self.run._iso(T0 + 7200)})
 
-    def test_a_resume_before_the_first_ship_keeps_the_stall_clock(self):
+    def test_a_resume_before_the_first_ship_keeps_the_health_clock(self):
         self.write_marker(started=self.run._iso(T0 + 5000), resumed=True)  # `started` is the resume's own time
         self.run.heartbeat(self.root, once=True, clock=lambda: T0 + 7200, out=self.out)
         self.assertEqual(self.file("build/unattended-health.json")["hours_since_ship"], 2.0)
@@ -2736,6 +2744,261 @@ class HeartbeatShipsTest(unittest.TestCase):
         self.assertIsNone(state["stall_notice_at"], "a failed write moved the throttle")
         self.tick(T0 + 3 * 3600 + 60, state)
         self.assertIn("stall_hours is 3", self.notice())
+
+    def test_a_resumed_runs_downtime_is_not_a_stall(self):
+        # A run resumed 15 hours after its last ship got a stall notice on its first tick (2026-12-23).
+        for shipped in (False, True):
+            with self.subTest(shipped_before_the_stop=shipped):
+                if shipped:
+                    self.commit("[x]", "[ ]", "stamp §1", T0 + 600)
+                resumed = T0 + 600 + 15 * 3600
+                self.write_marker(started=self.run._iso(resumed), resumed=True)
+                self.nudge.reset_mock()
+                state = self.state()
+                self.tick(resumed + 60, state)
+                self.assertIsNone(self.notice(), "the time the run was down was counted as a stall")
+                self.assertEqual(self.nudge.call_args.args[-1], self.run.NUDGE_PROMPT)
+                self.assertGreaterEqual(self.run.health_of(state, resumed + 60)["hours_since_ship"], 15)
+                self.tick(resumed + 6 * 3600, state)
+                self.assertIn("# Nothing has shipped for 6.0 hours since the run was resumed\n", self.notice())
+                self.assertEqual(self.nudge.call_args.args[-1], self.run.STALL_PROMPT)
+                self.assertIn(f"since the run was resumed at {self.run._iso(resumed)}", self.notice())
+                (self.root / "build" / "unattended-needs-operator.md").unlink()
+
+    def test_a_ship_stamped_in_the_future_counts_from_when_it_was_seen(self):
+        state = self.state()
+        self.tick(T0 + 3600, state)
+        self.commit("[x]", "[ ]", "stamp §1", T0 + 30 * 3600)
+        self.tick(T0 + 2 * 3600, state)
+        self.tick(T0 + 8 * 3600 - 60, state)
+        self.assertIsNone(self.notice())
+        self.tick(T0 + 8 * 3600, state)
+        self.assertIn("# Nothing has shipped for 6.0 hours\n", self.notice())
+        self.tick(T0 + 30 * 3600 + 60, state)  # its stamp has come: still no new work
+        self.assertIsNotNone(self.notice())
+        self.assertNotIn("the stall notice is removed", self.out.getvalue())
+
+    def test_a_start_or_a_resume_stamped_in_the_future_counts_from_when_it_was_seen(self):
+        for resumed in (False, True):
+            with self.subTest(resumed=resumed):
+                self.write_marker(started=self.run._iso(T0 + 15 * 3600), resumed=resumed)
+                state = self.state()
+                self.tick(T0, state)
+                self.assertIsNone(self.notice())
+                self.tick(T0 + 6 * 3600, state)
+                self.assertIn("# Nothing has shipped for 6.0 hours", self.notice())
+                (self.root / "build" / "unattended-needs-operator.md").unlink()
+
+    def test_a_resume_keeps_when_a_ship_stamped_in_the_future_was_seen(self):
+        state = self.state()
+        self.commit("[x]", "[ ]", "stamp §1", T0 + 30 * 3600)
+        self.tick(T0, state)
+        resumed = T0 + 15 * 3600
+        self.write_marker(started=self.run._iso(resumed), resumed=True)
+        self.tick(resumed + 300, state)
+        self.assertIsNone(self.notice())
+        self.tick(resumed + 6 * 3600, state)
+        self.assertIn("# Nothing has shipped for 6.0 hours since the run was resumed\n", self.notice())
+
+    def test_lost_state_does_not_restart_the_clock_for_a_ship_stamped_in_the_future(self):
+        self.commit("[x]", "[ ]", "stamp §1", T0 + 60 * 3600)
+        resumed = T0 + 15 * 3600
+        self.write_marker(started=self.run._iso(resumed), resumed=True)
+        self.tick(resumed + 6 * 3600, self.state())
+        self.assertIsNotNone(self.notice())
+        self.tick(resumed + 6 * 3600 + 60, self.state())  # its memory is gone: the same ship, not a new one
+        self.assertIsNotNone(self.notice())
+
+    def test_a_ship_stamped_in_the_future_and_first_seen_after_a_resume_buys_no_time(self):
+        state = self.state()
+        self.tick(T0, state)
+        self.commit("[x]", "[ ]", "stamp §1", T0 + 60 * 3600)  # the run dies before a heartbeat sees it
+        resumed = T0 + 15 * 3600
+        self.write_marker(started=self.run._iso(resumed), resumed=True)
+        self.tick(resumed + 300, state)
+        self.assertIsNone(self.notice())
+        self.tick(resumed + 6 * 3600, state)
+        self.assertIn("# Nothing has shipped for 6.0 hours since the run was resumed\n", self.notice())
+
+    def test_a_clock_corrected_backwards_before_a_resume_keeps_the_resume_as_the_start(self):
+        state = self.state()
+        self.commit("[x]", "[ ]", "stamp §1", T0 + 18 * 3600)
+        self.tick(T0 + 18 * 3600 + 60, state)
+        resumed = T0 + 15 * 3600
+        self.write_marker(started=self.run._iso(resumed), resumed=True)
+        self.tick(resumed + 300, state)
+        self.tick(resumed + 6 * 3600, state)
+        self.assertIn("# Nothing has shipped for 6.0 hours since the run was resumed\n", self.notice())
+
+    def test_a_ship_counted_before_a_resume_never_counts_after_it(self):
+        state = self.state()
+        self.commit("[x]", "[ ]", "stamp §1", T0 + 18 * 3600)
+        self.tick(T0 + 18 * 3600 + 60, state)
+        resumed = T0 + 15 * 3600  # the clock was corrected backwards, and the first heartbeat came late
+        self.write_marker(started=self.run._iso(resumed), resumed=True)
+        self.tick(resumed + 4 * 3600, state)
+        self.tick(resumed + 6 * 3600, state)
+        self.assertIn("# Nothing has shipped for 6.0 hours since the run was resumed\n", self.notice())
+
+    def test_a_ship_from_before_a_resume_never_counts_however_late_it_is_first_seen(self):
+        state = self.state()
+        self.tick(T0, state)
+        self.commit("[x]", "[ ]", "stamp §1", T0 + 18 * 3600)  # the run dies before a heartbeat sees it
+        resumed = T0 + 15 * 3600  # the clock was corrected backwards, and the first heartbeat came late
+        self.write_marker(started=self.run._iso(resumed), resumed=True)
+        self.tick(resumed + 4 * 3600, state)
+        self.tick(resumed + 6 * 3600, state)
+        self.assertIn("# Nothing has shipped for 6.0 hours since the run was resumed\n", self.notice())
+
+    def test_a_later_commit_amended_never_makes_an_old_ship_new(self):
+        state = self.state()
+        self.commit("[x]", "[ ]", "stamp §1", T0 + 18 * 3600)
+        resumed = T0 + 15 * 3600
+        self.write_marker(started=self.run._iso(resumed), resumed=True)
+        git(self.root, "commit", "-q", "--allow-empty", "-m", "notes")
+        self.tick(resumed + 60, state)
+        git(self.root, "commit", "-q", "--allow-empty", "--amend", "-m", "notes, reworded")
+        self.tick(resumed + 4 * 3600, state)
+        self.tick(resumed + 6 * 3600, state)
+        self.assertIn("# Nothing has shipped for 6.0 hours since the run was resumed\n", self.notice())
+
+    def test_an_amended_later_commit_never_moves_a_ship_already_counted(self):
+        state = self.state()
+        self.tick(T0 + 60, state)
+        self.commit("[x]", "[ ]", "stamp §1", T0 + 8 * 3600)
+        self.tick(T0 + 2 * 3600, state)
+        git(self.root, "commit", "-q", "--allow-empty", "-m", "notes")
+        self.tick(T0 + 8 * 3600, state)
+        self.assertIsNotNone(self.notice())
+        git(self.root, "commit", "-q", "--allow-empty", "--amend", "-m", "notes, reworded")
+        self.tick(T0 + 8 * 3600 + 60, state)
+        self.assertIsNotNone(self.notice(), "an old ship took the notice away")
+
+    def test_a_ship_stamped_ahead_and_found_on_the_first_look_counts_from_then(self):
+        resumed = T0 + 15 * 3600
+        self.write_marker(started=self.run._iso(resumed), resumed=True)
+        self.commit("[x]", "[ ]", "stamp §1", resumed + 9 * 3600)
+        state = self.state()
+        self.tick(resumed + 5 * 3600, state)
+        self.tick(resumed + 7 * 3600, state)
+        self.assertIsNone(self.notice())
+        self.tick(resumed + 11 * 3600, state)
+        self.assertIsNotNone(self.notice())
+
+    def test_a_ship_git_cannot_place_is_asked_about_again(self):
+        state = self.state()
+        self.tick(T0 + 60, state)
+        self.commit("[x]", "[ ]", "stamp §1", T0 + 5 * 3600)
+        with unittest.mock.patch.object(self.run.lib, "is_ancestor",
+                                        side_effect=[True, self.run.lib.ShipCountError("busy")]):
+            self.tick(T0 + 5 * 3600 + 60, state)
+        self.tick(T0 + 5 * 3600 + 120, state)
+        self.tick(T0 + 7 * 3600, state)
+        self.assertIsNone(self.notice(), "the ship was never counted")
+
+    def test_no_alarm_rises_on_a_ship_git_cannot_place(self):
+        state = self.state()
+        self.tick(T0 + 60, state)
+        self.commit("[x]", "[ ]", "stamp §1", T0 + 5 * 3600)
+        with unittest.mock.patch.object(self.run.lib, "is_ancestor",
+                                        side_effect=[True, self.run.lib.ShipCountError("busy")]):
+            self.tick(T0 + 6 * 3600, state)
+        self.assertIsNone(self.notice())
+        self.tick(T0 + 11 * 3600, state)
+        self.assertIsNotNone(self.notice())
+
+    def test_a_start_commit_git_has_lost_silences_no_alarm(self):
+        self.commit("[x]", "[ ]", "stamp §1", T0 + 600)
+        self.write_marker(started=self.run._iso(T0 + 3600), resumed=True, started_commit="0" * 40)
+        state = self.state()
+        self.tick(T0 + 2 * 3600, state)
+        self.assertIn("git cannot tell", state["last_error"])
+        self.tick(T0 + 7 * 3600, state)
+        self.assertIsNotNone(self.notice())
+
+    def test_a_clock_set_back_under_a_live_run_delays_no_alarm(self):
+        state = self.state()
+        self.tick(T0 + 60, state)
+        back = T0 - 15 * 3600
+        self.tick(back, state)
+        self.tick(back + 6 * 3600, state)
+        self.assertIsNotNone(self.notice())
+
+    def test_history_rewritten_back_to_an_earlier_ship_counts_from_that_one(self):
+        state = self.state()
+        self.commit("[x]", "[ ]", "stamp §1", T0 + 3600)
+        self.tick(T0 + 3600 + 60, state)
+        self.commit("[x]", "[x]", "stamp §2", T0 + 5 * 3600)
+        self.tick(T0 + 5 * 3600 + 60, state)
+        git(self.root, "reset", "--hard", "-q", "HEAD~1")
+        self.tick(T0 + 7 * 3600, state)
+        self.assertIn("# Nothing has shipped for 6.0 hours\n", self.notice())
+
+    def test_a_ship_rewritten_out_of_history_buys_no_time(self):
+        state = self.state()
+        base = git(self.root, "rev-parse", "HEAD")
+        self.commit("[x]", "[ ]", "stamp §1", T0 + 5 * 3600)
+        self.tick(T0 + 5 * 3600 + 60, state)
+        git(self.root, "reset", "--hard", "-q", (base.stdout if hasattr(base, "stdout") else base).strip())
+        self.tick(T0 + 6 * 3600, state)
+        self.assertIn("# Nothing has shipped for 6.0 hours\n", self.notice())
+
+    def test_a_damaged_stall_clock_is_read_afresh(self):
+        started = self.run._iso(T0)
+        for damaged in ("x", [], {}, {"start": started}, {"start": started, "since": "soon"}, {"start": started, "since": T0}, {"start": 5, "since": T0}):
+            with self.subTest(damaged=damaged):
+                self.tick(T0 + 6 * 3600, {**self.state(), "stall_clock": damaged})
+                self.assertIsNotNone(self.notice())
+                (self.root / "build" / "unattended-needs-operator.md").unlink()
+
+    def test_a_notice_that_could_not_be_removed_keeps_its_reason(self):
+        state = self.state()
+        self.tick(T0 + 6 * 3600, state)
+        self.commit("[x]", "[ ]", "stamp §1", T0 + 6 * 3600 + 30)
+        with unittest.mock.patch.object(Path, "unlink", side_effect=OSError(16, "busy")):
+            self.tick(T0 + 6 * 3600 + 60, state)
+        self.assertIsNotNone(self.notice())
+        self.tick(T0 + 6 * 3600 + 120, state)
+        self.assertIsNone(self.notice())
+        self.assertIn("run tag-1 shipped; the stall notice is removed", self.out.getvalue())
+
+    def test_what_the_stall_clock_counts_from_survives_a_heartbeat_restart(self):
+        self.write_marker(started=self.run._iso(T0 + 15 * 3600))
+        state = self.state()
+        self.tick(T0, state)
+        self.run.lib.write_atomic(self.root / "build" / "unattended-heartbeat.json", json.dumps(state))
+        self.tick(T0 + 6 * 3600, self.state())
+        self.assertIn("# Nothing has shipped for 6.0 hours", self.notice())
+
+    def test_a_removed_notice_claims_no_cause_when_the_state_was_lost(self):
+        self.commit("[x]", "[ ]", "stamp §1", T0 + 600)
+        self.tick(T0 + 8 * 3600, self.state())
+        self.assertIsNotNone(self.notice())
+        resumed = T0 + 20 * 3600
+        self.write_marker(started=self.run._iso(resumed), resumed=True)
+        self.tick(resumed + 60, self.state())  # a fresh state: the crash came before it was written
+        self.assertIsNone(self.notice())
+        self.assertIn("run tag-1 is within stall_hours (6); the stall notice is removed", self.out.getvalue())
+
+    def test_the_log_says_why_a_stall_notice_was_removed(self):
+        state = self.state()
+        self.tick(T0 + 6 * 3600, state)
+        resumed = T0 + 20 * 3600
+        self.write_marker(started=self.run._iso(resumed), resumed=True)
+        self.tick(resumed + 60, state)
+        self.assertIsNone(self.notice())
+        self.assertIn("run tag-1 was resumed; the stall notice is removed", self.out.getvalue())
+        self.assertNotIn("shipped; the stall notice", self.out.getvalue())
+        self.tick(resumed + 6 * 3600, state)
+        self.commit("[x]", "[ ]", "stamp §1", resumed + 6 * 3600 + 30)
+        self.tick(resumed + 6 * 3600 + 60, state)
+        self.assertIsNone(self.notice())
+        self.assertIn("run tag-1 shipped; the stall notice is removed", self.out.getvalue())
+        self.tick(resumed + 12 * 3600 + 60, state)
+        self.write_profile(stall_hours=9)
+        self.tick(resumed + 12 * 3600 + 120, state)
+        self.assertIsNone(self.notice())
+        self.assertIn("run tag-1 is within stall_hours (9); the stall notice is removed", self.out.getvalue())
 
     def test_another_runs_notice_is_not_removed_by_this_run(self):
         self.run.lib.write_atomic(self.root / "build" / "unattended-needs-operator.md", "# x\n\nRun: tag-0\n")
@@ -3152,6 +3415,151 @@ class ScheduledStartTest(unittest.TestCase):
                 unittest.mock.patch.object(run.lib, "load_profile", side_effect=AssertionError("it went on")):
             with self.assertRaisesRegex(run.UsageError, "scheduled task demo-nightly .*operator starts it"):
                 run.start(Path(tmp))
+
+
+@unittest.skipUnless(os.name == "posix", "the commands are Linux's and WSL's: Windows is told to use WSL")
+class RunHostTest(unittest.TestCase):
+    """A project whose run lives on another machine (`[unattended] host` in .conclave/local.toml): the same commands,
+    so its desktop shortcuts too, reach the run there and start nothing here."""
+
+    def setUp(self):
+        self.run_module = load_run_module()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / "demo project"
+        (self.root / ".conclave").mkdir(parents=True)
+        self.settings('[unattended]\nhost = "me@server"\n')
+
+    def settings(self, text):
+        (self.root / ".conclave" / "local.toml").write_text(text, encoding="utf-8")
+
+    def sent(self, *argv, code=0, env=None):
+        """(exit code, stderr, the ssh commands sent) of one command line."""
+        calls = []
+
+        def ssh(command, **_):
+            if command[0] != "ssh":  # git, asked what is not pushed: nothing to say in a folder that is no repository
+                return subprocess.CompletedProcess(command, 128, "", "")
+            calls.append(command)
+            return subprocess.CompletedProcess(command, code)
+
+        clean = {k: v for k, v in os.environ.items()
+                 if k not in ("CONCLAVE_AUTOMATION", "CONCLAVE_UNATTENDED_RUN", "CONCLAVE_UNATTENDED_REMOTE")}
+        with unittest.mock.patch.object(self.run_module.subprocess, "run", ssh), \
+                unittest.mock.patch.dict(os.environ, {**clean, **(env or {})}, clear=True), \
+                unittest.mock.patch.object(self.run_module.sys, "stderr", io.StringIO()) as err:
+            return self.run_module.main(["--root", str(self.root), *argv]), err.getvalue(), calls
+
+    def test_each_command_runs_in_the_same_folder_there_and_gives_its_exit_code(self):
+        for argv in (["start", "--agent", "agy", "--ships", "2"], ["attach", "--watch"], ["status"], ["stop"]):
+            with self.subTest(argv):
+                code, _, calls = self.sent(*argv, code=3)
+                self.assertEqual((code, len(calls)), (3, 1))
+                self.assertEqual((calls[0][0], calls[0][-2]), ("ssh", "me@server"))
+                shell = shlex.split(calls[0][-1])
+                self.assertEqual(shell[:2], ["bash", "-lc"])
+                self.assertIn(f"cd {shlex.quote(str(self.root.resolve()))} && ", shell[2])
+                self.assertTrue(shell[2].endswith("python3 scripts/unattended-run.py " + " ".join(argv)), shell[2])
+
+    def test_a_folder_of_its_own_there(self):
+        self.settings('[unattended]\nhost = "server"\nroot = "/srv/demo"\n')
+        self.assertIn("cd /srv/demo && ", shlex.split(self.sent("status")[2][0][-1])[2])
+
+    def test_the_machine_the_run_lives_on_runs_it_itself(self):
+        with unittest.mock.patch.object(self.run_module, "status", return_value=0) as status:
+            self.assertEqual(self.sent("status", env={"CONCLAVE_UNATTENDED_REMOTE": "1"})[::2], (0, []))
+            self.settings('[vault]\nname = "x"\n')
+            self.assertEqual(self.sent("status")[::2], (0, []))
+            (self.root / ".conclave" / "local.toml").unlink()
+            self.assertEqual(self.sent("status")[::2], (0, []))
+        self.assertEqual(status.call_count, 3)
+
+    def test_no_start_goes_out_from_a_scheduled_task_or_beside_a_run_marked_here(self):
+        code, err, calls = self.sent("start", env={"CONCLAVE_AUTOMATION": "nightly"})
+        self.assertEqual((code, calls), (2, []))
+        self.assertIn("scheduled task nightly", err)
+        (self.root / "build").mkdir()
+        (self.root / self.run_module.MARKER).write_text("{}", encoding="utf-8")
+        code, err, calls = self.sent("start")
+        self.assertEqual((code, calls), (2, []))
+        self.assertIn("a run is still marked on this machine", err)
+
+    def test_a_start_that_was_sent_works_on_what_was_pushed_and_never_moves_a_run_s_tree(self):
+        run = self.run_module
+        base = Path(self.root.parent)
+        origin, here, other = base / "origin", base / "here", base / "other"
+        git(base, "init", "-q", "--bare", "-b", "main", str(origin))
+        for clone in (here, other):
+            git(base, "clone", "-q", str(origin), str(clone))
+            git(clone, "config", "user.name", "t")
+            git(clone, "config", "user.email", "t@example.com")
+            git(clone, "checkout", "-q", "-B", "main")
+            if clone == here:
+                git(here, "commit", "-q", "--allow-empty", "-m", "one")
+                git(here, "push", "-q", "-u", "origin", "main")
+        git(other, "pull", "-q", "origin", "main")
+
+        def push():
+            git(other, "commit", "-q", "--allow-empty", "-m", "more")
+            git(other, "push", "-q", "origin", "main")
+
+        def head(clone):
+            return git(clone, "rev-parse", "HEAD").stdout
+
+        def caught_up(env):
+            with unittest.mock.patch.dict(os.environ, env), \
+                    unittest.mock.patch.object(run.lib, "load_profile", return_value={"branch": "main"}):
+                return run.catch_up(here.resolve(), io.StringIO())
+
+        push()
+        self.assertFalse(caught_up({"CONCLAVE_UNATTENDED_REMOTE": ""}))  # a start of this machine's own
+        self.assertNotEqual(head(here), head(other))
+        self.assertTrue(caught_up({"CONCLAVE_UNATTENDED_REMOTE": "1"}))
+        self.assertEqual(head(here), head(other))
+        self.assertFalse(caught_up({"CONCLAVE_UNATTENDED_REMOTE": "1"}))
+        push()
+        (here / run.MARKER).write_text("{}", encoding="utf-8")
+        self.assertFalse(caught_up({"CONCLAVE_UNATTENDED_REMOTE": "1"}))
+        (here / run.MARKER).unlink()
+        git(here, "checkout", "-q", "-b", "side")
+        self.assertFalse(caught_up({"CONCLAVE_UNATTENDED_REMOTE": "1"}))
+        self.assertNotEqual(head(here), head(other))
+
+    def test_a_start_names_the_work_here_that_the_run_there_will_not_have(self):
+        run, origin = self.run_module, self.root.parent / "origin"
+        git(self.root.parent, "init", "-q", "--bare", "-b", "main", str(origin))
+        git(self.root, "init", "-q", "-b", "main")
+        git(self.root, "config", "user.name", "t")
+        git(self.root, "config", "user.email", "t@example.com")
+        git(self.root, "add", ".")
+        git(self.root, "commit", "-q", "-m", "one")
+        git(self.root, "remote", "add", "origin", str(origin))
+        git(self.root, "push", "-q", "-u", "origin", "main")
+        self.assertIsNone(run.unsent(self.root))
+        git(self.root, "commit", "-q", "--allow-empty", "-m", "two")
+        (self.root / "new.txt").write_text("x", encoding="utf-8")
+        self.assertEqual(run.unsent(self.root), "1 commit(s) not pushed and 1 file(s) not committed")
+        with unittest.mock.patch.object(run, "unsent", return_value="work"):
+            code, err, calls = self.sent("start")
+        self.assertEqual((code, len(calls)), (0, 1))
+        self.assertIn("has work: the run on me@server works without them", err)
+
+    def test_a_run_does_not_stop_itself_through_the_host(self):
+        self.assertEqual(self.sent("stop", env={"CONCLAVE_UNATTENDED_RUN": "1"})[::2], (2, []))
+
+    def test_settings_that_cannot_be_used_start_nothing(self):
+        for text in ("[unattended\n", "[unattended]\nhost = 3\n", '[unattended]\nhost = "-oProxyCommand=x"\n',
+                     '[unattended]\nhost = "s"\nroot = "relative"\n'):
+            with self.subTest(text):
+                self.settings(text)
+                code, err, calls = self.sent("start")
+                self.assertEqual((code, calls), (2, []))
+                self.assertIn("local.toml", err)
+
+    def test_a_host_that_cannot_be_reached_is_said(self):
+        code, err, _ = self.sent("attach", code=255)
+        self.assertEqual(code, 255)
+        self.assertIn("me@server could not be reached", err)
 
 
 class DescribeTest(unittest.TestCase):

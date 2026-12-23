@@ -51,16 +51,16 @@ MARKER = "build/unattended-run.json"
 # `agent_session` is the agent's own session id: the tag for Claude Code, and for Codex and Antigravity, which choose
 # their own, the id the run's guard records (None until then).
 # `start_commit` and `run_started` are the run's baseline (HEAD and the time of its fresh start, both kept by a resume,
-# where `started` is the resume's own time) and `ship_limit` its bound (`start --ships N`, None when unbounded).
+# where `started` is the resume's own time and `started_commit` the HEAD it found) and `ship_limit` its bound (`start --ships N`, None when unbounded).
 MARKER_KEYS = ("session", "agent_session", "tmux_session", "heartbeat_session", "agent", "model",
                "writer", "writer_model", "pgid", "started", "resumed", "start_commit", "run_started",
-               "ship_limit", "tmux_socket")
+               "ship_limit", "tmux_socket", "started_commit")
 # Keys a marker written before them lacks, read as unknown: the agent session before D02 T02 §6, the baseline and the
 # bound before D02 T02 §8 (such a run is unbounded, and the heartbeat's first look is its baseline), the model before
 # D00 T06 §2, and writer/writer_model before D00 T06 §8.
-# The socket before 2026-11-30 (None: the operator's default tmux server, where the kit then ran its runs).
+# `started_commit` before 2026-12-23. The socket before 2026-11-30 (None: the operator's default tmux server, where the kit then ran its runs).
 LEGACY_KEYS = ("agent_session", "model", "writer", "writer_model", "start_commit", "run_started", "ship_limit",
-               "tmux_socket")
+               "tmux_socket", "started_commit")
 GUARD = "build/claude-campaign-guard.json"
 HEALTH = "build/unattended-health.json"  # written by the heartbeat on every tick
 # What unattended-shortcut.ps1 last wrote (D02 T02 §12): its arguments, for -Refresh, and each link's command, which
@@ -88,6 +88,8 @@ INSIDE = "CONCLAVE_UNATTENDED_RUN"  # set inside the run, so a run cannot stop i
 AUTOMATION = "CONCLAVE_AUTOMATION"  # set by the automations kit for a scheduled task: no run starts under it
 HAVE_ENV = "CONCLAVE_HAVE"
 ROOT_ENV = "CONCLAVE_UNATTENDED_ROOT"
+REMOTE = "CONCLAVE_UNATTENDED_REMOTE"  # set on a command another machine sent: it runs here, never sent on again
+LOCAL_SETTINGS = ".conclave/local.toml"
 UNATTENDED_STRIPPED_NEEDS = frozenset({"attended", "production"})
 
 
@@ -914,6 +916,40 @@ SDK_POINTER = Path.home() / ".conclave" / "config" / "sdk.json"
 SDK_POINTER_ENV = "CONCLAVE_SDK_POINTER"
 
 
+PULL_SECONDS = 180
+
+
+def catch_up(root: Path, out) -> bool:
+    """A start another machine sent works on what was pushed there: bring this checkout up to it, and say whether that
+    moved it. Only this project's own checkout, on the profile's branch, with no run marked in it; anything else is
+    left for the preflight to refuse. Under the launch lock, so the tree never moves under another start."""
+    if not os.environ.get(REMOTE):
+        return False
+    branch = lib.load_profile(root)["branch"]
+
+    def git(*args: str) -> str:
+        try:
+            done = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, timeout=PULL_SECONDS,
+                                  stdin=subprocess.DEVNULL, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+                                  creationflags=lib.windowless())
+        except subprocess.TimeoutExpired:
+            raise RunError(f"git {args[0]} did not finish in {PULL_SECONDS}s, so the run was not started") from None
+        if done.returncode != 0:
+            raise RunError(f"git {args[0]} failed, so the run was not started: {(done.stderr or '').strip()[-300:]}")
+        return done.stdout.strip()
+
+    with lib.launch_lock(root):
+        if (root / MARKER).exists() or Path(git("rev-parse", "--show-toplevel")).resolve() != root \
+                or git("rev-parse", "--abbrev-ref", "HEAD") != branch:
+            return False
+        before = git("rev-parse", "HEAD")
+        git("pull", "--ff-only", "--quiet")
+        moved = git("rev-parse", "HEAD") != before
+    if moved:
+        print("start: this checkout was brought up to what was pushed", file=out, flush=True)
+    return moved
+
+
 def update_kits(root: Path, out) -> bool:
     """Bring every kit this project has up to date before a fresh start, through the SDK's `forge.py fleet-update`:
     each kit whose files are still standard is updated, tested and committed; one the project fine-tuned, or whose
@@ -1004,6 +1040,8 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
         # run starts only when its operator starts it (owner decision 2026-11-12, D02 T02 §9).
         raise UsageError(f"start refused: it came from the scheduled task {task} ({AUTOMATION} is set), and a run "
                          "starts only when its operator starts it")
+    if catch_up(root, out) and argv is not None:  # the launcher itself may have moved: go on with the new one
+        os.execve(sys.executable, [sys.executable, str(Path(__file__).resolve()), *argv], dict(os.environ))
     if update_kits(root, out) and argv is not None:
         # The launcher itself may be new: the start goes on in a fresh process on the code just committed. `argv`
         # is this start's own command line (main passes it; a start called in process has none and goes on here).
@@ -1174,7 +1212,8 @@ def start(root: Path, out=None, supervise: bool = True, ships: int | None = None
                   # A resume keeps the run's baseline (a run marked before D02 T02 §8 keeps having none); a fresh
                   # session, a fallback included, starts its own.
                   "start_commit": old["start_commit"] if resumed else head,
-                  "run_started": old["run_started"] if resumed else started, "ship_limit": limit}
+                  "run_started": old["run_started"] if resumed else started, "ship_limit": limit,
+                  "started_commit": head}
         try:
             lib.write_atomic(root / MARKER, json.dumps(marker, indent=2) + "\n")
             lib.write_claim(root, session, pid, profile["agent"], run_session, started=started)
@@ -1306,9 +1345,10 @@ def read_state(root: Path, tag: str | None) -> dict:
 
 # The heartbeat's state for its run: the nudge throttle and the last error (§7); the one ship count the health file,
 # the limit and the stall clock all read (`base`, the commit it counts from; `ships`; `counted`, the last commit
-# counted; `last_ship`), the run's start and bound as last seen, the stall notice's throttle and whether it was alive.
+# counted; `last_ship`), the run's start and bound as last seen, the stall notice's throttle, what
+# the stall clock counts from (`stall_clock`: the start, when it began, the last ship, the time and whether it is a ship's) and whether it was alive.
 STATE_KEYS = ("last_nudge", "last_error", "ended", "base", "ships", "counted", "last_ship", "run_started",
-              "ship_limit", "stall_notice_at", "alive", "writer", "writer_model", "agy_stall_episode", "stall_nudges")
+              "ship_limit", "stall_notice_at", "stall_clock", "alive", "writer", "writer_model", "agy_stall_episode", "stall_nudges")
 STALL_PROMPT = ("Nothing has shipped for hours. Before more section work, find out why from git log, the gate log and "
                 "the test artifacts. Fix the cause in the layer that owns it, or record it and move to another "
                 "section. Never ask the operator a question.")
@@ -1351,7 +1391,8 @@ def count_ships(root: Path, marker: dict, state: dict, now: float) -> None:
 
 
 def health_of(state: dict, now: float) -> dict:
-    """The health file's contents, from the run's state alone, so the ended run's last write needs no marker."""
+    """The health file's contents, from the run's state alone, so the ended run's last write needs no marker.
+    `hours_since_ship` is by the clock, the time a resumed run was down included: the stall is _stall's to judge."""
     since = _epoch((state.get("last_ship") or {}).get("at")) or _epoch(state.get("run_started"))
     return {"alive": bool(state.get("alive")), "run": state.get("session"), "writer": state.get("writer"),
             "writer_model": state.get("writer_model"), "ships": state.get("ships") or 0,
@@ -1360,13 +1401,48 @@ def health_of(state: dict, now: float) -> dict:
             "last_nudge": _iso(state["last_nudge"]) if state.get("last_nudge") else None, "updated": _iso(now)}
 
 
-def _stall(root: Path, state: dict, profile: dict, now: float, out) -> bool:
-    """Whether the run has shipped nothing for stall_hours. A stalled run gets the stall notice, at most once per
-    stall_hours (its throttle in the run's own state, moved only by a notice written); a run that is not stalled has
-    its own notice removed. A write or removal that fails is recorded and tried again next tick."""
-    since = _epoch((state.get("last_ship") or {}).get("at")) or _epoch(state.get("run_started"))
-    if since is None:
-        return False
+def _stall_clock(root: Path, marker: dict, state: dict, now: float) -> tuple[float, bool]:
+    """Since when nothing has shipped, and whether that is a ship's time rather than the start's. Which ships are new,
+    git says and no clock: those not already in the commit this start or resume found (`started_commit`). The time is
+    worked out when the start or the last ship changes, never past now, and then kept in the heartbeat's state."""
+    last, clock = state.get("last_ship") or {}, state.get("stall_clock")
+    clock = clock if isinstance(clock, dict) else {}
+    commit, stamp, known = last.get("commit"), _epoch(last.get("at")), clock.get("ship")
+    times = [clock.get(key) for key in ("began", "since")]
+    same_start = clock.get("start") == marker["started"] and all(isinstance(t, (int, float)) for t in times)
+    if same_start:  # a clock set back while the run lives moves both back with it, once
+        clock.update(began=min(clock["began"], now), since=min(clock["since"], now))
+        if commit == known:
+            return clock["since"], clock.get("shipped") is True
+    began = min(clock["began"] if same_start else
+                _epoch(marker["started"]) or _epoch(state.get("run_started")) or now, now)
+    since, shipped = began, False
+    try:
+        if commit is None or stamp is None:
+            new = False
+        elif marker["started_commit"]:
+            new = not lib.is_ancestor(root, commit, marker["started_commit"])
+        else:  # a run started before the marker held it: a ship counted before this start is not new
+            new = same_start or (commit != known and stamp <= now)
+    except lib.ShipCountError as exc:
+        state["last_error"] = f"git cannot tell whether {commit} shipped since the start ({exc}); its time decides"
+        new = stamp > began
+    if new and min(stamp, now) > began:
+        since, shipped = min(stamp, now), True
+    state["stall_clock"] = {"start": marker["started"], "began": began, "ship": commit, "since": since,
+                            "shipped": shipped}
+    return since, shipped
+
+
+def _stall(root: Path, marker: dict, state: dict, profile: dict, now: float, out) -> bool:
+    """Whether the run has shipped nothing for stall_hours, counted from its last ship or, when that is later, from its
+    last start or resume (the marker's `started`): the time it was down is no stall. A stalled run gets
+    the stall notice, at most once per stall_hours (its throttle in the run's own state, moved only by a notice
+    written); a run that is not stalled has its own notice removed. A write or removal that fails is recorded and tried
+    again next tick."""
+    last = state.get("last_ship")
+    since, shipped_since = _stall_clock(root, marker, state, now)
+    after_resume = bool(marker["resumed"]) and not shipped_since
     hours = (now - since) / 3600
     limit = profile["stall_hours"]
     if hours < limit:
@@ -1374,24 +1450,28 @@ def _stall(root: Path, state: dict, profile: dict, now: float, out) -> bool:
         try:
             if notice.exists() and f"Run: {state['session']}\n" in notice.read_text(encoding="utf-8"):
                 notice.unlink()
-                print(f"heartbeat: run {state['session']} shipped; the stall notice is removed", file=out)
+                why = f"is within stall_hours ({limit})"
+                if since > (state.get("stall_notice_at") or now):  # with the state lost, no cause is claimed
+                    why = "was resumed" if after_resume else "shipped"
+                print(f"heartbeat: run {state['session']} {why}; the stall notice is removed", file=out)
             state["stall_notice_at"] = None
         except OSError as exc:
             state["last_error"] = f"the stall notice could not be removed ({exc}); tried again next tick"
         return False
     if state.get("stall_notice_at") and now - state["stall_notice_at"] < limit * 3600:
         return True
-    last = state.get("last_ship")
     shipped = f"the last ship was {last['commit']} at {last['at']}" if last else \
         f"nothing has shipped since the run started at {state.get('run_started')}"
-    text = (f"# Nothing has shipped for {hours:.1f} hours\n\nRun: {state['session']}\n\n"
+    period = f"{hours:.1f} hours" + (" since the run was resumed" if after_resume else "")
+    resumed = f" at {_iso(since)}" if after_resume else ""
+    text = (f"# Nothing has shipped for {period}\n\nRun: {state['session']}\n\n"
             "The unattended run is alive, but "
-            f"no section has shipped for {hours:.1f} hours (stall_hours is {limit}): {shipped}. Read the run file, "
+            f"no section has shipped for {period}{resumed} (stall_hours is {limit}): {shipped}. Read the run file, "
             "git log and the gate logs, then attach (`python3 scripts/unattended-run.py attach`) or stop the run.\n")
     try:
         lib.write_atomic(root / NEEDS_OPERATOR, text)
         state["stall_notice_at"] = now
-        print(f"heartbeat: nothing has shipped for {hours:.1f} hours; {NEEDS_OPERATOR} written", file=out)
+        print(f"heartbeat: nothing has shipped for {period}; {NEEDS_OPERATOR} written", file=out)
     except OSError as exc:
         state["last_error"] = f"the stall notice could not be written ({exc}); tried again next tick"
         print(f"heartbeat: {state['last_error']}", file=out)
@@ -2227,7 +2307,7 @@ def tick(root: Path, now: float, state: dict, out=None) -> int:
         return _ended(root, marker, reason, state, now, out, gone=True)
     state["alive"] = True
     _flush_pending_agy_log(root, marker, state, out)
-    stalled = _stall(root, state, profile, now, out)
+    stalled = _stall(root, marker, state, profile, now, out)
     if state.get("writer") == "agy":
         guard = owned_guard(root, marker)
         run_file_rel = guard.get("run_file") if isinstance(guard, dict) else None
@@ -2487,7 +2567,8 @@ def status(root: Path, out=None) -> int:
     except OSError as exc:
         notice = f"{NEEDS_OPERATOR} cannot be read ({exc})"
     print(f"needs operator:\n{notice.rstrip()}" if notice else "needs operator: no", file=out)
-    print(f"shortcuts: {shortcut_state(root)}", file=out)
+    if not os.environ.get(REMOTE):  # the links and their record are on the machine that asked, which adds this line
+        print(f"shortcuts: {shortcut_state(root)}", file=out)
     return 0
 
 
@@ -2834,6 +2915,78 @@ def _ship_limit(text: str) -> int:
     return int(text)
 
 
+def run_host(root: Path) -> tuple[str, str] | None:
+    """(ssh destination, folder there) when this project's runs live on another machine: `[unattended] host` in
+    .conclave/local.toml, and `root` when the folder there has another path. None when they live here. The setting is
+    this machine's own (git ignores the file), so the machine it names has none and runs them itself."""
+    if os.environ.get(REMOTE):
+        return None
+    path = root / LOCAL_SETTINGS
+    try:
+        import tomllib
+        table = tomllib.loads(path.read_text(encoding="utf-8")).get("unattended")
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise UsageError(f"{LOCAL_SETTINGS} cannot be read ({exc}), so where the run lives is unknown") from None
+    if table is None:
+        return None
+    host = table.get("host") if isinstance(table, dict) else table
+    if host is None:
+        return None
+    folder = table.get("root", str(root)) if isinstance(table, dict) else None
+    # A leading dash would be read by ssh as an option.
+    if not isinstance(host, str) or not re.fullmatch(r"[A-Za-z0-9_][\w.@-]*", host):
+        raise UsageError(f"{LOCAL_SETTINGS}: [unattended] host is not an ssh destination such as \"me@server\"")
+    if not isinstance(folder, str) or not folder.startswith("/"):
+        raise UsageError(f"{LOCAL_SETTINGS}: [unattended] root is not a full path on {host}")
+    return host, folder
+
+
+def unsent(root: Path) -> str | None:
+    """The work in this checkout that a run on another machine would not have, None when there is none or git cannot
+    say: the start goes on either way."""
+    def lines(*args: str) -> int:
+        try:
+            done = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, timeout=30,
+                                  creationflags=lib.windowless())
+        except (OSError, subprocess.TimeoutExpired):
+            return 0
+        return len(done.stdout.splitlines()) if done.returncode == 0 else 0
+
+    commits, files = lines("rev-list", "@{upstream}..HEAD"), lines("status", "--porcelain")
+    return f"{commits} commit(s) not pushed and {files} file(s) not committed" if commits or files else None
+
+
+def send(root: Path, host: str, folder: str, command: str, argv: list[str]) -> int:
+    """Run one of the operator's commands on the machine the run lives on, in its own terminal, and return its exit
+    code."""
+    if command == "start":
+        task = os.environ.get(AUTOMATION)
+        if task:
+            raise UsageError(f"start refused: it came from the scheduled task {task} ({AUTOMATION} is set), and a run "
+                             "starts only when its operator starts it")
+        if (root / MARKER).exists():
+            raise UsageError(f"start refused: a run is still marked on this machine ({MARKER}), and this project's runs "
+                             f"live on {host}: stop it here first, with {REMOTE}=1 before the stop command")
+        if left := unsent(root):
+            print(f"unattended-run: this machine's copy has {left}: the run on {host} works without them",
+                  file=sys.stderr, flush=True)
+    if command == "stop" and os.environ.get(INSIDE) == "1":
+        raise UsageError(f"stop refused inside the run ({INSIDE}=1): a run does not stop itself")
+    script = f"cd {shlex.quote(folder)} && {REMOTE}=1 exec python3 scripts/unattended-run.py {shlex.join(argv)}"
+    terminal = ["-t"] if sys.stdin is not None and sys.stdin.isatty() else []
+    # The alive messages end a connection that died without a word, after a minute.
+    code = subprocess.run(["ssh", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
+                           *terminal, host, f"bash -lc {shlex.quote(script)}"], creationflags=lib.windowless()).returncode
+    if code == 255:  # ssh's own failure, never the launcher's
+        print(f"unattended-run: {host} could not be reached, or the connection to it was lost; a run there goes on "
+              "without it", file=sys.stderr)
+    elif command == "status":
+        print(f"host: {host} ({folder})\nshortcuts: {shortcut_state(root)}", flush=True)
+    return code
+
+
 def build_parser() -> argparse.ArgumentParser:
     """The launcher's command line, which docs/unattended-run.md's examples are checked against."""
     parser = argparse.ArgumentParser(description="Start, show, attach to and stop an unattended agent run.")
@@ -2870,6 +3023,9 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     root = Path(args.root).resolve()
     try:
+        if args.command in ("start", "status", "attach", "stop") and (away := run_host(root)):
+            words = sys.argv[1:] if argv is None else list(argv)
+            return send(root, *away, args.command, words[words.index(args.command):])
         if args.command == "start":
             return start(root, supervise=not args.no_heartbeat, ships=args.ships, agent=args.agent,
                          argv=sys.argv[1:] if argv is None else list(argv))

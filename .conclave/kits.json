@@ -370,7 +370,7 @@
     },
     "docs/unattended-run.md": {
       "kit": "unattended",
-      "sha256": "4e8dd763d23a92de06a29d2dce5fdb2689be421aebcd3864888a281b1915a310"
+      "sha256": "720202106e25928483cdd6b38d7b724948c72915e9c4f90d7fd0d5058310eb24"
     },
     "scripts/campaign-icon.py": {
       "kit": "launchers",
@@ -494,7 +494,7 @@
     },
     "scripts/tests/test_run.py": {
       "kit": "unattended",
-      "sha256": "7a7125d5f4c86bc925af637c0fe51ff791f364067562820c5cf16fa2c0178c11"
+      "sha256": "24a15ecfc6cd6a81d412ef0fccfa22b709256411d9071c0f18fd6bfcb2c5dcdf"
     },
     "scripts/tests/test_shortcut.py": {
       "kit": "unattended",
@@ -526,7 +526,7 @@
     },
     "scripts/unattended-run.py": {
       "kit": "unattended",
-      "sha256": "317ca1d0c8bf29509127f000db7a37eda09ddbac9ec386bafcfc210c48f8760b"
+      "sha256": "197ac54896b7d5f393dec74466ea2185a7842d612e95fef31bf8396e2fe36043"
     },
     "scripts/unattended-shortcut.ps1": {
       "kit": "unattended",
@@ -605,7 +605,7 @@
         "codex"
       ],
       "host": null,
-      "sdk_commit": "eb3920245d4a91546e254f97a00baa388f41e80d"
+      "sdk_commit": "7e7920a9c2ebcf1b746efdab7f7b040f0fd72526"
     }
   },
   "schema_version": 1
