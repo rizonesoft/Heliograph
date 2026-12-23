@@ -4,7 +4,7 @@ Windows desktop shortcuts that open this project in a coding agent, run a projec
 
 ## What are project launcher links?
 
-Project launchers are everyday Windows `.lnk` shortcuts written from `.conclave/launchers.json`. Each agent named in `agents` gets a `<Title> (<Agent>)` shortcut that opens a terminal in the project with that agent running, and each entry in `links` gets a `<Title> (<label>)` shortcut that runs a command in the project or opens a URL in your default browser. Every shortcut carries an icon rendered on your machine from the project's icon with a rounded-square corner mark (`claude`, `codex`, `agy`, `wordpress`, or `site`).
+Project launchers are everyday Windows `.lnk` shortcuts written from `.conclave/launchers.json`. Each agent named in `agents` gets a `<Title> (<Agent>)` shortcut that opens a terminal in the project with that agent running, and each entry in `links` gets a `<Title> (<label>)` shortcut that runs a command in the project or opens a URL in your default browser. Every shortcut carries an icon rendered on your machine from the project's icon with a rounded-square corner mark (`claude`, `codex`, `agy`, `wordpress`, `vscode`, or `site`).
 
 ## How do I set title, icon, agents and skip_permissions?
 
@@ -18,10 +18,10 @@ A fresh install writes `.conclave/launchers.json` with `"title": null`, `"icon":
 
 ## How do I declare a run or url link?
 
-Each entry in `links` is an object with `label`, `mark` (`site` or `wordpress`), and either `url` or `run` (never both).
+Each entry in `links` is an object with `label`, `mark` (`site`, `wordpress` or `vscode`), and either `url` or `run` (never both).
 
 - `label`: 1 to 30 characters under the `title` naming rule, unique case-insensitively and by icon file slug, containing at least one ASCII letter or digit (punctuation-only labels such as `!!!` are refused), never an agent name or reserved agent icon slug (such as `Claude!`, `Codex!`, or `Agy!`), and never ending in `campaign`.
-- `url`: an `https://` address, or an `http://` address on `localhost`, `.test`, or `.site`. The shortcut opens it with `rundll32.exe url.dll,FileProtocolHandler <url>` and no console window.
+- `url`: an `https://` address, an `http://` address on `localhost`, `.test`, or `.site`, or `vscode://vscode-remote/ssh-remote+<user>@<server>/<folder>`, which opens a folder on a server in VS Code (it needs the Remote - SSH extension, and an ssh key that server knows). The shortcut opens it with `rundll32.exe url.dll,FileProtocolHandler <url>` and no console window.
 - `run`: a single-line command. For a project on a Windows drive, the shortcut runs the command in a child PowerShell 7 (`pwsh.exe -EncodedCommand`) in the project directory unless `"wsl": true` is set, in which case it runs through `wsl.exe --cd <project> --exec bash -lc` (requiring `wsl.exe` on `PATH`). For a project in WSL, the shortcut always runs it through `wsl.exe -d <distro> --cd <linux path> --exec bash -lc` in a subshell in the project directory. Either way, if the command fails, the window stays open until Enter.
 
 ### Worked example (Laravel application)
@@ -59,6 +59,10 @@ The script always reads `.conclave/launchers.json` and the icon file relative to
 
 Changes to `.conclave/launchers.json` (such as renaming `title` or removing a link) take effect when you rerun the command, and a successful rerun deletes stale everyday links of the same project that the profile no longer names.
 
+### A project that lives on a server
+
+When `.conclave/local.toml` names the machine the project's runs live on (`[unattended] host`, see [A run on another machine](unattended-run.md#a-run-on-another-machine)), the agent shortcuts open the agent there too, over ssh in the project's folder on that machine. Rerun the script after changing it.
+
 ## How do I inspect the links?
 
 Run the same script in PowerShell 7 (`pwsh`) with `-Inspect` to read back this project's shortcuts (including hidden ones) without launching any link:
@@ -95,7 +99,7 @@ When the profile is valid, `show` prints one line of JSON and exits 0. When it i
 - `icon: ... does not exist in the project` / `must stay inside the project` / `reached through a link`: place a real `.png` or `.ico` file inside the project and point `icon` at its relative path.
 - `campaign-icon.py` error after `show` succeeds: `show` checks only file metadata, so rendering can still fail if file-read permissions deny reading the icon bytes or if the file is not an 8-bit, non-interlaced PNG or an ICO with a readable PNG frame; check read permissions first, otherwise re-export it as an 8-bit, non-interlaced RGBA square PNG (256x256 or larger).
 - `agents: must name at least one of ...` / `is not an agent` / `is named twice`: list distinct values from `claude`, `codex`, `agy`.
-- `links[N].label` / `.mark` / `.run` / `.url` errors: keep labels 1 to 30 valid filename characters with at least one ASCII letter or digit (punctuation-only slugs like `!!!` are refused), never an agent name or reserved agent icon slug (such as `Claude!`, `Codex!`, or `Agy!`), not ending in `campaign`, unique by case and icon slug; use mark `site` or `wordpress`, keep `run` to one line, and use `https://` or `http://` on `localhost`, `.test`, or `.site`.
+- `links[N].label` / `.mark` / `.run` / `.url` errors: keep labels 1 to 30 valid filename characters with at least one ASCII letter or digit (punctuation-only slugs like `!!!` are refused), never an agent name or reserved agent icon slug (such as `Claude!`, `Codex!`, or `Agy!`), not ending in `campaign`, unique by case and icon slug; use mark `site`, `wordpress` or `vscode`, keep `run` to one line, and use `https://` `http://` on `localhost`, `.test`, or `.site`, or `vscode://vscode-remote/ssh-remote+...`.
 - `project-shortcuts: python is not on PATH` / `wsl.exe is not on PATH`: install Python 3 or WSL and put it on `PATH`.
 - `project-shortcuts: the project folder does not exist: '<Project>'`: the Windows `-Project` path was mistyped or does not exist; pass an existing Windows folder path, or omit `-Project` to use the script's own project folder.
 - `project-shortcuts: a Linux path needs -Distro` / `the project is in distro ...` / `WSL has no distro ...` / `the project path ... does not exist`: pass a matching `-Distro` and existing Linux path in WSL.

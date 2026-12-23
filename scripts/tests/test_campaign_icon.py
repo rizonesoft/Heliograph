@@ -150,7 +150,7 @@ class PathTest(unittest.TestCase):
         return min(xs), min(ys), max(xs), max(ys)
 
     def test_each_mark_fills_its_own_box(self):
-        for name, size in (("claude", 100), ("gemini", 65)):
+        for name, size in (("claude", 100), ("gemini", 65), ("vscode", 256)):
             with self.subTest(mark=name):
                 left, top, right, bottom = self.bounds(name)
                 self.assertGreaterEqual(min(left, top), -0.5)
@@ -259,6 +259,7 @@ class OverlayTest(unittest.TestCase):
         def whites(out, size):
             return sum(1 for i in range(size * size) if out[i * 4:i * 4 + 3] == bytearray((255, 255, 255)))
         colours = {"claude": "#D97757", "codex": "#10A37F", "agy": "#4C8DF6", "wordpress": "#21759B",
+                   "vscode": "#007ACC",
                    "site": "#2563EB"}
         self.assertEqual(set(icon.OVERLAYS), set(colours))
         for mark, colour in colours.items():
@@ -273,6 +274,10 @@ class OverlayTest(unittest.TestCase):
         plain = icon.overlay_frame(16, solid(16), "site")
         self.assertLessEqual(whites(plain, 16), whites(icon.overlay_frame(16, solid(16), "claude"), 16) + 2,
                              "a mark was drawn below 32 pixels")
+
+    def test_the_vscode_ribbon_keeps_its_opening(self):
+        # The renderer fills by winding, so an opening drawn the same way round as the outline closes up.
+        self.assertTrue(close(pixel(self.frame("vscode"), 256, 200, 192), (*icon.hex_colour("#007ACC"), 255)))
 
     def run_overlay(self, base, mark, target):
         return subprocess.run([sys.executable, "-B", str(SCRIPT), "overlay", str(base), mark, str(target)],

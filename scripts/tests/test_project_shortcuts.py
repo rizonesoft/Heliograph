@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -389,6 +390,18 @@ class ProjectShortcutsTest(unittest.TestCase):
         self.assertEqual(folder(call["cwd"]), folder(os.environ["USERPROFILE"]))
         self.assertEqual(call["argv"], [str(self.wsl), "-d", "Debian", "--cd", "/home/me/site", "--exec", "bash",
                                         "-lic", bash_command("claude")])
+
+    def test_a_project_that_lives_on_a_server_opens_there(self):
+        (self.project / ".conclave/local.toml").write_text('[unattended]\nhost = "me@server"\n', encoding="utf-8")
+        done = self.run_script("-Project", "/srv/shop", "-Distro", "Ubuntu")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.run_link(self.read_link())
+        command = self.terminal_calls()[0]["argv"][-1]
+        words = shlex.split(command)
+        self.assertEqual(words[:3], ["ssh", "-t", "me@server"])
+        self.assertEqual(shlex.split(words[3]), ["cd", "/srv/shop", "&&", "COLORTERM=truecolor", "exec", "bash", "-lic",
+                                                 "claude"])
+        self.assertNotIn(";", command, "Windows Terminal reads a semicolon as its own next command")
 
     def test_a_linux_path_with_a_space_and_a_quote_reaches_wsl_whole(self):
         done = self.run_script("-Project", "/srv/my site's", "-Distro", "Ubuntu")

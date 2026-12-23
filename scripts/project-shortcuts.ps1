@@ -15,6 +15,9 @@
 # -NoExit -Command <agent>`. Without Windows Terminal the link starts PowerShell itself, which for a WSL project runs
 # wsl.exe and, if WSL fails, says so and waits for Enter. An agent that does not start says so and waits for Enter too.
 #
+# A project whose runs live on another machine (`[unattended] host` in .conclave/local.toml) opens there: the WSL shell
+# runs the agent over ssh, in the project's folder on that machine. Its other links stay as they are.
+#
 # A `run` entry opens in PowerShell. The command is never spliced into the code that watches it, so its own syntax (an
 # `exit`, a trailing comment or `;`) cannot break that code. For a project in WSL the link runs `wsl.exe -d <distro>
 # --cd <linux path> --exec bash -lc '(eval "$1") || { echo '<label> did not start: ...'; read -r _; }' bash
@@ -314,6 +317,10 @@ if (-not $Python) { Refuse 'python is not on PATH' }
 $read = & $Python -B (Join-Path $here 'lib\launchers.py') show --root $root 2>&1
 if ($LASTEXITCODE -ne 0) { Refuse "the launcher profile cannot be read: $(($read | Out-String).Trim())" }
 $launch = ($read | Select-Object -Last 1) | ConvertFrom-Json
+$read = & $Python -B (Join-Path $here 'lib\launchers.py') server --root $root 2>&1
+if ($LASTEXITCODE -ne 0) { Refuse "where the project lives cannot be read: $(($read | Out-String).Trim())" }
+$server = ($read | Select-Object -Last 1) | ConvertFrom-Json
+if ($server -and $null -eq $linux) { Refuse 'a project on a Windows drive cannot open on another machine' }
 $brand = (Resolve-Path -LiteralPath (Join-Path $root $launch.icon)).ProviderPath
 
 $needsWsl = ($null -ne $linux) -or (@($launch.links | Where-Object { $_.PSObject.Properties['wsl'] -and $_.wsl -eq $true }).Count -gt 0)
@@ -374,6 +381,10 @@ foreach ($agent in $launch.agents) {
   }
   $command = if ($launch.skip_permissions) { "$agent $($skipFlags[$agent])" } else { $agent }
   if ($null -ne $linux) {
+    if ($server) {
+      $there = "cd $(BashQuote ($server.root ?? $linux)) && COLORTERM=truecolor exec bash -lic $(BashQuote $command)"
+      $command = "ssh -t $($server.host) $(BashQuote $there)"
+    }
     # No semicolon: Windows Terminal would read one as the start of its own next command.
     $bash = "$command || (echo '$($labels[$agent]) did not start: the reason is above. Press Enter to close.' && read -r _)"
     $wslWords = @('-d', $Distro, '--cd', $linux, '--exec', 'bash', '-lic', $bash)

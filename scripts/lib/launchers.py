@@ -3,10 +3,12 @@
 
     python scripts/lib/launchers.py show [--root <project>]
     python scripts/lib/launchers.py title [--root <project>]
+    python scripts/lib/launchers.py server [--root <project>]
 
 `show` prints the validated profile as one line of JSON, or the refusal on stderr with exit 1. `title` prints the
 title the campaign links carry as one line of JSON (`campaign_title`): the title, or `null` when the project has no
-profile or has not set its title yet, and the refusal on stderr with exit 1 for any other profile `show` refuses. The root is the project
+profile or has not set its title yet, and the refusal on stderr with exit 1 for any other profile `show` refuses. `server` prints where the project
+lives when that is another machine (`server`), as `{"host": ..., "root": ...}` or `null`. The root is the project
 this script is installed in (two folders above `scripts/lib/`) unless `--root` names another. Standard library only.
 
 The profile holds nothing about one machine (the distro, the desktop folder, the user's name): those are the
@@ -23,11 +25,12 @@ import sys
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 PROFILE = ".conclave/launchers.json"
+LOCAL_SETTINGS = ".conclave/local.toml"
 SCHEMA_VERSION = 1
 KEYS = ("schema_version", "title", "icon", "agents", "skip_permissions", "links")
 AGENTS = ("claude", "codex", "agy")
 AGENT_LABELS = {"claude": "Claude", "codex": "Codex", "agy": "Antigravity"}  # the link each agent gets
-MARKS = ("wordpress", "site")
+MARKS = ("wordpress", "vscode", "site")
 TITLE_LIMIT = 60
 LABEL_LIMIT = 30
 FORBIDDEN = set('\\/:*?"<>|')  # what a Windows file name cannot hold, since a title and a label name a .lnk file
@@ -36,6 +39,8 @@ _HOST = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-
 _REST = r"(?::[0-9]{1,5})?(?:[/?#][^\s]*)?"
 HTTPS = re.compile(rf"https://{_HOST}{_REST}")
 HTTP_LOCAL = re.compile(rf"http://(?:localhost|{_HOST}\.(?:test|site)){_REST}", re.IGNORECASE)
+# A folder on a server, opened in VS Code over ssh.
+VSCODE = re.compile(rf"vscode://vscode-remote/ssh-remote\+(?:[A-Za-z0-9._-]+@)?{_HOST}/[^\s]*")
 
 
 class ProfileError(ValueError):
@@ -238,9 +243,10 @@ def load_profile(path, root=None, unset=False) -> dict:
                 raise fault(f"{here}.wsl", f"must be true or false, not {link['wsl']!r}")
         else:
             url = link["url"]
-            if not isinstance(url, str) or not (HTTPS.fullmatch(url) or HTTP_LOCAL.fullmatch(url)):
-                raise fault(f"{here}.url", f"must be an https:// address, or http:// on localhost or a .test or "
-                                           f".site name, with no whitespace, not {url!r}")
+            if not isinstance(url, str) or not any(kind.fullmatch(url) for kind in (HTTPS, HTTP_LOCAL, VSCODE)):
+                raise fault(f"{here}.url", f"must be an https:// address, http:// on localhost or a .test or .site "
+                                           f"name, or vscode://vscode-remote/ssh-remote+<server>/<folder>, with no "
+                                           f"whitespace, not {url!r}")
 
     return {"schema_version": version, "title": title, "icon": icon, "agents": list(agents),
             "skip_permissions": skip, "links": [dict(link) for link in links]}
@@ -261,6 +267,29 @@ def campaign_title(root) -> str | None:
     return load_profile(path, root)["title"]  # a profile with its title set is held to every rule, its icon's too
 
 
+def server(root) -> dict | None:
+    """Where the project lives when that is another machine: `[unattended] host` in .conclave/local.toml (this
+    machine's own file), and `root` when its folder there has another path. The unattended kit's launcher sends the
+    project's runs there, and the agent links open there too, so nobody works in a copy left behind."""
+    path = Path(root) / LOCAL_SETTINGS
+    try:
+        import tomllib
+        table = tomllib.loads(path.read_text(encoding="utf-8")).get("unattended")
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise ProfileError(f"{path.as_posix()}: cannot be read ({exc})") from None
+    host = table.get("host") if isinstance(table, dict) else table
+    if host is None:
+        return None
+    if not isinstance(host, str) or not re.fullmatch(r"[A-Za-z0-9_][\w.@-]*", host):  # a leading dash is an ssh option
+        raise ProfileError(f"{path.as_posix()}: [unattended] host is not an ssh destination such as \"me@server\"")
+    folder = table.get("root")
+    if folder is not None and (not isinstance(folder, str) or not folder.startswith("/")):
+        raise ProfileError(f"{path.as_posix()}: [unattended] root is not a full path on {host}")
+    return {"host": host, "root": folder}
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="launchers.py", description="Read the launcher profile.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -268,10 +297,13 @@ def main(argv=None) -> int:
     show.add_argument("--root", help="the project (default: the one this script is installed in)")
     title = sub.add_parser("title", help="print the campaign links' title as JSON, null when none is set")
     title.add_argument("--root", help="the project (default: the one this script is installed in)")
+    where = sub.add_parser("server", help="print the machine the project lives on as JSON, null when it is this one")
+    where.add_argument("--root", help="the project (default: the one this script is installed in)")
     args = parser.parse_args(argv)
     root = Path(args.root) if args.root else Path(__file__).resolve().parents[2]
     try:
-        result = campaign_title(root) if args.command == "title" else load_profile(root / PROFILE, root)
+        result = {"title": campaign_title, "server": server,
+                  "show": lambda root: load_profile(root / PROFILE, root)}[args.command](root)
     except ProfileError as exc:
         print(f"launchers: {exc}", file=sys.stderr)
         return 1

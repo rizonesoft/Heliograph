@@ -346,7 +346,7 @@
     },
     "docs/launchers.md": {
       "kit": "launchers",
-      "sha256": "a9b00b4093b69999cfec1966e53660cf4483150389bc468eb8922ae6dc9efbe9"
+      "sha256": "d7689ccb81c8fa5a4eba131d00ed72476d37d9b01a682b22c1e9b45eae5fb82c"
     },
     "docs/plan-review-prompt.md": {
       "kit": "reviewer",
@@ -374,7 +374,7 @@
     },
     "scripts/campaign-icon.py": {
       "kit": "launchers",
-      "sha256": "43faee0efd7c47781bd932647bc170e92c6bfb941c24e0224f055cdcf3f67517"
+      "sha256": "8e6d0d3f566ed7941baa46d06213e309c5fcab88920051b5103527b93ab9671f"
     },
     "scripts/campaign_guard.py": {
       "kit": "todo",
@@ -406,7 +406,7 @@
     },
     "scripts/lib/launchers.py": {
       "kit": "launchers",
-      "sha256": "7860537e5f7d1113cb3a3e90d76a792ae817b903becf7bbb702a96c0c450557b"
+      "sha256": "2bca50fdccf4af271c18b6295fa94771e86906b133f61acdd8badfa959e518ec"
     },
     "scripts/lib/todo_graph.py": {
       "kit": "todo",
@@ -422,7 +422,7 @@
     },
     "scripts/project-shortcuts.ps1": {
       "kit": "launchers",
-      "sha256": "4093cd2ba7df26931580eb403820e30dfc61b95a1cefaaf2a223aa388ee7fbc6"
+      "sha256": "509776f726cd6b76d835f9fbe80d2ea3d7e1ba4a4d1cdab3430a06948597934d"
     },
     "scripts/review-census.py": {
       "kit": "reviewer",
@@ -450,7 +450,7 @@
     },
     "scripts/tests/test_campaign_icon.py": {
       "kit": "launchers",
-      "sha256": "38dd9ab180d6a0a9134fb6f4773c617a804bd77f940a7b1e37a9d88ccc0836d6"
+      "sha256": "135bd1edc19dd2c8540c8c97c5eb7155dbec46a4fc4215ed40100ebf3b2b60c1"
     },
     "scripts/tests/test_design_lint.py": {
       "kit": "base",
@@ -462,7 +462,7 @@
     },
     "scripts/tests/test_launchers.py": {
       "kit": "launchers",
-      "sha256": "441f377936a54f64263d74d1951e2ee13f87f9af365b5232d959307c868f4dd8"
+      "sha256": "e7408a0db2a738238a371d27ee0dc694341d42c876e9c55ff1e437bb56535913"
     },
     "scripts/tests/test_preflight.py": {
       "kit": "unattended",
@@ -470,7 +470,7 @@
     },
     "scripts/tests/test_project_shortcuts.py": {
       "kit": "launchers",
-      "sha256": "8d01bddc7b7cfb7f75f1e3a2046f7af5ef222e7a0762fab5bbf02fb52356426b"
+      "sha256": "cbc1f143c34ba243cb272fc85419b3cafb8df5d9270d3b162ca53ec514ad077c"
     },
     "scripts/tests/test_review_census.py": {
       "kit": "reviewer",
@@ -578,7 +578,7 @@
         "codex"
       ],
       "host": null,
-      "sdk_commit": "42cda31ae531e1770f906789bb84b222a6402afc"
+      "sdk_commit": "374f472fec858d969263417e40561cec6bf8f53d"
     },
     "reviewer": {
       "agents": [
