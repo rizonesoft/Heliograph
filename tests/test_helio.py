@@ -11542,7 +11542,10 @@ class TakeOver(EndedSessions):
         yes = self.value(self.at(self.T + 321 * self.M, "take", mid, "--from-ended", "--json", "--as", self.ME, "--session", "s2"), 0)
         self.assertEqual((yes["id"], yes["state"], yes["taker"]), (mid, "taken", self.ME))
         self.assertEqual(self.seen_job(self.T + 321 * self.M, mid)["session"], "s2")
-        for words in (("done", mid), ("release", mid), ("inbox",), ("take", "--kind", "request"), ("show", mid), ("version",), ("help",), ("archive",)):
+        table = re.findall(r'^    \{"(\w+)", (\d), \d, \{"helio ', (ROOT / "engine/helio.c").read_text(encoding="utf-8"), re.M)
+        self.assertGreater(len(table), 20)
+        others = [(name, *[mid] * (int(least) - 1)) for name, least in table if name not in ("take", "setup")]
+        for words in (*others, ("take", "--kind", "request")):
             self.assertIn("--from-ended is only for take <id>", self.call(self.late, *words, "--from-ended", code=2))
         folder = self.store / "wired"
         folder.mkdir()
@@ -14031,6 +14034,9 @@ class DocsMatchProgram(Base):
                       "Both Windows and WSL need this version before the first such take or takeover"):
             self.assertIn(words, self.readme())
         self.assertIn("both hosts need this one before the first takeover", self.design())
+        told = self.helio("help", me=None).stdout.decode()
+        for words in ("also one with a landed commit", "a plain helio take <id> goes on at once", "Both Windows and WSL need this version before the first take or takeover"):
+            self.assertIn(words, told)
         t = 1_700_000_000_000_000
         job = run_at(self.store, t, "ask", "os/apps", "Job", me="os/main", body=b"b").stdout.decode().strip()
         run_at(self.store, t, "take", job, "--session", "s1", me="os/apps")

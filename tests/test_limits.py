@@ -270,14 +270,16 @@ def settled(process):
     return handles(process)
 
 
-def kept(leak):
-    """The memory and handles that looks 21 to 220 of one wait keep."""
+def kept(leak, store=None):
+    """The memory and handles that looks 21 to 220 of one wait keep. A planted leak needs no large store to be seen."""
     folder = Path(tempfile.mkdtemp(dir=FOLDER))
-    make_store(folder / "store", 500)
+    if not store:
+        store = folder / "store"
+        make_store(store, 500)
     at = []
-    with Waiting(RACER, folder / "store", "--wait-times", 1, 0, "look-20,look-220", folder, leak) as process:
+    with Waiting(RACER, store, "--wait-times", 1, 0, "look-20,look-220", folder, leak) as process:
         for look in ("look-20", "look-220"):
-            until(lambda: (folder / f"paused.{look}").exists() or process.poll() is not None, look)
+            until(lambda: (folder / f"paused.{look}").exists() or process.poll() is not None, look, 3 * HANG)  # 200 reads of a large store take minutes on a busy Windows
             at.append((memory_kb(process), min(settled(process) for _ in range(20))))
             (folder / f"resume.{look}").write_text("x", encoding="ascii")
     return {"wait_memory_kb": at[1][0] - at[0][0], "wait_handles": at[1][1] - at[0][1]}
@@ -386,7 +388,7 @@ class Limits(unittest.TestCase):
             self.within("wait", {"wait_cpu_ms": rest_of(process, MESSAGES, self.limits["wait_cpu_ms"])})
 
     def test_wait_keeps_nothing(self):
-        self.within("200 looks", kept("none"))
+        self.within("200 looks", kept("none", big_store()[0]))
 
     def test_size(self):
         self.within("size", sizes())
