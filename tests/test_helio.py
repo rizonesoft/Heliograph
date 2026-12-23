@@ -5781,7 +5781,9 @@ class FolderHolds(HoldBase):
 
     @unittest.skipUnless(ON_WINDOWS, "a sharing refusal is Windows'")
     def test_a_short_hold_is_waited_out(self):
-        holder = self.hold(self.store / "archive", 500)
+        # On a busy host the probe's process alone takes 400 ms to start; a hold of 1.5 s is met then too, and still ends
+        # within the 2 s wait whenever the probe begins.
+        holder = self.hold(self.store / "archive", 1500)
         result, error, tries, ms = self.probe("archive")
         self.assertEqual((result, error), (self.P_OK, 32))
         self.assertGreater(tries, 1, "the probe must meet the hold, or it proves nothing")
@@ -9097,6 +9099,97 @@ class ArchiveSwapLinux(ArchiveSwap):
         self.assertTrue((self.store / f"archive/2025-03/{march}.post").is_file())
 
 
+class NoWindowsHeader(unittest.TestCase):
+    """The program reaches Windows through Impossible SDK alone (D01 T02 §24)."""
+    def test_no_source_includes_a_windows_header(self):
+        root = Path(__file__).resolve().parents[1]
+        sources = [p for folder in ("src", "engine", "tests") for p in (root / folder).rglob("*") if p.suffix in (".c", ".h", ".rc")]
+        self.assertIn(root / "src/plat_windows.c", sources)
+        header = re.compile(r"^[ \t]*#[ \t]*include[ \t]*[<\"][ \t]*(windows|winbase|winnt|fileapi|handleapi|winternl|minwindef)\.h", re.I | re.M)
+        self.assertEqual([str(p.relative_to(root)) for p in sources if header.search(p.read_text(encoding="utf-8"))], [])
+
+
+@unittest.skipUnless(ON_WINDOWS, "the file calls of Impossible SDK: Windows")
+class WindowsStorage(Base):
+    """Every write, flush and rename of one message fails once, in the SDK's own calls below src/plat_windows.c."""
+    FAULTS = BUILD / "storage_faults.exe"
+
+    @staticmethod
+    def shapes(store):
+        """The files of a store, each with its numbers taken out: a name of any other shape is something left over."""
+        names = (p.relative_to(store).as_posix() for p in store.rglob("*") if p.is_file())
+        return {re.sub(r"\d{4}-\d\d-\d\d", "DAY", re.sub(r"\d{16}-(\d+|[0-9a-f]{6})(?=\.)", "ID", name)) for name in names}
+
+    @staticmethod
+    def lasting(post):
+        """The bytes of a message but its id and its time, which are new for each."""
+        return re.sub(rb"(?m)^(id|time): .+$", rb"\1:", post.read_bytes())
+
+    def one(self, kind, at, whole):
+        """The at-th call of a kind fails. Gives None when the command makes no such call, else what became of the message."""
+        store = self.store / f"{kind}-{at}"
+        store.mkdir()
+        self.assertEqual(run(store, "init", me=None).returncode, 0)
+        words = ("ask", "os/userland", "Please", "--store", str(store), "--as", "os/main")
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("HELIO_") and k not in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID")}
+        r = subprocess.run([str(self.FAULTS), kind, str(at), *words], input=b"Do it", capture_output=True, timeout=60, cwd=store, env=clean)
+        where = f"{kind} {at}: {r.returncode} {r.stdout} {r.stderr}"
+        said = r.stderr.decode().replace("\r", "").splitlines()
+        self.assertIn(said[-1], ("fault met", "fault not met"), where)
+        if said[-1] == "fault not met":
+            self.assertEqual(r.returncode, 0, where)
+            return None
+        self.assertIn(r.returncode, (0, 3), where)
+        posts = list((store / "messages").glob("*.post"))
+        if r.returncode == 0:  # what failed was beside the message: it is there, and its name was said
+            self.assertEqual([p.stem for p in posts], [r.stdout.decode().strip()], where)
+        else:
+            self.assertEqual(r.stdout, b"", where)
+            self.assertTrue(said[0].startswith("helio: "), where)
+            self.assertLessEqual(len(posts), 1, where)
+        for post in posts:
+            self.assertEqual(self.lasting(post), whole, f"a half message stands: {where}")
+        self.assertLessEqual(self.shapes(store), self.healthy, f"something was left over: {where}")
+        self.assertEqual(run(store, "check", me=None).returncode, 0, where)
+        again = run(store, *words[:3], body="Do it")
+        self.assertEqual(again.returncode, 0, f"{where}, and again: {again.stderr}")
+        told = run(store, "show", again.stdout.decode().strip(), me="os/userland")
+        self.assertIn(b"\n| Do it", told.stdout.replace(b"\r", b""), where)
+        return "sent unsaid" if r.returncode == 0 and len(said) < 3 else "sent" if r.returncode == 0 else "stands" if posts else "none"
+
+    def sweep(self, kind):
+        from concurrent.futures import ThreadPoolExecutor
+        store = self.store / "healthy"
+        store.mkdir()
+        self.assertEqual(run(store, "init", me=None).returncode, 0)
+        self.assertEqual(run(store, "ask", "os/userland", "Please", body="Do it").returncode, 0)
+        self.healthy = self.shapes(store)
+        whole = self.lasting(next((store / "messages").glob("*.post")))
+        ends = []
+        with ThreadPoolExecutor(3) as pool:
+            while None not in ends:
+                self.assertLess(len(ends), 60, "a command that never ends its writes")
+                ends += pool.map(lambda at: self.one(kind, at, whole), range(len(ends) + 1, len(ends) + 4))
+        ends = ends[:ends.index(None)]
+        # Each failure is said on standard error, but for the flush of the folder after the very last record of the command
+        while kind == "flush" and ends[-1] == "sent unsaid":
+            ends.pop()
+        # before the message is published, after it, and beside it: each of them is among the calls that failed
+        self.assertEqual(set(ends), {"none", "stands", "sent"}, ends)
+
+    def test_a_write_that_fails(self):
+        self.sweep("write")
+
+    def test_a_disk_that_fills_during_a_write(self):
+        self.sweep("full")
+
+    def test_a_flush_that_fails(self):
+        self.sweep("flush")
+
+    def test_a_rename_that_fails(self):
+        self.sweep("move")
+
+
 @unittest.skipUnless(ON_WINDOWS, "junctions and sharing modes: Windows")
 class ArchiveJunction(ArchiveSwap):
     def junction(self, rel, target):
@@ -9162,6 +9255,23 @@ class ArchiveJunction(ArchiveSwap):
         proc.communicate(timeout=60)
         self.unjunction("a/m")
         self.assertEqual(proc.returncode, 4, "a junction put in place of the new folder was opened and flushed")
+
+    def test_the_folder_above_is_held_while_the_last_one_is_opened(self):
+        """A handle that only looks holds nothing on Windows: the folder above could be renamed and a junction put there."""
+        parent = self.store / "above"
+        (parent / "last").mkdir(parents=True)
+        proc = subprocess.Popen([str(RACER), "--dir", "root", str(self.store), "above/last", "-", "ancestors-held"],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(lambda: (proc.poll() is None and proc.kill(), proc.communicate()))
+        self.wait_for(self.store / "paused.ancestors-held")
+        try:
+            with self.assertRaises(PermissionError) as refused:
+                parent.rename(self.store / "moved")
+            self.assertEqual(refused.exception.winerror, 32, "the rename must fail on the hold's sharing, nothing else")
+        finally:
+            put(self.store / "resume.ancestors-held", "go")
+            proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 0)
 
     def test_a_held_folder_cannot_be_renamed_until_the_command_ends(self):
         job = self.archived_job()

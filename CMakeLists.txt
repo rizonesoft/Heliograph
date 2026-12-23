@@ -24,6 +24,14 @@ target_compile_definitions(helio PRIVATE ${VERSION_DEFINITIONS})
 target_compile_definitions(racer PRIVATE HELIO_TEST_HOOKS ${VERSION_DEFINITIONS})
 target_compile_definitions(jsonread_check PRIVATE ${VERSION_DEFINITIONS})
 
+# helio with faults planted in the file calls of the SDK, for WindowsStorage in tests/test_helio.py. It never ships:
+# ImpossibleFileTest marks it, and the SDK refuses a program of app.json that carries the mark.
+add_executable(storage_faults tests/storage_faults.c src/plat_windows.c ${CORE})
+target_compile_definitions(storage_faults PRIVATE ${VERSION_DEFINITIONS})
+target_compile_options(storage_faults PRIVATE -std=c23 -ffunction-sections -fdata-sections -nostdlib -fno-builtin)
+target_link_options(storage_faults PRIVATE -nostdlib -Wl,--gc-sections -Wl,-u,impossible_start -Wl,-e,impossible_start -Wl,--subsystem,console)
+target_link_libraries(storage_faults PRIVATE ImpossibleFileTest)
+
 # WSL sessions use the native program, so they never wait for WSL's bridge to Windows.
 if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
     file(GLOB headers CONFIGURE_DEPENDS engine/*.h)

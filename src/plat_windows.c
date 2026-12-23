@@ -1,6 +1,6 @@
 #include <impossible/file.h>
 #include <impossible/text.h>
-#include <windows.h>
+#include <impossible/thread.h>
 #include "plat.h"
 
 static p_result from(im_result result) {
@@ -20,7 +20,7 @@ size_t plat_list_calls = 0;
 size_t plat_list_entries = 0;
 size_t plat_fail_list_after = 0;
 void (*plat_pause)(const char *stage) = NULL; /* called between steps of a platform call, for a test to act */
-unsigned long plat_last_hold_error = 0; /* the Windows error of the last refused folder hold, for a test to report */
+unsigned long plat_last_hold_error = 0; /* the reason of the last refused folder hold, for a test to report: Windows' own number for it */
 unsigned long plat_last_hold_tries = 0; /* how many opens of that hold were refused */
 unsigned long plat_last_hold_ms = 0;    /* and for how long, from its first refusal */
 /* Kept across calls, for a test to tell a refused folder hold from any other failure in a run of many calls: how many
@@ -52,7 +52,8 @@ void p_clear_oom(void) {
 
 bool p_oom(void) { return oom_seen; }
 
-void *p_alloc(size_t bytes) {
+/* Says that memory ran out where a test plants that, for the calls of the SDK that take their own memory too. */
+static bool planted_oom(void) {
 #ifdef HELIO_TEST_HOOKS
     if (plat_alloc_armed && plat_fail_alloc_after && ++plat_alloc_count >= plat_fail_alloc_after) {
         oom_seen = true;
@@ -60,9 +61,14 @@ void *p_alloc(size_t bytes) {
             plat_fail_alloc_fired = true;
             plat_fail_alloc_in_reply = plat_alloc_in_reply;
         }
-        return NULL;
+        return true;
     }
 #endif
+    return false;
+}
+
+void *p_alloc(size_t bytes) {
+    if (planted_oom()) return NULL;
     void *p = im_alloc(bytes);
     if (!p) oom_seen = true;
     return p;
@@ -80,6 +86,26 @@ static char *utf8_alloc(const wchar_t *w) {
     if (!s) oom_seen = true;
     return s;
 }
+
+/* Remembers that a call of the SDK had no memory, for the calls whose answer says so. */
+static im_result noted(im_result r) {
+    if (r == IM_NO_MEMORY) oom_seen = true;
+    return r;
+}
+
+enum { SHARE_NAME = IM_SHARE_READ | IM_SHARE_WRITE, /* the name stays: nobody renames or deletes it meanwhile */
+       SHARE_ALL = SHARE_NAME | IM_SHARE_DELETE, ITSELF = IM_OPEN_FOLDER | IM_OPEN_LINK };
+
+/* Writes all of it, in parts of at most most bytes. */
+static bool write_all(im_file *file, const char *data, size_t length, size_t most) {
+    for (size_t done = 0; done < length;) {
+        size_t wrote = 0, part = length - done > most ? most : length - done;
+        if (im_file_write(file, data + done, part, &wrote) != IM_OK) return false;
+        done += wrote;
+    }
+    return true;
+}
+
 p_result p_write(const char *path, const char *data, size_t length, bool replace, const char *unique) {
 #ifdef HELIO_TEST_HOOKS
     if (plat_fail_sync) return P_FAILED;
@@ -91,17 +117,12 @@ p_result p_write(const char *path, const char *data, size_t length, bool replace
     return r;
 }
 
-/* Milliseconds of a monotonic clock (QueryPerformanceCounter, in Tier 0), split so the product cannot overflow. */
-static uint64_t ms_now(void) {
-    LARGE_INTEGER count, frequency;
-    QueryPerformanceCounter(&count), QueryPerformanceFrequency(&frequency);
-    uint64_t c = (uint64_t)count.QuadPart, f = (uint64_t)frequency.QuadPart;
-    return c / f * 1000u + c % f * 1000u / f;
-}
+/* Milliseconds of a clock that only goes forward. */
+static uint64_t ms_now(void) { return (uint64_t)im_clock_monotonic_ns() / 1000000u; }
 
 /* A wait for a file or folder another program holds (an indexer, antivirus, or a rename in progress): sharing, lock and
    access-denied refusals are retried 4 ms apart for 2 s from the first refusal, so how long it may wait does not depend
-   on how long each Sleep takes on a busy host. Each caller zeroes its own wait before its loop. */
+   on how long each sleep takes on a busy host. Each caller zeroes its own wait before its loop. */
 enum { HOLD_BUDGET_MS = 2000 };
 typedef struct {
     uint64_t first; /* ms_now() of the first refusal */
@@ -109,36 +130,35 @@ typedef struct {
     bool once; /* a folder hold after one of the call's holds was held: a sharing or lock refusal is not waited out */
 } p_wait;
 
-static bool held_refusal(DWORD error);
+static bool held_refusal(im_result error);
 static unsigned long holds_held = 0, holds_at_call = 0; /* one call at a time: Heliograph runs no threads */
 static bool quiet; /* p_quiet: nothing is waited for */
 static bool call_held(void) { return holds_held != holds_at_call; } /* this call has met a held file or folder already */
 
-static bool passing_win(p_wait *wait, DWORD error) {
-    if (error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED && error != ERROR_LOCK_VIOLATION) return false;
+static bool passing_win(p_wait *wait, im_result error) {
+    if (error != IM_SHARING_VIOLATION && error != IM_ACCESS_DENIED && error != IM_LOCKED) return false;
     if (quiet || (wait->once && held_refusal(error))) return false;
     if (!wait->refused++) wait->first = ms_now();
     if (ms_now() - wait->first >= HOLD_BUDGET_MS) return false;
-    Sleep(4);
+    im_thread_sleep_ms(4);
     return ms_now() - wait->first < HOLD_BUDGET_MS; /* a budget that ran out while asleep gets no further try */
 }
 
-static p_result read_handle_ex(HANDLE h, p_wait *wait, size_t most, bool head_only, char **data, size_t *length) {
+static p_result read_handle_ex(im_file *h, p_wait *wait, size_t most, bool head_only, char **data, size_t *length) {
     char *buf = NULL;
     size_t used = 0, cap = 0;
     char part[4096];
-    DWORD got = 0;
+    size_t got = 0;
     p_result r = P_OK;
     for (;;) {
-        DWORD ask = sizeof part;
+        size_t ask = sizeof part;
         if (head_only) {
             if (used >= most) break;
-            if (most - used < ask) ask = (DWORD)(most - used);
+            if (most - used < ask) ask = most - used;
         }
-        if (!ReadFile(h, part, ask, &got, NULL)) {
-            DWORD error = GetLastError();
-            if (error == ERROR_BROKEN_PIPE) break;
-            if (error == ERROR_LOCK_VIOLATION) {
+        im_result error = im_file_read(h, part, ask, &got);
+        if (error != IM_OK) {
+            if (error == IM_LOCKED) {
                 if (passing_win(wait, error)) continue;
                 holds_held++;
                 r = P_HELD;
@@ -186,13 +206,10 @@ const char *plat_read_log_path = NULL;
 unsigned plat_read_delay_ms = 0; /* each read takes this much longer, as over a slow share */
 static void log_read_name_win(const char *path, size_t bytes) {
     plat_read_calls++;
-    if (plat_read_delay_ms) Sleep(plat_read_delay_ms);
+    if (plat_read_delay_ms) im_thread_sleep_ms(plat_read_delay_ms);
     if (!plat_read_log_path) return;
-    wchar_t *wlog = im_wide(plat_read_log_path);
-    if (!wlog) return;
-    HANDLE h = CreateFileW(wlog, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    im_free(wlog);
-    if (h != INVALID_HANDLE_VALUE) {
+    im_file *h = NULL;
+    if (im_file_open(plat_read_log_path, IM_ACCESS_APPEND, SHARE_NAME, IM_OPEN_ALWAYS, 0, &h) == IM_OK) {
         char nb[32];
         size_t pos = 0;
         if (bytes == 0) nb[pos++] = '0';
@@ -204,38 +221,31 @@ static void log_read_name_win(const char *path, size_t bytes) {
             while (rl) nb[pos++] = rev[--rl];
         }
         nb[pos++] = '\t';
-        DWORD wrote = 0;
-        WriteFile(h, nb, (DWORD)pos, &wrote, NULL);
-        WriteFile(h, path, (DWORD)im_length(path), &wrote, NULL);
-        WriteFile(h, "\n", 1, &wrote, NULL);
-        CloseHandle(h);
+        size_t wrote = 0;
+        im_file_write(h, nb, pos, &wrote);
+        im_file_write(h, path, im_length(path), &wrote);
+        im_file_write(h, "\n", 1, &wrote);
+        im_file_close(h);
     }
 }
 #endif
 
 static p_result read_path_win(const char *path, size_t most, bool head_only, char **data, size_t *length) {
-    wchar_t *wide = wide_alloc(path);
-    if (!wide) return P_FAILED;
-    HANDLE file;
-    DWORD error = 0;
+    im_file *file = NULL;
+    im_result error;
     p_wait wait = {.once = call_held()};
-    for (;;) {
-        file = CreateFileW(wide, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
-        if (file != INVALID_HANDLE_VALUE) break;
-        error = GetLastError();
-        if (!passing_win(&wait, error)) break;
-    }
-    im_free(wide);
-    if (file == INVALID_HANDLE_VALUE) {
+    do error = noted(im_file_open(path, IM_ACCESS_READ, SHARE_ALL, IM_OPEN_EXISTING, 0, &file));
+    while (error != IM_OK && passing_win(&wait, error));
+    if (error != IM_OK) {
 #ifdef HELIO_TEST_HOOKS
         log_read_name_win(path, 0);
 #endif
-        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return P_MISSING;
+        if (error == IM_MISSING) return P_MISSING;
         if (held_refusal(error)) return holds_held++, P_HELD;
         return P_FAILED;
     }
     p_result r = read_handle_ex(file, &wait, most, head_only, data, length);
-    CloseHandle(file);
+    im_file_close(file);
 #ifdef HELIO_TEST_HOOKS
     log_read_name_win(path, r == P_OK ? *length : 0);
 #endif
@@ -247,7 +257,7 @@ p_result p_read(const char *path, size_t most, char **data, size_t *length) { re
 p_result p_read_head(const char *path, size_t most, char **data, size_t *length) { return read_path_win(path, most, true, data, length); }
 
 /* A refusal that means another program holds the name (not a permission, which refuses as access denied too). */
-static bool held_refusal(DWORD error) { return error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION; }
+static bool held_refusal(im_result error) { return error == IM_SHARING_VIOLATION || error == IM_LOCKED; }
 
 unsigned long p_holds_held(void) { return holds_held; }
 void p_holds_call(void) { holds_at_call = holds_held; }
@@ -285,21 +295,15 @@ bool plat_die_in_put;
 #endif
 
 bool p_put(const char *path, const char *temp, const char *data, size_t length) {
-    wchar_t *to = wide_alloc(path), *from = wide_alloc(temp);
-    HANDLE file = to && from ? CreateFileW(from, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL) : INVALID_HANDLE_VALUE;
-    bool made = file != INVALID_HANDLE_VALUE, good = made;
-    for (size_t done = 0; good && done < length;) {
-        DWORD wrote = 0, part = length - done > 1u << 20 ? 1u << 20 : (DWORD)(length - done);
-        good = WriteFile(file, data + done, part, &wrote, NULL) && wrote;
-        done += wrote;
-    }
-    if (made) CloseHandle(file);
+    im_file *file = NULL;
+    bool made = noted(im_file_open(temp, IM_ACCESS_WRITE, 0, IM_OPEN_NEW, 0, &file)) == IM_OK;
+    bool good = made && write_all(file, data, length, 1u << 20);
+    im_file_close(file);
 #ifdef HELIO_TEST_HOOKS
-    if (plat_die_in_put) ExitProcess(9);
+    if (plat_die_in_put) im_exit(9);
 #endif
-    good = good && MoveFileExW(from, to, MOVEFILE_REPLACE_EXISTING);
-    if (made && !good) DeleteFileW(from);
-    im_free(to), im_free(from);
+    good = good && noted(im_file_move(temp, path, IM_MOVE_REPLACE)) == IM_OK;
+    if (made && !good) im_file_delete(temp);
     return good;
 }
 #ifdef HELIO_TEST_HOOKS
@@ -307,29 +311,41 @@ void p_test_note_hold(void) { holds_held++; }
 #endif
 
 #ifdef HELIO_TEST_HOOKS
-/* Runs the wait against an operation refused every time with error; returns its tries, sets *ms to their time and
-   *held to whether a hold given up on that error is P_HELD. */
-unsigned long plat_retry_probe(unsigned long error, unsigned long *ms, bool *held) {
-    *held = held_refusal((DWORD)error);
+/* The refusals a test names and reads by Windows' own numbers. */
+static const struct { unsigned long number; im_result reason; } refusals[] = {{2, IM_MISSING}, {5, IM_ACCESS_DENIED}, {32, IM_SHARING_VIOLATION}, {33, IM_LOCKED}};
+
+/* Runs the wait against an operation refused every time with the Windows error number; returns its tries, sets *ms to
+   their time and *held to whether a hold given up on that error is P_HELD. */
+unsigned long plat_retry_probe(unsigned long number, unsigned long *ms, bool *held) {
+    im_result error = IM_FAILED;
+    for (size_t i = 0; i < sizeof refusals / sizeof *refusals; i++)
+        if (refusals[i].number == number) error = refusals[i].reason;
+    *held = held_refusal(error);
     p_wait wait = {0};
     uint64_t start = ms_now();
     unsigned long tries = 0;
     do tries++;
-    while (passing_win(&wait, (DWORD)error));
+    while (passing_win(&wait, error));
     *ms = (unsigned long)(ms_now() - start);
     return tries;
 }
 
 /* What a folder hold met: its last refused error, how many opens were refused, and for how long; given_up when the
    hold failed. */
-static void note_hold(DWORD error, unsigned long refused, const p_wait *wait, bool given_up) {
-    plat_last_hold_error = error, plat_last_hold_tries = refused;
+static void note_hold_number(unsigned long number, unsigned long refused, const p_wait *wait, bool given_up) {
+    plat_last_hold_error = number, plat_last_hold_tries = refused;
     plat_last_hold_ms = wait->refused ? (unsigned long)(ms_now() - wait->first) : 0;
     plat_holds_refused++;
     if (given_up) {
         plat_holds_given_up++;
         plat_given_up_error = plat_last_hold_error, plat_given_up_tries = plat_last_hold_tries, plat_given_up_ms = plat_last_hold_ms;
     }
+}
+static void note_hold(im_result error, unsigned long refused, const p_wait *wait, bool given_up) {
+    unsigned long number = 0x20000u | (unsigned long)error; /* a reason without a number here */
+    for (size_t i = 0; i < sizeof refusals / sizeof *refusals; i++)
+        if (refusals[i].reason == error) number = refusals[i].number;
+    note_hold_number(number, refused, wait, given_up);
 }
 #endif
 static bool wsl_path(const char *path) {
@@ -350,6 +366,21 @@ static bool wsl_path(const char *path) {
 
 static bool is_wsl_unc(const char *path) { return place_is(path, wsl_path, false); }
 
+static bool sync_dir_win(const char *path, bool allow_unc_enosys) {
+#ifdef HELIO_TEST_HOOKS
+    if (plat_fail_flush) return false;
+#endif
+    bool is_wsl = is_wsl_unc(path);
+    im_file *dir = NULL;
+    if (im_file_open(path, IM_ACCESS_WRITE, SHARE_ALL, IM_OPEN_EXISTING, IM_OPEN_FOLDER, &dir) != IM_OK) return false;
+    im_result flushed = im_file_flush(dir);
+    im_file_close(dir);
+    /* WORKAROUND: Windows 9p redirector (\\wsl.localhost\ and \\wsl$\) has no flush for a folder's handle
+       (IM_UNSUPPORTED); local NTFS and non-WSL UNC shares require a strict flush, and opening the folder and the flush
+       of a file's handle remain strict everywhere. */
+    return flushed == IM_OK || (allow_unc_enosys && is_wsl && flushed == IM_UNSUPPORTED);
+}
+
 static bool settle_win_ex(const char *path, bool allow_unc_enosys) {
 #ifdef HELIO_TEST_HOOKS
     if (plat_fail_flush) return false;
@@ -368,42 +399,19 @@ static bool settle_win_ex(const char *path, bool allow_unc_enosys) {
         copy[dlen] = 0;
         dir_utf8 = copy;
     }
-    bool is_wsl = is_wsl_unc(dir_utf8);
-    wchar_t *wide = im_wide(dir_utf8);
+    bool settled = sync_dir_win(dir_utf8, allow_unc_enosys);
     im_free(copy);
-    if (!wide) return false;
-    HANDLE dir = CreateFileW(wide, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
-    im_free(wide);
-    if (dir == INVALID_HANDLE_VALUE) return false;
-    bool ok = FlushFileBuffers(dir) != 0;
-    DWORD err = ok ? 0 : GetLastError();
-    CloseHandle(dir);
-    /* WORKAROUND: Windows 9p redirector (\\wsl.localhost\ and \\wsl$\) does not implement IRP_MJ_FLUSH_BUFFERS on
-       directory handles (returning ERROR_INVALID_FUNCTION/ERROR_NOT_SUPPORTED); local NTFS and non-WSL UNC shares
-       require strict FlushFileBuffers, and CreateFileW open + file-handle FlushFileBuffers remain strict everywhere. */
-    return ok || (allow_unc_enosys && is_wsl && (err == ERROR_INVALID_FUNCTION || err == ERROR_NOT_SUPPORTED));
+    return settled;
 }
 
 static bool settle_win(const char *path) { return settle_win_ex(path, true); }
 
 p_result p_remove(const char *path) {
-    wchar_t *wide = im_wide(path);
-    if (!wide) return P_FAILED;
-    DWORD err = 0;
-    bool deleted = false;
-    for (p_wait wait = {0};;) {
-        if (DeleteFileW(wide)) {
-            deleted = true;
-            break;
-        }
-        err = GetLastError();
-        if (!passing_win(&wait, err)) break;
-    }
-    im_free(wide);
-    if (!deleted) {
-        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return P_MISSING;
-        return P_FAILED;
-    }
+    im_result error;
+    p_wait wait = {0};
+    do error = im_file_delete(path);
+    while (error != IM_OK && passing_win(&wait, error));
+    if (error != IM_OK) return error == IM_MISSING ? P_MISSING : P_FAILED;
     return settle_win(path) ? P_OK : P_FAILED;
 }
 
@@ -412,27 +420,17 @@ p_result p_claim(const char *path, const char *data, size_t length, const char *
 #ifdef HELIO_TEST_HOOKS
     if (plat_fail_sync) return P_FAILED;
 #endif
-    wchar_t *wide = wide_alloc(path);
-    if (!wide) return P_FAILED;
-    HANDLE file = INVALID_HANDLE_VALUE;
-    DWORD error = 0;
-    for (p_wait wait = {0};;) {
-        file = CreateFileW(wide, GENERIC_WRITE | DELETE, FILE_SHARE_READ, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (file != INVALID_HANDLE_VALUE) break;
-        error = GetLastError();
-        if (!passing_win(&wait, error)) break;
-    }
-    if (file == INVALID_HANDLE_VALUE) {
-        im_free(wide);
-        if (error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS) return P_EXISTS;
-        return error == ERROR_PATH_NOT_FOUND || error == ERROR_FILE_NOT_FOUND ? P_MISSING : P_FAILED;
-    }
-    DWORD wrote = 0;
-    bool whole = WriteFile(file, data, (DWORD)length, &wrote, NULL) && wrote == length; /* in one call: nobody sees half */
-    bool flushed = whole && FlushFileBuffers(file);
-    CloseHandle(file);
-    if (!whole) DeleteFileW(wide); /* the name is this call's own */
-    im_free(wide);
+    im_file *file = NULL;
+    im_result error;
+    p_wait wait = {0};
+    do error = noted(im_file_open(path, IM_ACCESS_WRITE | IM_ACCESS_DELETE, IM_SHARE_READ, IM_OPEN_NEW, 0, &file));
+    while (error != IM_OK && passing_win(&wait, error));
+    if (error != IM_OK) return error == IM_EXISTS ? P_EXISTS : error == IM_MISSING ? P_MISSING : P_FAILED;
+    size_t wrote = 0;
+    bool whole = im_file_write(file, data, length, &wrote) == IM_OK && wrote == length; /* in one call: nobody sees half */
+    bool flushed = whole && im_file_flush(file) == IM_OK;
+    im_file_close(file);
+    if (!whole) im_file_delete(path); /* the name is this call's own */
     if (!whole) return P_FAILED;
 #ifdef HELIO_TEST_HOOKS
     if (plat_fail_write_flush) return P_UNFLUSHED;
@@ -449,22 +447,17 @@ p_result p_create_excl(const char *path, const char *data, size_t length) {
         size_t plen = im_length(path);
         size_t slash = plen;
         while (slash > 0 && path[slash - 1] != '/' && path[slash - 1] != '\\') slash--;
-        wchar_t *wpath = im_wide(path);
-        if (!wpath) return P_FAILED;
         /* 1. Write and flush complete payload to a short same-directory .part temp file
               (keeps temp well under MAX_PATH even for maximum-length session filenames). */
-        wchar_t *wtemp = NULL;
-        HANDLE tf = INVALID_HANDLE_VALUE;
+        char *temp = NULL;
+        im_file *tf = NULL;
         for (int attempt = 0; attempt < 32; attempt++) {
             uint64_t h = (uint64_t)(uintptr_t)&tf ^ p_tick() ^ ((++excl_seq + (uint64_t)attempt) * 2654435761u);
             h ^= h >> 33;
             h *= 0xff51afd7ed558ccdULL;
             h ^= h >> 33;
-            char *temp = im_alloc(slash + 24);
-            if (!temp) {
-                im_free(wpath);
-                return P_FAILED;
-            }
+            temp = im_alloc(slash + 24);
+            if (!temp) return P_FAILED;
             size_t p = 0;
             for (size_t i = 0; i < slash; i++) temp[p++] = path[i];
             temp[p++] = '.', temp[p++] = 'e', temp[p++] = 'x';
@@ -472,91 +465,53 @@ p_result p_create_excl(const char *path, const char *data, size_t length) {
             for (int k = 7; k >= 0; k--) temp[p++] = hx[(h >> (k * 4)) & 0xf];
             const char *psfx = ".part";
             for (size_t i = 0; i <= 5; i++) temp[p++] = psfx[i];
-            wtemp = im_wide(temp);
+            im_result error = im_file_open(temp, IM_ACCESS_WRITE, 0, IM_OPEN_NEW, 0, &tf);
+            if (error == IM_OK) break;
             im_free(temp);
-            if (!wtemp) {
-                im_free(wpath);
-                return P_FAILED;
-            }
-            tf = CreateFileW(wtemp, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
-            if (tf != INVALID_HANDLE_VALUE) break;
-            DWORD err = GetLastError();
-            im_free(wtemp);
-            wtemp = NULL;
-            if (err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS) continue;
-            im_free(wpath);
-            return (err == ERROR_PATH_NOT_FOUND || err == ERROR_FILE_NOT_FOUND) ? P_MISSING : P_FAILED;
+            temp = NULL;
+            if (error == IM_EXISTS) continue;
+            return error == IM_MISSING ? P_MISSING : P_FAILED;
         }
-        if (tf == INVALID_HANDLE_VALUE) {
-            im_free(wpath);
-            return P_FAILED;
-        }
-        const char *at = data;
-        bool good = true;
-        for (size_t left = length; good && left;) {
-            DWORD part = left > 0x100000 ? 0x100000 : (DWORD)left, wrote = 0;
-            good = WriteFile(tf, at, part, &wrote, NULL) && wrote;
-            at += wrote, left -= wrote;
-        }
-        good = good && FlushFileBuffers(tf);
-        CloseHandle(tf);
+        if (!tf) return P_FAILED;
+        bool good = write_all(tf, data, length, 1u << 20) && im_file_flush(tf) == IM_OK;
+        im_file_close(tf);
         if (!good) {
-            DeleteFileW(wtemp);
-            im_free(wtemp), im_free(wpath);
+            im_file_delete(temp);
+            im_free(temp);
             return P_FAILED;
         }
         /* 2. Atomically publish complete flushed temp without replacing an existing destination
-              (same non-replacing MoveFileExW semantics as ImpossibleSDK im_write(replace=false)). */
+              (the same move as the SDK's im_write(replace=false)). */
         p_result res = P_FAILED;
         for (p_wait wait = {0};;) {
-            if (MoveFileExW(wtemp, wpath, MOVEFILE_WRITE_THROUGH)) {
-                res = P_OK;
-                break;
-            }
-            DWORD merr = GetLastError();
-            if (merr == ERROR_ALREADY_EXISTS || merr == ERROR_FILE_EXISTS ||
-                GetFileAttributesW(wpath) != INVALID_FILE_ATTRIBUTES) {
-                res = P_EXISTS;
-                break;
-            }
-            if (merr == ERROR_PATH_NOT_FOUND || merr == ERROR_FILE_NOT_FOUND) {
-                res = P_MISSING;
-                break;
-            }
-            if (!passing_win(&wait, merr)) {
-                res = P_FAILED;
-                break;
-            }
+            im_result error = im_file_move(temp, path, IM_MOVE_THROUGH);
+            uint32_t kind;
+            if (error == IM_OK) res = P_OK;
+            else if (error == IM_EXISTS || im_file_look(path, &kind) == IM_OK) res = P_EXISTS;
+            else if (error == IM_MISSING) res = P_MISSING;
+            else if (passing_win(&wait, error)) continue;
+            break;
         }
         if (res != P_OK) {
-            DeleteFileW(wtemp);
-            im_free(wtemp), im_free(wpath);
+            im_file_delete(temp);
+            im_free(temp);
             return res;
         }
-        im_free(wtemp), im_free(wpath);
+        im_free(temp);
 #ifdef HELIO_TEST_HOOKS
         if (plat_fail_write_flush) return P_UNFLUSHED;
 #endif
         return settle_win(path) ? P_OK : P_UNFLUSHED;
     }
-    wchar_t *wide = im_wide(path);
-    if (!wide) return P_FAILED;
-    HANDLE file = CreateFileW(wide, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_NEW, 0, NULL);
-    DWORD err = file == INVALID_HANDLE_VALUE ? GetLastError() : 0;
-    if (file == INVALID_HANDLE_VALUE) {
-        im_free(wide);
-        if (err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS) return P_EXISTS;
-        if (err == ERROR_PATH_NOT_FOUND || err == ERROR_FILE_NOT_FOUND) return P_MISSING;
-        return P_FAILED;
-    }
-    bool good = FlushFileBuffers(file) != 0;
-    CloseHandle(file);
+    im_file *file = NULL;
+    im_result error = im_file_open(path, IM_ACCESS_WRITE, IM_SHARE_READ, IM_OPEN_NEW, 0, &file);
+    if (error != IM_OK) return error == IM_EXISTS ? P_EXISTS : error == IM_MISSING ? P_MISSING : P_FAILED;
+    bool good = im_file_flush(file) == IM_OK;
+    im_file_close(file);
     if (!good) {
-        DeleteFileW(wide);
-        im_free(wide);
+        im_file_delete(path);
         return P_FAILED;
     }
-    im_free(wide);
 #ifdef HELIO_TEST_HOOKS
     if (plat_fail_write_flush) return P_UNFLUSHED;
 #endif
@@ -564,177 +519,85 @@ p_result p_create_excl(const char *path, const char *data, size_t length) {
 }
 
 p_result p_file_mtime(const char *path, uint64_t *mtime_us) {
-    wchar_t *wide = im_wide(path);
-    if (!wide) return P_FAILED;
-    WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileW(wide, &fd);
-    DWORD err = h == INVALID_HANDLE_VALUE ? GetLastError() : 0;
-    im_free(wide);
-    if (h == INVALID_HANDLE_VALUE) {
-        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return P_MISSING;
-        return P_FAILED;
-    }
-    FindClose(h);
-    uint64_t ticks = ((uint64_t)fd.ftLastWriteTime.dwHighDateTime << 32) | (uint64_t)fd.ftLastWriteTime.dwLowDateTime;
-    uint64_t us = ticks / 10ull;
-    if (us < 11644473600000000ull) return P_FAILED;
-    *mtime_us = us - 11644473600000000ull;
+    uint64_t us;
+    im_result error = im_file_modified(path, &us);
+    if (error != IM_OK) return error == IM_MISSING ? P_MISSING : P_FAILED;
+    if (!us) return P_FAILED; /* before 1970 */
+    *mtime_us = us;
     return P_OK;
 }
 
 p_result p_claim_remove(const char *path, const char *unique, uint64_t min_us, uint64_t max_us) {
-    im_text temp_t = {0};
-    im_add(&temp_t, path), im_add(&temp_t, "."), im_add(&temp_t, unique), im_add(&temp_t, ".rm.part");
-    wchar_t *from = im_wide(path);
-    wchar_t *to = temp_t.failed ? NULL : im_wide(temp_t.data);
-    im_text_free(&temp_t);
-    if (!from || !to) {
-        im_free(from), im_free(to);
-        return P_FAILED;
-    }
-    DWORD err = 0;
-    bool moved = false;
+    im_text to = {0};
+    im_add(&to, path), im_add(&to, "."), im_add(&to, unique), im_add(&to, ".rm.part");
+    if (to.failed) return im_text_free(&to), P_FAILED;
+    im_result error;
     uint64_t wall_start = p_now();
     for (p_wait wait = {0};;) {
-        /* Refuse before the first MoveFileExW and before every retry if wall-clock time left [min_us, max_us)
+        /* Refuse before the first move and before every retry if wall-clock time left [min_us, max_us)
            (e.g. machine sleep across UTC midnight, lease expiry, or backward clock step across midnight). */
         if (min_us || max_us) {
             uint64_t now = p_now();
-            if ((min_us && now < min_us) || (max_us && now >= max_us)) {
-                im_free(from), im_free(to);
-                return P_EXPIRED;
-            }
+            if ((min_us && now < min_us) || (max_us && now >= max_us)) return im_text_free(&to), P_EXPIRED;
         }
-        if (MoveFileExW(from, to, MOVEFILE_WRITE_THROUGH)) {
-            moved = true;
-            break;
-        }
-        err = GetLastError();
-        if (!passing_win(&wait, err)) break;
+        error = im_file_move(path, to.data, IM_MOVE_THROUGH);
+        if (error == IM_OK || !passing_win(&wait, error)) break;
         uint64_t wall_now = p_now();
         if (wall_now > wall_start && wall_now - wall_start >= 2000000ull) break;
     }
-    im_free(from);
-    if (!moved) {
-        im_free(to);
-        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return P_MISSING;
-        return P_FAILED;
-    }
-    bool deleted = false;
-    for (p_wait wait = {0};;) {
-        if (DeleteFileW(to)) {
-            deleted = true;
-            break;
-        }
-        err = GetLastError();
-        if (!passing_win(&wait, err)) break;
-    }
-    im_free(to);
-    if (!deleted && err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) return P_FAILED;
+    if (error != IM_OK) return im_text_free(&to), error == IM_MISSING ? P_MISSING : P_FAILED;
+    p_wait wait = {0};
+    do error = im_file_delete(to.data);
+    while (error != IM_OK && passing_win(&wait, error));
+    im_text_free(&to);
+    if (error != IM_OK && error != IM_MISSING) return P_FAILED;
     return settle_win(path) ? P_OK : P_FAILED;
 }
 
 p_result p_move_excl(const char *from, const char *to) {
-    wchar_t *wf = im_wide(from);
-    wchar_t *wt = im_wide(to);
-    if (!wf || !wt) {
-        im_free(wf), im_free(wt);
-        return P_FAILED;
-    }
-    DWORD err = 0;
-    bool moved = false;
-    for (p_wait wait = {0};;) {
-        if (MoveFileExW(wf, wt, MOVEFILE_WRITE_THROUGH)) {
-            moved = true;
-            break;
-        }
-        err = GetLastError();
-        if (!passing_win(&wait, err)) break;
-    }
-    im_free(wf), im_free(wt);
-    if (!moved) {
-        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return P_MISSING;
-        if (err == ERROR_ALREADY_EXISTS || err == ERROR_FILE_EXISTS) return P_EXISTS;
-        return P_FAILED;
-    }
+    im_result error;
+    p_wait wait = {0};
+    do error = im_file_move(from, to, IM_MOVE_THROUGH);
+    while (error != IM_OK && passing_win(&wait, error));
+    if (error != IM_OK) return error == IM_MISSING ? P_MISSING : error == IM_EXISTS ? P_EXISTS : P_FAILED;
 #ifdef HELIO_TEST_HOOKS
     if (plat_fail_write_flush) return P_UNFLUSHED;
 #endif
     return settle_win(to) ? P_OK : P_UNFLUSHED;
 }
 
-static bool sync_dir_win(const char *path, bool allow_unc_enosys) {
-#ifdef HELIO_TEST_HOOKS
-    if (plat_fail_flush) return false;
-#endif
-    bool is_wsl = is_wsl_unc(path);
-    wchar_t *wide = im_wide(path);
-    if (!wide) return false;
-    HANDLE dir = CreateFileW(wide, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
-    im_free(wide);
-    if (dir == INVALID_HANDLE_VALUE) return false;
-    bool ok = FlushFileBuffers(dir) != 0;
-    DWORD err = ok ? 0 : GetLastError();
-    CloseHandle(dir);
-    return ok || (allow_unc_enosys && is_wsl && (err == ERROR_INVALID_FUNCTION || err == ERROR_NOT_SUPPORTED));
-}
-
 p_result p_sync(const char *path) {
 #ifdef HELIO_TEST_HOOKS
     if (plat_fail_flush || plat_fail_sync) return P_FAILED;
 #endif
-    wchar_t *wide = im_wide(path);
-    if (!wide) return P_FAILED;
-    HANDLE file = CreateFileW(wide, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
-    DWORD open_err = file == INVALID_HANDLE_VALUE ? GetLastError() : 0;
-    im_free(wide);
-    if (file == INVALID_HANDLE_VALUE) {
-        if (open_err == ERROR_FILE_NOT_FOUND || open_err == ERROR_PATH_NOT_FOUND) return P_MISSING;
-        return P_FAILED;
-    }
-    bool ok = FlushFileBuffers(file) != 0;
-    CloseHandle(file);
+    im_file *file = NULL;
+    im_result error = im_file_open(path, IM_ACCESS_WRITE, SHARE_ALL, IM_OPEN_EXISTING, 0, &file);
+    if (error != IM_OK) return error == IM_MISSING ? P_MISSING : P_FAILED;
+    bool ok = im_file_flush(file) == IM_OK;
+    im_file_close(file);
     return ok && settle_win(path) ? P_OK : P_FAILED;
 }
 
 p_result p_folder(const char *path) {
     p_result r = from(im_make_folder(path));
     if (r != P_OK) return r;
-    wchar_t *wide = im_wide(path);
-    if (!wide) return P_FAILED;
-    DWORD attrs = GetFileAttributesW(wide);
-    im_free(wide);
-    if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY) || (attrs & FILE_ATTRIBUTE_REPARSE_POINT))
-        return P_FAILED;
+    uint32_t kind;
+    if (im_file_look(path, &kind) != IM_OK || kind != IM_FILE_FOLDER) return P_FAILED;
     /* Flush parent and new directories strictly on local NTFS and non-WSL UNC shares; on WSL 9p shares
        (\\wsl.localhost\ and \\wsl$\), settle_win_ex and sync_dir_win allow ENOSYS on directory handles only. */
     return settle_win_ex(path, true) && sync_dir_win(path, true) ? P_OK : P_FAILED;
 }
 
 p_result p_real_dir(const char *path) {
-    wchar_t *wide = wide_alloc(path);
-    if (!wide) return P_FAILED;
-    DWORD attrs = GetFileAttributesW(wide);
-    DWORD err = attrs == INVALID_FILE_ATTRIBUTES ? GetLastError() : 0;
-    im_free(wide);
-    if (attrs == INVALID_FILE_ATTRIBUTES) return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND ? P_MISSING : P_FAILED;
-    return (attrs & FILE_ATTRIBUTE_DIRECTORY) && !(attrs & FILE_ATTRIBUTE_REPARSE_POINT) ? P_OK : P_FAILED;
+    uint32_t kind;
+    im_result error = noted(im_file_look(path, &kind));
+    if (error != IM_OK) return error == IM_MISSING ? P_MISSING : P_FAILED;
+    return kind == IM_FILE_FOLDER ? P_OK : P_FAILED;
 }
 
 p_result p_cwd(char **path_out) {
     *path_out = NULL;
-    DWORD need = GetCurrentDirectoryW(0, NULL);
-    if (!need) return P_FAILED;
-    wchar_t *wide = p_alloc((size_t)need * sizeof *wide);
-    if (!wide) return P_FAILED;
-    DWORD got = GetCurrentDirectoryW(need, wide);
-    if (!got || got >= need) {
-        p_free(wide);
-        return P_FAILED;
-    }
-    *path_out = utf8_alloc(wide);
-    p_free(wide);
-    return *path_out ? P_OK : P_FAILED;
+    return !planted_oom() && noted(im_current_folder(path_out)) == IM_OK ? P_OK : P_FAILED;
 }
 p_result p_input(size_t most, char **data, size_t *length) { return from(im_read_input(most, data, length)); }
 uint64_t p_now(void) {
@@ -750,92 +613,51 @@ uint64_t p_now(void) {
 bool p_print(const char *text) { return im_print(text); }
 
 uint64_t p_tick(void) {
-    LARGE_INTEGER count;
-    QueryPerformanceCounter(&count);
     void *here = im_alloc(16); /* the heap's address differs between programs */
-    uint64_t mixed = (uint64_t)count.QuadPart * 0x9E3779B97F4A7C15ull ^ (uintptr_t)here >> 4;
+    uint64_t mixed = (uint64_t)im_clock_monotonic_ns() * 0x9E3779B97F4A7C15ull ^ (uintptr_t)here >> 4;
     im_free(here);
     return mixed;
 }
 
 uint64_t p_ms(void) { return ms_now(); }
-void p_sleep(unsigned ms) { Sleep(ms); }
+void p_sleep(unsigned ms) { im_thread_sleep_ms(ms); }
 
 p_result p_list_files(const char *path, bool (*each)(void *user, const char *name, uint64_t mtime_us, uint64_t size), void *user) {
-    im_text pattern = {0};
-    im_add(&pattern, path), im_add(&pattern, "\\*");
-    if (pattern.failed) {
-        oom_seen = true;
-        im_text_free(&pattern);
-        return P_FAILED;
-    }
-    wchar_t *wide = wide_alloc(pattern.data);
-    im_text_free(&pattern);
-    if (!wide) return P_FAILED;
-    WIN32_FIND_DATAW found;
-    HANDLE search = INVALID_HANDLE_VALUE;
-    DWORD err = 0;
+    im_listing *listing = NULL;
+    im_result error;
     p_wait wait = {.once = call_held()};
-    for (;;) {
-        search = FindFirstFileW(wide, &found);
-        if (search != INVALID_HANDLE_VALUE) break;
-        err = GetLastError();
-        if (!passing_win(&wait, err)) break;
-    }
-    im_free(wide);
-    if (search == INVALID_HANDLE_VALUE) {
-        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return P_MISSING;
-        if (held_refusal(err)) return holds_held++, P_HELD;
+    do error = noted(im_listing_open(path, &listing));
+    while (error != IM_OK && passing_win(&wait, error));
+    if (error != IM_OK) {
+        if (error == IM_MISSING) return P_MISSING;
+        if (held_refusal(error)) return holds_held++, P_HELD;
         return P_FAILED;
     }
 #ifdef HELIO_TEST_HOOKS
     plat_list_calls++;
     if (plat_fail_list_after && plat_list_calls == plat_fail_list_after) {
-        FindClose(search);
+        im_listing_close(listing);
         return P_FAILED;
     }
 #endif
     p_result result = P_OK;
-    bool more = true;
-    while (more) {
-        const wchar_t *n = found.cFileName;
-        if (!(n[0] == L'.' && (!n[1] || (n[1] == L'.' && !n[2])))) {
-            char *name = utf8_alloc(n);
-            if (!name) {
-                result = P_FAILED;
-                break;
-            }
-            uint64_t ticks = ((uint64_t)found.ftLastWriteTime.dwHighDateTime << 32) | (uint64_t)found.ftLastWriteTime.dwLowDateTime;
-            uint64_t us = ticks / 10ull;
-            uint64_t mtime_us = us >= 11644473600000000ull ? us - 11644473600000000ull : 0;
-#ifdef HELIO_TEST_HOOKS
-            plat_list_entries++;
-            if (plat_now_override && plat_list_step) plat_now_override += plat_list_step;
-#endif
-            bool keep = each(user, name, mtime_us, (uint64_t)found.nFileSizeHigh << 32 | found.nFileSizeLow);
-            im_free(name);
-            if (!keep) break;
-        }
-        for (;;) {
-            if (FindNextFileW(search, &found)) break;
-            DWORD nerr = GetLastError();
-            if (nerr == ERROR_NO_MORE_FILES) {
-                more = false;
-                break;
-            }
-            if (passing_win(&wait, nerr)) continue;
-            if (held_refusal(nerr)) {
-                holds_held++;
-                result = P_HELD;
-            } else {
-                result = P_FAILED;
-            }
-            more = false;
+    for (;;) {
+        im_entry entry;
+        do error = noted(im_listing_next(listing, &entry));
+        while (error != IM_OK && passing_win(&wait, error));
+        if (error == IM_END) break;
+        if (error == IM_INVALID) continue; /* no spelling in UTF-8, so no name of ours: every name of the store is ASCII */
+        if (error != IM_OK) {
+            result = held_refusal(error) ? (holds_held++, P_HELD) : P_FAILED;
             break;
         }
-        if (!more) break;
+#ifdef HELIO_TEST_HOOKS
+        plat_list_entries++;
+        if (plat_now_override && plat_list_step) plat_now_override += plat_list_step;
+#endif
+        if (!each(user, entry.name, entry.modified_us, entry.size)) break;
     }
-    FindClose(search);
+    im_listing_close(listing);
     return result;
 }
 
@@ -854,79 +676,19 @@ p_result p_list_times(const char *path, bool (*each)(void *user, const char *nam
     return p_list_files(path, without_size, &(times_only){each, user});
 }
 
+typedef struct {
+    bool (*each)(void *user, const char *name);
+    void *user;
+} names_only;
+
+static bool without_details(void *user, const char *name, uint64_t mtime_us, uint64_t size) {
+    const names_only *n = user;
+    (void)mtime_us, (void)size;
+    return n->each(n->user, name);
+}
+
 p_result p_list(const char *path, bool (*each)(void *user, const char *name), void *user) {
-    im_text pattern = {0};
-    im_add(&pattern, path), im_add(&pattern, "\\*");
-    if (pattern.failed) {
-        oom_seen = true;
-        im_text_free(&pattern);
-        return P_FAILED;
-    }
-    wchar_t *wide = wide_alloc(pattern.data);
-    im_text_free(&pattern);
-    if (!wide) return P_FAILED;
-    WIN32_FIND_DATAW found;
-    HANDLE search = INVALID_HANDLE_VALUE;
-    DWORD err = 0;
-    p_wait wait = {.once = call_held()};
-    for (;;) {
-        search = FindFirstFileW(wide, &found);
-        if (search != INVALID_HANDLE_VALUE) break;
-        err = GetLastError();
-        if (!passing_win(&wait, err)) break;
-    }
-    im_free(wide);
-    if (search == INVALID_HANDLE_VALUE) {
-        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return P_MISSING;
-        if (held_refusal(err)) return holds_held++, P_HELD;
-        return P_FAILED;
-    }
-#ifdef HELIO_TEST_HOOKS
-    plat_list_calls++;
-    if (plat_fail_list_after && plat_list_calls == plat_fail_list_after) {
-        FindClose(search);
-        return P_FAILED;
-    }
-#endif
-    p_result result = P_OK;
-    bool more = true;
-    while (more) {
-        const wchar_t *n = found.cFileName;
-        if (!(n[0] == L'.' && (!n[1] || (n[1] == L'.' && !n[2])))) {
-            char *name = utf8_alloc(n);
-            if (!name) {
-                result = P_FAILED;
-                break;
-            }
-#ifdef HELIO_TEST_HOOKS
-            plat_list_entries++;
-            if (plat_now_override && plat_list_step) plat_now_override += plat_list_step;
-#endif
-            more = each(user, name);
-            im_free(name);
-            if (!more) break;
-        }
-        for (;;) {
-            if (FindNextFileW(search, &found)) break;
-            DWORD nerr = GetLastError();
-            if (nerr == ERROR_NO_MORE_FILES) {
-                more = false;
-                break;
-            }
-            if (passing_win(&wait, nerr)) continue;
-            if (held_refusal(nerr)) {
-                holds_held++;
-                result = P_HELD;
-            } else {
-                result = P_FAILED;
-            }
-            more = false;
-            break;
-        }
-        if (!more) break;
-    }
-    FindClose(search);
-    return result;
+    return p_list_files(path, without_details, &(names_only){each, user});
 }
 
 p_result p_env_checked(const char *name, char **value_out) {
@@ -938,27 +700,9 @@ p_result p_env_checked(const char *name, char **value_out) {
         if (!*a && !*b) return P_FAILED;
     }
 #endif
-    wchar_t *wide = wide_alloc(name);
-    if (!wide) return P_FAILED;
-    DWORD need = GetEnvironmentVariableW(wide, NULL, 0);
-    if (!need) {
-        DWORD err = GetLastError();
-        im_free(wide);
-        return err == ERROR_ENVVAR_NOT_FOUND ? P_MISSING : P_FAILED;
-    }
-    wchar_t *text = p_alloc((size_t)need * sizeof *text);
-    if (!text) {
-        im_free(wide);
-        return P_FAILED;
-    }
-    p_result r = P_FAILED;
-    if (GetEnvironmentVariableW(wide, text, need) < need) {
-        *value_out = utf8_alloc(text);
-        if (*value_out) r = P_OK;
-    }
-    p_free(text);
-    im_free(wide);
-    return r;
+    if (planted_oom()) return P_FAILED;
+    im_result error = noted(im_environment(name, value_out));
+    return error == IM_OK ? P_OK : error == IM_MISSING ? P_MISSING : P_FAILED;
 }
 
 char *p_env(const char *name) {
@@ -966,28 +710,24 @@ char *p_env(const char *name) {
     return p_env_checked(name, &value) == P_OK ? value : NULL;
 }
 
-bool p_error(const char *text) {
-    HANDLE out = GetStdHandle(STD_ERROR_HANDLE);
-    DWORD done;
-    return out && out != INVALID_HANDLE_VALUE && WriteFile(out, text, (DWORD)im_length(text), &done, NULL);
-}
+bool p_error(const char *text) { return im_print_error(text); }
 
 /* A folder held by handles on each folder of its path from the root. Each is opened as itself (never through a
-   reparse point) and without FILE_SHARE_DELETE, so on NTFS none can be renamed or removed while held, and each
+   reparse point) and without sharing its deletion, so on NTFS none can be renamed or removed while held, and each
    is refused when it is a reparse point. Names inside are then reached through that unchangeable path; a file is
    opened as itself too and refused when it is a reparse point. Over \\wsl.localhost a Linux symlink is a reparse
    point Windows cannot traverse, so it is refused the same way. */
 struct p_dir {
     char *path;
-    HANDLE *held;
+    im_file **held;
     int count;
     int cap;
 };
 
-static bool p_dir_add_handle(p_dir *dir, HANDLE h) {
+static bool p_dir_add_handle(p_dir *dir, im_file *h) {
     if (dir->count == dir->cap) {
         int next = dir->cap ? dir->cap * 2 : 8;
-        HANDLE *grown = p_alloc((size_t)next * sizeof(*grown));
+        im_file **grown = p_alloc((size_t)next * sizeof(*grown));
         if (!grown) return false;
         for (int i = 0; i < dir->count; i++) grown[i] = dir->held[i];
         p_free(dir->held);
@@ -998,108 +738,61 @@ static bool p_dir_add_handle(p_dir *dir, HANDLE h) {
     return true;
 }
 
-/* Holds an ancestor directory (or ancestor junction) without FILE_SHARE_DELETE so it cannot be renamed, deleted,
+/* Holds an ancestor directory (or ancestor junction) without sharing its deletion so it cannot be renamed, deleted,
    or retargeted while child reads resolve through its path. */
-static p_result hold_ancestor(const char *path, HANDLE *out) {
-    wchar_t *wide = wide_alloc(path);
-    if (!wide) return P_FAILED;
-    HANDLE h = INVALID_HANDLE_VALUE;
-    DWORD err = 0;
+static p_result hold_ancestor(const char *path, im_file **out) {
+    im_file *h = NULL;
+    im_result error;
     p_wait wait = {.once = call_held()};
-    for (;;) {
-        h = CreateFileW(wide, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
-                        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-        if (h != INVALID_HANDLE_VALUE) break;
-        err = GetLastError();
-        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) break;
-        if (!passing_win(&wait, err)) break;
+    do error = noted(im_file_open(path, IM_ACCESS_HOLD, SHARE_NAME, IM_OPEN_EXISTING, ITSELF, &h));
+    while (error != IM_OK && passing_win(&wait, error));
+    if (error == IM_MISSING) return P_MISSING;
+    uint32_t kind = 0;
+    if (error == IM_OK) {
+        do error = noted(im_file_look(path, &kind));
+        while (error != IM_OK && passing_win(&wait, error));
     }
-    if (h == INVALID_HANDLE_VALUE) {
-        im_free(wide);
-        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return P_MISSING;
-        if (held_refusal(err)) return holds_held++, P_HELD;
-        return P_FAILED;
-    }
-    DWORD attrs = INVALID_FILE_ATTRIBUTES;
-    DWORD aerr = 0;
-    for (;;) {
-        attrs = GetFileAttributesW(wide);
-        if (attrs != INVALID_FILE_ATTRIBUTES) break;
-        aerr = GetLastError();
-        if (!passing_win(&wait, aerr)) break;
-    }
-    im_free(wide);
-    if (attrs == INVALID_FILE_ATTRIBUTES) {
-        CloseHandle(h);
-        if (held_refusal(aerr)) return holds_held++, P_HELD;
-        return P_FAILED;
-    }
-    if (!(attrs & FILE_ATTRIBUTE_DIRECTORY) || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
-        CloseHandle(h);
-        return P_FAILED;
-    }
-    *out = h;
-    return P_OK;
+    if (error == IM_OK && kind == IM_FILE_FOLDER) return *out = h, P_OK;
+    im_file_close(h);
+    if (held_refusal(error)) return holds_held++, P_HELD;
+    return P_FAILED;
 }
 
-static p_result hold_folder(const char *path, HANDLE *out) {
-    wchar_t *wide = wide_alloc(path);
-    if (!wide) return P_FAILED;
-    HANDLE h = INVALID_HANDLE_VALUE;
-    DWORD err = 0;
+static p_result hold_folder(const char *path, im_file **out) {
+    im_file *h = NULL;
+    im_result error;
     p_wait wait = {.once = call_held()};
     unsigned long refused = 0;
-    DWORD refusal = 0; /* the last error that refused the hold, kept when the folder then goes missing */
+    im_result refusal = IM_OK; /* the last reason that refused the hold, kept when the folder then goes missing */
     for (;;) {
-        h = CreateFileW(wide, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
-                        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-        if (h != INVALID_HANDLE_VALUE) break;
-        err = GetLastError();
-        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) break;
-        refused++, refusal = err;
-        if (!passing_win(&wait, err)) break;
+        error = noted(im_file_open(path, IM_ACCESS_LIST | IM_ACCESS_ATTRIBUTES, SHARE_NAME, IM_OPEN_EXISTING, ITSELF, &h));
+        if (error == IM_OK || error == IM_MISSING) break;
+        refused++, refusal = error;
+        if (!passing_win(&wait, error)) break;
     }
 #ifdef HELIO_TEST_HOOKS
-    if (refused) note_hold(refusal, refused, &wait, h == INVALID_HANDLE_VALUE); /* refused, then held, gone or given up */
+    if (refused) note_hold(refusal, refused, &wait, error != IM_OK); /* refused, then held, gone or given up */
 #endif
     (void)refused, (void)refusal;
-    if (h == INVALID_HANDLE_VALUE) {
-        im_free(wide);
-        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return P_MISSING;
-        if (held_refusal(err)) return holds_held++, P_HELD; /* the wait ran out on another program's hold */
-        return P_FAILED;
-    }
-    DWORD attrs = INVALID_FILE_ATTRIBUTES;
-    DWORD aerr = 0;
-    for (;;) {
-        attrs = GetFileAttributesW(wide); /* the held folder: its name cannot change while h is open */
-        if (attrs != INVALID_FILE_ATTRIBUTES) break;
-        aerr = GetLastError();
-        if (!passing_win(&wait, aerr)) break;
-    }
-    im_free(wide);
-    if (attrs == INVALID_FILE_ATTRIBUTES) {
+    if (error == IM_MISSING) return P_MISSING;
+    if (held_refusal(error)) return holds_held++, P_HELD; /* the wait ran out on another program's hold */
+    if (error != IM_OK) return P_FAILED;
+    uint32_t kind = 0;
+    do error = noted(im_file_look(path, &kind)); /* the held folder: its name cannot change while h is open */
+    while (error != IM_OK && passing_win(&wait, error));
+    if (error == IM_OK && kind == IM_FILE_FOLDER) return *out = h, P_OK;
 #ifdef HELIO_TEST_HOOKS
-        note_hold(aerr, refused + 1, &wait, true);
+    if (error != IM_OK) note_hold(error, refused + 1, &wait, true);
+    else note_hold_number(0x10000u | kind, refused + 1, &wait, true);
 #endif
-        CloseHandle(h);
-        if (held_refusal(aerr)) return holds_held++, P_HELD;
-        return P_FAILED;
-    }
-    if (!(attrs & FILE_ATTRIBUTE_DIRECTORY) || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
-#ifdef HELIO_TEST_HOOKS
-        note_hold(0x10000u | (attrs & 0xffffu), refused + 1, &wait, true);
-#endif
-        CloseHandle(h);
-        return P_FAILED;
-    }
-    *out = h;
-    return P_OK;
+    im_file_close(h);
+    if (held_refusal(error)) return holds_held++, P_HELD;
+    return P_FAILED;
 }
 
 void p_dir_close(p_dir *dir) {
     if (!dir) return;
-    for (int i = dir->count; i-- > 0;) CloseHandle(dir->held[i]);
+    for (int i = dir->count; i-- > 0;) im_file_close(dir->held[i]);
     p_free(dir->held);
     im_free(dir->path);
     im_free(dir);
@@ -1129,10 +822,10 @@ p_result p_dir_open(const char *root, const char *rel, p_dir **out) {
             r = P_FAILED;
             break;
         }
-        HANDLE h = INVALID_HANDLE_VALUE;
+        im_file *h = NULL;
         r = hold_folder(path.data, &h);
         if (r == P_OK && !p_dir_add_handle(dir, h)) {
-            CloseHandle(h);
+            im_file_close(h);
             r = P_FAILED;
         }
         p += n;
@@ -1240,14 +933,8 @@ p_result p_dir_open_root(const char *folder, p_dir **out) {
                 break;
             }
             /* Refuse popping across a reparse point/junction so ".." cannot escape through a link. */
-            wchar_t *wchk = wide_alloc(norm.data);
-            if (!wchk) {
-                nr = P_FAILED;
-                break;
-            }
-            DWORD attrs = GetFileAttributesW(wchk);
-            im_free(wchk);
-            if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            uint32_t kind;
+            if (noted(im_file_look(norm.data, &kind)) != IM_OK || (kind & IM_FILE_LINK)) {
                 nr = P_FAILED;
                 break;
             }
@@ -1275,7 +962,7 @@ p_result p_dir_open_root(const char *folder, p_dir **out) {
         p_dir_close(dir);
         return nr;
     }
-    /* Hold every ancestor component above the final folder without FILE_SHARE_DELETE so no ancestor junction
+    /* Hold every ancestor component above the final folder without sharing its deletion so no ancestor junction
        or directory can be renamed or retargeted while child reads resolve through dir->path. */
     im_text prefix = {0};
     im_add_bytes(&prefix, norm.data, rlen);
@@ -1296,26 +983,29 @@ p_result p_dir_open_root(const char *folder, p_dir **out) {
             r = P_FAILED;
             break;
         }
-        HANDLE h = INVALID_HANDLE_VALUE;
+        im_file *h = NULL;
         if (*after) {
-            /* Ancestor component: hold without FILE_SHARE_DELETE (allow ancestor junctions, just pin them). */
+            /* Ancestor component: hold without sharing its deletion (allow ancestor junctions, just pin them). */
             r = hold_ancestor(prefix.data, &h);
         } else {
             /* Final target folder: hold AND refuse reparse points / junctions. */
+#ifdef HELIO_TEST_HOOKS
+            if (plat_pause) plat_pause("ancestors-held");
+#endif
             r = hold_folder(prefix.data, &h);
         }
         if (r == P_OK && !p_dir_add_handle(dir, h)) {
-            CloseHandle(h);
+            im_file_close(h);
             r = P_FAILED;
         }
         p = after;
     }
     /* Handle opening a bare drive/share root itself. */
     if (r == P_OK && dir->count == 0) {
-        HANDLE h = INVALID_HANDLE_VALUE;
+        im_file *h = NULL;
         r = hold_folder(prefix.data, &h);
         if (r == P_OK && !p_dir_add_handle(dir, h)) {
-            CloseHandle(h);
+            im_file_close(h);
             r = P_FAILED;
         }
     }
@@ -1340,7 +1030,7 @@ p_result p_dir_open_child(p_dir *parent, const char *name, p_dir **out) {
         im_free(child_path);
         return P_FAILED;
     }
-    HANDLE h = INVALID_HANDLE_VALUE;
+    im_file *h = NULL;
     p_result r = hold_folder(child_path, &h);
     if (r != P_OK) {
         im_free(child_path);
@@ -1348,7 +1038,7 @@ p_result p_dir_open_child(p_dir *parent, const char *name, p_dir **out) {
         return r;
     }
     if (!p_dir_add_handle(dir, h)) {
-        CloseHandle(h);
+        im_file_close(h);
         im_free(child_path);
         p_dir_close(dir);
         return P_FAILED;
@@ -1363,77 +1053,44 @@ p_result p_dir_entry_kind(p_dir *dir, const char *name, p_entry_kind *out) {
     if (!dir || !name) return P_FAILED;
     char *child_path = inside(dir, name);
     if (!child_path) return P_FAILED;
-    wchar_t *wide = wide_alloc(child_path);
-    im_free(child_path);
-    if (!wide) return P_FAILED;
-    DWORD attrs = INVALID_FILE_ATTRIBUTES;
-    DWORD err = 0;
+    uint32_t kind;
+    im_result error;
     p_wait wait = {.once = call_held()};
-    for (;;) {
-        attrs = GetFileAttributesW(wide);
-        if (attrs != INVALID_FILE_ATTRIBUTES) break;
-        err = GetLastError();
-        if (!passing_win(&wait, err)) break;
-    }
-    im_free(wide);
-    if (attrs == INVALID_FILE_ATTRIBUTES) {
-        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return *out = P_ENTRY_MISSING, P_OK;
-        if (held_refusal(err)) return holds_held++, P_HELD;
-        return P_FAILED;
-    }
-    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) *out = P_ENTRY_LINK;
-    else if (attrs & FILE_ATTRIBUTE_DIRECTORY) *out = P_ENTRY_DIR;
-    else *out = P_ENTRY_FILE;
+    do error = noted(im_file_look(child_path, &kind));
+    while (error != IM_OK && passing_win(&wait, error));
+    im_free(child_path);
+    if (error == IM_MISSING) return P_OK; /* *out says so */
+    if (held_refusal(error)) return holds_held++, P_HELD;
+    if (error != IM_OK) return P_FAILED;
+    *out = kind & IM_FILE_LINK ? P_ENTRY_LINK : kind & IM_FILE_FOLDER ? P_ENTRY_DIR : P_ENTRY_FILE;
     return P_OK;
 }
 
-/* Opens a file inside a held folder as itself, without FILE_SHARE_DELETE so its name stays put while it is checked,
+/* Opens a file inside a held folder as itself, without sharing its deletion so its name stays put while it is checked,
    and refuses a reparse point or a folder in its place. */
-static p_result open_inside(const char *path, DWORD access, HANDLE *out, p_wait *wait) {
-    wchar_t *wide = wide_alloc(path);
-    if (!wide) return P_FAILED;
-    HANDLE h = INVALID_HANDLE_VALUE;
-    DWORD err = 0;
-    for (;;) {
-        h = CreateFileW(wide, access, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-        if (h != INVALID_HANDLE_VALUE) break;
-        err = GetLastError();
-        if (!passing_win(wait, err)) break;
+static p_result open_inside(const char *path, uint32_t access, im_file **out, p_wait *wait) {
+    im_file *h = NULL;
+    im_result error;
+    do error = noted(im_file_open(path, access, SHARE_NAME, IM_OPEN_EXISTING, IM_OPEN_LINK, &h));
+    while (error != IM_OK && passing_win(wait, error));
+    if (error == IM_MISSING) return P_MISSING;
+    uint32_t kind = 0;
+    if (error == IM_OK) {
+        do error = noted(im_file_look(path, &kind));
+        while (error != IM_OK && passing_win(wait, error));
     }
-    if (h == INVALID_HANDLE_VALUE) {
-        im_free(wide);
-        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return P_MISSING;
-        if (held_refusal(err)) return holds_held++, P_HELD;
-        return P_FAILED;
-    }
-    DWORD attrs = INVALID_FILE_ATTRIBUTES;
-    DWORD aerr = 0;
-    for (;;) {
-        attrs = GetFileAttributesW(wide);
-        if (attrs != INVALID_FILE_ATTRIBUTES) break;
-        aerr = GetLastError();
-        if (!passing_win(wait, aerr)) break;
-    }
-    im_free(wide);
-    if (attrs == INVALID_FILE_ATTRIBUTES) {
-        CloseHandle(h);
-        if (held_refusal(aerr)) return holds_held++, P_HELD;
-        return P_FAILED;
-    }
-    if (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) {
-        CloseHandle(h);
-        return P_FAILED;
-    }
-    *out = h;
-    return P_OK;
+    if (error == IM_OK && !kind) return *out = h, P_OK;
+    im_file_close(h);
+    if (held_refusal(error)) return holds_held++, P_HELD;
+    return P_FAILED;
 }
 
 static p_result dir_read_win(p_dir *dir, const char *name, size_t most, bool head_only, char **data, size_t *length) {
     char *path = inside(dir, name);
     if (!path) return P_FAILED;
-    HANDLE h;
+    im_file *h = NULL;
     p_wait wait = {0}; /* one wait from the open to the end of the read, as the SDK's im_read */
-    p_result r = open_inside(path, GENERIC_READ, &h, &wait);
+    p_result r = open_inside(path, IM_ACCESS_READ, &h, &wait);
     if (r != P_OK) {
 #ifdef HELIO_TEST_HOOKS
         log_read_name_win(path, 0);
@@ -1442,7 +1099,7 @@ static p_result dir_read_win(p_dir *dir, const char *name, size_t most, bool hea
         return r;
     }
     r = read_handle_ex(h, &wait, most, head_only, data, length);
-    CloseHandle(h);
+    im_file_close(h);
 #ifdef HELIO_TEST_HOOKS
     log_read_name_win(path, r == P_OK ? *length : 0);
 #endif
@@ -1462,86 +1119,48 @@ p_result p_dir_write(p_dir *dir, const char *name, const char *data, size_t leng
     return r;
 }
 
-static void win_dispose_and_close(HANDLE h, const wchar_t *wtemp) {
-    CloseHandle(h);
-    if (wtemp) DeleteFileW(wtemp);
-}
-
 p_result p_dir_write_checked(p_dir *dir, const char *name, const char *data, size_t length,
                              bool replace, const char *unique, p_verify_fn verify, void *user) {
     if (!dir || !name || !unique || !*unique) return P_FAILED;
     char *target_path = inside(dir, name);
     if (!target_path) return P_FAILED;
-    im_text temp_t = {0};
-    im_add(&temp_t, target_path), im_add(&temp_t, "."), im_add(&temp_t, unique), im_add(&temp_t, ".part");
-    wchar_t *wpath = wide_alloc(target_path);
-    wchar_t *wtemp = temp_t.failed ? NULL : wide_alloc(temp_t.data);
-    im_text_free(&temp_t);
-    if (!wpath || !wtemp) {
-        im_free(wpath), im_free(wtemp), im_free(target_path);
+    im_text temp = {0};
+    im_add(&temp, target_path), im_add(&temp, "."), im_add(&temp, unique), im_add(&temp, ".part");
+    im_file *h = NULL;
+    im_result error = temp.failed ? IM_FAILED
+                                  : noted(im_file_open(temp.data, IM_ACCESS_WRITE | IM_ACCESS_DELETE, IM_SHARE_READ, IM_OPEN_NEW, 0, &h));
+    if (error != IM_OK) {
+        im_text_free(&temp), im_free(target_path);
+        if (error == IM_MISSING) return P_MISSING;
+        if (held_refusal(error)) return holds_held++, P_HELD;
         return P_FAILED;
     }
-    HANDLE h = CreateFileW(wtemp, GENERIC_WRITE | DELETE, FILE_SHARE_READ, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) {
-        DWORD err = GetLastError();
-        im_free(wpath), im_free(wtemp), im_free(target_path);
-        if (err == ERROR_PATH_NOT_FOUND || err == ERROR_FILE_NOT_FOUND) return P_MISSING;
-        if (held_refusal(err)) return holds_held++, P_HELD;
-        return P_FAILED;
-    }
-    size_t done = 0;
-    bool good = true;
-    while (good && done < length) {
-        DWORD chunk = (length - done) > 0x40000000u ? 0x40000000u : (DWORD)(length - done);
-        DWORD wrote = 0;
-        if (!WriteFile(h, data + done, chunk, &wrote, NULL) || wrote == 0) good = false;
-        else done += (size_t)wrote;
-    }
+    bool good = write_all(h, data, length, SIZE_MAX);
 #ifdef HELIO_TEST_HOOKS
     if (plat_fail_sync) good = false;
 #endif
-    if (good && !FlushFileBuffers(h)) good = false;
-    if (!good) {
-        win_dispose_and_close(h, wtemp);
-        im_free(wpath), im_free(wtemp), im_free(target_path);
-        return P_FAILED;
+    good = good && im_file_flush(h) == IM_OK;
+    /* Keep h open, sharing neither writing nor deleting, across verify(user) so no process
+       can modify or substitute the temporary file before we publish it. */
+    bool stands = good && (!verify || verify(user));
+    im_file_close(h);
+    p_result res = !good ? P_FAILED : P_EXISTS;
+    for (p_wait wait = {.once = call_held()}; stands;) {
+        error = noted(im_file_move(temp.data, target_path, IM_MOVE_THROUGH | (replace ? IM_MOVE_REPLACE : 0)));
+        uint32_t kind;
+        if (error == IM_OK) res = P_OK;
+        else if (!replace && (error == IM_EXISTS || im_file_look(target_path, &kind) == IM_OK)) res = P_EXISTS;
+        else if (error == IM_MISSING) res = P_MISSING;
+        else if (passing_win(&wait, error)) continue;
+        else res = held_refusal(error) ? (holds_held++, P_HELD) : P_FAILED;
+        break;
     }
-    /* Keep h open with FILE_SHARE_READ (no write/delete share) across verify(user) so no process
-       can modify or substitute wtemp before we publish it. */
-    if (verify && !verify(user)) {
-        win_dispose_and_close(h, wtemp);
-        im_free(wpath), im_free(wtemp), im_free(target_path);
-        return P_EXISTS;
-    }
-    CloseHandle(h);
-    DWORD move_flags = replace ? (MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) : MOVEFILE_WRITE_THROUGH;
-    p_result res = P_FAILED;
-    for (p_wait wait = {.once = call_held()};;) {
-        if (MoveFileExW(wtemp, wpath, move_flags)) {
-            res = P_OK;
-            break;
-        }
-        DWORD merr = GetLastError();
-        if (!replace && (merr == ERROR_ALREADY_EXISTS || merr == ERROR_FILE_EXISTS ||
-                         GetFileAttributesW(wpath) != INVALID_FILE_ATTRIBUTES)) {
-            res = P_EXISTS;
-            break;
-        }
-        if (merr == ERROR_PATH_NOT_FOUND || merr == ERROR_FILE_NOT_FOUND) {
-            res = P_MISSING;
-            break;
-        }
-        if (!passing_win(&wait, merr)) {
-            res = held_refusal(merr) ? (holds_held++, P_HELD) : P_FAILED;
-            break;
-        }
-    }
+    if (res != P_OK) im_file_delete(temp.data);
+    im_text_free(&temp);
     if (res != P_OK) {
-        DeleteFileW(wtemp);
-        im_free(wpath), im_free(wtemp), im_free(target_path);
+        im_free(target_path);
         return res;
     }
-    im_free(wpath), im_free(wtemp);
 #ifdef HELIO_TEST_HOOKS
     if (plat_fail_write_flush) {
         im_free(target_path);
@@ -1625,7 +1244,7 @@ static bool win_weq_ci_n(const wchar_t *a, const wchar_t *b, size_t n) {
 }
 
 /* Normalizes a UTF-8 Windows path against CWD into a canonical absolute wide path (resolving . and ..,
-   converting / to \, rejecting .. past the drive/UNC root). Uses only Tier 0 Win32 APIs. */
+   converting / to \, rejecting .. past the drive/UNC root). */
 static bool win_norm_abs_wide(const char *path, wchar_t **out, size_t *root_len_out) {
     *out = NULL;
     if (root_len_out) *root_len_out = 0;
@@ -1699,8 +1318,11 @@ static bool win_prefix_has_reparse(const wchar_t *wpath) {
         if (seg_len == 2 && buf[start] == L'.' && buf[start + 1] == L'.') continue;
         wchar_t saved = buf[i];
         buf[i] = L'\0';
-        DWORD attrs = GetFileAttributesW(buf);
-        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        char *part = utf8_alloc(buf);
+        uint32_t kind = 0;
+        bool link = !part || noted(im_file_look(part, &kind)) == IM_NO_MEMORY || (kind & IM_FILE_LINK);
+        im_free(part);
+        if (link) {
             p_free(buf);
             return true;
         }
@@ -1778,12 +1400,12 @@ p_result p_dir_sync(p_dir *dir, const char *name) {
 #endif
     char *path = inside(dir, name);
     if (!path) return P_FAILED;
-    HANDLE h;
+    im_file *h = NULL;
     p_wait wait = {0};
-    p_result r = open_inside(path, GENERIC_WRITE, &h, &wait);
+    p_result r = open_inside(path, IM_ACCESS_WRITE, &h, &wait);
     if (r == P_OK) {
-        bool ok = FlushFileBuffers(h) != 0;
-        CloseHandle(h);
+        bool ok = im_file_flush(h) == IM_OK;
+        im_file_close(h);
         r = ok && settle_win(path) ? P_OK : P_FAILED;
     }
     im_free(path);
@@ -1791,7 +1413,7 @@ p_result p_dir_sync(p_dir *dir, const char *name) {
 }
 
 /* Makes a folder inside a held one and flushes it through its own handle, opened as itself and without
-   FILE_SHARE_DELETE, so a junction put in its place after it was made is refused, never flushed through. */
+   sharing its deletion, so a junction put in its place after it was made is refused, never flushed through. */
 p_result p_dir_folder(p_dir *dir, const char *name) {
     char *path = inside(dir, name);
     if (!path) return P_FAILED;
@@ -1799,38 +1421,33 @@ p_result p_dir_folder(p_dir *dir, const char *name) {
 #ifdef HELIO_TEST_HOOKS
     if (r == P_OK && plat_pause) plat_pause("after-make-folder");
 #endif
-    wchar_t *wide = r == P_OK ? im_wide(path) : NULL;
-    if (r == P_OK && !wide) r = P_FAILED;
-    HANDLE h = INVALID_HANDLE_VALUE;
-    DWORD err = 0;
+    im_file *h = NULL;
+    im_result error = IM_OK, refusal = IM_OK;
     p_wait wait = {.once = call_held()};
     unsigned long refused = 0;
     while (r == P_OK) {
-        h = CreateFileW(wide, GENERIC_WRITE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-        if (h != INVALID_HANDLE_VALUE) break;
-        err = GetLastError();
-        refused++;
-        if (!passing_win(&wait, err)) r = held_refusal(err) ? (holds_held++, P_HELD) : P_FAILED;
+        error = im_file_open(path, IM_ACCESS_WRITE | IM_ACCESS_LIST | IM_ACCESS_ATTRIBUTES, SHARE_NAME, IM_OPEN_EXISTING, ITSELF, &h);
+        if (error == IM_OK) break;
+        refused++, refusal = error;
+        if (!passing_win(&wait, error)) r = held_refusal(error) ? (holds_held++, P_HELD) : P_FAILED;
     }
 #ifdef HELIO_TEST_HOOKS
-    if (refused) note_hold(err, refused, &wait, r != P_OK); /* the new folder is held as itself, so its refusals are a hold's */
+    if (refused) note_hold(refusal, refused, &wait, r != P_OK); /* the new folder is held as itself, so its refusals are a hold's */
 #endif
-    (void)refused;
-    if (r == P_OK) {
-        DWORD attrs = GetFileAttributesW(wide); /* the folder h holds: its name cannot change while h is open */
-        if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY) || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) r = P_FAILED;
+    (void)refused, (void)refusal;
+    if (r == P_OK) { /* the folder h holds: its name cannot change while h is open */
+        uint32_t kind;
+        if (im_file_look(path, &kind) != IM_OK || kind != IM_FILE_FOLDER) r = P_FAILED;
     }
 #ifdef HELIO_TEST_HOOKS
     if (r == P_OK && plat_fail_flush) r = P_FAILED;
 #endif
-    if (r == P_OK && !FlushFileBuffers(h)) {
-        DWORD ferr = GetLastError();
-        /* WORKAROUND: as in settle_win_ex, the 9p redirector has no flush for a folder handle. */
-        if (!(is_wsl_unc(path) && (ferr == ERROR_INVALID_FUNCTION || ferr == ERROR_NOT_SUPPORTED))) r = P_FAILED;
+    if (r == P_OK) {
+        error = im_file_flush(h);
+        /* WORKAROUND: as in sync_dir_win, the 9p redirector has no flush for a folder handle. */
+        if (error != IM_OK && !(error == IM_UNSUPPORTED && is_wsl_unc(path))) r = P_FAILED;
     }
-    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
-    im_free(wide);
+    im_file_close(h);
     if (r == P_OK && !settle_win(path)) r = P_FAILED; /* the parent: held, so its name cannot change */
     im_free(path);
     return r;
@@ -1843,20 +1460,14 @@ const char *p_host(void) { return "windows"; }
 
 p_result p_beside_program(const char *name, char **path_out) {
     *path_out = NULL;
-    size_t room = 512, extra = im_length(name) + 1;
-    for (;;) {
-        wchar_t *wide = p_alloc((room + extra) * sizeof *wide);
-        if (!wide) return P_FAILED;
-        DWORD got = GetModuleFileNameW(NULL, wide, (DWORD)room);
-        if (!got || (got == room && room >= 32768)) return p_free(wide), P_FAILED;
-        if (got == room) { /* cut short */
-            p_free(wide), room *= 2;
-            continue;
-        }
-        while (got && wide[got - 1] != L'\\' && wide[got - 1] != L'/') got--;
-        for (size_t i = 0; i < extra; i++) wide[got + i] = (wchar_t)(unsigned char)name[i]; /* a name of ours, in ASCII */
-        *path_out = utf8_alloc(wide);
-        p_free(wide);
-        return *path_out ? P_OK : P_FAILED;
-    }
+    char *program = NULL;
+    if (planted_oom() || noted(im_program_path(&program)) != IM_OK) return P_FAILED;
+    size_t folder = im_length(program);
+    while (folder && program[folder - 1] != '\\' && program[folder - 1] != '/') folder--;
+    im_text path = {0};
+    im_add_bytes(&path, program, folder), im_add(&path, name);
+    im_free(program);
+    if (path.failed) return oom_seen = true, im_text_free(&path), P_FAILED;
+    *path_out = path.data;
+    return P_OK;
 }

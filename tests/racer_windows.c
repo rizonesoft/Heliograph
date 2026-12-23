@@ -1,5 +1,6 @@
+#include <impossible/file.h>
 #include <impossible/text.h>
-#include <windows.h>
+#include <impossible/thread.h>
 #include "base.h"
 int racer(int, char **);
 unsigned long plat_retry_probe(unsigned long error, unsigned long *ms, bool *held);
@@ -16,7 +17,7 @@ static bool number(const char *p, unsigned long most, unsigned long *out) {
     *out = n;
     return !*p;
 }
-enum { MOST_HOLD_MS = 600000 }; /* ten minutes: never INFINITE (0xFFFFFFFF), which Sleep would wait for forever */
+enum { MOST_HOLD_MS = 600000 }; /* ten minutes */
 
 /* The racer's Windows-only entries, -1 for any other:
    --retry-probe <error>: runs the platform's wait against an operation refused every time with that error and prints
@@ -39,15 +40,12 @@ static int native(int count, char **args) {
     }
     if (count >= 5 && same(args[1], "--hold")) {
         if (!number(args[3], MOST_HOLD_MS, &value)) return 104;
-        wchar_t *wide = im_wide(args[2]);
-        if (!wide) return 3;
-        HANDLE held = CreateFileW(wide, DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-                                  OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-        im_free(wide);
-        if (held == INVALID_HANDLE_VALUE) return 3;
+        im_file *held = NULL;
+        if (im_file_open(args[2], IM_ACCESS_DELETE | IM_ACCESS_ATTRIBUTES, IM_SHARE_READ | IM_SHARE_WRITE | IM_SHARE_DELETE, IM_OPEN_EXISTING,
+                         IM_OPEN_FOLDER | IM_OPEN_LINK, &held) != IM_OK) return 3;
         bool marked = p_write(args[4], "x", 1, true, "h") == P_OK;
-        if (marked) Sleep((DWORD)value);
-        CloseHandle(held);
+        if (marked) im_thread_sleep_ms((uint32_t)value);
+        im_file_close(held);
         return marked ? 0 : 3;
     }
     return -1;

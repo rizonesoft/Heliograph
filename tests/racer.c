@@ -149,7 +149,8 @@ static void on_pause(void *user, const char *stage) {
 static pause_ctx *plat_ctx;
 static void plat_on_pause(const char *stage) { on_pause(plat_ctx, stage); }
 
-/* --dir <folder|sync|read> <root> <rel> <name> <stages>: one held-folder call on <name> inside <root>/<rel>,
+/* --dir <folder|sync|read|root> <root> <rel> <name> <stages>: one held-folder call on <name> inside <root>/<rel>
+   (root: opens <root>/<rel> itself, with every folder above it held),
    pausing at <stages> inside the platform (paused.<stage> and resume.<stage> in <root>); exits with its p_result. */
 static int run_dir(int count, char **args) {
     if (count < 7) return 104;
@@ -157,8 +158,16 @@ static int run_dir(int count, char **args) {
     pause_ctx ctx = {root, count > 6 ? args[6] : "", false};
     plat_ctx = &ctx, plat_pause = plat_on_pause;
     p_dir *d = NULL;
-    p_result r = p_dir_open(root, rel, &d);
-    if (r == P_OK) {
+    p_result r;
+    if (same(op, "root")) {
+        text at = {0};
+        add(&at, root), add(&at, "/"), add(&at, rel);
+        r = at.failed ? P_FAILED : p_dir_open_root(at.data, &d);
+        text_free(&at);
+    } else {
+        r = p_dir_open(root, rel, &d);
+    }
+    if (r == P_OK && !same(op, "root")) {
         char *data = NULL;
         size_t length = 0;
         if (same(op, "folder")) r = p_dir_folder(d, name);
