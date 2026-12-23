@@ -62,6 +62,7 @@ title: "TODO-02 -- Console feeds and setup in the engine"
 | 19 | §19 | Windows launcher that does not run its arguments | -- | [x] |
 | 20 | §20 | Windows reads of a large store under WSL in seconds | -- | [x] |
 | 21 | §21 | Speed and resource limits | -- | [ ] |
+| 22 | §22 | Open job of an ended session: lane fallback and withdraw | -- | [ ] |
 
 ## 1. Program and wiring version command
 
@@ -731,6 +732,41 @@ Impossible SDK owns the shared check in `tools/app_build.py` and its first limit
 - [ ] Commit: `tests: speed and resource limits`
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0 and each planted fault fails.
+
+## 22. Open job of an ended session: lane fallback and withdraw
+
+**Requested-by:** impossible/watcher 1797731993217963-484759
+
+On 2026-12-20 request `1796669281471848-5ec275` (2026-12-07, `watcher/main` to `impossible/apps`, for session `0f925f82-6ca1-4d9d-a058-af87bf23e25c`) was done, and nobody could say so: the session it names had ended, and `is_for` in `engine/store.c` lets only that session take it. `§18` covers a job already taken; this section covers one that is still open.
+
+Two things are added. An open job limited to a session falls to its lane when that session has shown no sign of life for the project's silence threshold (`silent:` in `helio.conf`, 120 minutes by default), counted from the latest of the post, the last step and the session's heartbeats, as `watch_classify_session_silent` in `engine/watch.c` counts it: any session of the lane then sees it in its inbox and takes it with a plain `helio take <id>`. And the sender's lane withdraws its own open job with `helio withdraw <id> [note]`. Checked 2026-12-23 in `objection`: the sender's lane may already `refuse` its open job, but nothing says so, and the log reads as if the receiver had refused it.
+
+Design: a take in place of an ended session writes the step `taken` with one more line, `instead-of: <session>`, and a replay accepts a take by another session of the lane only with that line naming the session of the post. A withdrawal writes the `refused` step that exists, by the sender's lane, and is shown as `withdrawn by`. A program without this section reads the `instead-of:` step as damage, so both hosts need it before the first such take.
+
+**Phase:** 5
+**Needs:** none
+**Surface:** no
+**Threat model:** Platforms: Linux/WSL and Windows native `helio` (`engine/store.c`, `engine/helio.c`) under Python 3 on both hosts, sharing one store. Concurrent writers: two sessions of the lane taking at once, the named session coming back and taking while another does, and the sender withdrawing while a session takes; each is the next link of one chain, so one writer wins and the other decides again. A heartbeat that lands between the silence check and the step does not undo it: the job was open, and the chain holds one taker. Hostile or special filesystem objects: the session records and the chain are read through the store's existing readers, and a session record that cannot be read refuses the take. Input origin: untrusted IDs, session names, notes and recorded times, a heartbeat dated in the future and a forged `instead-of:` line among them.
+
+**Build order:**
+
+1. Accept the `instead-of:` line in the job chain. Done when: a replay holds the new taker, and a line that names another session is damage.
+2. Let the lane see and take the job once its session is silent. Done when: a silent session's job is taken and a live session's is refused.
+3. Add `helio withdraw`. Done when: the sender's lane closes its open job and the log says it was withdrawn.
+4. Prove races and document both. Done when: `DocsMatchProgram` and the full WSL and Windows suites pass.
+
+- [ ] Read and write `instead-of:` on a `taken` step in `engine/store.c` (`add_link`, `store_apply_step_info`, `objection`). Done when: `SessionFallback.test_step_names_the_ended_session` finds the line in the step's file and the new taker in `helio log --json`, and `test_forged_step` gets exit 3 for a line naming another session, on another state, or on a job limited to none. Cheaper substitute: dropping the session rule from every replay.
+- [ ] Decide the fallback in `engine/helio.c` with `watch_classify_session_silent` before `store_take`, for a caller of the same lane and repository. Done when: `SessionFallback.test_take` takes and finishes the job of a silent session, and `test_refusals` proves exit 2 and an unchanged chain for a session heard from one second inside the threshold, another lane, another repository and a caller without a session, and exit 3 for an unreadable session record. Cheaper substitute: a fixed number of days.
+- [ ] Give the fallen job to the lane's other sessions in `helio inbox`, `helio hook claude`, `helio wait` and `helio take --kind` in `engine/helio.c`. Done when: `SessionFallback.test_seen_by_lane` finds it in all four after the threshold and in none before. Cheaper substitute: taking by id alone, which needs somebody to know the id.
+- [ ] Add `helio withdraw <id> [note]` in `engine/helio.c`, for the sender's lane and an open job. Done when: `Withdraw.test_command` closes the sender's open job, a job limited to an ended session among them, and `test_refusals` proves exit 2 and an unchanged chain for another lane, the receiving lane, a taken job, a closed job and a message that is no job. Cheaper substitute: naming `refuse` in the help.
+- [ ] Say `withdrawn by <lane>` in the text rows and `"withdrawn": true` in the JSON of a job its sender's lane closed while open, in `engine/helio.c`. Done when: `Withdraw.test_shown` reads both in `inbox`, `log` and `show`, and a receiver's refusal still says `refused by`. Cheaper substitute: the note alone.
+- [ ] Prove the races on each host. Done when: `SessionFallback.test_one_winner` runs two sessions of the lane, and `Withdraw.test_against_take` a withdrawal and a take, 50 times each with one exit 0 each time. Cheaper substitute: running them one after the other.
+- [ ] Keep the other readers true: `helio feed`, `helio lanes`, `helio check` and the archive. Done when: `SessionFallback.test_readers` finds the take in the feed, the new taker in `lanes`, no damage in `check`, and an archived job that replays the same. Cheaper substitute: none.
+- [ ] Update the help in `engine/helio.c`, `README.md` and `docs/specs/2026-11-23-heliograph-design.md` with both and with the need for this program on both hosts. Done when: `DocsMatchProgram` passes on both hosts. Cheaper substitute: none.
+- [ ] Tell `impossible/apps` and `impossible/watcher` with `helio tell` that `1796669281471848-5ec275` can be taken and closed as `done earlier: live job in build.yml` once the program is installed at the phase closeout. Done when: both messages are in `helio log`. Cheaper substitute: closing it from this lane under another lane's name.
+- [ ] Commit: `jobs: an open job of an ended session falls to its lane, and its sender can withdraw it`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` and `python3 ../SDK/tools/prove.py .` exit 0, and `SessionFallback` fails if a live session's job can be taken by another session.
 
 ## Verification
 

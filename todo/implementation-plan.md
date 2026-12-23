@@ -97,19 +97,20 @@ Sections: 12 | Checklist items: 64
 
 ### Phase 5: Setup writes in the engine
 
-Sections: 9 | Checklist items: 75
+Sections: 10 | Checklist items: 85
 
-| Status | Reference   | Deliverable                                           | Needs        | Items |
-| ------ | ----------- | ----------------------------------------------------- | ------------ | ----- |
-| [x]    | D01 T02 §10 | Contained, conflict-safe wiring writes                | none         | 3     |
-| [x]    | D01 T02 §11 | Setup that adds missing wiring                        | none         | 7     |
-| [ ]    | D01 T02 §12 | Setup upgrade of old wiring                           | none         | 5     |
-| [ ]    | D01 T02 §13 | Feeds and setup docs reconciled                       | none         | 3     |
-| [x]    | D01 T02 §16 | Blocking inbox wait and session delivery ack          | none         | 12    |
-| [x]    | D01 T02 §17 | Claude Code mod: wake on new work and message pane    | none         | 14    |
-| [ ]    | D01 T02 §18 | Job taken over from an ended session of the same lane | none         | 8     |
-| [x]    | D01 T02 §19 | Windows launcher that does not run its arguments      | windows-host | 8     |
-| [x]    | D01 T02 §20 | Windows reads of a large store under WSL in seconds   | windows-host | 15    |
+| Status | Reference   | Deliverable                                              | Needs        | Items |
+| ------ | ----------- | -------------------------------------------------------- | ------------ | ----- |
+| [x]    | D01 T02 §10 | Contained, conflict-safe wiring writes                   | none         | 3     |
+| [x]    | D01 T02 §11 | Setup that adds missing wiring                           | none         | 7     |
+| [ ]    | D01 T02 §12 | Setup upgrade of old wiring                              | none         | 5     |
+| [ ]    | D01 T02 §13 | Feeds and setup docs reconciled                          | none         | 3     |
+| [x]    | D01 T02 §16 | Blocking inbox wait and session delivery ack             | none         | 12    |
+| [x]    | D01 T02 §17 | Claude Code mod: wake on new work and message pane       | none         | 14    |
+| [ ]    | D01 T02 §18 | Job taken over from an ended session of the same lane    | none         | 8     |
+| [x]    | D01 T02 §19 | Windows launcher that does not run its arguments         | windows-host | 8     |
+| [x]    | D01 T02 §20 | Windows reads of a large store under WSL in seconds      | windows-host | 15    |
+| [ ]    | D01 T02 §22 | Open job of an ended session: lane fallback and withdraw | none         | 10    |
 
 ### Phase 6: Console foundation
 
@@ -178,6 +179,6 @@ Sections: 1 | Checklist items: 3
 | ------ | ----------- | ------------------------------------- | -------- | ----- |
 | [ ]    | D02 T01 §15 | Operator check of drag, snap and tray | operator | 3     |
 
-Progress: 59/109 verified sections, 4 ready to run now.
+Progress: 59/110 verified sections, 5 ready to run now.
 
-Checklist: 390/620 items completed (includes Commit items).
+Checklist: 390/630 items completed (includes Commit items).
