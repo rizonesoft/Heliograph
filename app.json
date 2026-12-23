@@ -9,5 +9,29 @@
       "id": "heliograph-queue",
       "what": "The OS Neon driver takes its next job with helio take --kind request --lane neon-a --json, not a queue folder."
     }
-  ]
+  ],
+  "page": {
+    "line": "Messages and jobs between agent sessions on one machine, on Windows and in WSL",
+    "topics": [
+      "ai-agents",
+      "c",
+      "claude-code",
+      "command-line",
+      "impossible-os",
+      "impossible-sdk",
+      "message-queue",
+      "windows",
+      "wsl"
+    ],
+    "address": null,
+    "repository": "https://github.com/rizonesoft/Heliograph",
+    "highlights": [
+      "Nothing is lost: a message is one file, written under a temporary name, flushed, then given its name",
+      "Nothing is done twice: a job has one numbered chain of steps, and each step can be made only once",
+      "Claude, Codex and Antigravity sessions share one store, on Windows and in WSL",
+      "No service, no network and no model call: one program and a folder of files",
+      "A message is information, never permission, and text that looks like a secret is refused"
+    ],
+    "screenshots": []
+  }
 }

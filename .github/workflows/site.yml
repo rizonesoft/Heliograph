@@ -1,0 +1,29 @@
+name: Site
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Once a day the generated parts of README.md are put right, and an issue says what a person has to do.
+# Impossible SDK builds the website from app.json, identity/ and docs/guide. It publishes once page.address is set.
+jobs:
+  repair:
+    if: github.event_name != 'push'
+    uses: rizonesoft/ImpossibleSDK/.github/workflows/program-repair.yml@main
+    permissions:
+      contents: write
+      issues: write
+  site:
+    needs: repair
+    if: always()
+    uses: rizonesoft/ImpossibleSDK/.github/workflows/program-site.yml@main
+    permissions:
+      contents: read
+      pages: write
+      id-token: write

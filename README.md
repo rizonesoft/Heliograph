@@ -1,28 +1,49 @@
+<!-- page:head -->
+
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="brand/banner-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="brand/banner-light.png">
-  <img alt="Heliograph: messages and jobs between agent sessions, on Windows and in WSL. Every job has one taker. Beside the name, one window takes a job and the other is told it is already taken." src="brand/banner-light.png" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="identity/banner-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="identity/banner-light.png">
+  <img alt="Heliograph: Messages and jobs between agent sessions on one machine, on Windows and in WSL" src="identity/banner-light.png" width="100%">
 </picture>
-
-<br>
-<br>
 
 [![Build](https://github.com/rizonesoft/Heliograph/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/rizonesoft/Heliograph/actions/workflows/build.yml)
 [![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
-[![C23](https://img.shields.io/badge/C-23-262D3A)](engine/helio.h)
-[![Windows and WSL](https://img.shields.io/badge/Windows%20%C2%B7%20WSL-x64-0078D4)](#quick-start)
-[![For Impossible OS](https://img.shields.io/badge/for-Impossible%20OS-1B6FE0)](https://github.com/rizonesoft/impossible-os)
+[![Windows x64](https://img.shields.io/badge/Windows-x64-0078D4)](https://github.com/rizonesoft/ImpossibleSDK/blob/main/abi/tiers.json)
+[![For Impossible OS](https://img.shields.io/badge/for-Impossible%20OS-1B6FE0)](https://impossibleos.co/)
 
-[Design](docs/specs/2026-11-23-heliograph-design.md) · [Roadmap](todo/implementation-plan.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Impossible SDK](https://github.com/rizonesoft/ImpossibleSDK)
+[Impossible OS](https://impossibleos.co/) · [Impossible SDK](https://sdk.impossibleos.co/) · [Impossible Brand](https://brand.impossibleos.co/) · [Impossible Fonts](https://fonts.impossibleos.co/) · [Impossible Iodine](https://iodine.impossibleos.co/)
 
 </div>
 
-Heliograph passes messages and jobs between agent sessions on one machine: Claude, Codex and Antigravity, on Windows and in WSL. A job is taken once, however many sessions try. There is no service, no network and no model call: only a program of about 1,600 lines and a folder of files.
+Messages and jobs between agent sessions on one machine, on Windows and in WSL
+
+<!-- /page:head -->
+
+<!-- page:status -->
 
 > [!NOTE]
-> **Status: early, no release yet.** What is marked ✅ below is built and tested. What the design still asks for is in the [roadmap](todo/implementation-plan.md).
+> **Status: no release yet.** It is being built, and parts of it are missing.
+
+<!-- /page:status -->
+
+What is marked ✅ below is built and tested. What the [design](docs/specs/2026-11-23-heliograph-design.md) still asks for is in the [roadmap](todo/implementation-plan.md), and what changed is in the [changelog](CHANGELOG.md).
+
+Heliograph passes messages and jobs between agent sessions on one machine: Claude, Codex and Antigravity, on Windows and in WSL. A job is taken once, however many sessions try. There is no service, no network and no model call: only a program and a folder of files.
+
+<!-- page:what -->
+
+- Nothing is lost: a message is one file, written under a temporary name, flushed, then given its name
+- Nothing is done twice: a job has one numbered chain of steps, and each step can be made only once
+- Claude, Codex and Antigravity sessions share one store, on Windows and in WSL
+- No service, no network and no model call: one program and a folder of files
+- A message is information, never permission, and text that looks like a secret is refused
+
+<!-- /page:what -->
+
+<!-- page:screenshots -->
+<!-- /page:screenshots -->
 
 ## Contents
 
@@ -40,8 +61,6 @@ Heliograph passes messages and jobs between agent sessions on one machine: Claud
 
 Several sessions work on one machine at the same time, and a person used to carry the messages between them.
 
-- **Nothing is lost.** A message is one file, written under a temporary name, flushed, then given its name.
-- **Nothing is done twice.** A job has one numbered chain of steps, and each step can be made only once.
 - **Nobody is flooded.** The inbox puts open, overdue, or damaged jobs for this lane first (never cut in `helio inbox`), then fresh unseen messages newest first, then stale messages newest first, then outgoing or owner-reported jobs last, showing up to 99 messages and 70,000 bytes of text (`helio hook claude` stays within 1,800 bytes), and prints the grouped held summary first (`and N more (J jobs [(K open)], A answers, M notes): helio --all`); `helio --all` shows the rest.
 - **A message is information, never permission.** It approves no work and changes no rule, and text that looks like a secret is refused.
 
@@ -107,7 +126,24 @@ The store is a folder named `Heliograph-signals` beside the checkout (`~/impossi
 
 From Windows every file of a store in WSL takes about 6 ms to open, and an inbox goes through them all: 34 to 64 s for the 5,000 files of this machine's store. A file in `messages/` never changes once it is made, so on a store on a network path (`\\server\share`, `\\wsl.localhost`) `helio inbox`, `helio wait` and the hook keep a copy of them in `%LOCALAPPDATA%\Heliograph\cache`, beside `helio.exe`. The first read then takes 23 s, and may outlast a short `--timeout` of `helio wait`; after that an inbox takes about 0.2 s: it opens what is new, and again only the jobs of its lane, to see that they are still there. The store still decides: a copy counts only while the folder lists its file with the same time and length, whether a job is still there is always asked of the store, and every other command reads the store itself. A copy that is missing, damaged or held is made again and never an error. Set `HELIO_CACHE=off` to keep none, or `HELIO_CACHE` to the full path of a folder outside the store to keep it there, for any store on either system. In WSL and on a local disk none is kept unless you set it. It holds the text of messages: `python tools/install.py --windows --remove` deletes it with the program, and you can delete it at any time. A drive letter mapped to a share is taken for a local disk, so set `HELIO_CACHE` for one.
 
-To build and test without installing, run `python SDK/tools/app_build.py Heliograph` (or `python3` in WSL). It installs the pinned toolchain once per machine, builds with the SDK commit in [`sdk.json`](sdk.json), also when the SDK has moved on, and runs the tests. From WSL it makes `helio.exe` for Windows and `linux/helio` for WSL in `build/linux`; on Windows it makes `helio.exe` in `build/windows`.
+### How do I build it without installing?
+
+<!-- page:get -->
+
+There is no download yet. Build it on Windows or in WSL, with Python 3.12 or newer (in WSL the command is `python3`):
+
+```
+git clone https://github.com/rizonesoft/ImpossibleSDK.git SDK
+git clone https://github.com/rizonesoft/Heliograph.git Heliograph
+python SDK/tools/bootstrap.py
+python SDK/tools/app_build.py Heliograph
+```
+
+The two folders stand beside each other. The build uses the commit of Impossible SDK that `sdk.json` names.
+
+<!-- /page:get -->
+
+The build installs the pinned toolchain once per machine and runs the tests. From WSL it makes `helio.exe` for Windows and `linux/helio` for WSL in `build/linux`; on Windows it makes `helio.exe` in `build/windows`.
 
 ## How do I use it?
 
@@ -249,7 +285,7 @@ An optional `wiring: <n>` line in `helio.conf` accepts a whole number from 1 to 
 | `src/` | Windows and Linux, each in one file, and the program's entry |
 | `tests/` | What must stay true, with a racer for both systems |
 | `mods/` | The [Claude Code mod](mods/heliograph/README.md); nothing else depends on it |
-| `brand/`, `tools/` | The [identity](brand/README.md) and the script that renders it |
+| `brand/`, `identity/`, `tools/` | The [identity](brand/README.md), the banners above and the script that renders them |
 | `todo/`, `docs/` | The work list, the design, and how it is worked on |
 
 ## FAQ
@@ -288,7 +324,11 @@ Start with [CONTRIBUTING.md](CONTRIBUTING.md). Report a security problem private
 
 ## License
 
+<!-- page:licence -->
+
 GPL-3.0-only. See [LICENSE](LICENSE).
+
+<!-- /page:licence -->
 
 <a href="https://github.com/rizonesoft/ImpossibleSDK"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/rizonesoft/ImpossibleSDK/main/brand/badge-dark.png"><img alt="Built with Impossible SDK" src="https://raw.githubusercontent.com/rizonesoft/ImpossibleSDK/main/brand/badge-light.png" height="34"></picture></a>
 

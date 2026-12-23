@@ -1,14 +1,21 @@
 """The icons are what Windows and Impossible OS can use, and helio.exe shows them."""
 import hashlib
+import importlib.util
 import json
 import os
 import re
+import shutil
 import struct
+import subprocess
+import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from unittest import mock
 
-BRAND = Path(__file__).resolve().parents[1] / "brand"
+ROOT = Path(__file__).resolve().parents[1]
+BRAND = ROOT / "brand"
+BANNERS = {"banner-dark.png", "banner-light.png"}
 RT_ICON, RT_GROUP_ICON = 3, 14
 ATTRIBUTES = {"viewBox", "width", "height", "id", "x", "y", "x1", "y1", "x2", "y2", "cx", "cy", "r", "rx", "d", "offset", "gradientUnits",
               "fill", "fill-opacity", "stroke", "stroke-width", "stroke-opacity", "stroke-linecap", "stroke-linejoin", "stop-color", "stop-opacity"}
@@ -92,6 +99,39 @@ class Brand(unittest.TestCase):
             width, number = group[6 + 14 * i] or 256, struct.unpack_from("<H", group, 6 + 14 * i + 12)[0]
             shown[width] = found[RT_ICON, number]
         self.assertEqual(shown, dict(images()))
+
+    def test_the_banners_stand_where_the_readme_is_made_from(self):
+        self.assertEqual({p.name for p in (ROOT / "identity").iterdir()}, BANNERS)
+        self.assertEqual([p.name for p in BRAND.glob("banner*")], [])
+
+    def test_a_new_rendering_puts_each_picture_in_its_place(self):
+        """Stand-ins draw: what is proved is where tools/brand.py writes, so that the next rendering is the one the README shows."""
+        spec = importlib.util.spec_from_file_location("brand_tool", ROOT / "tools/brand.py")
+        tool = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tool)
+
+        def draw(command, **_):
+            command = [str(word) for word in command]
+            out = next((word.partition("=")[2] for word in command if word.startswith("--screenshot=")), command[-1] if "-o" in command else None)
+            if out:
+                Path(out).write_bytes(b"drawn")
+            return subprocess.CompletedProcess(command, 0, b"drawn", b"")
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            shutil.copytree(BRAND / "icon", root / "brand/icon")
+            (root / "os/resources/fonts").mkdir(parents=True)
+            for name in ("selawk.ttf", "selawksb.ttf", "CascadiaCode-Regular.ttf"):
+                (root / "os/resources/fonts" / name).touch()
+            kit = mock.Mock(pack_ico=lambda pictures: b"drawn", write_atomic=lambda path, data: Path(path).write_bytes(data))
+            with mock.patch.multiple(tool, BRAND=root / "brand", IDENTITY=root / "identity", Type=mock.Mock(), chromium=lambda: "chrome", ico=lambda: kit,
+                                     wordmark=lambda font, light: ("<svg/>", 0), banner=lambda light, social: "", badge=lambda light: ""), \
+                    mock.patch.object(tool.subprocess, "run", draw), mock.patch("sys.argv", ["brand.py", "--os", str(root / "os"), "--font", "font"]):
+                tool.main()
+            made = {str(p.relative_to(root)) for p in root.rglob("*.png") if p.parent.name != "png"}
+        self.assertEqual({Path(p).name for p in made if Path(p).parts[0] == "identity"}, BANNERS)
+        self.assertEqual({Path(p).name for p in made if Path(p).parts[0] == "brand"},
+                         {"wordmark-dark.png", "wordmark-light.png", "badge-dark.png", "badge-light.png", "social-preview.png"})
 
 
 if __name__ == "__main__":

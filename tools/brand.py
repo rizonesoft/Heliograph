@@ -2,7 +2,7 @@
 """Render Heliograph's images from their sources: python3 tools/brand.py --os <Impossible OS checkout> --font <font>
 
 brand/icon/ holds the sources: icon.svg for 48 pixels and up, and a drawing of its own for 16, 20, 24 and 32.
-This writes the PNGs, icon.ico, the wordmarks, the README banners, the social preview and the badge.
+This writes the PNGs, icon.ico, the wordmarks, the social preview and the badge there, and the README banners to identity/.
 
 Needs rsvg-convert, ImageMagick, fontTools and a Chromium (CHROME, or Playwright's). The interface and code fonts
 are read from the checkout's resources; --font is Plus Jakarta Sans (OFL), the variable file of Google Fonts.
@@ -18,6 +18,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 BRAND = ROOT / "brand"
+IDENTITY = ROOT / "identity"  # the README banners: Impossible SDK makes the head of the README and looks for them here
 SMALL, LARGE = (16, 20, 24, 32), (48, 64, 72, 96, 128, 256)
 TAG = "Messages and jobs between agent sessions, on Windows and in WSL. Every job has one taker."
 ID = "1795472530719051-5faf73"
@@ -181,6 +182,7 @@ def main():
         if not (resources / "fonts" / name).is_file():
             parser.error(f"{resources} does not have the font {name}")
     png.mkdir(exist_ok=True)
+    IDENTITY.mkdir(exist_ok=True)
     kit, pictures, record = ico(), {}, {}
     for size in SMALL + LARGE:
         drawing = source(size).read_bytes()  # what is recorded is what was rendered
@@ -190,8 +192,8 @@ def main():
     kit.write_atomic(BRAND / "icon.ico", kit.pack_ico([(s, pictures[s]) for s in (*SMALL, 48, 64, 256)]))
     kit.write_atomic(png / "rendered.json", (json.dumps(record, indent=2) + "\n").encode())  # a test compares it with what is here
     with tempfile.TemporaryDirectory() as folder:
-        def shot(name, body, width, height, scale, trim):
-            html, out = Path(folder, "page.html"), BRAND / f"{name}.png"
+        def shot(name, body, width, height, scale, trim, where=BRAND):
+            html, out = Path(folder, "page.html"), where / f"{name}.png"
             html.write_text(page(resources, body, width, height, trim), encoding="utf-8")
             subprocess.run([chrome, "--headless=new", "--no-sandbox", "--hide-scrollbars", "--allow-file-access-from-files", "--virtual-time-budget=3000", "--default-background-color=00000000",
                             f"--force-device-scale-factor={scale}", f"--window-size={width},{height}", f"--screenshot={out}", html.as_uri()], check=True, capture_output=True, timeout=120)
@@ -200,7 +202,7 @@ def main():
             on = "light" if light else "dark"
             (BRAND / f"wordmark-{on}.svg").write_text(wordmark(font, light)[0], encoding="utf-8")
             subprocess.run(["rsvg-convert", "-z", "2", BRAND / f"wordmark-{on}.svg", "-o", BRAND / f"wordmark-{on}.png"], check=True, timeout=60)
-            shot(f"banner-{on}", banner(light, False), 1280, 360, 2, False)
+            shot(f"banner-{on}", banner(light, False), 1280, 360, 2, False, IDENTITY)
             shot(f"badge-{on}", badge(light), 400, 120, 2, True)
         shot("social-preview", banner(False, True), 1280, 640, 1, False)
 
