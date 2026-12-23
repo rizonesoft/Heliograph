@@ -38,6 +38,7 @@ AGENT_HOOK_FILE = {"claude": ".claude/settings.json", "codex": ".codex/hooks.jso
 GUARD = "build/claude-campaign-guard.json"
 SELF_TEST_SECONDS = 300
 TRUST_SECONDS = 120
+QUEUE_SECONDS = "60"  # how long a check's own `bosun run` waits for a slot before it runs without one
 TAIL_BYTES = 4096  # what a profile check's output costs at most: its last 4 KiB, held in memory only
 MEMINFO = Path("/proc/meminfo")
 
@@ -304,10 +305,15 @@ def _keep_tail(pipe, tail: bytearray) -> None:
 def run_check(check: dict, root: Path) -> tuple[int, str]:
     """Run one profile check from the repository root, its arguments as listed and no shell, in its own process
     group, and end the whole group when it finishes, times out or is interrupted (a child left behind does not
-    outlive it): (status, last output line). A timeout reads as 124, a program that cannot start as 127."""
+    outlive it): (status, last output line). A timeout reads as 124, a program that cannot start as 127.
+
+    A check that queues itself through `bosun` waits a minute at most, then runs without a slot: its time limit counts
+    the wait, and on 2026-12-23 a build check stood behind hour-long builds until the start was refused. Only the
+    checks get this limit, never the session that starts after them; one the operator set is kept."""
     try:
         proc = subprocess.Popen(check["command"], cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, start_new_session=True, creationflags=windowless())
+                                stderr=subprocess.STDOUT, start_new_session=True, creationflags=windowless(),
+                                env={"BOSUN_MAX_WAIT": QUEUE_SECONDS, **os.environ})
     except OSError as exc:
         return NOT_STARTED, f"could not start {check['command'][0]}: {exc.strerror or exc}"
     tail = bytearray()

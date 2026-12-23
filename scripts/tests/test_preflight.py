@@ -583,6 +583,17 @@ class ProfileCommandsTest(Fixture):
         self.assertLess(time.monotonic() - started, 30)
         self.assertTrue(wait_gone(int(pid_file.read_text())), "the timed-out check's child outlived it")
 
+    def test_a_check_waits_a_minute_at_most_for_a_build_slot_and_nothing_else_gets_that_limit(self):
+        # 2026-12-23: a build check stood in the bosun queue behind hour-long builds until its own limit ended it.
+        check = {"name": "build", "timeout_seconds": 30,
+                 "command": self.command("import os; print(os.environ.get('BOSUN_MAX_WAIT'))")}
+        with unittest.mock.patch.dict(os.environ):
+            os.environ.pop("BOSUN_MAX_WAIT", None)
+            self.assertEqual(pre.run_check(check, self.root), (0, "60"))
+            self.assertNotIn("BOSUN_MAX_WAIT", os.environ)
+            os.environ["BOSUN_MAX_WAIT"] = "5"
+            self.assertEqual(pre.run_check(check, self.root), (0, "5"))
+
     def test_a_child_left_by_a_check_that_exited_is_ended(self):
         pid_file = Path(self._tmp.name) / "child.pid"
         script = ("import subprocess, sys; "
