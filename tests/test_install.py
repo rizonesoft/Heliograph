@@ -1750,8 +1750,9 @@ class TestQuickInstaller(unittest.TestCase):
             env["HELIO_NO_BOSUN"] = "1"
             res = subprocess.run(
                 [
-                    sys.executable,
-                    str(INSTALL_SCRIPT),
+                    sys.executable, "-c",
+                    "import sys; sys.path.insert(0, sys.argv.pop(1)); import install; install.BUILD_OPTIONS = ('--no-test',); sys.exit(install.main(sys.argv[1:]))",
+                    str(INSTALL_SCRIPT.parent),
                     "--to", str(to_dir),
                     "--store", str(store_dir),
                     "--wrapper", str(wrapper),
@@ -1762,6 +1763,7 @@ class TestQuickInstaller(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertNotRegex(res.stdout + res.stderr, r"Ran \d+ tests")  # the suite holds this test, and is not run again inside it
             self.assertEqual(self.mod.sha256_file(to_dir / "helio"), self.mod.sha256_file(self.helio_bin))
             self.assertEqual(self.mod.sha256_file(to_dir / "helio.exe"), self.mod.sha256_file(self.helio_exe))
             # Real write + read + check roundtrip through the installed wrapper.

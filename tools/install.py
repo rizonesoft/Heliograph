@@ -960,6 +960,11 @@ def git_provenance(repo: Path) -> tuple[str, bool]:
     return commit, dirty
 
 
+# More words for app_build.py. An install runs the whole suite first; only the test of the installer, which the suite holds,
+# gives --no-test here, in its own process. There is no option or variable for it, so no real install can go without.
+BUILD_OPTIONS: tuple[str, ...] = ()
+
+
 def ensure_sdk_and_build(repo: Path, sdk_url: str, stage_dir: Path) -> tuple[Path, Path, str, bool]:
     """Ensure Impossible SDK exists beside repo, build+test under checkout build lock, and snapshot outputs."""
     _validate_sdk_url(sdk_url)
@@ -974,7 +979,7 @@ def ensure_sdk_and_build(repo: Path, sdk_url: str, stage_dir: Path) -> tuple[Pat
         app_build = sdk_dir / "tools" / "app_build.py"
         if not app_build.is_file():
             raise InstallError(f"Impossible SDK at {sdk_dir} is missing tools/app_build.py", code=3)
-        cmd = [sys.executable, str(app_build), str(repo)]
+        cmd = [sys.executable, str(app_build), str(repo), *BUILD_OPTIONS]
         bosun = shutil.which("bosun")
         if bosun and not os.environ.get("HELIO_NO_BOSUN"):
             cmd = [bosun, "run", "--", *cmd]
