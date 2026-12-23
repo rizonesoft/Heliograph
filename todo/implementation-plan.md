@@ -109,7 +109,7 @@ Sections: 13 | Checklist items: 118
 | [x]    | D01 T02 §18 | Job taken over from an ended session of the same lane       | none                | 10    |
 | [x]    | D01 T02 §19 | Windows launcher that does not run its arguments            | windows-host        | 8     |
 | [x]    | D01 T02 §20 | Windows reads of a large store under WSL in seconds         | windows-host        | 15    |
-| [ ]    | D01 T02 §21 | Speed and resource limits                                   | wsl-windows-interop | 9     |
+| [x]    | D01 T02 §21 | Speed and resource limits                                   | wsl-windows-interop | 9     |
 | [x]    | D01 T02 §22 | Open job of an ended session: lane fallback and withdraw    | none                | 14    |
 | [ ]    | D01 T02 §24 | Windows files through the SDK, without `windows.h`          | wsl-windows-interop | 8     |
 | [ ]    | D01 T02 §23 | Impossible SDK of 2026-12-23 and the generated README parts | none                | 10    |
@@ -181,6 +181,6 @@ Sections: 1 | Checklist items: 3
 | ------ | ----------- | ------------------------------------- | -------- | ----- |
 | [ ]    | D02 T01 §15 | Operator check of drag, snap and tray | operator | 3     |
 
-Progress: 61/112 verified sections, 4 ready to run now.
+Progress: 62/112 verified sections, 3 ready to run now.
 
-Checklist: 422/658 items completed (includes Commit items).
+Checklist: 423/658 items completed (includes Commit items).

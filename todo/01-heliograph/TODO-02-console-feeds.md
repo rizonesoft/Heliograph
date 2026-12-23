@@ -61,7 +61,7 @@ title: "TODO-02 -- Console feeds and setup in the engine"
 | 18 | §18 | Job taken over from an ended session of the same lane | -- | [x] |
 | 19 | §19 | Windows launcher that does not run its arguments | -- | [x] |
 | 20 | §20 | Windows reads of a large store under WSL in seconds | -- | [x] |
-| 21 | §21 | Speed and resource limits | -- | [ ] |
+| 21 | §21 | Speed and resource limits | -- | [x] |
 | 22 | §22 | Open job of an ended session: lane fallback and withdraw | -- | [x] |
 | 23 | §23 | Impossible SDK of 2026-12-23 and the generated README parts | §24 | [ ] |
 | 24 | §24 | Windows files through the SDK, without `windows.h` | -- | [ ] |
@@ -761,9 +761,12 @@ Measured 2026-12-23 at `95860c8` in WSL, on a made store of 10,000 messages of w
 - [x] Hold the size of both programs in `tests/test_limits.py`. Done when: `Limits.test_size` names the program, its size and its limit when one is too large, and fails when a program that this host builds is missing (Windows: `helio.exe`; Linux and WSL: both). Cheaper substitute: none.
 - [x] Prove the check with planted faults through `tests/racer.c`: a `show` that reads the whole store, one that computes for 300 ms and reads nothing more, a wait that never sleeps, a look that keeps a file open, one that keeps 4 KB of memory, a log that cannot be written, and a program a tenth larger. Done when: `PlantedFaults` gets from the same judge, for each, a fault with the name of its limit and of no other. Cheaper substitute: a check that only passes.
 - [x] State the limits and where they are held in `docs/specs/2026-11-23-heliograph-design.md`. Done when: the design gives the table, the made store, the two windows of the wait, the units, how a size limit is raised, and why no limit is a wall time. Cheaper substitute: none.
-- [ ] Commit: `tests: speed and resource limits, and an inbox that reads each message once`
+- [x] Commit: `tests: speed and resource limits, and an inbox that reads each message once`
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` and `python3 ../SDK/tools/prove.py .` exit 0, and `PlantedFaults` fails if the judge lets one planted fault through.
+
+> **Verified:** 2026-12-23 | §21 | 234f116f77f89c544d821d4123037d867d4d69cd
+> **Review:** `docs/reviews/d01-t02-s21.json`
 
 ## 22. Open job of an ended session: lane fallback and withdraw
 
