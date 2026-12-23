@@ -61,9 +61,10 @@ title: "TODO-02 -- Console feeds and setup in the engine"
 | 18 | §18 | Job taken over from an ended session of the same lane | -- | [ ] |
 | 19 | §19 | Windows launcher that does not run its arguments | -- | [x] |
 | 20 | §20 | Windows reads of a large store under WSL in seconds | -- | [x] |
-| 21 | §21 | Speed and resource limits | §23 | [ ] |
+| 21 | §21 | Speed and resource limits | -- | [ ] |
 | 22 | §22 | Open job of an ended session: lane fallback and withdraw | -- | [ ] |
-| 23 | §23 | Impossible SDK of 2026-12-23 and the generated README parts | -- | [ ] |
+| 23 | §23 | Impossible SDK of 2026-12-23 and the generated README parts | §24 | [ ] |
+| 24 | §24 | Windows files through the SDK, without `windows.h` | -- | [ ] |
 
 ## 1. Program and wiring version command
 
@@ -814,6 +815,8 @@ Design: a take in place of an ended session writes the step `taken` with one mor
 
 Impossible SDK asks every program to move its pin to `8a4589b77903a2ba00a62b12b8ff2f167b656181` and take in what came with it. Checked 2026-12-23 against `docs/guide/own-program.md`, `docs/app-json.md`, `tools/app_build.py` and `tools/program_pages.py` of that commit, for this program:
 
+**Corrected 2026-12-23 (found by building with it):** `helio.exe` does not link at that commit: `src/plat_windows.c` calls Windows itself, and since SDK `350e6ad1` a shipping program links the private import library of the SDK alone. `§24` moves those calls first.
+
 - The faster drawing and the window `limits` do not apply: `helio.exe` is a console program, and "a console program needs none". Its own speed is `§21`.
 - `page` in `app.json` applies, because the repository is public. `tools/program_pages.py readme` then writes the parts of `README.md` between their marks, and `tools/app_build.py` stops the build when one is old or when the prose names a file or command that is not there.
 - `tools/program_pages.py check` refuses a public repository that is not a member in `site/family.json` of the SDK, and Heliograph is none. That row is added in the SDK through `tools/contribute.py`, with a `pin` row for `sdk.json`, because the daily repair moves only pins that have a row; so the pin becomes the commit that holds both, a descendant of the one asked for.
@@ -847,6 +850,37 @@ Impossible SDK asks every program to move its pin to `8a4589b77903a2ba00a62b12b8
 - [ ] Commit: `sdk: the SDK of 2026-12-23, and the README parts it writes`
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` and `python3 ../SDK/tools/prove.py .` exit 0, and the build ends with `README.md: the part status is old` when that part is changed by hand, and with `leads nowhere` when the prose links a file that is not there; `program_pages.py readme .` and the removed link make it pass again.
+
+## 24. Windows files through the SDK, without `windows.h`
+
+**Requested-by:** impossible/apps 1798015428879636-101851
+
+`src/plat_windows.c` includes `windows.h` and calls 19 functions of `kernel32` itself: `CreateFileW`, `ReadFile`, `WriteFile`, `FlushFileBuffers`, `CloseHandle`, `DeleteFileW`, `MoveFileExW`, `FindFirstFileW`, `FindNextFileW`, `FindClose`, `GetFileAttributesW`, `GetLastError`, `GetCurrentDirectoryW`, `GetEnvironmentVariableW`, `GetModuleFileNameW`, `GetStdHandle`, `QueryPerformanceCounter`, `QueryPerformanceFrequency` and `Sleep` (read from its object file with `llvm-nm -u`, 2026-12-23). Since SDK `350e6ad1` (2026-12-01) a shipping program links `generated/libim_win.a` alone, in which these names are private to the files of `windows_layer` in `parts.json`, so with the pin that `§23` asks for `helio.exe` and `racer.exe` do not link. Of the programs beside this one Heliograph alone is affected.
+
+All 19 are in that library already, at tier 0. What the public `include/impossible/file.h` lacks is their detail: making a file only when its name is free, share modes, a folder held open, opening a link and not its target, a move that writes through, a listing with times and sizes, and the reason of a refusal (held, denied, missing, taken, not supported), on which `passing_win`, `held_refusal` and `p_claim` decide. So the SDK gets one small public header with these calls, in its own words and without a Windows type, and `src/plat_windows.c` is moved to it call by call. What `helio` does, its order of steps and its waits stay as they are: this is a move, and the existing tests are its proof. `D07 T01 §18` of the SDK (durable document saving) plans some of the same calls; its lane is told, and its shape is used if it answers with one.
+
+**Phase:** 5
+**Needs:** wsl-windows-interop
+**Surface:** no
+**Threat model:** Platforms: native Windows `helio.exe` on NTFS and on `\\wsl.localhost`, built in WSL and on Windows; the Linux program does not change. Concurrent writers: other `helio` programs of both hosts, indexers and antivirus programs that hold a file for a moment; share modes, exclusive creation and the waits of 2 s stay what they are. Hostile or special filesystem objects: symbolic links and junctions swapped into a path, refused as today because a held folder and a link are opened as themselves. Input origin: untrusted names and texts from the store, which reach the new calls only as the paths and bytes they are today.
+
+**Failures:** a full disk, a held file, a stop between two calls and a network path that lacks a call each give the reason they give today, and the header of the SDK says which reason each Windows error becomes; an error it does not name is a failure, never success.
+
+**Build order:**
+
+1. Add the header and its Windows source to the SDK. Done when: they are on its main with a green Build.
+2. Move `src/plat_windows.c` and `tests/racer_windows.c`, with the pin on that commit. Done when: `helio.exe` links and the named tests pass on both hosts.
+3. Prove that nothing changed for a caller. Done when: the full suites and the limits pass.
+
+- [ ] Add a public header for file handles to Impossible SDK through `../SDK/tools/contribute.py`, reviewed there: open with access, share mode, creation and the two flags for folders and links; read, write, flush, close; delete; move with replace and write-through; attributes; a listing with name, attributes, time and size; current folder, one environment value, the path of the program, the standard handles, a steady clock and a sleep; each file call giving a reason of its own. Done when: the commit is on the SDK's main with a green Build, and its tests make each reason happen. Cheaper substitute: adding `src/plat_windows.c` to an exemption.
+- [ ] Set `commit` in `sdk.json` to that commit. Done when: `git -C ../SDK merge-base --is-ancestor 8a4589b77903a2ba00a62b12b8ff2f167b656181 <commit>` exits 0 and `app_build.py --no-test` links every program. Cheaper substitute: none.
+- [ ] Move every call of `src/plat_windows.c` to that header. Done when: no file under `src/` or `engine/` includes `windows.h`, a test in `tests/test_helio.py` says so and fails with the include put back, and the build links with `libim_win.a` alone. Cheaper substitute: declaring the private names by hand.
+- [ ] Move `tests/racer_windows.c` the same way. Done when: `racer.exe` links, and the tests that hold a file with it pass. Cheaper substitute: marking the racer as not shipped.
+- [ ] Prove the refusals after the move on Windows: a held file is waited for and then reported held, a taken name gives exit 2 or the next step, a link in the path is refused, and a claim over `\\wsl.localhost` has one winner. Done when: the existing tests of these pass by name on both hosts, `CrossHostClaim.test_one_taker` among them, and their names stand in the findings file. Cheaper substitute: the Linux run.
+- [ ] Hold the limits of `tests/limits.json` with the new pin. Done when: `Limits` passes on both hosts with the size limits unchanged, or a changed one is recorded with its reason. Cheaper substitute: raising a limit.
+- [ ] Commit: `plat: Windows files through Impossible SDK, without windows.h`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` and `python3 ../SDK/tools/prove.py .` exit 0 with the new pin, and the build fails to link when one direct call to Windows is put back.
 
 ## Verification
 
