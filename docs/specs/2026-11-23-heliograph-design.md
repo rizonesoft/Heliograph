@@ -135,12 +135,12 @@ The queue example runs in a repository with a `helio.conf`, where `--lane` names
 | What | At most |
 | --- | --- |
 | `tell`, `show`, `take`, `done`, each | 200 ms of processor time and 40 files read |
-| `inbox`, `hook claude`, each | 12,000 files read, and 500 ms of processor time on Linux, 1,000 ms on Windows |
+| `inbox`, `hook claude`, each | 12,000 files read, and 500 ms of processor time on Linux, 2,000 ms on Windows |
 | `wait`, in the 65 seconds after its first two looks | the processor time of one inbox: it holds one minute's look |
 | `wait`, kept by looks 21 to 220 | 256 KB of private memory and no handle |
 | `helio.exe`, `linux/helio` | the recorded size and a tenth |
 
-No limit is a wall time: that says how busy the computer is, and at a load of 30 on 6 cores `show` took 133 to 237 ms of it for 10 ms of work. Processor time is the least of three calls. Windows has its own limits because it takes about 45 microseconds of processor time to open a file, measured on 2026-12-23. The inbox goes through the store once: until then it did so once for each urgency, and took 1,450 ms there. A program that grows past its limit for a good reason gets a new recorded size, with its commit, in the change that made it grow.
+No limit is a wall time: that says how busy the computer is, and at a load of 30 on 6 cores `show` took 133 to 237 ms of it for 10 ms of work. Processor time is the least of three calls. Windows has its own limits because it takes about 45 microseconds of processor time to open a file, measured on 2026-12-23, and twice as long when the computer is full: an inbox took 550 ms there, and 1,031 ms at a load of 40. A second pass through the store shows in the files read, which no load changes. The inbox goes through the store once: until then it did so once for each urgency, and took 1,450 ms there. A program that grows past its limit for a good reason gets a new recorded size, with its commit, in the change that made it grow.
 
 ## Limits
 

@@ -714,12 +714,12 @@ Operator, 2026-12-22 20:44: "Speed tests and low resource usage tests should be 
 
 Measured 2026-12-23 at `95860c8` in WSL, on a made store of 10,000 messages of which 1,000 are jobs: `tell` 9 to 10 ms of processor time and 13 files read, `show` 10 to 11 ms and 17, `take` 7 to 11 ms and 16, `inbox` 170 to 413 ms and 31,028, `hook claude` 150 to 171 ms and 31,029, `log` 84 to 100 ms and 12,020. `fill_inbox` in `engine/helio.c` goes through the store once for each of three urgencies and reads every message each time, though it sorts the rows afterwards. `helio wait` rests at 0 ms between its looks, but reads the store again every minute by design (`§16`: a change under `\\wsl.localhost` can go unseen), so ten minutes cost ten inboxes. The request proposed under 0.1 s in ten minutes; that would mean giving up that safety, so the minute stays and each look gets three times cheaper.
 
-**Corrected 2026-12-23 (measured while building):** Windows takes about 45 microseconds of processor time to open a file, so its inbox took 1,450 ms with three passes and takes about 550 ms with one, where Linux went from 170 to 400 ms down to 66 ms. One limit for both would fail honest work on Windows or check nothing on Linux, so each host has its own. A minute's look of `wait` is one inbox, and has its limit.
+**Corrected 2026-12-23 (measured while building):** Windows takes about 45 microseconds of processor time to open a file, so its inbox took 1,450 ms with three passes and takes about 550 ms with one, where Linux went from 170 to 400 ms down to 66 ms. One limit for both would fail honest work on Windows or check nothing on Linux, so each host has its own. A minute's look of `wait` is one inbox, and has its limit. Processor time also grows when the computer is full, because two programs then share a core: at a load of 40 the Windows inbox took 1,031 ms, so its limit is 2,000 ms. A second pass is caught by the files read, which no load changes.
 
 | Limit, on a store of 10,000 messages with 1,000 jobs | At most |
 | --- | --- |
 | `tell`, `show`, `take` and `done`, each: processor time, files read | 200 ms, 40 files |
-| `inbox` and `hook claude`: processor time, files read | 500 ms on Linux, 1,000 ms on Windows, 12,000 files |
+| `inbox` and `hook claude`: processor time, files read | 500 ms on Linux, 2,000 ms on Windows, 12,000 files |
 | `wait`, processor time of the 65 seconds after its first two looks, which hold one minute's look | that of one inbox |
 | `wait`, private memory and handles kept by looks 21 to 220 | 256 KB, 0 handles |
 | Size of `helio.exe` on both hosts, and of `linux/helio` in WSL and on Linux | as recorded, plus a tenth |

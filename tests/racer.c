@@ -347,7 +347,7 @@ static void on_look(void *user, const char *stage) {
     ctx->looks++;
     if (same(ctx->leak, "handle")) {
         p_dir *kept = NULL;
-        p_dir_open(ctx->base.folder, ".", &kept);
+        p_dir_open_root(ctx->base.folder, &kept);
     } else if (same(ctx->leak, "memory")) {
         volatile char *kept = p_alloc(4096);
         for (size_t i = 0; kept && i < 4096; i += 512) kept[i] = 1;

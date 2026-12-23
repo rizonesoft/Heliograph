@@ -11,9 +11,9 @@
   "windows": {
     "single_cpu_ms": 200,
     "single_files": 40,
-    "inbox_cpu_ms": 1000,
+    "inbox_cpu_ms": 2000,
     "inbox_files": 12000,
-    "wait_cpu_ms": 1000,
+    "wait_cpu_ms": 2000,
     "wait_memory_kb": 256,
     "wait_handles": 0
   },
