@@ -78,39 +78,40 @@ Sections: 26 | Checklist items: 169
 
 ### Phase 4: Console feeds in the engine
 
-Sections: 12 | Checklist items: 64
+Sections: 11 | Checklist items: 59
 
-| Status | Reference   | Deliverable                                              | Needs               | Items |
-| ------ | ----------- | -------------------------------------------------------- | ------------------- | ----- |
-| [x]    | D01 T02 §1  | Program and wiring version command                       | none                | 8     |
-| [x]    | D01 T02 §2  | A wiring line accepted in helio.conf                     | none                | 5     |
-| [x]    | D01 T02 §3  | Hosts recorded in session records                        | none                | 5     |
-| [x]    | D01 T02 §4  | Lanes with sessions and counts                           | none                | 6     |
-| [x]    | D01 T02 §5  | Steps, seen marks and unread targets in the operator log | none                | 6     |
-| [x]    | D01 T02 §6  | Change feed since a cursor                               | none                | 6     |
-| [x]    | D01 T02 §7  | JSON reader with its own check program                   | none                | 5     |
-| [x]    | D01 T02 §8  | Wiring templates and point classifier                    | none                | 5     |
-| [x]    | D01 T02 §9  | Setup check of a folder                                  | none                | 5     |
-| [x]    | D01 T02 §14 | Unbounded zero-padded wiring token                       | none                | 3     |
-| [x]    | D01 T02 §15 | Inbox and hook: open requests first                      | none                | 5     |
-| [ ]    | D01 T02 §21 | Speed and resource limits                                | wsl-windows-interop | 5     |
+| Status | Reference   | Deliverable                                              | Needs | Items |
+| ------ | ----------- | -------------------------------------------------------- | ----- | ----- |
+| [x]    | D01 T02 §1  | Program and wiring version command                       | none  | 8     |
+| [x]    | D01 T02 §2  | A wiring line accepted in helio.conf                     | none  | 5     |
+| [x]    | D01 T02 §3  | Hosts recorded in session records                        | none  | 5     |
+| [x]    | D01 T02 §4  | Lanes with sessions and counts                           | none  | 6     |
+| [x]    | D01 T02 §5  | Steps, seen marks and unread targets in the operator log | none  | 6     |
+| [x]    | D01 T02 §6  | Change feed since a cursor                               | none  | 6     |
+| [x]    | D01 T02 §7  | JSON reader with its own check program                   | none  | 5     |
+| [x]    | D01 T02 §8  | Wiring templates and point classifier                    | none  | 5     |
+| [x]    | D01 T02 §9  | Setup check of a folder                                  | none  | 5     |
+| [x]    | D01 T02 §14 | Unbounded zero-padded wiring token                       | none  | 3     |
+| [x]    | D01 T02 §15 | Inbox and hook: open requests first                      | none  | 5     |
 
 ### Phase 5: Setup writes in the engine
 
-Sections: 10 | Checklist items: 85
+Sections: 12 | Checklist items: 101
 
-| Status | Reference   | Deliverable                                              | Needs        | Items |
-| ------ | ----------- | -------------------------------------------------------- | ------------ | ----- |
-| [x]    | D01 T02 §10 | Contained, conflict-safe wiring writes                   | none         | 3     |
-| [x]    | D01 T02 §11 | Setup that adds missing wiring                           | none         | 7     |
-| [ ]    | D01 T02 §12 | Setup upgrade of old wiring                              | none         | 5     |
-| [ ]    | D01 T02 §13 | Feeds and setup docs reconciled                          | none         | 3     |
-| [x]    | D01 T02 §16 | Blocking inbox wait and session delivery ack             | none         | 12    |
-| [x]    | D01 T02 §17 | Claude Code mod: wake on new work and message pane       | none         | 14    |
-| [ ]    | D01 T02 §18 | Job taken over from an ended session of the same lane    | none         | 8     |
-| [x]    | D01 T02 §19 | Windows launcher that does not run its arguments         | windows-host | 8     |
-| [x]    | D01 T02 §20 | Windows reads of a large store under WSL in seconds      | windows-host | 15    |
-| [ ]    | D01 T02 §22 | Open job of an ended session: lane fallback and withdraw | none         | 10    |
+| Status | Reference   | Deliverable                                                 | Needs               | Items |
+| ------ | ----------- | ----------------------------------------------------------- | ------------------- | ----- |
+| [x]    | D01 T02 §10 | Contained, conflict-safe wiring writes                      | none                | 3     |
+| [x]    | D01 T02 §11 | Setup that adds missing wiring                              | none                | 7     |
+| [ ]    | D01 T02 §12 | Setup upgrade of old wiring                                 | none                | 5     |
+| [ ]    | D01 T02 §13 | Feeds and setup docs reconciled                             | none                | 3     |
+| [x]    | D01 T02 §16 | Blocking inbox wait and session delivery ack                | none                | 12    |
+| [x]    | D01 T02 §17 | Claude Code mod: wake on new work and message pane          | none                | 14    |
+| [ ]    | D01 T02 §18 | Job taken over from an ended session of the same lane       | none                | 8     |
+| [x]    | D01 T02 §19 | Windows launcher that does not run its arguments            | windows-host        | 8     |
+| [x]    | D01 T02 §20 | Windows reads of a large store under WSL in seconds         | windows-host        | 15    |
+| [ ]    | D01 T02 §22 | Open job of an ended session: lane fallback and withdraw    | none                | 10    |
+| [ ]    | D01 T02 §23 | Impossible SDK of 2026-12-23 and the generated README parts | none                | 8     |
+| [ ]    | D01 T02 §21 | Speed and resource limits                                   | wsl-windows-interop | 8     |
 
 ### Phase 6: Console foundation
 
@@ -179,6 +180,6 @@ Sections: 1 | Checklist items: 3
 | ------ | ----------- | ------------------------------------- | -------- | ----- |
 | [ ]    | D02 T01 §15 | Operator check of drag, snap and tray | operator | 3     |
 
-Progress: 59/110 verified sections, 5 ready to run now.
+Progress: 59/111 verified sections, 5 ready to run now.
 
-Checklist: 390/630 items completed (includes Commit items).
+Checklist: 390/641 items completed (includes Commit items).

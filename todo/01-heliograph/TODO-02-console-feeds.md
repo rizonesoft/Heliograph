@@ -61,8 +61,9 @@ title: "TODO-02 -- Console feeds and setup in the engine"
 | 18 | §18 | Job taken over from an ended session of the same lane | -- | [ ] |
 | 19 | §19 | Windows launcher that does not run its arguments | -- | [x] |
 | 20 | §20 | Windows reads of a large store under WSL in seconds | -- | [x] |
-| 21 | §21 | Speed and resource limits | -- | [ ] |
+| 21 | §21 | Speed and resource limits | §23 | [ ] |
 | 22 | §22 | Open job of an ended session: lane fallback and withdraw | -- | [ ] |
+| 23 | §23 | Impossible SDK of 2026-12-23 and the generated README parts | -- | [ ] |
 
 ## 1. Program and wiring version command
 
@@ -703,35 +704,43 @@ Found 2026-12-20 while enabling the mod of §17 on Windows; the operator ordered
 
 ## 21. Speed and resource limits
 
-Operator, 2026-12-22 20:44: "Speed tests and low resource usage tests should be build into all Impossible repos."
+**Requested-by:** impossible/watcher 1797965324267933-b87c3f
 
-Impossible SDK owns the shared check in `tools/app_build.py` and its first limits. It has no window to watch here, so this section measures the work itself. When the pinned SDK has no such check, move the pin; when no SDK commit has it, ask `impossible/apps` and go on with the next row.
+Operator, 2026-12-22 20:44: "Speed tests and low resource usage tests should be build into all Impossible repos." The shared check of Impossible SDK (`tools/program_limits.py`, `limits` in `app.json`) measures windows, and `docs/app-json.md` says that a console program needs none, so by the request "a program without a window measures its own work instead".
 
-| Limit | At most |
+**Corrected 2026-12-23:** the section named `helio send` and `helio status`, which do not exist, put the limits in `app.json`, whose checker refuses unknown limits, and stood in Phase 4, which is closed. Its limits were wall times with a verdict "not measured" on a busy computer; on this one, at a load of 25 to 36, `helio show` took 133 to 237 ms of wall time and 10 to 11 ms of processor time in the same calls, so a wall time says how busy the computer is. The limits are now the work done: processor time, files read, memory, handles and size. They are as strict: the same 200 and 500 ms, of processor time.
+
+Measured 2026-12-23 at `95860c8` in WSL, on a made store of 10,000 messages of which 1,000 are jobs: `tell` 9 to 10 ms of processor time and 13 files read, `show` 10 to 11 ms and 17, `take` 7 to 11 ms and 16, `inbox` 170 to 413 ms and 31,028, `hook claude` 150 to 171 ms and 31,029, `log` 84 to 100 ms and 12,020. `fill_inbox` in `engine/helio.c` goes through the store once for each of three urgencies and reads every message each time, though it sorts the rows afterwards. `helio wait` rests at 0 ms between its looks, but reads the store again every minute by design (`§16`: a change under `\\wsl.localhost` can go unseen), so ten minutes cost ten inboxes. The request proposed under 0.1 s in ten minutes; that would mean giving up that safety, so the minute stays, each look gets three times cheaper, and the limit is 1 s.
+
+| Limit, on a store of 10,000 messages with 1,000 jobs | At most |
 | --- | --- |
-| `helio send` and `helio show` on a store of 10,000 messages | 200 ms |
-| `helio status` on the same store | 500 ms |
-| Processor time of a waiting inbox | under 0.1 s in ten minutes |
-| Memory of a waiting inbox | what it was after its first minute |
-| Size of each program | as measured, plus a tenth |
+| `tell`, `show`, `take` and `done`: processor time, files read | 200 ms, 40 files |
+| `inbox` and `hook claude`: processor time, files read | 500 ms, 12,000 files |
+| `wait`, over 70 seconds that hold one minute's look | 100 ms |
+| `wait`, kept after 200 looks beyond the first 20 | 256 KB, 0 handles |
+| Size of `helio.exe` and `linux/helio` | as measured, plus a tenth |
 
-**Phase:** 4
+**Phase:** 5
 **Needs:** wsl-windows-interop
 **Surface:** no
-**Threat model:** other programs that use the computer; a store on a slow disk or across Windows and WSL; many senders at once; a missing or absurd limit.
+**Threat model:** Platforms: WSL and Windows native `helio` under Python 3 on both hosts, and GitHub's runners. Concurrent writers: other programs that use the computer, which is why no limit is a wall time; the made store has one user. Hostile or special filesystem objects: none, the store is made for the test in a folder of its own. Input origin: `tests/limits.json` is ours; a missing, misspelt, negative or absurd limit in it is refused by name.
 
 **Build order:**
 
-1. Write the limits. Done when: a missing one fails the build.
-2. Measure on a made store. Done when: each passes and each planted fault fails.
+1. Write the limits and their reader. Done when: a missing one fails by name.
+2. Read each message once in the inbox. Done when: `inbox` keeps its order and stays within its files.
+3. Measure on a made store. Done when: each limit passes and each planted fault fails by its name.
 
-- [ ] Write the limits in `app.json`. Done when: a missing, a misspelt and a negative one are refused by name. Cheaper substitute: numbers in a document.
-- [ ] Measure sending, showing, status and a waiting inbox in `tests/test_limits.py`, on Linux and on Windows, on a store made for the test. Done when: each passes, and a computer too busy to tell says "not measured" and does not pass. Cheaper substitute: an empty store.
-- [ ] Count files opened and bytes read for each command. Done when: `helio show` of one message opens no other message. Cheaper substitute: times alone.
-- [ ] Prove the check with planted faults: a read of the whole store, an inbox that never sleeps, a leaked file. Done when: each fails with the name of its limit. Cheaper substitute: a check that only passes.
-- [ ] Commit: `tests: speed and resource limits`
+- [ ] Write the limits in `tests/limits.json` and read them in `tests/test_limits.py`. Done when: `LimitsFile.test_refused_by_name` refuses a missing, a misspelt, a negative and a non-numeric one, and a size limit more than twice what the program takes, each by name. Cheaper substitute: numbers in a document.
+- [ ] Go through the store once in `fill_inbox` in `engine/helio.c`, with the rows in the order they have now. Done when: `InboxOrder.test_one_pass` finds the same bytes as the program before for a store that mixes urgencies, equal times, open, overdue and damaged jobs, and `--log-reads` names each `.post` of a message that is no job once. Cheaper substitute: a cache of the three passes.
+- [ ] Measure processor time and files read of `tell`, `show`, `take`, `done`, `inbox` and `hook claude` in `tests/test_limits.py` on Linux and Windows, the time on `helio`, the files on `racer --log-reads`. Done when: `Limits.test_commands` passes on both hosts, and `helio show` reads no `.post` but the one it shows. Cheaper substitute: an empty store.
+- [ ] Measure a waiting inbox in `tests/test_limits.py`: `helio wait` over 70 seconds, and `racer --wait-times <look ms> <read ms>` over 200 looks for memory and handles. Done when: `Limits.test_wait_rests` and `Limits.test_wait_keeps_nothing` pass on both hosts. Cheaper substitute: one look.
+- [ ] Hold the size of both programs in `tests/test_limits.py`. Done when: `Limits.test_size` names the program, its size and its limit when one is too large. Cheaper substitute: none.
+- [ ] Prove the check with planted faults through `tests/racer.c`: a command that reads the whole store, an inbox that never sleeps, and a look that keeps a file open. Done when: `PlantedFaults` gets a fault from the same judge for each, with the name of its limit. Cheaper substitute: a check that only passes.
+- [ ] State the limits and where they are held in `docs/specs/2026-11-23-heliograph-design.md`. Done when: the design names `tests/limits.json` and why no limit is a wall time. Cheaper substitute: none.
+- [ ] Commit: `tests: speed and resource limits, and an inbox that reads each message once`
 
-**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0 and each planted fault fails.
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` and `python3 ../SDK/tools/prove.py .` exit 0, and `PlantedFaults` fails if the judge lets one planted fault through.
 
 ## 22. Open job of an ended session: lane fallback and withdraw
 
@@ -767,6 +776,41 @@ Design: a take in place of an ended session writes the step `taken` with one mor
 - [ ] Commit: `jobs: an open job of an ended session falls to its lane, and its sender can withdraw it`
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` and `python3 ../SDK/tools/prove.py .` exit 0, and `SessionFallback` fails if a live session's job can be taken by another session.
+
+## 23. Impossible SDK of 2026-12-23 and the generated README parts
+
+**Requested-by:** impossible/apps 1798015428879636-101851
+
+Impossible SDK asks every program to move its pin to `8a4589b77903a2ba00a62b12b8ff2f167b656181` and take in what came with it. Checked 2026-12-23 against `docs/guide/own-program.md`, `docs/app-json.md`, `tools/app_build.py` and `tools/program_pages.py` of that commit, for this program:
+
+- The faster drawing and the window `limits` do not apply: `helio.exe` is a console program, and "a console program needs none". Its own speed is `§21`.
+- `page` in `app.json` applies, because the repository is public. `tools/program_pages.py readme` then writes the parts of `README.md` between their marks, and `tools/app_build.py` stops the build when one is old or when the prose names a file or command that is not there.
+- `tools/program_pages.py check` refuses a public repository that is not a member in `site/family.json` of the SDK, and Heliograph is none. That row is added in the SDK through `tools/contribute.py`, so the pin becomes the commit that holds the row, a descendant of the one asked for.
+- `.github/workflows/site.yml` is taken as `tools/new_app.py` writes it: once a day the generated parts are repaired and the pin moves when this program's own build and tests pass with it. `page.address` stays `null`, so no website is published.
+- Nothing is copied from another repository, so no `copy` row is owed; the `pin` row is found by itself.
+- The banners move from `brand/` to `identity/`, the one folder the page tool looks in.
+
+**Phase:** 5
+**Needs:** none
+**Surface:** no
+**Threat model:** Platforms: WSL and Windows builds under Python 3.12 or newer, and GitHub's runners. Concurrent writers: the daily repair pushes to main while a run commits here; each pulls before it pushes, and neither forces. Hostile or special filesystem objects: `tools/program_pages.py` refuses files that lead out of the program. Input origin: the text of `app.json` and `README.md` is ours, and no message text is put in either; the workflows called are those of `rizonesoft/ImpossibleSDK`, with only the rights `tools/new_app.py` gives them.
+
+**Build order:**
+
+1. Add the member row in the SDK and pin the commit that holds it. Done when: `app_build.py` builds with it.
+2. State the page and place the marks. Done when: `program_pages.py check` names nothing.
+3. Add the workflow and the queue rule. Done when: the first run on main is green.
+
+- [ ] Add Heliograph to `members` of `site/family.json` in Impossible SDK through `../SDK/tools/contribute.py`, reviewed there. Done when: the commit is on the SDK's main with a green Build. Cheaper substitute: `"repository": null` here, which would tell readers the program is not public.
+- [ ] Set `commit` in `sdk.json` to that commit. Done when: `git -C ../SDK merge-base --is-ancestor 8a4589b77903a2ba00a62b12b8ff2f167b656181 <commit>` exits 0 and `app_build.py` prints it. Cheaper substitute: none.
+- [ ] Move `brand/banner-dark.png` and `brand/banner-light.png` to `identity/` and have `tools/brand.py` write them there, with `brand/README.md` naming the place. Done when: `tests/test_brand.py` finds both there and none in `brand/`. Cheaper substitute: a second copy.
+- [ ] State `page` in `app.json`: the line, topics, repository, highlights, no address and no screenshots. Done when: `tools/app_json.py app.json` of the pinned SDK exits 0. Cheaper substitute: none.
+- [ ] Put the page marks in `README.md` around the head, status, highlights, how to get it and licence, and remove the hand-written text they replace; the prose that only this program has stays. Done when: `program_pages.py readme . --check` and `check .` name nothing. Cheaper substitute: empty marks at the end of the file.
+- [ ] Add `.github/workflows/site.yml` as `tools/new_app.py` of the pinned SDK writes it. Done when: the file equals its `SITE` text byte for byte and the first run on main is green. Cheaper substitute: none.
+- [ ] State the queue in `AGENTS.md` and `docs/unattended-prompt.md`: full builds and full suites start as `bosun run -- <command>` with at most two workers inside, targeted tests as they are. Done when: both files say so. Cheaper substitute: none.
+- [ ] Commit: `sdk: the SDK of 2026-12-23, and the README parts it writes`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` and `python3 ../SDK/tools/prove.py .` exit 0, and the build fails when a part of `README.md` between its marks is changed by hand.
 
 ## Verification
 
