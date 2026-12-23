@@ -96,7 +96,7 @@ Sections: 11 | Checklist items: 59
 
 ### Phase 5: Setup writes in the engine
 
-Sections: 12 | Checklist items: 101
+Sections: 12 | Checklist items: 106
 
 | Status | Reference   | Deliverable                                                 | Needs               | Items |
 | ------ | ----------- | ----------------------------------------------------------- | ------------------- | ----- |
@@ -109,9 +109,9 @@ Sections: 12 | Checklist items: 101
 | [ ]    | D01 T02 §18 | Job taken over from an ended session of the same lane       | none                | 8     |
 | [x]    | D01 T02 §19 | Windows launcher that does not run its arguments            | windows-host        | 8     |
 | [x]    | D01 T02 §20 | Windows reads of a large store under WSL in seconds         | windows-host        | 15    |
-| [ ]    | D01 T02 §22 | Open job of an ended session: lane fallback and withdraw    | none                | 10    |
-| [ ]    | D01 T02 §23 | Impossible SDK of 2026-12-23 and the generated README parts | none                | 8     |
-| [ ]    | D01 T02 §21 | Speed and resource limits                                   | wsl-windows-interop | 8     |
+| [ ]    | D01 T02 §22 | Open job of an ended session: lane fallback and withdraw    | none                | 13    |
+| [ ]    | D01 T02 §23 | Impossible SDK of 2026-12-23 and the generated README parts | none                | 9     |
+| [ ]    | D01 T02 §21 | Speed and resource limits                                   | wsl-windows-interop | 9     |
 
 ### Phase 6: Console foundation
 
@@ -182,4 +182,4 @@ Sections: 1 | Checklist items: 3
 
 Progress: 59/111 verified sections, 5 ready to run now.
 
-Checklist: 390/641 items completed (includes Commit items).
+Checklist: 390/646 items completed (includes Commit items).
