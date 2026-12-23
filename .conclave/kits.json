@@ -314,7 +314,7 @@
     },
     ".github/workflows/pre-commit-commits.yml": {
       "kit": "todo",
-      "sha256": "a4b5bf5f6177f56a8637796d39f09b05c30568c4c87220c9b7adf258a6b9bebc"
+      "sha256": "b7664adb19498ba8b6ee71ebd20d3c46c3e5803e9834cf02373352aedf0f8256"
     },
     "AGENTS.md": {
       "kit": "base",
@@ -596,7 +596,7 @@
         "codex"
       ],
       "host": null,
-      "sdk_commit": "eb3920245d4a91546e254f97a00baa388f41e80d"
+      "sdk_commit": "374f472fec858d969263417e40561cec6bf8f53d"
     },
     "unattended": {
       "agents": [
