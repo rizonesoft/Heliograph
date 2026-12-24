@@ -111,8 +111,8 @@ Sections: 13 | Checklist items: 128
 | [x]    | D01 T02 §20 | Windows reads of a large store under WSL in seconds         | windows-host        | 15    |
 | [x]    | D01 T02 §21 | Speed and resource limits                                   | wsl-windows-interop | 9     |
 | [x]    | D01 T02 §22 | Open job of an ended session: lane fallback and withdraw    | none                | 14    |
-| [ ]    | D01 T02 §24 | Windows files through the SDK, without `windows.h`          | wsl-windows-interop | 8     |
-| [ ]    | D01 T02 §23 | Impossible SDK of 2026-12-23 and the generated README parts | none                | 10    |
+| [x]    | D01 T02 §24 | Windows files through the SDK, without `windows.h`          | wsl-windows-interop | 8     |
+| [x]    | D01 T02 §23 | Impossible SDK of 2026-12-23 and the generated README parts | none                | 10    |
 
 ### Phase 6: Console foundation
 
@@ -121,7 +121,7 @@ Sections: 18 | Checklist items: 140
 | Status | Reference   | Deliverable                                              | Needs          | Items |
 | ------ | ----------- | -------------------------------------------------------- | -------------- | ----- |
 | [ ]    | D01 T02 §25 | Lane counts and the operator log from Windows in seconds | windows-host   | 16    |
-| [ ]    | D01 T02 §26 | A step's note and the store's path for the console       | windows-host   | 7     |
+| [x]    | D01 T02 §26 | A step's note and the store's path for the console       | windows-host   | 7     |
 | [ ]    | D01 T02 §27 | The first answer from Windows within one call            | windows-host   | 6     |
 | [ ]    | D01 T02 §28 | A word found in the log by one command                   | windows-host   | 5     |
 | [x]    | D02 T01 §1  | Console solution built from WSL                          | dotnet-windows | 9     |
@@ -185,6 +185,6 @@ Sections: 1 | Checklist items: 3
 | ------ | ----------- | ------------------------------------- | -------- | ----- |
 | [ ]    | D02 T01 §15 | Operator check of drag, snap and tray | operator | 3     |
 
-Progress: 72/116 verified sections, 5 ready to run now.
+Progress: 75/116 verified sections, 4 ready to run now.
 
-Checklist: 543/733 items completed (includes Commit items).
+Checklist: 544/733 items completed (includes Commit items).

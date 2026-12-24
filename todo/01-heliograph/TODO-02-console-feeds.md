@@ -64,10 +64,10 @@ title: "TODO-02 -- Console feeds and setup in the engine"
 | 20 | §20 | Windows reads of a large store under WSL in seconds | -- | [x] |
 | 21 | §21 | Speed and resource limits | -- | [x] |
 | 22 | §22 | Open job of an ended session: lane fallback and withdraw | -- | [x] |
-| 23 | §23 | Impossible SDK of 2026-12-23 and the generated README parts | §24 | [ ] |
-| 24 | §24 | Windows files through the SDK, without `windows.h` | -- | [ ] |
+| 23 | §23 | Impossible SDK of 2026-12-23 and the generated README parts | §24 | [x] |
+| 24 | §24 | Windows files through the SDK, without `windows.h` | -- | [x] |
 | 25 | §25 | Lane counts and the operator log from Windows in seconds | -- | [ ] |
-| 26 | §26 | A step's note and the store's path for the console | -- | [ ] |
+| 26 | §26 | A step's note and the store's path for the console | -- | [x] |
 | 27 | §27 | The first answer from Windows within one call | §25 | [ ] |
 | 28 | §28 | A word found in the log by one command | §26 | [ ] |
 
@@ -908,6 +908,9 @@ Impossible SDK asks every program to move its pin to `8a4589b77903a2ba00a62b12b8
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` and `python3 ../SDK/tools/prove.py .` exit 0, and the build ends with `README.md: the part status is old` when that part is changed by hand, and with `leads nowhere` when the prose links a file that is not there; `program_pages.py readme .` and the removed link make it pass again.
 
+> **Verified:** 2026-12-25 | §23 | 67e474cfd0569265c51ae3987edabc5f15d0fe9e
+> **Review:** `docs/reviews/d01-t02-s23.json`
+
 ## 24. Windows files through the SDK, without `windows.h`
 
 > **Started:** 2026-12-23T16:00Z
@@ -941,6 +944,9 @@ All 19 are in that library already, at tier 0. What the public `include/impossib
 - [x] Commit: `plat: Windows files through Impossible SDK, without windows.h`
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` and `python3 ../SDK/tools/prove.py .` exit 0 with the new pin in WSL, the Build on GitHub passes on its Windows runner, and the build fails to link when one direct call to Windows is put back.
+
+> **Verified:** 2026-12-25 | §24 | 67e474cfd0569265c51ae3987edabc5f15d0fe9e
+> **Review:** `docs/reviews/d01-t02-s24.json`
 
 ## 25. Lane counts and the operator log from Windows in seconds
 
@@ -1027,9 +1033,12 @@ Found 2026-12-24 while planning the console's sample data (D02 T01 §9). `helio 
 - [x] Keep every assertion on the whole shape of a reply, with the new fields in it: the empty `lanes`, the steps of a done, a refused and an archived job, and the payload of a step. Done when: `Lanes`, `OperatorLog` and `Feed` pass and none of their comparisons became a comparison of a part. Cheaper substitute: `assertIn`, which passes a field nobody meant.
 - [x] Print `store` in the reply of `lanes_command` in `engine/helio.c`, also for a store without a lane. Done when: `Lanes.test_names_its_store` gives each store a lane of its own and finds path and lane of the same store for `--store`, `HELIO_STORE`, `HELIO_DEFAULT_STORE` and `HELIO_DEFAULT_STORE_HEX`, each against those below it, with a space and a letter beyond ASCII in the path; and `Lanes.test_names_the_store_beside_it` finds on Windows the path of `helio.store` beside `helio.exe`, for a local folder and for its `\\wsl.localhost` form. Cheaper substitute: the console reading `helio.store` itself, which can differ from what helio opened.
 - [x] Say in `README.md` beside `steps`, `feed` and `lanes` that they give the note and the store. Done when: `DocsMatchProgram` passes and finds each field at its command. Cheaper substitute: none.
-- [ ] Commit: `log: each step gives its note, and lanes its store`
+- [x] Commit: `log: each step gives its note, and lanes its store`
 
 **Test checkpoint:** `bosun run -- python3 ../SDK/tools/app_build.py .` and `bosun run -- python3 ../SDK/tools/prove.py .` exit 0, the proof's report counts the Windows test of the store's path as run, and `OperatorLog.test_steps_give_their_note` fails when the archived step is read without its note.
+
+> **Verified:** 2026-12-25 | §26 | 67e474cfd0569265c51ae3987edabc5f15d0fe9e
+> **Review:** `docs/reviews/d01-t02-s26.json`
 
 ## 27. The first answer from Windows within one call
 
