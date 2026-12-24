@@ -46,7 +46,7 @@ type Given = {
   run?: (argv: string[], stdin?: string) => Answer | undefined
   rewrite?: (text: string) => string // what another plugin makes of the prompt
   slow?: () => Promise<void> // how long each helio takes
-  submit?: () => Promise<unknown> | void
+  submit?: (e: { wait?: boolean }) => Promise<unknown> | void
 }
 
 // The engine beneath the mod: helio answering what a test gives it, and everything the mod did recorded.
@@ -86,7 +86,7 @@ function world(on: On, { env = {}, hookEnv = {}, hookEnvFails, waits = [], run, 
     return { value: answer.exitCode < 0 ? { code: null, signal: 'SIGKILL' } : { code: answer.exitCode, signal: null } }
   })
   on('prompt.submit', async (_, e) => {
-    await submit?.()
+    await submit?.(e as { wait?: boolean })
     const text = rewrite ? rewrite(e.text) : e.text
     w.prompts.push(text)
     w.order.push('prompt')
@@ -334,11 +334,35 @@ test('work that arrives during a turn waits for its end, and is not told again w
   expect(w.lines.at(-1)).toBe('1 open job, 1 message arrived')
   await $.prompt.attachment(attachment(hookText(NOTE))) // the person sent a prompt of their own
   await $.turn.complete(TURN)
-  await clock.settle()
+  await clock.advance(2_000)
   expect(w.prompts.length).toBe(1)
   expect(w.prompts[0]).toContain(JOB)
   expect(w.prompts[0]).not.toContain(NOTE)
   expect(w.order).toEqual([`given ${NOTE}@0`, 'prompt', `given ${JOB}@0`]) // asked again at the end of the turn
+})
+
+test('a queued prompt that follows a turn at once keeps the window: nothing is sent to wait behind it', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { waits: [found(message(NOTE)), found(message(NOTE))] })
+  await $.turn.start(TURN_BEGIN)
+  await $.session.start(START)
+  await clock.settle()
+  await $.turn.complete(TURN)
+  await clock.advance(80) // a task's notice stood in the queue: its turn begins, and its hook tells the message
+  await $.turn.start(TURN_BEGIN)
+  await $.prompt.attachment(attachment(hookText(NOTE)))
+  await clock.advance(7_200_000) // a turn of two hours
+  expect(w.prompts).toEqual([])
+  expect(calls(w, 'given').map(r => r.argv[2])).toContain(`${NOTE}@0`)
+})
+
+test('a prompt that a turn overtook goes into that turn, not behind it', async ($, on) => {
+  const clock = mock.clock(on)
+  const waited: unknown[] = []
+  world(on, { waits: [found(message(NOTE))], submit: e => void waited.push(e.wait) })
+  await $.session.start(START)
+  await clock.settle()
+  expect(waited).toEqual([false])
 })
 
 test('work handled within a long turn leaves the status line before the turn ends', async ($, on) => {
@@ -382,7 +406,7 @@ test('a read that hangs at the end of a long turn does not hold the next prompt 
   hangs = true
   await clock.advance(300_000)
   await $.turn.complete(TURN)
-  await clock.settle()
+  await clock.advance(2_000)
   expect(w.prompts.length).toBe(1)
 })
 
@@ -394,7 +418,7 @@ test('and when the hook told all of it, there is no prompt at all', async ($, on
   await clock.settle()
   await $.prompt.attachment(attachment(hookText(NOTE)))
   await $.turn.complete(TURN)
-  await clock.settle()
+  await clock.advance(2_000)
   expect([w.prompts, w.waits.length, w.lines.at(-1)]).toEqual([[], 2, undefined])
 })
 

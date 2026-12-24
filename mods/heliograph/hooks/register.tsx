@@ -20,6 +20,7 @@ import type { HelioMessage, HelioReply, HelioStart, HelioView } from '../types'
 
 const PANE = 'heliograph'
 const RETRY = 300_000 // ms before the wait is started again after it failed, or ended at once with nothing
+const QUIET = 2_000 // ms after a turn before the window counts as free: what stood in its queue starts within them
 const WAIT_S = '3600' // a quiet wait ends by itself, so one its window could not stop does not stay
 const NAMED = 20 // ids named in one prompt; more of them wait for the next one, so only what was named is recorded
 const ROWS = 30 // rows drawn at once
@@ -257,12 +258,16 @@ async function hand($: EngineInterface, all: readonly HelioMessage[], turn: numb
       void ended.then(() => (over = true))
       for (;;) {
         await Promise.race([ended, $.clock.sleep(RETRY)])
-        if (over) return true
+        if (over) {
+          await $.clock.sleep(QUIET) // a queued prompt may begin the next turn at once, and its hook tell this work
+          return true
+        }
         await Promise.race([ended, recount($, env, () => over)]) // a read that hangs must not hold the next prompt back
       }
     }
     for (const m of rows) run.handing.add(receipt(m))
-    const entered = await $.prompt.submit({ text: prompt(rows) })
+    // A turn that begins at the same moment takes it in at its next step: behind that turn it could stand for hours.
+    const entered = await $.prompt.submit({ text: prompt(rows), wait: false })
     if (turn !== run.turn) return true
     if (entered.drop !== undefined) throw new Error(entered.drop)
     const in_ = rows.filter(m => entered.text.includes(m.id)) // another plugin may have rewritten the prompt
