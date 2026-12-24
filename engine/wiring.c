@@ -1372,14 +1372,15 @@ static bool line_is_wiring_key(const char *line, size_t n) {
 }
 
 /* The upgraded helio.conf, its diff and its counts, all from one reading of the same bytes: --check shows what --upgrade
-   writes. A wiring line is replaced where it stands, a missing one goes last, and every other byte stays. A last line that
-   has no line end is marked in the diff as diff itself marks it, so that the old file can be made again from it. */
+   writes. A wiring line is replaced where it stands, a missing one goes last, and every other byte stays. The diff
+   keeps the line ends of the file and marks a last line that has none, as diff does, so that the old and the new file can
+   both be made from it. */
 static bool build_conf_upgrade(const char *data, size_t length, bool unversioned, wiring_report *out) {
     const wiring_template *cur = wiring_template_for((unsigned)HELIO_WIRING);
     if (!cur || !cur->conf_wiring_line) return true;
     text diff = {0}, made = {0};
     add(&diff, "--- helio.conf\n+++ helio.conf\n");
-    static const char NO_END[] = "\\ No newline at end of file\n";
+    static const char NO_END[] = "\n\\ No newline at end of file\n";
     const char *line_end = "\n";
     bool ended = true;
     size_t pos = 0;
@@ -1394,12 +1395,11 @@ static bool build_conf_upgrade(const char *data, size_t length, bool unversioned
         size_t ln = end - start;
         if (!unversioned && line_is_wiring_key(data + start, ln)) {
             add(&diff, "-");
-            add_bytes(&diff, data + start, ln);
-            add(&diff, "\n");
+            add_bytes(&diff, data + start, pos - start);
             if (!ended) add(&diff, NO_END);
             add(&diff, "+");
             add(&diff, cur->conf_wiring_line);
-            add(&diff, "\n");
+            add_bytes(&diff, data + end, pos - end);
             if (!ended) add(&diff, NO_END);
             add(&made, cur->conf_wiring_line);
             add_bytes(&made, data + end, pos - end);
@@ -1407,8 +1407,7 @@ static bool build_conf_upgrade(const char *data, size_t length, bool unversioned
             plus++;
         } else {
             add(&diff, " ");
-            add_bytes(&diff, data + start, ln);
-            add(&diff, "\n");
+            add_bytes(&diff, data + start, pos - start);
             if (!ended) add(&diff, NO_END);
             add_bytes(&made, data + start, pos - start);
         }
@@ -1416,7 +1415,7 @@ static bool build_conf_upgrade(const char *data, size_t length, bool unversioned
     if (unversioned) {
         add(&diff, "+");
         add(&diff, cur->conf_wiring_line);
-        add(&diff, "\n");
+        add(&diff, line_end);
         if (!ended) add(&made, line_end);
         add(&made, cur->conf_wiring_line);
         add(&made, line_end);
@@ -4025,6 +4024,7 @@ typedef struct {
     const char *leaf;
     const char *expected_hash;
     bool expect_existing;
+    bool hash_was_read; /* setup made the hash from bytes it read within max_bytes: a larger file now has changed */
     size_t max_bytes;
     p_dir *root;
     p_dir *parent;
@@ -4079,6 +4079,10 @@ static bool verify_target_state(replace_verify_ctx *v, bool check_hash) {
         vctx_fail(v, S_REFUSED, v->file, " changed while setup was running; nothing was written to it");
         return false;
     }
+    if (rr == P_TOO_LARGE && v->hash_was_read) {
+        vctx_fail(v, S_REFUSED, v->file, " changed while setup was running; nothing was written to it");
+        return false;
+    }
     if (rr != P_OK) {
         vctx_fail(v, S_DAMAGED, NULL,
                   rr == P_HELD ? "file is held by another program"
@@ -4117,7 +4121,7 @@ static bool wiring_verify_before_publish(void *user) {
     return true;
 }
 
-static s_result wiring_replace_ex(const char *folder, const char *file, const char *expected_hash,
+static s_result wiring_replace_ex(const char *folder, const char *file, const char *expected_hash, bool hash_was_read,
                                   const char *data, size_t length,
                                   bool (*extra_verify)(void *user, s_result *st_out, char *msg_out, size_t msg_cap),
                                   void *extra_user, bool *published_out,
@@ -4259,6 +4263,7 @@ static s_result wiring_replace_ex(const char *folder, const char *file, const ch
         .leaf = leaf,
         .expected_hash = expected_hash,
         .expect_existing = expect_existing,
+        .hash_was_read = hash_was_read,
         .max_bytes = max_bytes,
         .root = root,
         .parent = parent,
@@ -4321,7 +4326,7 @@ static s_result wiring_replace_ex(const char *folder, const char *file, const ch
 
 s_result wiring_replace(const char *folder, const char *file, const char *expected_hash,
                         const char *data, size_t length, char *err_buf, size_t err_cap, const char **why) {
-    return wiring_replace_ex(folder, file, expected_hash, data, length, NULL, NULL, NULL, err_buf, err_cap, why);
+    return wiring_replace_ex(folder, file, expected_hash, false, data, length, NULL, NULL, NULL, err_buf, err_cap, why);
 }
 
 /* ---- D01 T02 §11: helio setup <folder> (add missing wiring) ---- */
@@ -5213,7 +5218,7 @@ cleanup_preflight:
         if (wiring_fail_flush_on_write == writes_done + 1) plat_fail_write_flush = 1;
 #endif
         s_result wr = wiring_replace_ex(folder, ".claude/settings.json",
-                                        settings_existed ? settings_orig_hash : NULL,
+                                        settings_existed ? settings_orig_hash : NULL, true,
                                         settings_new.data, settings_new.length,
                                         verify_required_wiring_before_stamp, &sctx, &published,
                                         out ? out->err : NULL, out ? sizeof out->err : 0, why);
@@ -5250,7 +5255,7 @@ cleanup_preflight:
         if (wiring_fail_flush_on_write == writes_done + 1) plat_fail_write_flush = 1;
 #endif
         s_result wr = wiring_replace_ex(folder, "AGENTS.md",
-                                        agents_existed ? agents_orig_hash : NULL,
+                                        agents_existed ? agents_orig_hash : NULL, true,
                                         agents_new.data, agents_new.length,
                                         verify_required_wiring_before_stamp, &sctx, &published,
                                         out ? out->err : NULL, out ? sizeof out->err : 0, why);
@@ -5285,7 +5290,7 @@ cleanup_preflight:
 #ifdef HELIO_TEST_HOOKS
         if (wiring_fail_flush_on_write == writes_done + 1) plat_fail_write_flush = 1;
 #endif
-        s_result wr = wiring_replace_ex(folder, "helio.conf", NULL,
+        s_result wr = wiring_replace_ex(folder, "helio.conf", NULL, true,
                                         conf_new.data, conf_new.length,
                                         verify_required_wiring_before_stamp, &sctx, &published,
                                         out ? out->err : NULL, out ? sizeof out->err : 0, why);
@@ -5365,7 +5370,7 @@ s_result wiring_setup_upgrade(const char *folder, wiring_report *report, wiring_
     if (!upgrade_reads_back(report, data, length))
         return setup_fail(out, why, S_DAMAGED, NULL, "the upgraded helio.conf does not read back as this folder; nothing was written");
     bool published = false;
-    res = wiring_replace_ex(folder, "helio.conf", report->upgrade_hash, data, length, NULL, NULL, &published,
+    res = wiring_replace_ex(folder, "helio.conf", report->upgrade_hash, true, data, length, NULL, NULL, &published,
                             out->err, sizeof out->err, why);
     if (published) setup_add_written(out, "helio.conf", "upgraded");
     if (published && res != S_OK) out->published_unflushed = true;

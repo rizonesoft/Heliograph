@@ -140,6 +140,15 @@ static bool held_now(void) { return p_holds_held() != held_before; }
 static const char OUTPUT_FAILED[] = "the output cannot be written";
 static bool output_failed;
 
+/* One line on standard error. A reason can name a file or a folder, so it is cleaned as a message is; without the memory
+   for that it is said as it stands, since a failure is never kept quiet. */
+static void say_error(const char *why) {
+    text line = {0};
+    clean(&line, why, true);
+    p_error("helio: "), p_error(line.failed || !line.data ? why : line.data), p_error("\n");
+    text_free(&line);
+}
+
 static int fail(const char *why, int code) {
     if (why && same(why, OUTPUT_FAILED)) {
         output_failed = true;
@@ -165,7 +174,7 @@ static int fail(const char *why, int code) {
         }
         return code;
     }
-    p_error("helio: "), p_error(why ? why : "it failed"), p_error("\n");
+    say_error(why ? why : "it failed");
     return code;
 }
 

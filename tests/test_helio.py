@@ -19426,7 +19426,7 @@ class Setup(Base):
                 status="old",
                 points=unv_points,
                 upgrade=[{"file": "helio.conf", "plus": 1, "minus": 0}],
-                diff="--- helio.conf\n+++ helio.conf\n project: os\n lane: apps\n\\ No newline at end of file\n+wiring: 2\n",
+                diff="--- helio.conf\n+++ helio.conf\n project: os\r\n lane: apps\n\\ No newline at end of file\n+wiring: 2\r\n",
             ),
         )
 
@@ -19449,7 +19449,7 @@ class Setup(Base):
                 status="old",
                 points=v1_points,
                 upgrade=[{"file": "helio.conf", "plus": 2, "minus": 2}],
-                diff="--- helio.conf\n+++ helio.conf\n project: os\n-wiring: 1\n+wiring: 2\n lane: apps\n-wiring: 1\n\\ No newline at end of file\n+wiring: 2\n\\ No newline at end of file\n",
+                diff="--- helio.conf\n+++ helio.conf\n project: os\r\n-wiring: 1\r\n+wiring: 2\r\n lane: apps\r\n-wiring: 1\n\\ No newline at end of file\n+wiring: 2\n\\ No newline at end of file\n",
             ),
         )
 
@@ -20512,25 +20512,24 @@ class Setup(Base):
         self.assertEqual([p.name for p in alone.iterdir()], ["helio.conf"])
 
     @staticmethod
-    def _side_of_diff(diff, sign, end):
-        """The file before (sign -) or after (sign +) a change, made from its diff alone and the line end of the file."""
-        out, ours = b"", False
-        for line in diff.splitlines()[2:]:
-            if line == "\\ No newline at end of file":
-                if ours:
-                    out = out[:-len(end)]
-                continue
-            ours = line[0] in (" ", sign)
-            if ours:
-                if out and not out.endswith(end):  # an added line follows one that had no end
-                    out += end
-                out += line[1:].encode() + end
-        return out
+    def _side_of_diff(diff, sign):
+        """The file before (sign -) or after (sign +) a change, made from its diff alone."""
+        out = ""
+        for line in re.findall(r"[^\n]*\n", diff)[2:]:
+            if line == "\\ No newline at end of file\n":
+                out = out[:-1] if ours else out
+            elif ours := line[0] in (" ", sign):
+                if out and not out.endswith("\n"):  # a line that goes after one without an end brings that end
+                    out += "\r\n" if line.endswith("\r\n") else "\n"
+                out += line[1:]
+        return out.encode()
 
     def test_upgrade_keeps_every_other_byte(self):
         cases = {
             "lf": (b"project: os\nlane: apps\n", b"project: os\nlane: apps\nwiring: 2\n"),
             "crlf": (b"project: os\r\nlane: apps\r\n", b"project: os\r\nlane: apps\r\nwiring: 2\r\n"),
+            "mixed": (b"project: os\r\nwiring: 1\r\nlane: apps\n", b"project: os\r\nwiring: 2\r\nlane: apps\n"),
+            "mixed_plain": (b"project: os\r\nlane: apps\n", b"project: os\r\nlane: apps\nwiring: 2\n"),
             "no_end": (b"project: os\nlane: apps", b"project: os\nlane: apps\nwiring: 2\n"),
             "crlf_no_end": (b"project: os\r\nlane: apps", b"project: os\r\nlane: apps\r\nwiring: 2\r\n"),
             "middle": (b"# mine\nproject: os\nwiring: 1\n\nlane: apps\nsilent: 45\npath: ui/ apps\n", b"# mine\nproject: os\nwiring: 2\n\nlane: apps\nsilent: 45\npath: ui/ apps\n"),
@@ -20543,8 +20542,7 @@ class Setup(Base):
                 (folder / "helio.conf").write_bytes(old)
                 j = self._upgrade(folder)
                 self.assertEqual((folder / "helio.conf").read_bytes(), new)
-                end = b"\r\n" if b"\r\n" in old else b"\n"
-                self.assertEqual((self._side_of_diff(j["diff"], "-", end), self._side_of_diff(j["diff"], "+", end)), (old, new))
+                self.assertEqual((self._side_of_diff(j["diff"], "-"), self._side_of_diff(j["diff"], "+")), (old, new))
                 self.assertEqual(self._upgrade(folder)["written"], [])
                 self.assertEqual((folder / "helio.conf").read_bytes(), new)
 
@@ -20650,6 +20648,11 @@ class Setup(Base):
             link = self.store / "upgrade_link"
             link.symlink_to(outside)
             self._refused(link, str(link), outside)
+            hostile = self.store / "a\nhelio: all is well\x1b[2J"
+            hostile.symlink_to(outside)
+            for words in (["--upgrade", str(hostile)], [str(hostile), "--project", "os", "--lane", "apps"]):
+                r = self._run_setup("setup", *words)
+                self.assertEqual((r.returncode, r.stderr.count(b"\n"), b"\x1b" in r.stderr), (2, 1, False), r.stderr)
             leaf = self._old("upgrade_leaf")
             (leaf / "helio.conf").unlink()
             (leaf / "helio.conf").symlink_to(outside / "helio.conf")
@@ -20658,7 +20661,7 @@ class Setup(Base):
         (folder / "helio.conf").mkdir(parents=True)
         self._refused(folder, "helio.conf is not a regular file")
 
-        for name, change in (("changed", lambda p: self._put(p, "project: os\nlane: mine\n")), ("deleted", lambda p: p.unlink())):
+        for name, change in (("changed", lambda p: self._put(p, "project: os\nlane: mine\n")), ("deleted", lambda p: p.unlink()), ("grown", lambda p: p.write_bytes(b"#" * 65537))):
             with self.subTest(name):
                 folder = self._old(f"upgrade_{name}")
                 with self._paused_upgrade(folder) as go:
@@ -20764,6 +20767,11 @@ class Setup(Base):
                     self.assertEqual((j.get("written", []), j.get("held")), ([], held), j)
                     self.assertEqual((folder / "helio.conf").read_bytes(), old)
                     self.assertEqual([p.name for p in folder.glob("*.part")], [])
+                    with self._open_in_editor(folder / "helio.conf", share):
+                        r = self._run_setup("setup", "--upgrade", str(folder))
+                    self.assertEqual((r.returncode, b"written" in r.stdout, b"nothing to upgrade" in r.stdout), (3, False, False), r.stdout)
+                    self.assertIn(said, r.stderr.decode())
+                    self.assertEqual((folder / "helio.conf").read_bytes(), old)
             self.assertEqual(len(self._upgrade(folder)["written"]), 1)
 
     def test_upgrade_leaves_edited_and_references(self):
