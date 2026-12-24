@@ -67,7 +67,7 @@ title: "TODO-02 -- Console feeds and setup in the engine"
 | 23 | §23 | Impossible SDK of 2026-12-23 and the generated README parts | §24 | [ ] |
 | 24 | §24 | Windows files through the SDK, without `windows.h` | -- | [ ] |
 | 25 | §25 | Lane counts and the operator log from Windows in seconds | -- | [ ] |
-| 26 | §26 | The note of a step in the operator log and the feed | -- | [ ] |
+| 26 | §26 | A step's note and the store's path for the console | -- | [ ] |
 
 ## 1. Program and wiring version command
 
@@ -976,11 +976,11 @@ Found 2026-12-24 while preparing the console's runner (D02 T01 §7). The console
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` and `python3 ../SDK/tools/prove.py .` exit 0, `ShareCache` fails when the second listing is left out, and the second `helio.exe lanes --json` from Windows on the live store ends in under 2 s.
 
-## 26. The note of a step in the operator log and the feed
+## 26. A step's note and the store's path for the console
 
-Found 2026-12-24 while planning the console's sample data (D02 T01 §9). `helio done`, `refuse` and `withdraw` take a note, and `add_link` of `engine/store.c` writes it in the step's file. No `--json` reply gives it: `steps` of `log --all` has `n`, `what`, `lane`, `session`, `time` and `commit`, and the feed's `step` has no note either. The console's design shows it in the reader (`Refused: one file per deliverable`), so the owner would see that a job was refused and not why.
+Found 2026-12-24 while planning the console's sample data (D02 T01 §9). `helio done`, `refuse` and `withdraw` take a note, and `add_link` of `engine/store.c` writes it in the step's file. No `--json` reply gives it: `steps` of `log --all` has `n`, `what`, `lane`, `session`, `time` and `commit`, and the feed's `step` has no note either. The console's design shows it in the reader (`Refused: one file per deliverable`), so the owner would see that a job was refused and not why. Nor does any reply name the store that helio opened, which only helio knows (D02 T01 §7): the console has to watch that folder and to read a store in WSL less often (D02 T01 §10).
 
-**What is added.** `"note"` in each entry of `steps` and in the payload of a `step` change: the note as it was written, empty for a step without one and for `sent` and `landed`. Nothing is taken away, and a reader that does not know the field passes it over.
+**What is added.** `"note"` in each entry of `steps` and in the payload of a `step` change: the note as it was written, empty for a step without one and for `sent` and `landed`. `"store"` beside `"lanes"` in `helio lanes --json`: the path as helio opened it, on Windows with the `\\wsl.localhost` form where that is the store. Nothing is taken away, and a reader that does not know the field passes it over.
 
 **Phase:** 6
 **Needs:** windows-host
@@ -990,13 +990,15 @@ Found 2026-12-24 while planning the console's sample data (D02 T01 §9). `helio 
 **Build order:**
 
 1. Read the note with the step. Done when: the replay that gives `steps` and the reader of the feed's links both have it, from live and archived steps.
-2. Print and document it. Done when: both replies and `README.md` have it.
+2. Name the store. Done when: `lanes --json` gives the path that helio opened.
+3. Document both. Done when: `README.md` has them.
 
 - [ ] Give `job_step` in `engine/store.c` the note of its link and print it in `emit_step_json`, from `messages/` and from the archive. Done when: `OperatorLog.test_steps_give_their_note` refuses, finishes and withdraws jobs with notes that hold quotes, a backslash and letters beyond ASCII, reads each note in `steps` before and after `helio archive`, and an empty one for `sent`, `taken`, `landed` and a job closed without a note. Cheaper substitute: the note of the last step alone.
 - [ ] Print it in the `step` change of `engine/feed.c`. Done when: `Feed.test_step_gives_its_note` finds the same notes there, live and archived. Cheaper substitute: a second call per job, which marks it seen.
 - [ ] Refuse a step whose note line is missing as each reader refuses a damaged step today. Done when: the test cuts that line and finds the reply damaged with exit 3 and the other jobs whole. Cheaper substitute: an empty note, which hides the damage.
-- [ ] Say in `README.md` beside `steps` and `feed` that they give the note. Done when: `DocsMatchProgram` passes and finds the field at both. Cheaper substitute: none.
-- [ ] Commit: `log: each step gives its note`
+- [ ] Print `store` in the reply of `lanes_command` in `engine/helio.c`, also for a store without a lane. Done when: `Lanes.test_names_its_store` finds the path given with `--store`, with `HELIO_STORE` and in `helio.store` beside the program, with a space, a backslash and a letter beyond ASCII in it, and on Windows for a store in WSL. Cheaper substitute: the console reading `helio.store` itself, which can differ from what helio opened.
+- [ ] Say in `README.md` beside `steps`, `feed` and `lanes` that they give the note and the store. Done when: `DocsMatchProgram` passes and finds each field at its command. Cheaper substitute: none.
+- [ ] Commit: `log: each step gives its note, and lanes its store`
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0, and `OperatorLog.test_steps_give_their_note` fails when the archived step is read without its note.
 
