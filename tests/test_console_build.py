@@ -512,6 +512,24 @@ class ConsoleTests(Case):
     def results(folder):
         return {one.get("testName"): one for file in folder.glob("*/*.trx") for one in xml.parse(file).getroot().iterfind("{*}Results/{*}UnitTestResult")}
 
+    @contextlib.contextmanager
+    def whole_log(self, *ends):
+        """The log that comes back is the one of Windows, byte for byte, and holds for each project, in this order, its
+        opening and its summary; `ends` has a project and the word of its summary."""
+        copy, there = shutil.copyfile, []
+
+        def seen(source, target, **more):
+            if Path(source).name == "test.log":
+                there.append(Path(source).read_bytes())
+            return copy(source, target, **more)
+
+        with mock.patch.object(console_build.shutil, "copyfile", seen):
+            yield
+        back = (self.folder() / "test.log").read_bytes()
+        self.assertEqual([back], there)
+        marks = re.findall(r"^(?:Running tests from \S.*?\\([\w.]+)\.dll|Test run summary: (\w+)!)", back.decode("utf-8", "replace"), re.M)
+        self.assertEqual([a or b for a, b in marks], [word for end in ends for word in end])
+
     def test_the_tests(self):
         code, out, err = self.command("--test")
         self.assertEqual(code, 0, err)
@@ -548,7 +566,8 @@ public sealed class Broken
     });
 }
 """)
-        code, said = self.run_tests(root, "parity")
+        with self.whole_log(("Heliograph.Console.Parity", "Failed")):
+            code, said = self.run_tests(root, "parity")
         self.assertEqual((code, said.splitlines()[:2]), (1, ["failed: Heliograph.Console.Parity.Broken.Differs", "tests: 2 passed, 1 failed, 0 skipped"]), said)
         folder = self.folder()
         found = {p.relative_to(folder / "parity-out").as_posix(): p.read_bytes() for p in (folder / "parity-out").rglob("*") if p.is_file()}
@@ -566,7 +585,8 @@ public sealed class Broken
         (root / self.TESTS / "Mixed.cs").write_text("using Xunit;\nnamespace Heliograph.Console.Tests;\npublic sealed class Mixed\n{\n" + "".join(
             f'    [Fact] public void Fails{i:02}() => Assert.Fail("no {i:02}");\n' for i in range(25)) + "".join(
             f'    [Fact(Skip = "later")] public void Later{i}() {{ }}\n' for i in range(3)) + "}\n")
-        code, said = self.run_tests(root)
+        with self.whole_log(("Heliograph.Console.Tests", "Failed"), ("Heliograph.Console.Parity", "Passed")):
+            code, said = self.run_tests(root)
         *names, counts, last = said.splitlines()
         self.assertEqual((code, counts), (1, "tests: 3 passed, 25 failed, 3 skipped"), said)
         self.assertEqual((len(names), len(set(names))), (20, 20))
