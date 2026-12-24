@@ -6,6 +6,8 @@
 param(
     [Parameter(Mandatory)][string]$Run,
     [Parameter(Mandatory)][string]$Dotnet,
+    [ValidateSet('', 'all', 'parity')][string]$Test = '',  # which tests to run after the build
+    [string]$Filter = '',  # the tool lets no character through that cmd would read inside quotes
     [int]$LimitSeconds = 900,
     [int]$EndSeconds = 30,
     [int]$HoldSeconds = 0  # for a test: how long the first process waits before it is let go
@@ -66,6 +68,8 @@ function Invoke-Dotnet([string]$arguments, [string]$log) {
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
     $start.RedirectStandardInput = $true
+    $start.EnvironmentVariables['HELIO_CONSOLE_DESIGN'] = Join-Path $Run 'design'
+    $start.EnvironmentVariables['HELIO_CONSOLE_PARITY_OUT'] = Join-Path $Run 'parity-out'
     $process = [Diagnostics.Process]::Start($start)
     if ($HoldSeconds) { Say "waiting $($process.Id)"; Start-Sleep $HoldSeconds }
     $job.Add($process.Handle)
@@ -87,6 +91,12 @@ if ($go) { $code = Invoke-Dotnet '--version' 'sdk.log' }
 if ("$code" -eq '0' -and (Get-Content (Join-Path $Run 'sdk.log') -Raw) -match '^11\.0\.') {
     $step = 'build'
     $code = Invoke-Dotnet 'build Heliograph.Console.sln -c Release -m:2 --disable-build-servers -p:RestoreLockedMode=true' 'build.log'
+}
+if ($step -eq 'build' -and "$code" -eq '0' -and $Test) {
+    $step = 'test'
+    $what = if ($Test -eq 'parity') { '--project tests\Heliograph.Console.Parity\Heliograph.Console.Parity.csproj' } else { '--solution Heliograph.Console.sln' }
+    if ($Filter) { $what += " --filter `"$Filter`"" }
+    $code = Invoke-Dotnet "test $what -c Release --no-build --no-progress --no-ansi --max-parallel-test-modules 1 --report-xunit-trx --results-directory ..\results" 'test.log'
 }
 $job.End()
 $ending = [Diagnostics.Stopwatch]::StartNew()

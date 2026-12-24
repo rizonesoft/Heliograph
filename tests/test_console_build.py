@@ -1,4 +1,4 @@
-"""D02 T01 §1: the console builds with the .NET SDK of Windows from WSL, and nothing of a build outlives it."""
+"""D02 T01 §1 and §2: the console builds and is tested with the .NET SDK of Windows from WSL, and nothing of a run outlives it."""
 import ast
 import contextlib
 import errno
@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
+import xml.etree.ElementTree as xml
 from pathlib import Path
 from unittest import mock
 
@@ -41,8 +42,7 @@ def windows(path):
     return subprocess.run(["wslpath", "-w", str(path)], capture_output=True, text=True, check=True).stdout.strip()
 
 
-@unittest.skipUnless(HERE, "the console is built in WSL with the .NET SDK of Windows")
-class ConsoleBuild(unittest.TestCase):
+class Case(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.windows_temp = console_build.windows_temp(console_build.tools())
@@ -82,10 +82,10 @@ class ConsoleBuild(unittest.TestCase):
     def build(self, root, **more):
         """The result of one build: its exit code and what it says."""
         try:
-            program, log = console_build.build(root, temp=self.temp, scratch=self.scratch, **more)
+            built = console_build.build(root, temp=self.temp, scratch=self.scratch, **more)
         except console_build.Stop as stop:
             return stop.code, str(stop)
-        return 0, (program, log)
+        return 0, (built if more.get("tests") else (built.program, built.log))
 
     def runs(self):
         return [p.name for p in self.temp.glob("Heliograph-console-*")]
@@ -102,7 +102,7 @@ Rename-Item "$here\\part.txt" 'ids.txt'
 
     def ids(self):
         path = self.temp / "ids.txt"
-        for _ in range(600):
+        for _ in range(1200):
             if path.is_file():
                 me, mine, child, its, script = path.read_text().split()
                 self.addCleanup(self.end, [(me, mine), (child, its)])
@@ -134,6 +134,9 @@ Rename-Item "$here\\part.txt" 'ids.txt'
         self.addCleanup(process.kill)
         return process
 
+
+@unittest.skipUnless(HERE, "the console is built in WSL with the .NET SDK of Windows")
+class ConsoleBuild(Case):
     def test_the_build(self):
         root = self.checkout()
         (root / WPF / "obj").mkdir()
@@ -472,6 +475,222 @@ Rename-Item "$here\\part.txt" 'ids.txt'
     def test_the_outputs_are_ignored(self):
         for name in ("bin/x", "obj/x"):
             self.assertEqual(subprocess.run(["git", "check-ignore", "-q", f"{WPF}/{name}"], cwd=ROOT).returncode, 0, name)
+
+
+@unittest.skipUnless(HERE, "the console is tested in WSL with the .NET SDK of Windows")
+class ConsoleTests(Case):
+    TESTS, PARITY = "console/tests/Heliograph.Console.Tests", "console/tests/Heliograph.Console.Parity"
+    SHIPPED = {"Heliograph.Console.Tests.SmokeTests.Core_builds", "Heliograph.Console.Parity.SmokeTests.Runs_on_sta",
+               "Heliograph.Console.Parity.SmokeTests.Finds_the_design"}
+
+    def test(self, root, tests="all", **more):
+        return self.build(root, tests=tests, **more)
+
+    def folder(self):
+        """The one folder that came back."""
+        found = list(self.scratch.glob("console-build-*"))
+        self.assertEqual(len(found), 1)
+        return found[0]
+
+    @staticmethod
+    def results(folder):
+        return {one.get("testName"): one for file in folder.glob("*.trx") for one in xml.parse(file).getroot().iterfind("{*}Results/{*}UnitTestResult")}
+
+    def test_the_tests(self):
+        r = subprocess.run([sys.executable, str(ROOT / "tools/console_build.py"), "--test"], capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        said = dict(line.split(": ", 1) for line in r.stdout.splitlines())
+        self.assertEqual(list(said), ["program", "log", "tests", "results"])
+        self.addCleanup(shutil.rmtree, Path(said["results"]).parent, True)
+        found = self.results(Path(said["results"]))
+        self.assertEqual({name: one.get("outcome") for name, one in found.items()}, dict.fromkeys(self.SHIPPED, "Passed"))
+        self.assertEqual(said["tests"], "3 passed, 0 failed, 0 skipped")
+
+    def test_a_failing_test(self):
+        root = self.checkout()
+        smoke = root / self.TESTS / "SmokeTests.cs"
+        smoke.write_text(smoke.read_text().replace('Assert.Equal("Heliograph.Console.Core"', 'Assert.Equal("Another"'))
+        code, said = self.test(root)
+        lines = said.splitlines()
+        self.assertEqual((code, lines[:-1]), (1, ["failed: Heliograph.Console.Tests.SmokeTests.Core_builds", "tests: 2 passed, 1 failed, 0 skipped"]), said)
+        self.assertIn(str(self.folder() / "results"), lines[-1])
+        self.assertEqual(self.runs(), [])
+
+    def test_a_failing_parity_test(self):
+        root = self.checkout()
+        (root / self.PARITY / "Broken.cs").write_text("""using System.IO;
+using Xunit;
+namespace Heliograph.Console.Parity;
+public sealed class Broken
+{
+    [Fact] public void Differs() => Sta.Run(() =>
+    {
+        var images = Path.Combine(Environment.GetEnvironmentVariable("HELIO_CONSOLE_PARITY_OUT")!, "impl-light", "deep");
+        Directory.CreateDirectory(images);
+        File.WriteAllBytes(Path.Combine(images, "render.png"), [0, 13, 10, 26, 255]);
+        File.WriteAllBytes(Path.Combine(images, "..", "reference.png"), [1, 2]);
+        Assert.Fail("the lane list differs");
+    });
+}
+""")
+        code, said = self.test(root, "parity")
+        self.assertEqual((code, said.splitlines()[:2]), (1, ["failed: Heliograph.Console.Parity.Broken.Differs", "tests: 2 passed, 1 failed, 0 skipped"]), said)
+        folder = self.folder()
+        found = {p.relative_to(folder / "parity-out").as_posix(): p.read_bytes() for p in (folder / "parity-out").rglob("*") if p.is_file()}
+        self.assertEqual(found, {"impl-light/deep/render.png": bytes([0, 13, 10, 26, 255]), "impl-light/reference.png": bytes([1, 2])})
+        self.assertIn("the lane list differs", "".join(self.results(folder / "results")["Heliograph.Console.Parity.Broken.Differs"].itertext()))
+        self.assertIn("Test run summary: Failed!", (folder / "test.log").read_text(errors="replace"))
+        self.assertEqual(self.runs(), [])
+
+    def test_mixed_results(self):
+        root = self.checkout()
+        (root / self.TESTS / "Mixed.cs").write_text("using Xunit;\nnamespace Heliograph.Console.Tests;\npublic sealed class Mixed\n{\n" + "".join(
+            f'    [Fact] public void Fails{i:02}() => Assert.Fail("no {i:02}");\n' for i in range(25)) + "".join(
+            f'    [Fact(Skip = "later")] public void Later{i}() {{ }}\n' for i in range(3)) + "}\n")
+        code, said = self.test(root)
+        *names, counts, last = said.splitlines()
+        self.assertEqual((code, counts), (1, "tests: 3 passed, 25 failed, 3 skipped"), said)
+        self.assertEqual((len(names), len(set(names))), (20, 20))
+        self.assertTrue(all(re.fullmatch(r"failed: Heliograph\.Console\.Tests\.Mixed\.Fails\d\d", name) for name in names), names)
+        self.assertTrue(last.endswith(f": {self.folder() / 'results'}"), last)
+        log = (self.folder() / "test.log").read_text(errors="replace")
+        self.assertEqual([i for i in range(25) if f"no {i:02}" not in log], [])
+
+    def test_the_filter(self):
+        root = self.checkout()
+        code, built = self.test(root, only="FullyQualifiedName~SmokeTests&(FullyQualifiedName~Core_builds|FullyQualifiedName~Nobody)")
+        self.assertEqual((code, built.summary), (0, "tests: 1 passed, 0 failed, 0 skipped"), built)
+        self.assertEqual(set(self.results(built.results)), {"Heliograph.Console.Tests.SmokeTests.Core_builds"})
+        code, said = self.test(root, only="FullyQualifiedName~Nobody")
+        self.assertEqual((code, "no test ran, so the filter names none" in said), (1, True), said)
+        shutil.rmtree(self.scratch)
+        for bad in ('a"b', "a%TEMP%", "a^b", "a>b", "a<b", "-Run", "a\nb", "\u00e9"):
+            with self.subTest(bad=bad):
+                code, said = self.test(root, only=bad)
+                self.assertEqual((code, said.startswith("a filter has letters")), (2, True), said)
+        self.assertEqual((self.runs(), self.scratch.exists()), ([], False))
+        for words in (["--filter", "a"], ["--test", "--filter", ""], ["--test", "--parity"]):
+            r = subprocess.run([sys.executable, str(ROOT / "tools/console_build.py"), *words], capture_output=True, text=True, timeout=60)
+            self.assertEqual((r.returncode, r.stdout), (2, ""), words)
+
+    def test_parity_alone(self):
+        code, built = self.test(self.checkout(), "parity")
+        self.assertEqual((code, built.summary), (0, "tests: 2 passed, 0 failed, 0 skipped"), built)
+        self.assertEqual(set(self.results(built.results)), {name for name in self.SHIPPED if ".Parity." in name})
+
+    def test_two_at_once(self):
+        root = self.checkout()
+        for project in (self.TESTS, self.PARITY):
+            (root / project / "Busy.cs").write_text(f"using System.IO;\nusing Xunit;\nnamespace {Path(project).name};\n" + "".join(f"""public sealed class Busy{i}
+{{
+    [Fact] public void Works()
+    {{
+        var began = DateTime.UtcNow.Ticks;
+        Thread.Sleep(500);
+        var folder = Environment.GetEnvironmentVariable("HELIO_CONSOLE_PARITY_OUT")!;
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(folder, $"{{GetType().FullName}}.txt"), $"{{began}} {{DateTime.UtcNow.Ticks}}");
+    }}
+}}
+""" for i in range(8)))
+        code, built = self.test(root, only="FullyQualifiedName~Busy")
+        self.assertEqual(code, 0, built)
+        spans = [tuple(map(int, p.read_text().split())) for p in (self.folder() / "parity-out").iterdir()]
+        self.assertEqual(len(spans), 16)
+        self.assertEqual(max(sum(began <= moment < ended for began, ended in spans) for moment, _ in spans), 2)
+
+    def test_results_that_are_not_whole(self):
+        output = console_build.OUTPUT.removeprefix("console/").replace("/", "\\")
+        program = "".join(f"Set-Content '{output}\\{n}' 'x'\n" for n in console_build.PROGRAM)
+        kept = "<TestRun xmlns='http://microsoft.com/schemas/VisualStudio/TeamTest/2010'><Results><UnitTestResult testName='{0}' outcome='{1}'/></Results>" \
+               "<ResultSummary><Counters total='{2}'/></ResultSummary></TestRun>"
+        one, two = f'Set-Content ..\\results\\1.trx "{kept.format("One", "Passed", 1)}"\n', f'Set-Content ..\\results\\2.trx "{kept.format("Two", "Passed", 1)}"\n'
+        outside = self.temp / "outside"
+        outside.mkdir()
+        (outside / "secret.txt").write_text("not for the results")
+        root = self.bare()
+        out = "[void](New-Item -ItemType Directory ..\\parity-out)\n"
+
+        def run(body):
+            return self.test(root, dotnet=self.fake(f"if ($env:HELIO_ASKED -like 'build*') {{\n[void](New-Item -ItemType Directory '{output}')\n{program}exit 0 }}\n"
+                                                    f"[void](New-Item -ItemType Directory ..\\results)\n{body}"))
+
+        self.assertEqual(run(one + two + "exit 0")[0], 0)
+        for why, code, words, body in (
+                ("a code of 2 and nothing failed", 1, "no test says that it failed, and the run did (dotnet exit 2", one + two + "exit 2"),
+                ("a test host that died", 1, "(dotnet exit 134", one + two + "exit 134"),
+                ("one file missing", 3, "holds 1 files of results and not 2", one),
+                ("no results", 3, "holds 0 files of results and not 2", ""),
+                ("an empty file", 3, "2.trx cannot be read", one + "[void](New-Item ..\\results\\2.trx)\n"),
+                ("a cut file", 3, "2.trx cannot be read", one + f'Set-Content ..\\results\\2.trx "{kept.format("Two", "Passed", 1)[:-30]}"\n'),
+                ("a file without its counters", 3, "2.trx cannot be read", one + "Set-Content ..\\results\\2.trx '<TestRun/>'\n"),
+                ("a file that counts more than it holds", 3, "does not hold the 7 results it counts", one + f'Set-Content ..\\results\\2.trx "{kept.format("Two", "Passed", 7)}"\n'),
+                ("a file that nobody may read", 3, "2.trx", one + two + "[void](icacls ..\\results\\2.trx /deny \"$($env:USERNAME):(RD)\")\n"),
+                ("a failure in a success", 3, "called the run a success and Two failed", one + f'Set-Content ..\\results\\2.trx "{kept.format("Two", "Failed", 1)}"\n'),
+                ("a linked folder", 3, "parity-out/linked is a link", one + two + out + f"cmd /d /c \"mklink /J ..\\parity-out\\linked \"\"{windows(outside)}\"\"\"\n"),
+                ("a linked folder in the place of the images", 3, "parity-out is a link", one + two + f"cmd /d /c \"mklink /J ..\\parity-out \"\"{windows(outside)}\"\"\"\n")):
+            shutil.rmtree(self.scratch, True)
+            with self.subTest(why):
+                found, said = run(body)
+                self.assertEqual((found, words in str(said)), (code, True), said)
+                self.assertEqual((self.runs(), list(self.scratch.rglob("secret.txt"))), ([], []))
+                self.assertEqual((outside / "secret.txt").read_text(), "not for the results")
+        with self.subTest("a linked image"):
+            shutil.rmtree(self.scratch, True)
+            real = console_build.copy_tree
+
+            def linked(top, name, *more):
+                if name == "parity-out":
+                    (top / name / "image.png").symlink_to(outside / "secret.txt")
+                return real(top, name, *more)
+
+            with mock.patch.object(console_build, "copy_tree", linked):
+                code, said = run(one + two + out)
+            self.assertEqual((code, "parity-out/image.png is a link" in str(said), list(self.scratch.rglob("image.png")), self.runs()), (3, True, [], []), said)
+        with self.subTest("a full disk while the results are copied"):
+            copy = shutil.copyfile
+
+            def full(source, target, **more):
+                if str(target).endswith("2.trx"):
+                    raise OSError(errno.ENOSPC, "No space left on device", str(target))
+                return copy(source, target, **more)
+
+            with mock.patch.object(console_build.shutil, "copyfile", full):
+                code, said = run(one + two)
+            self.assertEqual((code, "No space left" in str(said), self.runs()), (3, True, []), said)
+
+    def test_a_hanging_test(self):
+        root = self.checkout()
+        (root / self.TESTS / "Hangs.cs").write_text("""using System.Diagnostics;
+using Xunit;
+namespace Heliograph.Console.Tests;
+public sealed class Hangs
+{
+    [Fact] public void Forever()
+    {
+        var child = Process.Start(new ProcessStartInfo("powershell.exe", "-NoProfile -Command Start-Sleep 300") { CreateNoWindow = true })!;
+        var me = Process.GetCurrentProcess();
+        File.WriteAllText(@"HERE\part.txt", $"{me.Id} {me.StartTime.Ticks} {child.Id} {child.StartTime.Ticks} 0");
+        File.Move(@"HERE\part.txt", @"HERE\ids.txt");
+        Thread.Sleep(300_000);
+    }
+}
+""".replace("HERE", windows(self.temp)))
+        result = []
+        tool = threading.Thread(target=lambda: result.append(self.test(root, only="FullyQualifiedName~Forever", limit=60)))
+        tool.start()
+        processes, _ = self.ids()
+        self.assertEqual(self.left(processes, 0), processes)
+        tool.join(120)
+        self.assertEqual((result[0][0], "longer than 60 s" in result[0][1]), (3, True), result)
+        self.assertEqual((self.left(processes, 0), self.runs()), ([], []))
+
+    def test_agents_know_the_commands(self):
+        lines = [line for line in (ROOT / "AGENTS.md").read_text(encoding="utf-8").splitlines() if "bosun run -- python3 tools/console_build.py --test" in line]
+        self.assertEqual(len(lines), 1)
+        words = subprocess.run([sys.executable, str(ROOT / "tools/console_build.py"), "--help"], capture_output=True, text=True, timeout=60).stdout.split()
+        for option in ("--test", "--parity", "--filter"):
+            self.assertTrue(re.search(rf"`[^`]*{option}\b", lines[0]) and option in words, option)
 
 
 if __name__ == "__main__":

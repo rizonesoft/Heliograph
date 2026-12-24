@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""Build the console (console/) with the .NET SDK of Windows, from WSL.
+"""Build the console (console/) with the .NET SDK of Windows, from WSL, and run its tests there.
 
 Usage:
-    python3 tools/console_build.py
+    python3 tools/console_build.py                       build
+    python3 tools/console_build.py --test                build and run every test
+    python3 tools/console_build.py --parity              build and run the parity tests alone
+    python3 tools/console_build.py --test --filter EXPR  the tests that EXPR names, as in FullyQualifiedName~Smoke
 
 Each run copies console/, design/ and brand/ into a new folder in the Windows %TEMP%, builds there and removes it, so
 nothing of an earlier run can pass for this one. tools/console_build.ps1 holds the Windows processes and ends them all.
-The full log and the program come back to a new folder in the scratch folder; both paths are printed last.
+The logs and the program, the results of the tests (results/) and the images they wrote (parity-out/) come back to a new
+folder in the scratch folder; the paths are printed last.
 
-Exit codes: 0 built, 1 the build has errors, 2 refused before a build was started, 3 something broke off after that.
-A full build waits its turn: bosun run -- python3 tools/console_build.py
+Exit codes: 0 built and passed, 1 the build has errors or a test failed or no test ran, 2 refused before a build was
+started, 3 something broke off after that. A full build waits its turn: bosun run -- python3 tools/console_build.py
 """
 from __future__ import annotations
 
@@ -24,6 +28,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import xml.etree.ElementTree as xml
+from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -35,12 +41,22 @@ PROGRAM = ("Heliograph.Console.exe", "Heliograph.Console.dll", "Heliograph.Conso
 LIMIT = 15 * 60  # seconds for one build
 SLACK = 30  # seconds that the script has to start and to remove the folder
 MOST_ERRORS = 20
+REPORTS = {"all": 2, "parity": 1}  # each test project writes one file of results, also when no test of it ran
+FILTER = re.compile(r"[\w ._~=!&|()*,+][\w ._~=!&|()*,+-]*", re.ASCII)  # what cmd leaves alone inside quotes
 
 
 class Stop(Exception):
     def __init__(self, code: int, line: str):
         super().__init__(line)
         self.code = code
+
+
+@dataclass
+class Built:
+    program: Path
+    log: Path
+    results: Path | None = None
+    summary: str = ""
 
 
 def answer(command: list[str], encoding="utf-8", cwd=None) -> str:
@@ -86,18 +102,23 @@ def scratch_folder() -> Path:
 
 def copy_sources(root: Path, run: Path) -> None:
     for name in SOURCES:
-        if not stat.S_ISDIR((root / name).lstat().st_mode):
-            raise Stop(2, f"{name} is a link or no folder, and is not followed")
-        for folder, folders, files in os.walk(root / name, onerror=_raise):
-            here = Path(folder)
-            folders[:] = [f for f in folders if f not in ("bin", "obj")]
-            for entry in (*folders, *files):
-                if not stat.S_ISDIR(mode := (here / entry).lstat().st_mode) and not stat.S_ISREG(mode):
-                    raise Stop(2, f"{(here / entry).relative_to(root)} is a link or no plain file, and is not followed")
-            to = run / here.relative_to(root)
-            to.mkdir()
-            for entry in files:
-                shutil.copyfile(here / entry, to / entry)
+        copy_tree(root, name, run, 2, ("bin", "obj"))
+
+
+def copy_tree(root: Path, name: str, into: Path, code: int, without: tuple[str, ...] = ()) -> None:
+    """Copies the folder of this name; a link in it or in its place is refused with this exit code."""
+    if not stat.S_ISDIR((root / name).lstat().st_mode):
+        raise Stop(code, f"{name} is a link or no folder, and is not followed")
+    for folder, folders, files in os.walk(root / name, onerror=_raise):
+        here = Path(folder)
+        folders[:] = [f for f in folders if f not in without]
+        for entry in (*folders, *files):
+            if not stat.S_ISDIR(mode := (here / entry).lstat().st_mode) and not stat.S_ISREG(mode):
+                raise Stop(code, f"{(here / entry).relative_to(root)} is a link or no plain file, and is not followed")
+        to = into / here.relative_to(root)
+        to.mkdir()
+        for entry in files:
+            shutil.copyfile(here / entry, to / entry)
 
 
 def _raise(error: OSError):
@@ -125,9 +146,45 @@ def take_program(run: Path, out: Path) -> Path:
     return out / "program"
 
 
-def build(root: Path = ROOT, *, temp: Path | None = None, scratch: Path | None = None, dotnet: str | None = None,
-          limit: int = LIMIT, end: int = 30) -> tuple[Path, Path]:
-    """Builds the sources of root; gives the program's folder and the log. temp, dotnet, limit and end are for the tests."""
+def judge(results: Path, log: Path, code: str, tests: str) -> str:
+    """The counts of a run that passed. Its exit code and its files have to agree, or it is a Stop."""
+    counts, failed, broken = {"Passed": 0, "Failed": 0, "NotExecuted": 0}, [], ""
+    files = sorted(results.glob("*.trx")) if results.is_dir() else []
+    for file in files:
+        try:
+            tree = xml.parse(file).getroot()
+            found = [(one.get("testName"), one.get("outcome")) for one in tree.iterfind("{*}Results/{*}UnitTestResult")]
+            total = int(tree.find("{*}ResultSummary/{*}Counters").get("total"))
+        except (xml.ParseError, AttributeError, TypeError, ValueError) as error:
+            broken = broken or f"{file} cannot be read: {error}"
+            continue
+        if total != len(found) or any(outcome not in counts for _, outcome in found):
+            broken = broken or f"{file} does not hold the {total} results it counts"
+        for name, outcome in found:
+            counts[outcome] = counts.get(outcome, 0) + 1
+            if outcome == "Failed":
+                failed.append(f"failed: {name}")
+    if len(files) != REPORTS[tests]:
+        broken = broken or f"{results} holds {len(files)} files of results and not {REPORTS[tests]}"
+    summary = f"tests: {counts['Passed']} passed, {counts['Failed']} failed, {counts['NotExecuted']} skipped"
+    if code == "8":
+        raise Stop(1, f"no test ran, so the filter names none: {log}")
+    if code != "0":
+        why = "tests failed" if failed else "no test says that it failed, and the run did"
+        raise Stop(1, "\n".join([*failed[:MOST_ERRORS], summary, f"{why} (dotnet exit {code}, {log}): {results}"]))
+    if failed:
+        raise Stop(3, f"dotnet called the run a success and {failed[0].removeprefix('failed: ')} failed: {results}")
+    if broken:
+        raise Stop(3, broken)
+    return summary
+
+
+def build(root: Path = ROOT, *, tests: str = "", only: str = "", temp: Path | None = None, scratch: Path | None = None, dotnet: str | None = None,
+          limit: int = LIMIT, end: int = 30) -> Built:
+    """Builds the sources of root and runs `all` or the `parity` tests, or `only` those that a filter names.
+    temp, dotnet, limit and end are for the tests of this file."""
+    if only and not FILTER.fullmatch(only):
+        raise Stop(2, "a filter has letters, digits, spaces and ._~=!&|()*,+- alone, and does not begin with -")
     found = tools()
     temp = temp or windows_temp(found)
     name = secrets.token_hex(8)
@@ -160,7 +217,8 @@ def build(root: Path = ROOT, *, temp: Path | None = None, scratch: Path | None =
         with steps.open("wb") as spoken:
             helper = subprocess.Popen(
                 [found["powershell.exe"], "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", windows(Path(__file__).resolve().with_suffix(".ps1")),
-                 "-Run", f"{windows(temp)}\\{run.name}", "-Dotnet", windows(dotnet or found["dotnet.exe"]), "-LimitSeconds", str(limit), "-EndSeconds", str(end)],
+                 "-Run", f"{windows(temp)}\\{run.name}", "-Dotnet", windows(dotnet or found["dotnet.exe"]), "-LimitSeconds", str(limit), "-EndSeconds", str(end),
+                 *(["-Test", tests] if tests else []), *(["-Filter", only] if only else [])],
                 stdin=subprocess.PIPE, stdout=spoken, stderr=spoken, cwd=temp, start_new_session=True)
         ours = step(1, SLACK) == ["ready"]
         if not ours:
@@ -169,7 +227,7 @@ def build(root: Path = ROOT, *, temp: Path | None = None, scratch: Path | None =
         helper.stdin.write(b"g")
         helper.stdin.flush()
         said = step(2, limit + end + SLACK)
-        for log in ("sdk.log", "build.log"):
+        for log in ("sdk.log", "build.log", "test.log"):
             if (run / log).is_file():
                 shutil.copyfile(run / log, out / log)
         log = out / "build.log"
@@ -180,13 +238,21 @@ def build(root: Path = ROOT, *, temp: Path | None = None, scratch: Path | None =
             raise Stop(3, f"the build took longer than {limit} s and was ended: {out}")
         if what == "sdk" and code != "stopped":
             raise Stop(2, f"dotnet.exe chose no SDK 11.0: {first_words(out / 'sdk.log')}")
-        if what != "build" or code == "stopped":
+        if what not in ("build", "test") or code == "stopped":
             raise Stop(3, f"the Windows side of the build stopped: {' '.join(said) or 'it said nothing'}")
         if not log.is_file():
             raise Stop(3, f"the build wrote no {log.name}")
-        if code != "0":
+        if what == "build" and code != "0":
             raise Stop(1, "\n".join([*errors_in(log), f"the build failed (dotnet exit {code}): {log}"]))
-        return take_program(run, out), log
+        for name in ("results", "parity-out") if tests else ():
+            if os.path.lexists(run / name):
+                copy_tree(run, name, out, 3)
+        program = take_program(run, out)
+        if not tests:
+            return Built(program, log)
+        if what != "test" or not (out / "test.log").is_file():
+            raise Stop(3, f"the tests did not run: {out}")
+        return Built(program, log, out / "results", judge(out / "results", out / "test.log", code, tests))
     except (OSError, shutil.Error) as error:
         raise Stop(3, f"the build broke off: {error}") from error
     except KeyboardInterrupt:
@@ -220,14 +286,23 @@ def clear(helper: subprocess.Popen | None, run: Path | None) -> None:
 
 
 def main() -> int:
-    argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter).parse_args()
+    parser = argparse.ArgumentParser(description=__doc__, usage=argparse.SUPPRESS, formatter_class=argparse.RawDescriptionHelpFormatter)
+    which = parser.add_mutually_exclusive_group()
+    which.add_argument("--test", action="store_const", const="all", dest="tests", default="", help="run every test after the build")
+    which.add_argument("--parity", action="store_const", const="parity", dest="tests", help="run the parity tests alone after the build")
+    parser.add_argument("--filter", metavar="EXPR", help="run the tests that this names, by the filter of dotnet test")
+    asked = parser.parse_args()
+    if asked.filter is not None and not (asked.tests and asked.filter):
+        parser.error("--filter needs an expression, and --test or --parity")
     try:
-        program, log = build()
+        built = build(tests=asked.tests, only=asked.filter or "")
     except Stop as stop:
         *more, last = str(stop).split("\n")
         print(*more, f"console_build: {last}", sep="\n", file=sys.stderr)
         return stop.code
-    print(f"program: {program}\nlog: {log}")
+    print(f"program: {built.program}\nlog: {built.log}")
+    if built.results:
+        print(f"{built.summary}\nresults: {built.results}")
     return 0
 
 
