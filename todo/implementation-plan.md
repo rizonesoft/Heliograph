@@ -116,11 +116,11 @@ Sections: 13 | Checklist items: 128
 
 ### Phase 6: Console foundation
 
-Sections: 16 | Checklist items: 121
+Sections: 16 | Checklist items: 124
 
 | Status | Reference   | Deliverable                                              | Needs          | Items |
 | ------ | ----------- | -------------------------------------------------------- | -------------- | ----- |
-| [ ]    | D01 T02 §25 | Lane counts and the operator log from Windows in seconds | windows-host   | 10    |
+| [ ]    | D01 T02 §25 | Lane counts and the operator log from Windows in seconds | windows-host   | 13    |
 | [ ]    | D01 T02 §26 | A step's note and the store's path for the console       | windows-host   | 7     |
 | [x]    | D02 T01 §1  | Console solution built from WSL                          | dotnet-windows | 9     |
 | [x]    | D02 T01 §2  | Console tests run from WSL                               | dotnet-windows | 8     |
@@ -185,4 +185,4 @@ Sections: 1 | Checklist items: 3
 
 Progress: 69/114 verified sections, 6 ready to run now.
 
-Checklist: 523/713 items completed (includes Commit items).
+Checklist: 523/716 items completed (includes Commit items).
