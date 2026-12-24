@@ -20,7 +20,7 @@ title: "TODO-02 -- Console feeds and setup in the engine"
 - `engine/helio.c` (commands, `json_message`, `may_see`, `show`), `engine/place.c` (`helio.conf`, sessions), `engine/store.c` (posts, steps, seen marks), `engine/json.c`, `src/plat_linux.c` and `src/plat_windows.c` (the only system calls), `tests/test_helio.py` (every proof, `DocsMatchProgram` among them).
 - `docs/reviews/02-console/console-plan-authoring.md`: the review whose findings shaped §4 to §6 and §10 to §12.
 - -> XREF: D02 T01 §8 -- the console reads `version`, `lanes`, the operator log and `feed` JSON written here.
-- -> XREF: D02 T01 §10 -- the refresh loop reads `lanes` every 2 s with a limit of 10 s, which §25 makes possible from Windows.
+- -> XREF: D02 T01 §10 -- the refresh loop reads `lanes` at its start, every 60 s and after a change, with a limit of 10 s that §25 makes possible from Windows.
 - -> XREF: D02 T02 §11 -- Mark seen uses `unread_targets` and reads the marks back.
 - -> XREF: D02 T03 §3 -- the scanner runs `helio setup --check` on each folder.
 - -> XREF: D02 T03 §9 -- the upgrade dialog runs `helio setup --upgrade`.
@@ -941,7 +941,7 @@ All 19 are in that library already, at tier 0. What the public `include/impossib
 
 ## 25. Lane counts and the operator log from Windows in seconds
 
-Found 2026-12-24 while preparing the console's runner (D02 T01 §7). The console runs the Windows `helio.exe` on the store in WSL, reads `helio lanes` every 2 s and gives a call 10 s. Measured on the live store (9,520 files in `messages/`, 3,405 of them posts, 1,115 in `sessions/`) with the machine busy (load about 18): `helio.exe lanes --json` took 196 s, and three calls before it gave nothing within 40 s; the same call of the WSL program took 4 to 5 s and gave the same 131,658 bytes. In the same minutes `helio.exe inbox`, which reads through the local copy of §20, took 14.2 s the first time and 0.85 s the second; `feed --since` took 2.9 s and `show` 0.4 s. So only the commands that read the whole store and do not use the copy are out of the console's reach: `lanes`, and the operator form `log --all --json` that the console reads at its start and every 60 s.
+Found 2026-12-24 while preparing the console's runner (D02 T01 §7). The console runs the Windows `helio.exe` on the store in WSL, reads `helio lanes` at its start, every 60 s and whenever the change feed touches a lane (D02 T01 §10), and gives a call 10 s. Measured on the live store (9,520 files in `messages/`, 3,405 of them posts, 1,115 in `sessions/`) with the machine busy (load about 18): `helio.exe lanes --json` took 196 s, and three calls before it gave nothing within 40 s; the same call of the WSL program took 4 to 5 s and gave the same 131,658 bytes. In the same minutes `helio.exe inbox`, which reads through the local copy of §20, took 14.2 s the first time and 0.85 s the second; `feed --since` took 2.9 s and `show` 0.4 s. So only the commands that read the whole store and do not use the copy are out of the console's reach: `lanes`, and the operator form `log --all --json` that the console reads at its start and every 60 s.
 
 **Why they read the store itself today.** §20 left them out on purpose: they say what is live now, and a lane whose last message was just archived must vanish at once. The copy alone cannot tell that a message is gone when that happens during the read. A second listing of `messages/` can: it opens no file and took 40 ms in §20.
 
