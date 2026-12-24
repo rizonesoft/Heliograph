@@ -375,22 +375,45 @@ Every file setup writes stays inside the folder and is never written over a chan
 
 `helio setup --upgrade <folder>` rewrites every old point to the current template and stamps the wiring line, leaving edited points and references alone, under the same guards as §11.
 
+**Corrected 2026-12-24 (validated before the build):** the items named no refusals, no JSON shape and no line ends, and the first test read a real folder. Checked against `engine/wiring.c` at `2b21532`: the templates of wiring 1 and 2 (`TEMPLATES`) have the same hook and the same rule and differ in `conf_wiring_line` alone, so `helio.conf` is the only point that `wiring_classify` can call old. "Every old point" is therefore one file and one guarded write, and a `_Static_assert` on `HELIO_WIRING` stops the build of a wiring 3 that has no upgrade step of its own. The two readings of a wired folder, `--check` and `--upgrade`, take the new text, the diff and the counts from one function.
+
+What the command answers, with `--json` in the envelope of the other setup forms:
+
+| Folder | Exit | Written | Left |
+| ------ | ---- | ------- | ---- |
+| Old `helio.conf` | 0 | `helio.conf`, `how` `upgraded`, `plus`, `minus` | edited points, references |
+| Current `helio.conf` | 0 | nothing (`nothing to upgrade`) | edited points, references |
+| Edited `helio.conf` (cannot be parsed, or conflicting wiring lines) | 0 | nothing | that, with its reason, and the rest |
+| No `helio.conf` | 2 | nothing | `that folder has no Heliograph; add it first` |
+| No such folder, a linked folder or a linked `helio.conf` | 2 | nothing | the refusal |
+| `helio.conf` changed between the read and the write | 2 | nothing | the refusal of §10 |
+| A held file, a full disk, a failed flush | 3 | what stands on disk, if anything | the failure of §10 |
+
+A point that is missing is neither old nor edited: it is not added and not listed, since adding is the job of §11. A reference is listed once for each file, with `mentions helio; look at it yourself`; when the scan of `--check` was cut short, `references_complete` and `references_partial_reason` say so as they do there.
+
 **Phase:** 5
 **Needs:** none
 **Surface:** no
+**Threat model:** Platforms: the Linux program in WSL and `helio.exe` on NTFS and on `\\wsl.localhost`, built as C23. Concurrent writers: a person, an editor or another `helio setup` may change, create or delete `helio.conf` between the read and the publication; the write goes through §10 with the hash of the very bytes the new text was made from, so a changed file is refused and never overwritten. Hostile or special filesystem objects: a folder or `helio.conf` that is a symbolic link or a junction, or leads outside, is refused before anything is written; every other file of the folder is only read, by the bounded readers of §9. Input origin: folder path and flags come from the operator or the console, file contents are untrusted: names from the folder are printed through `clean` or as JSON text. Failures: one file is published by one atomic replace, so an interruption leaves the old file whole or the new one whole, and a second run finishes or says `nothing to upgrade`; no lock and no record of a change in progress is needed. Reversal: `git checkout -- helio.conf`, or removing the `wiring:` line.
 
 **Build order:**
 
-1. Rewrite old points. Done when: an old folder checks as current after the upgrade, apart from points that were edited.
-2. Report. Done when: the JSON names each file written with lines added and removed, and each left with why.
+1. Make the new text once. Done when: `build_conf_upgrade` in `engine/wiring.c` gives the upgraded bytes, the diff and the counts together, and `--check` answers as before.
+2. Rewrite old points. Done when: an old folder checks as current after the upgrade, apart from points that were edited.
+3. Report. Done when: the JSON names each file written with lines added and removed, and each left with why.
 
-- [ ] Add `--upgrade` to `setup` in `engine/helio.c`, refusing a folder without `helio.conf` (`that folder has no Heliograph; add it first`), with its help, `README.md` and design rows. Done when: `Setup.test_upgrade_refuses_an_unwired_folder` and `DocsMatchProgram` pass. Cheaper substitute: adding silently.
-- [ ] Replace each old point through §10 and set `wiring: <HELIO_WIRING>` last. Done when: `Setup.test_upgrade_makes_old_current` checks a hand-wired copy of `~/impossible/Calculator` as current afterwards with only the `wiring:` line added. Cheaper substitute: stamping the line without rewriting old points.
-- [ ] Leave edited points and references untouched and list them under `left`. Done when: `Setup.test_upgrade_leaves_edited_and_references` compares their hashes. Cheaper substitute: none.
-- [ ] Count `plus` and `minus` per file as `--check` reported them. Done when: the test compares `--check` before with `--upgrade` after. Cheaper substitute: none.
+- [ ] Have one function, `build_conf_upgrade` in `engine/wiring.c` (today `build_conf_upgrade_preview`), make the upgraded bytes beside the diff and the counts, and keep those bytes and the hash of the bytes it read in `wiring_report`. The new line takes the line ends of the file (`\r\n` when its last ended line has them) and goes last; a last line without an end gets one first; an existing `wiring:` line is replaced in its place; every other byte stays. Done when: `Setup.test_upgrade_keeps_every_other_byte` compares whole files for LF, CRLF, no final line end, an old `wiring: 1` in the middle, and `silent:` and `path:` lines, and the tests of `--check` pass unchanged. Cheaper substitute: writing the four known keys anew.
+- [ ] Add `wiring_setup_upgrade` to `engine/wiring.c` and `engine/wiring.h`: refuse a missing, linked or outside folder and `helio.conf`, classify, and publish the new bytes through `wiring_replace_ex` with the hash of the bytes read, only when they parse back to the same project, lane and repository with `HELIO_WIRING`. Done when: `Setup.test_upgrade_makes_old_current` upgrades a fixture with the files of `~/impossible/Calculator` (unversioned `helio.conf`, current hooks and rule), finds only the `wiring:` line added, `setup --check` `current`, and a second run that writes nothing. Cheaper substitute: stamping without the read-back, or a write that does not go through §10.
+- [ ] Stop the build of a later wiring version that has no upgrade step, with a `_Static_assert(HELIO_WIRING == 2, ...)` beside `wiring_setup_upgrade`. Done when: a compile of `engine/wiring.c` with `-DHELIO_WIRING=3` in `Setup.test_a_new_wiring_version_needs_its_upgrade` fails and names the upgrade, and with `2` succeeds. Cheaper substitute: a comment.
+- [ ] Add `--upgrade` to `setup` in `engine/helio.c`: one folder, with `--store` and `--json` only; exit 2 for `--check` or an add option beside it, for a second folder or none, for `--upgrade` with another command, and for a folder without `helio.conf` (`that folder has no Heliograph; add it first`). Done when: `Setup.test_upgrade_refuses_bad_calls` and `Setup.test_upgrade_refuses_an_unwired_folder` find exit 2, the text and the JSON error, and an unchanged folder for each. Cheaper substitute: adding silently.
+- [ ] Refuse a linked folder, a linked `helio.conf`, and one changed, created anew or deleted between the read and the write. Done when: `Setup.test_upgrade_refusal_writes_nothing` finds exit 2 and unchanged inventories inside and outside for symbolic links on Linux and junctions on Windows, and drives the change with the racer's pause before publication. Cheaper substitute: checking only before the read.
+- [ ] Report a failed publication truthfully: a held file and a failed write exit 3 with nothing `written`; a failed flush after publication exits 3 with the file under `written`; a retry ends `current`. Done when: `Setup.test_upgrade_failure_and_retry` makes each with the hooks of §11 (`fail-flush`, the holder of the racer) and reads the file back. Cheaper substitute: one message for all.
+- [ ] Leave edited points and references untouched and list them under `left`, two edited hooks of one file as one entry, in the wording of §11. Done when: `Setup.test_upgrade_leaves_edited_and_references` compares the hash of every file but `helio.conf` and reads each entry, also for an edited `helio.conf`, where nothing is written. Cheaper substitute: none.
+- [ ] Count `plus` and `minus` per file as `--check` reported them. Done when: `Setup.test_upgrade_counts_what_check_said` compares the `upgrade` list of `--check` before with `written` of `--upgrade` after, for an unversioned and a `wiring: 1` file, and both with `difflib` over the bytes. Cheaper substitute: numbers written by hand.
+- [ ] Say it in the help, the rows and options of `README.md` and of `docs/specs/2026-11-23-heliograph-design.md`. Done when: `DocsMatchProgram` passes and fails when the README row is taken out. Cheaper substitute: none.
 - [ ] Commit: `setup: upgrade old wiring to the current version`
 
-**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0, and `Setup.test_upgrade_makes_old_current` fails when the `wiring:` line is not written.
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` and `python3 ../SDK/tools/prove.py .` exit 0, and `Setup.test_upgrade_makes_old_current` fails when the `wiring:` line is not written.
 
 ## 13. Feeds and setup docs reconciled
 
