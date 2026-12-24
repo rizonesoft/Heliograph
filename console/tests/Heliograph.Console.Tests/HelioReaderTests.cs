@@ -28,6 +28,7 @@ public sealed class HelioReaderTests
     private static T Good<T>(Reading<T> reading) where T : class
     {
         Assert.Null(reading.Reason);
+        Assert.Equal(HelioState.Ok, reading.State);
         Assert.True(reading.Read);
         return reading.Value;
     }
@@ -141,7 +142,7 @@ public sealed class HelioReaderTests
     public void A_cursor_is_whole(string next)
     {
         var refused = HelioReader.Feed($"{{\"changes\":[],\"next\":{next}}}");
-        Assert.False(refused.Read);
+        Assert.Equal((false, HelioState.Failed), (refused.Read, refused.State));
         Assert.StartsWith("the reply of helio feed cannot be read: $.next: ", refused.Reason, StringComparison.Ordinal);
     }
 

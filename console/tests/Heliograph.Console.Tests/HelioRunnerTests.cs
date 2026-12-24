@@ -60,7 +60,7 @@ public sealed class HelioRunnerTests : IDisposable
         }
     }
 
-    private static HelioInstall Fake => new(Path.Combine(FakeFolder, "helio.exe"));
+    internal static HelioInstall Fake => new(Path.Combine(FakeFolder, "helio.exe"));
 
     private HelioRunner Runner(HelioInstall? install = null, double seconds = 30) => new(install ?? Fake, _log, TimeSpan.FromSeconds(seconds));
 

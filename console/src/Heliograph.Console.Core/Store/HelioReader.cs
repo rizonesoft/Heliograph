@@ -2,11 +2,12 @@ using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.Json.Serialization.Metadata;
+using Heliograph.Console.Core.Helio;
 
 namespace Heliograph.Console.Core.Store;
 
-/// <summary>What a reply says, or why it says nothing that this console can show.</summary>
-public sealed record Reading<T>(T? Value, string? Reason) where T : class
+/// <summary>What a reply says, or why it says nothing that this console can show, and how the call ended.</summary>
+public sealed record Reading<T>(T? Value, string? Reason, HelioState State) where T : class
 {
     [MemberNotNullWhen(true, nameof(Value))]
     [MemberNotNullWhen(false, nameof(Reason))]
@@ -76,10 +77,10 @@ public static class HelioReader
         try
         {
             using var document = JsonDocument.Parse(reply);
-            return new(from(document.RootElement), null);
+            return new(from(document.RootElement), null, HelioState.Ok);
         }
-        catch (NewerException newer) { return new(null, newer.Message); }
-        catch (Exception error) when (error is JsonException or InvalidOperationException) { return new(null, $"the reply of helio {command} cannot be read: {Short(error.Message)}"); }
+        catch (NewerException newer) { return new(null, newer.Message, HelioState.Failed); }
+        catch (Exception error) when (error is JsonException or InvalidOperationException) { return new(null, $"the reply of helio {command} cannot be read: {Short(error.Message)}", HelioState.Failed); }
     }
 
     /// <summary>One record at its place in the reply. The words of the error name fields and kinds, never a value.</summary>

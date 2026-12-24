@@ -5,6 +5,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
+    <!-- The design's own sample, for the parity tests and the demo. -->
+    <EmbeddedResource Include="..\..\..\design\console\fixture.json" LogicalName="fixture.json" />
     <InternalsVisibleTo Include="Heliograph.Console.Tests" />
     <InternalsVisibleTo Include="Heliograph.Console.Parity" />
   </ItemGroup>

@@ -37,7 +37,7 @@ public sealed class ThemeTests : IDisposable
     }
 
     /// <summary>The one application that a process can have, empty again for each test.</summary>
-    private static App Bare()
+    internal static App Bare()
     {
         var application = Application.Current as App ?? new Quiet { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         application.ThemeMode = ThemeMode.None;
@@ -51,7 +51,7 @@ public sealed class ThemeTests : IDisposable
         Directory.Delete(_folder, recursive: true);
     }
 
-    private sealed class FixedMode : IAppModeSource
+    internal sealed class FixedMode : IAppModeSource
     {
         public bool IsDark { get; private set; }
 

@@ -1,0 +1,47 @@
+using System.IO;
+using System.Windows;
+using Heliograph.Console.Core.Store;
+using Heliograph.Console.Shell;
+using Xunit;
+
+namespace Heliograph.Console.Parity;
+
+public sealed class FixtureTests
+{
+    [Theory]
+    [InlineData(true, "--demo")]
+    [InlineData(true, "--demo", "--demo")]
+    [InlineData(true, "other", "--demo")]
+    [InlineData(false)]
+    [InlineData(false, "--dem")]
+    [InlineData(false, "demo", "--Demo")]
+    public void Demo_is_labelled(bool demo, params string[] arguments) => Sta.Run(() =>
+    {
+        var folder = Directory.CreateTempSubdirectory("helio console demo ").FullName;
+        try
+        {
+            var application = ThemeTests.Bare();
+            var window = application.Begin(Path.Combine(folder, "console.json"), new ThemeTests.FixedMode(), () => new MainWindow(), arguments);  // never shown
+            Assert.Equal(demo ? "Heliograph (Sample data)" : "Heliograph", window.Title);
+            Assert.Equal(demo, application.Runner is null);
+            if (demo)
+            {
+                Assert.IsType<FixtureSource>(application.Source);
+                Assert.Equal(new DateTime(2026, 11, 30, 13, 4, 0), application.Clock.GetLocalNow().DateTime);
+            }
+            else
+            {
+                Assert.IsType<HelioSource>(application.Source);
+                Assert.Same(TimeProvider.System, application.Clock);
+            }
+            window.Close();
+            application.Theme!.Dispose();
+            Assert.Null(application.Settings!.Settle());
+        }
+        finally
+        {
+            ThemeTests.Bare();
+            Directory.Delete(folder, recursive: true);
+        }
+    });
+}

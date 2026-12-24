@@ -1,8 +1,10 @@
 using System;
 using System.IO;
+using System.Linq;
 using System.Windows;
 using Heliograph.Console.Core.Helio;
 using Heliograph.Console.Core.Settings;
+using Heliograph.Console.Core.Store;
 using Heliograph.Console.Shell;
 using Heliograph.Console.Themes;
 
@@ -21,6 +23,15 @@ public partial class App : Application
     /// <summary>What the console did, beside its settings.</summary>
     internal HelioLog? Log { get; private set; }
 
+    /// <summary>Where the views get their data.</summary>
+    internal IStoreSource? Source { get; private set; }
+
+    /// <summary>The time that the views show and count from.</summary>
+    internal TimeProvider Clock { get; private set; } = TimeProvider.System;
+
+    /// <summary>What changes the owner's store. Null in the demo, so that nothing pressed there can reach it.</summary>
+    internal HelioRunner? Runner { get; private set; }
+
     /// <summary>What came of reading the settings file.</summary>
     internal SettingsNote? Note { get; private set; }
 
@@ -28,7 +39,7 @@ public partial class App : Application
     internal SettingsNote? Left { get; private set; }
 
     /// <summary>Reads the settings, draws the kept theme and only then makes the window, so it is never seen in another one.</summary>
-    internal Window Begin(string settings, IAppModeSource windows, Func<Window> window)
+    internal Window Begin(string settings, IAppModeSource windows, Func<Window> window, params string[] arguments)
     {
         var store = new SettingsStore(settings);
         var loaded = store.Load();
@@ -37,14 +48,27 @@ public partial class App : Application
         log.Settings("start", Note);
         Settings.Stored += note => log.Settings("save", note);
         _theme = new ThemeService(this, windows, Settings);
-        return MainWindow = window();
+        var demo = arguments.Contains("--demo", StringComparer.Ordinal);
+        if (demo)
+        {
+            var sample = new FixtureSource();
+            (Source, Clock, Runner) = (sample, sample.Clock, null);
+        }
+        else
+        {
+            Runner = new HelioRunner(HelioInstall.Default, log);
+            (Source, Clock) = (new HelioSource(Runner), TimeProvider.System);
+        }
+        MainWindow = window();
+        if (demo) { MainWindow.Title = $"{MainWindow.Title} (Sample data)"; }
+        return MainWindow;
     }
 
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
         _windows = new WindowsAppMode();
-        Begin(SettingsStore.Default, _windows, () => new MainWindow()).Show();
+        Begin(SettingsStore.Default, _windows, () => new MainWindow(), e.Args).Show();
     }
 
     protected override void OnExit(ExitEventArgs e)
