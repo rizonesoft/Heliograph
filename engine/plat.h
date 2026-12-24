@@ -59,8 +59,9 @@ p_result p_dir_write(p_dir *dir, const char *name, const char *data, size_t leng
 typedef bool (*p_verify_fn)(void *user);
 /* Writes data to a temporary file inside dir, flushes it, runs verify(user) immediately before publication
    and again before every further try of a name that another program holds (if verify returns false, removes only
-   our own temp file and returns P_EXISTS without publishing), then publishes onto name (atomically replacing when replace is true, or failing with P_EXISTS when replace is
-   false and name exists). Returns P_UNFLUSHED only if publication succeeded and post-publish sync failed. */
+   our own temp file and returns P_EXISTS without publishing), then publishes onto name (atomically replacing when
+   replace is true, or failing with P_EXISTS when replace is false and name exists). Returns P_UNFLUSHED only if
+   publication succeeded and post-publish sync failed. */
 p_result p_dir_write_checked(p_dir *dir, const char *name, const char *data, size_t length,
                              bool replace, const char *unique, p_verify_fn verify, void *user);
 /* Returns true if held still refers to the same real directory reached by walking rel_dir under root
