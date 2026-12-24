@@ -1148,8 +1148,10 @@ p_result p_dir_write_checked(p_dir *dir, const char *name, const char *data, siz
         if (error == IM_OK) res = P_OK;
         else if (!replace && (error == IM_EXISTS || im_file_look(target_path, &kind) == IM_OK)) res = P_EXISTS;
         else if (error == IM_MISSING) res = P_MISSING;
-        else if (passing_win(&wait, error)) continue;
-        else res = held_refusal(error) ? (holds_held++, P_HELD) : P_FAILED;
+        else if (passing_win(&wait, error)) {
+            stands = !verify || verify(user); /* who held the target may have changed it since the last look */
+            continue;
+        } else res = held_refusal(error) ? (holds_held++, P_HELD) : P_FAILED;
         break;
     }
     if (res != P_OK) im_file_delete(temp.data);

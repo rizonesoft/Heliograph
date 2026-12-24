@@ -13,6 +13,7 @@ void *wiring_pause_user = NULL;
 int wiring_fail_ref_list = 0;
 int wiring_stop_after_writes = 0;
 int wiring_fail_flush_on_write = 0;
+const char *wiring_upgrade_other_text = NULL;
 #endif
 
 static const char HOOK_TYPE_V12[] = "command";
@@ -1370,19 +1371,24 @@ static bool line_is_wiring_key(const char *line, size_t n) {
            line[i + 3] == 'i' && line[i + 4] == 'n' && line[i + 5] == 'g' && line[i + 6] == ':';
 }
 
-static bool build_conf_upgrade_preview(const char *data, size_t length, bool unversioned, wiring_report *out) {
+/* The upgraded helio.conf, its diff and its counts, all from one reading of the same bytes: --check shows what --upgrade
+   writes. A wiring line is replaced where it stands, a missing one goes last, and every other byte stays. */
+static bool build_conf_upgrade(const char *data, size_t length, bool unversioned, wiring_report *out) {
     const wiring_template *cur = wiring_template_for((unsigned)HELIO_WIRING);
     if (!cur || !cur->conf_wiring_line) return true;
-    text diff = {0};
+    text diff = {0}, made = {0};
     add(&diff, "--- helio.conf\n+++ helio.conf\n");
+    const char *line_end = "\n";
+    bool ended = true;
     size_t pos = 0;
     size_t plus = 0, minus = 0;
     while (pos < length) {
         size_t start = pos;
         while (pos < length && data[pos] != '\n') pos++;
         size_t end = pos;
+        ended = pos < length;
         if (end > start && data[end - 1] == '\r') end--;
-        if (pos < length && data[pos] == '\n') pos++;
+        if (ended) line_end = end < pos ? "\r\n" : "\n", pos++;
         size_t ln = end - start;
         if (!unversioned && line_is_wiring_key(data + start, ln)) {
             add(&diff, "-");
@@ -1390,28 +1396,44 @@ static bool build_conf_upgrade_preview(const char *data, size_t length, bool unv
             add(&diff, "\n+");
             add(&diff, cur->conf_wiring_line);
             add(&diff, "\n");
+            add(&made, cur->conf_wiring_line);
+            add_bytes(&made, data + end, pos - end);
             minus++;
             plus++;
         } else {
             add(&diff, " ");
             add_bytes(&diff, data + start, ln);
             add(&diff, "\n");
+            add_bytes(&made, data + start, pos - start);
         }
     }
     if (unversioned) {
         add(&diff, "+");
         add(&diff, cur->conf_wiring_line);
         add(&diff, "\n");
+        if (!ended) add(&made, line_end);
+        add(&made, cur->conf_wiring_line);
+        add(&made, line_end);
         plus++;
     }
-    if (diff.failed) {
+    if (diff.failed || made.failed || !wiring_hash_bytes(data, length, out->upgrade_hash)) {
         text_free(&diff);
+        text_free(&made);
         return false;
     }
     out->upgrade_conf_plus = plus;
     out->upgrade_conf_minus = minus;
     out->upgrade_diff = diff.data;
+    out->upgrade_text = made.data;
+    out->upgrade_length = made.length;
     return true;
+}
+
+static void drop_conf_upgrade(wiring_report *report) {
+    p_free(report->upgrade_diff);
+    p_free(report->upgrade_text);
+    report->upgrade_diff = report->upgrade_text = NULL;
+    report->upgrade_length = report->upgrade_conf_plus = report->upgrade_conf_minus = 0;
 }
 
 static s_result classify_conf(p_dir *root, wiring_report *out, const char **why) {
@@ -1438,7 +1460,7 @@ static s_result classify_conf(p_dir *root, wiring_report *out, const char **why)
 #endif
     char *data = NULL;
     size_t length = 0;
-    p_result r = p_dir_read(root, "helio.conf", 65536, &data, &length);
+    p_result r = p_dir_read(root, "helio.conf", WIRING_CONF_MAX_BYTES, &data, &length);
     if (r == P_MISSING) {
         *why = "helio.conf changed while being read";
         return S_DAMAGED;
@@ -1486,11 +1508,18 @@ static s_result classify_conf(p_dir *root, wiring_report *out, const char **why)
         copy_str(pt->what, sizeof pt->what, "current");
     } else {
         bool unversioned = (pl.wiring == 0);
-        bool built = build_conf_upgrade_preview(data, length, unversioned, out);
+        bool built = build_conf_upgrade(data, length, unversioned, out);
         p_free(data);
         if (!built) {
             *why = "out of memory";
             return S_DAMAGED;
+        }
+        if (out->upgrade_length > WIRING_CONF_MAX_BYTES) {
+            drop_conf_upgrade(out);
+            pt->state = WIRING_EDITED;
+            pt->version = 0;
+            copy_str(pt->what, sizeof pt->what, "helio.conf has no room for the wiring line");
+            return S_OK;
         }
         pt->state = WIRING_OLD;
         pt->version = unversioned ? 1 : (unsigned)pl.wiring;
@@ -3903,8 +3932,7 @@ s_result wiring_classify(const char *folder, wiring_report *out, const char **wh
 
 void wiring_report_free(wiring_report *report) {
     if (!report) return;
-    p_free(report->upgrade_diff);
-    report->upgrade_diff = NULL;
+    drop_conf_upgrade(report);
     for (size_t i = 0; i < report->ref_count; i++) p_free(report->refs[i].file);
     p_free(report->refs);
     report->refs = NULL;
@@ -3936,7 +3964,7 @@ static bool hex64_valid(const char *s) {
 }
 
 static size_t wiring_max_bytes_for(const char *file) {
-    return same(file, "helio.conf") ? 65536u : (size_t)WIRING_REF_MAX_BYTES;
+    return same(file, "helio.conf") ? (size_t)WIRING_CONF_MAX_BYTES : (size_t)WIRING_REF_MAX_BYTES;
 }
 
 static void set_replace_err(char *err_buf, size_t err_cap, const char **why,
@@ -4760,6 +4788,18 @@ static bool verify_required_wiring_before_stamp(void *user, s_result *st_out, ch
     return true;
 }
 
+static s_result setup_open_folder(const char *folder, p_dir **root, wiring_setup_result *out, const char **why) {
+    p_result ro = p_dir_open_root(folder, root);
+    if (ro == P_MISSING) return setup_fail(out, why, S_REFUSED, NULL, "that folder does not exist");
+    if (ro != P_OK) return setup_fail(out, why, S_REFUSED, folder, " is outside the folder or cannot be opened");
+    if (!p_contained(folder, folder)) {
+        p_dir_close(*root);
+        *root = NULL;
+        return setup_fail(out, why, S_REFUSED, folder, " is a link; nothing was written");
+    }
+    return S_OK;
+}
+
 s_result wiring_setup_add(const char *folder, const char *project, const char *lane, const char *repository,
                           uint8_t agents, wiring_setup_result *out, const char **why) {
     const char *fallback = NULL;
@@ -4776,13 +4816,8 @@ s_result wiring_setup_add(const char *folder, const char *project, const char *l
 
     /* ---- Preflight: inspect everything and build every proposed output BEFORE any write ---- */
     p_dir *root = NULL;
-    p_result ro = p_dir_open_root(folder, &root);
-    if (ro == P_MISSING) return setup_fail(out, why, S_REFUSED, NULL, "that folder does not exist");
-    if (ro != P_OK) return setup_fail(out, why, S_REFUSED, folder, " is outside the folder or cannot be opened");
-    if (!p_contained(folder, folder)) {
-        p_dir_close(root);
-        return setup_fail(out, why, S_REFUSED, folder, " is a link; nothing was written");
-    }
+    s_result opened = setup_open_folder(folder, &root, out, why);
+    if (opened != S_OK) return opened;
 
     bool want_claude = (agents & WIRING_AGENT_CLAUDE) != 0;
     bool want_agents_md = (agents & (WIRING_AGENT_CODEX | WIRING_AGENT_ANTIGRAVITY)) != 0;
@@ -4833,7 +4868,7 @@ s_result wiring_setup_add(const char *folder, const char *project, const char *l
         }
         if (ck == P_ENTRY_FILE) {
             char *cdata = NULL; size_t clen = 0;
-            p_result cr = p_dir_read(root, "helio.conf", 65536, &cdata, &clen);
+            p_result cr = p_dir_read(root, "helio.conf", WIRING_CONF_MAX_BYTES, &cdata, &clen);
             if (cr != P_OK) {
                 res = setup_fail(out, why, cr == P_TOO_LARGE ? S_REFUSED : S_DAMAGED, NULL,
                                  cr == P_TOO_LARGE ? "helio.conf is too large" : "cannot read helio.conf");
@@ -4886,7 +4921,7 @@ s_result wiring_setup_add(const char *folder, const char *project, const char *l
             add(&conf_new, "lane: "), add(&conf_new, lane), add(&conf_new, "\n");
             if (repository && *repository) add(&conf_new, "repository: "), add(&conf_new, repository), add(&conf_new, "\n");
             add(&conf_new, "wiring: "), add_number(&conf_new, (uint64_t)HELIO_WIRING, 0), add(&conf_new, "\n");
-            if (conf_new.failed || !conf_new.data || conf_new.length > 65536) {
+            if (conf_new.failed || !conf_new.data || conf_new.length > WIRING_CONF_MAX_BYTES) {
                 res = setup_fail(out, why, S_DAMAGED, NULL, "cannot prepare helio.conf");
                 goto cleanup_preflight;
             }
@@ -5266,5 +5301,67 @@ cleanup_writes:
     text_free(&settings_new);
     text_free(&agents_new);
     text_free(&conf_new);
+    return res;
+}
+
+/* ---- D01 T02 §12: helio setup --upgrade <folder> ---- */
+
+/* Wiring 1 and 2 differ in the wiring line of helio.conf alone, so that file is the only one that can be old. */
+static_assert(HELIO_WIRING == 2, "a new wiring version needs its own step in wiring_setup_upgrade");
+
+/* The new bytes must name the same folder, once and with the current wiring, before they replace anything. */
+static bool upgrade_reads_back(const wiring_report *report, const char *data, size_t length) {
+    place pl = {0};
+    const char *unused = NULL;
+    bool good = place_parse_conf(&pl, data, length, &unused) == S_OK && !pl.wiring_conflict &&
+                pl.wiring == (uint64_t)HELIO_WIRING && same(pl.project, report->project) &&
+                same(pl.lane, report->lane) && same(pl.repository, report->repository);
+    place_close(&pl);
+    return good;
+}
+
+static s_result upgrade_conf_kind(const char *folder, wiring_setup_result *out, const char **why) {
+    p_dir *root = NULL;
+    s_result opened = setup_open_folder(folder, &root, out, why);
+    if (opened != S_OK) return opened;
+    p_entry_kind kind = P_ENTRY_MISSING;
+    p_result r = p_dir_entry_kind(root, "helio.conf", &kind);
+    p_dir_close(root);
+    if (r != P_OK) return setup_fail(out, why, S_DAMAGED, NULL, "cannot inspect helio.conf");
+    if (kind == P_ENTRY_MISSING) return setup_fail(out, why, S_REFUSED, NULL, "that folder has no Heliograph; add it first");
+    if (kind == P_ENTRY_LINK) return setup_fail(out, why, S_REFUSED, "helio.conf", " is outside the folder; nothing was written");
+    if (kind != P_ENTRY_FILE) return setup_fail(out, why, S_REFUSED, NULL, "helio.conf is not a regular file");
+    return S_OK;
+}
+
+s_result wiring_setup_upgrade(const char *folder, wiring_report *report, wiring_setup_result *out, const char **why) {
+    *report = (wiring_report){0};
+    *out = (wiring_setup_result){0};
+    *why = NULL;
+    s_result res = upgrade_conf_kind(folder, out, why);
+    if (res != S_OK) return res;
+    res = wiring_classify(folder, report, why);
+    if (res != S_OK) {
+        *report = (wiring_report){0};
+        return res;
+    }
+    if (report->points[0].state == WIRING_MISSING) {
+        wiring_report_free(report);
+        *report = (wiring_report){0};
+        return setup_fail(out, why, S_REFUSED, NULL, "helio.conf changed while setup was running; nothing was written to it");
+    }
+    if (report->points[0].state != WIRING_OLD) return S_OK;
+    const char *data = report->upgrade_text;
+    size_t length = report->upgrade_length;
+#ifdef HELIO_TEST_HOOKS
+    if (wiring_upgrade_other_text) data = wiring_upgrade_other_text, length = len(data);
+#endif
+    if (!upgrade_reads_back(report, data, length))
+        return setup_fail(out, why, S_DAMAGED, NULL, "the upgraded helio.conf does not read back as this folder; nothing was written");
+    bool published = false;
+    res = wiring_replace_ex(folder, "helio.conf", report->upgrade_hash, data, length, NULL, NULL, &published,
+                            out->err, sizeof out->err, why);
+    if (published) setup_add_written(out, "helio.conf", "upgraded");
+    if (published && res != S_OK) out->published_unflushed = true;
     return res;
 }

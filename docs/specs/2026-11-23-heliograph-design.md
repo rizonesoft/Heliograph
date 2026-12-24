@@ -104,6 +104,7 @@ helio given <ids>                                       what this session was gi
 helio version                                           the program's version and wiring version
 helio setup --check <folder>                            check how a folder is wired (read-only)
 helio setup <folder> --project <project> --lane <lane>   add missing Heliograph wiring to a folder
+helio setup --upgrade <folder>                          bring a folder's old wiring up to date
 helio help                                              the command list
 ```
 
@@ -124,7 +125,8 @@ Options:
 --since <us>                              feed: changes newer than this microsecond cursor; wait: work sent or opened since
 --timeout <seconds>                       for wait only: 1 to 86400 (the default is 3600)
 --keep                                    for show only: leaves the message unseen
---check --project <project> --repository <name> --agents <list>  for setup only: check or add wiring
+--check --upgrade                         for setup only: check a folder, or upgrade its old wiring
+--project <project> --repository <name> --agents <list>  for setup only: add wiring
 --json                                    one JSON value
 --                                        end of options
 ```

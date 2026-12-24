@@ -195,6 +195,7 @@ helio: it is already taken
 | `helio version` | The program's version and the wiring version it writes (`--json`: `version`, `wiring`) |
 | `helio setup --check <folder>` | Check how a folder is wired (read-only) |
 | `helio setup <folder> --project <project> --lane <lane>` | Add missing Heliograph wiring to a folder |
+| `helio setup --upgrade <folder>` | Bring a folder's old wiring up to date |
 | `helio help` | Lists the commands |
 
 When `--session` is omitted, `HELIO_SESSION` is unset or empty, and only one nonempty integration variable supplies the session ID (`CODEX_THREAD_ID` for `codex`, `ANTIGRAVITY_CONVERSATION_ID` for `antigravity`, or `CLAUDE_CODE_SESSION_ID` for `claude`), `helio` infers that agent; an explicit `helio hello` or `helio hook claude` always outranks an inferred agent for the same session across repositories.
@@ -215,7 +216,8 @@ When `--session` is omitted, `HELIO_SESSION` is unset or empty, and only one non
 | `--since <us>` | `feed`: changes strictly newer than this microsecond time; `wait`: work sent or opened since |
 | `--keep` | For `show` only: leaves the message unseen |
 | `--timeout <seconds>` | For `wait` only: how long to block, 1 to 86400 (3600 when not given) |
-| `--check`, `--project <project>`, `--repository <name>`, `--agents <list>` | For `setup` only: read-only check or add missing wiring (`claude,codex,antigravity`) |
+| `--check`, `--upgrade` | For `setup` only: a read-only check, or an upgrade of old wiring |
+| `--project <project>`, `--repository <name>`, `--agents <list>` | For `setup` only: add missing wiring (`claude,codex,antigravity`) |
 | `--json` | Gives one JSON value |
 | `--` | End of options (later words starting with `--` are positional) |
 
@@ -276,6 +278,8 @@ path: ui/ userland
 ```
 
 An optional `wiring: <n>` line in `helio.conf` accepts a whole number from 1 to 2 and records the wiring version; an absent stamp means unversioned wiring 1. Both hosts need the `wiring:` reader installed before `helio setup` writes the stamp, because older programs refuse an unknown key.
+
+`helio setup --upgrade <folder>` writes that line and changes nothing else: what you edited yourself, and every other file that mentions `helio`, is listed under `left` and stays. It prints the diff that it wrote. To go back, take out the `+` line and put back the `-` lines.
 
 ## Repository layout
 

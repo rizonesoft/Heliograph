@@ -1,6 +1,8 @@
 """Messages are not lost, a job has one taker, and Windows and Linux share one store."""
 import collections
+import contextlib
 import datetime
+import difflib
 import hashlib
 import importlib.util
 import json
@@ -14004,6 +14006,8 @@ class DocsMatchProgram(Base):
         setup_folder = self.store / "sig_setup_folder"
         if word == "setup" and "--check" not in tokens:
             setup_folder.mkdir(exist_ok=True)
+            if "--upgrade" in tokens:
+                put(setup_folder / "helio.conf", "project: os\nlane: apps\n")
             tokens = [job if t == "<id>" else (str(setup_folder) if t == "<folder>" else t) for t in tokens]
         else:
             tokens = [job if t in ("<id>", "<ids>") else (str(self.store) if t == "<folder>" else t) for t in tokens]
@@ -14041,7 +14045,7 @@ class DocsMatchProgram(Base):
             self.assertEqual((where, sorted(" ".join(s.split()) for s in signatures)), (where, sorted(program)))
 
         def counts(usage):
-            bare = re.sub(r"--from-ended|\[--lane <lane>\]|--kind <[^>]*>|--as <[^>]*>|\[--since <us>\]|\[--timeout <seconds>\]|--check|--project <[^>]*>|--lane <[^>]*>", "", usage)
+            bare = re.sub(r"--from-ended|\[--lane <lane>\]|--kind <[^>]*>|--as <[^>]*>|\[--since <us>\]|\[--timeout <seconds>\]|--check|--upgrade|--project <[^>]*>|--lane <[^>]*>", "", usage)
             words = [w for w in bare.split()[1:] if w not in ("[options]", "<", "body")]
             return set(range(sum(1 for w in words if not w.startswith("[")), len(words) + 1))
 
@@ -20459,6 +20463,336 @@ class Setup(Base):
         self.assertEqual(rt.returncode, 0, rt.stdout + rt.stderr)
         self.assertIn("left: .claude/settings.json", rt.stdout.decode())
         self.assertIn("left: AGENTS.md", rt.stdout.decode())
+
+
+    # ---- D01 T02 §12: helio setup --upgrade <folder> ----
+
+    def _old(self, name, conf="project: impossible\nlane: calculator\nrepository: calculator\n"):
+        """A folder wired as ~/impossible/Calculator is: an unversioned helio.conf, the current hooks and the current rule."""
+        folder = self.store / name
+        self._write_current(folder)
+        self._put(folder / "helio.conf", conf)
+        return folder
+
+    def _upgrade(self, folder, code=0, *, through=()):
+        words = ["setup", "--upgrade", str(folder), "--json"]
+        r = run_group([str(RACER), *through, *words], timeout=30) if through else self._run_setup(*words)
+        self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+        return json.loads(r.stdout.decode())
+
+    def _status(self, folder):
+        return json.loads(self._run_setup("setup", "--check", str(folder), "--json").stdout.decode())
+
+    def test_upgrade_makes_old_current(self):
+        folder = self._old("upgrade_calculator")
+        before, tree = (folder / "helio.conf").read_bytes(), self._inv(folder)
+        self.assertEqual(self._status(folder)["status"], "old")
+        j = self._upgrade(folder)
+        diff = "--- helio.conf\n+++ helio.conf\n project: impossible\n lane: calculator\n repository: calculator\n+wiring: 2\n"
+        self.assertEqual(j, {"written": [{"file": "helio.conf", "how": "upgraded", "plus": 1, "minus": 0}], "left": [], "diff": diff,
+                             "references_complete": True, "references_partial_reason": None})
+        self.assertEqual((folder / "helio.conf").read_bytes(), before + b"wiring: 2\n")
+        self.assertEqual({k: v for k, v in self._inv(folder).items() if k != "helio.conf"}, {k: v for k, v in tree.items() if k != "helio.conf"})
+        self.assertEqual(self._status(folder)["status"], "current")
+        done = self._inv(folder)
+        self.assertEqual(self._upgrade(folder), {"written": [], "left": [], "diff": "", "references_complete": True, "references_partial_reason": None})
+        self.assertEqual(self._inv(folder), done)
+
+        # helio.conf alone: nothing is added beside it, and the folder reads partial.
+        alone = self.store / "upgrade_alone"
+        self._put(alone / "helio.conf", "project: os\nlane: apps\n")
+        self.assertEqual(self._upgrade(alone)["left"], [])
+        self.assertEqual(self._status(alone)["status"], "partial")
+        self.assertEqual([p.name for p in alone.iterdir()], ["helio.conf"])
+
+    def test_upgrade_keeps_every_other_byte(self):
+        cases = {
+            "lf": (b"project: os\nlane: apps\n", b"project: os\nlane: apps\nwiring: 2\n"),
+            "crlf": (b"project: os\r\nlane: apps\r\n", b"project: os\r\nlane: apps\r\nwiring: 2\r\n"),
+            "no_end": (b"project: os\nlane: apps", b"project: os\nlane: apps\nwiring: 2\n"),
+            "crlf_no_end": (b"project: os\r\nlane: apps", b"project: os\r\nlane: apps\r\nwiring: 2\r\n"),
+            "middle": (b"# mine\nproject: os\nwiring: 1\n\nlane: apps\nsilent: 45\npath: ui/ apps\n", b"# mine\nproject: os\nwiring: 2\n\nlane: apps\nsilent: 45\npath: ui/ apps\n"),
+            "twice": (b"project: os\r\nwiring: 1\r\nlane: apps\r\nwiring: 1", b"project: os\r\nwiring: 2\r\nlane: apps\r\nwiring: 2"),
+        }
+        for name, (old, new) in cases.items():
+            with self.subTest(name):
+                folder = self.store / f"bytes_{name}"
+                folder.mkdir()
+                (folder / "helio.conf").write_bytes(old)
+                j = self._upgrade(folder)
+                self.assertEqual((folder / "helio.conf").read_bytes(), new)
+                lines = j["diff"].splitlines()[2:]
+                self.assertEqual([x[1:] for x in lines if x[0] in " -"], old.decode().splitlines())  # the way back
+                self.assertEqual([x[1:] for x in lines if x[0] in " +"], new.decode().splitlines())
+                self.assertEqual(self._upgrade(folder)["written"], [])
+                self.assertEqual((folder / "helio.conf").read_bytes(), new)
+
+    def test_upgrade_counts_what_check_said(self):
+        for name, old in (("plain", "project: os\nlane: apps\n"), ("one", "project: os\nwiring: 1\nlane: apps\n"), ("two", "project: os\nwiring: 1\nlane: apps\nwiring: 1\n")):
+            with self.subTest(name):
+                folder = self._old(f"counts_{name}", old)
+                said = self._status(folder)
+                j = self._upgrade(folder)
+                self.assertEqual([{k: w[k] for k in ("file", "plus", "minus")} for w in j["written"]], said["upgrade"])
+                self.assertEqual(j["diff"], said["diff"])
+                found = list(difflib.ndiff(old.splitlines(), (folder / "helio.conf").read_text(encoding="utf-8").splitlines()))
+                self.assertEqual((said["upgrade"][0]["plus"], said["upgrade"][0]["minus"]), tuple(sum(x.startswith(s) for x in found) for s in ("+ ", "- ")))
+
+    def test_upgrade_at_the_size_limit(self):
+        head, line = b"project: os\nlane: apps\n#", b"wiring: 2\n"
+        for name, size, fits in (("fits", 65536 - len(line), True), ("over", 65536 - len(line) + 1, False)):
+            with self.subTest(name):
+                folder = self.store / f"size_{name}"
+                folder.mkdir()
+                old = head + b"x" * (size - len(head) - 1) + b"\n"
+                (folder / "helio.conf").write_bytes(old)
+                said, j = self._status(folder), self._upgrade(folder)
+                if fits:
+                    self.assertEqual((said["status"], len(said["upgrade"])), ("old", 1))
+                    self.assertEqual((folder / "helio.conf").read_bytes(), old + line)
+                else:
+                    self.assertEqual((said["status"], said["upgrade"], said["diff"]), ("edited", [], ""))
+                    self.assertEqual((j["written"], j["left"]), ([], [{"file": "helio.conf", "why": "helio.conf has no room for the wiring line"}]))
+                    self.assertEqual((folder / "helio.conf").read_bytes(), old)
+
+    def test_upgrade_reads_its_text_back(self):
+        folder = self._old("reads_back", "project: os\nlane: apps\nrepository: demo\n")
+        before = self._inv(folder)
+        good = "project: os\nlane: apps\nrepository: demo\nwiring: 2\n"
+        for name, text in (("another lane", good.replace("apps", "core")), ("another project", good.replace("os", "other")), ("another repository", good.replace("demo", "else")),
+                           ("two wirings", "wiring: 1\n" + good), ("no parse", good + "nonsense\n"), ("no wiring", good.replace("wiring: 2\n", "")), ("the old wiring", good.replace("2", "1"))):
+            with self.subTest(name):
+                j = self._upgrade(folder, 3, through=("--setup-cli", "--upgrade-text", text, "--", "helio"))
+                self.assertIn("does not read back", j["error"])
+                self.assertEqual(j["written"], [])
+                self.assertEqual(self._inv(folder), before)
+        self._upgrade(folder, through=("--setup-cli", "--upgrade-text", good, "--", "helio"))  # the hook itself does not refuse
+
+    @unittest.skipIf(ON_WINDOWS, "one compile of portable C, with the Linux compiler")
+    def test_a_new_wiring_version_needs_its_upgrade(self):
+        root = Path(__file__).resolve().parents[1]
+        for version, code in (("2", 0), ("3", 1)):
+            r = subprocess.run(["cc", "-std=gnu23", "-fsyntax-only", f"-DHELIO_WIRING={version}", "-I", str(root / "engine"), str(root / "engine/wiring.c")], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, code, r.stderr)
+            self.assertEqual("needs its own step in wiring_setup_upgrade" in r.stderr, version == "3", r.stderr)
+
+    def test_upgrade_refuses_bad_calls(self):
+        folder, only = self._old("upgrade_bad"), "setup --upgrade takes no option but --upgrade, --store and --json"
+        before = self._inv(folder)
+        for argv, said in (
+            (["setup", "--upgrade"], "setup --upgrade needs one folder"),
+            (["setup", "--upgrade", str(folder), str(folder)], "setup --upgrade needs one folder"),
+            (["setup", "--upgrade", "--check", str(folder)], "setup --check takes no option"),
+            (["setup", "--upgrade", str(folder), "--project", "os", "--lane", "apps"], only),
+            (["setup", "--upgrade", str(folder), "--repository", "r"], only),
+            (["setup", "--upgrade", str(folder), "--agents", "claude"], only),
+            (["setup", "--upgrade", str(folder), "--as", "os/main"], only),
+            (["setup", "--upgrade", str(folder), "--bogus"], only),
+            (["inbox", "--upgrade"], "--upgrade is only for setup"),
+        ):
+            for mode in ([], ["--json"]):
+                with self.subTest(argv=argv, mode=mode):
+                    r = self._run_setup(*argv, *mode)
+                    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                    self.assertIn(said, json.loads(r.stdout.decode())["error"] if mode else r.stderr.decode())
+        self.assertEqual(self._inv(folder), before)
+        r = self._run_setup("setup", "--upgrade", str(folder), "--store", str(self.store / "never_made"), "--json")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse((self.store / "never_made").exists())
+
+    def _refused(self, folder, said, *outside):
+        before = [self._inv(x) for x in (folder, *outside)]
+        for mode in ([], ["--json"]):
+            r = self._run_setup("setup", "--upgrade", str(folder), *mode)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn(said, json.loads(r.stdout.decode())["error"] if mode else r.stderr.decode())
+            self.assertEqual([self._inv(x) for x in (folder, *outside)], before)
+
+    def test_upgrade_refuses_an_unwired_folder(self):
+        folder = self._old("upgrade_unwired")
+        (folder / "helio.conf").unlink()
+        self._refused(folder, "that folder has no Heliograph; add it first")
+        r = self._run_setup("setup", "--upgrade", str(self.store / "no_such_folder"), "--json")
+        self.assertEqual((r.returncode, json.loads(r.stdout.decode())["error"]), (2, "that folder does not exist"))
+        self.assertFalse((self.store / "no_such_folder").exists())
+
+    def test_upgrade_refusal_writes_nothing(self):
+        outside = self._old("upgrade_outside")
+        if ON_WINDOWS:
+            link = self.store / "upgrade_link"
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(outside)], check=True, capture_output=True)
+            try:
+                self._refused(link, "nothing was written" if self._run_setup("setup", "--upgrade", str(link)).stderr.find(b"is a link") >= 0 else "cannot be opened", outside)
+            finally:
+                subprocess.run(["cmd", "/c", "rmdir", str(link)], capture_output=True)
+        else:
+            link = self.store / "upgrade_link"
+            link.symlink_to(outside)
+            self._refused(link, str(link), outside)
+            leaf = self._old("upgrade_leaf")
+            (leaf / "helio.conf").unlink()
+            (leaf / "helio.conf").symlink_to(outside / "helio.conf")
+            self._refused(leaf, "helio.conf is outside the folder; nothing was written", outside)
+        folder = self.store / "upgrade_conf_folder"
+        (folder / "helio.conf").mkdir(parents=True)
+        self._refused(folder, "helio.conf is not a regular file")
+
+        for name, change in (("changed", lambda p: self._put(p, "project: os\nlane: mine\n")), ("deleted", lambda p: p.unlink())):
+            with self.subTest(name):
+                folder = self._old(f"upgrade_{name}")
+                with self._paused_upgrade(folder) as go:
+                    change(folder / "helio.conf")
+                    after = {k: v for k, v in self._inv(folder).items() if not k.endswith(".part")}  # its own temporary file, gone at the end
+                    code, j = go()
+                self.assertEqual((code, j["written"]), (2, []))
+                self.assertIn("helio.conf changed while setup was running; nothing was written to it", j["error"])
+                self.assertEqual(self._inv(folder), after)
+
+    @contextlib.contextmanager
+    def _paused_upgrade(self, folder):
+        """An upgrade that stands just before its last look. The call given lets it go on and returns its exit code and JSON."""
+        paused, resume = self.store / "paused.before-publish", self.store / "resume.before-publish"
+        group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if ON_WINDOWS else {"start_new_session": True}
+        p = subprocess.Popen([str(RACER), "--setup-cli", "--pause", "before-publish", str(self.store), "1", "--", "helio", "setup", "--upgrade", str(folder), "--json"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **group)
+
+        def go(meanwhile=lambda: None):
+            put(resume, "go")
+            meanwhile()
+            out, err = p.communicate(timeout=30)
+            self.assertTrue(out, err)
+            return p.returncode, json.loads(out.decode())
+        try:
+            for _ in range(1000):
+                if paused.exists() or p.poll() is not None:
+                    break
+                time.sleep(0.02)
+            self.assertTrue(paused.exists(), "the upgrade never came to its last look")
+            yield go
+        finally:
+            if p.poll() is None:
+                if ON_WINDOWS:
+                    run_group(["taskkill", "/T", "/F", "/PID", str(p.pid)], timeout=10)
+                else:
+                    os.killpg(p.pid, 9)
+                p.wait(timeout=10)
+            p.stdout.close(), p.stderr.close()
+            for mark in (paused, resume):
+                mark.unlink(missing_ok=True)
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _open_in_editor(path, share):
+        """A Windows handle that reads and writes path and lets others do only what share says: never replace it."""
+        import ctypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateFileW.restype = ctypes.c_void_p
+        k32.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+        k32.WriteFile.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        h = k32.CreateFileW(str(path), 0xC0000000, share, None, 3, 0x80, None)
+        if h == ctypes.c_void_p(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+
+        def write(data):
+            done = ctypes.c_uint32()
+            if not k32.WriteFile(h, data, len(data), ctypes.byref(done), None) or done.value != len(data):
+                raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            yield write
+        finally:
+            k32.CloseHandle(h)
+
+    @unittest.skipUnless(ON_WINDOWS, "a file open elsewhere refuses a rename on Windows alone")
+    def test_an_edit_during_a_held_move_is_kept(self):
+        folder = self._old("upgrade_held_move", "project: os\nlane: apps\n")
+        with self._paused_upgrade(folder) as go:
+            editor = self._open_in_editor(folder / "helio.conf", 1)
+            write = editor.__enter__()
+
+            def meanwhile():
+                time.sleep(0.5)  # the tries go on for 2 s; an edit that comes before the first one is refused as well
+                write(b"project: os\nlane: mine\n")
+                editor.__exit__(None, None, None)
+            code, j = go(meanwhile)
+        self.assertEqual((folder / "helio.conf").read_bytes(), b"project: os\nlane: mine\n")
+        self.assertEqual((code, j["written"]), (2, []))
+        self.assertIn("helio.conf changed while setup was running", j["error"])
+
+    def test_upgrade_failure_and_retry(self):
+        old, new = b"project: os\nlane: apps\n", b"project: os\nlane: apps\nwiring: 2\n"
+        for name, switch, said, left in (("write", "--fail-sync-cli", "cannot write file", old), ("flush", "--fail-write-flush-cli", "flushing it to disk failed", new)):
+            with self.subTest(name):
+                folder = self._old(f"upgrade_fail_{name}", old.decode())
+                j = self._upgrade(folder, 3, through=(switch,))
+                self.assertIn(said, j["error"])
+                self.assertEqual([w["file"] for w in j["written"]], ["helio.conf"] if left == new else [])
+                self.assertEqual((folder / "helio.conf").read_bytes(), left)
+                self.assertEqual([p.name for p in folder.glob("*.part")], [])
+                self._put(folder / "helio.conf", old.decode())
+                r = run_group([str(RACER), switch, "setup", "--upgrade", str(folder)], timeout=30)
+                self.assertEqual((r.returncode, b"written: helio.conf (upgraded, +1/-0)" in r.stdout, b"nothing to upgrade" in r.stdout), (3, left == new, False), r.stdout + r.stderr)
+                self.assertEqual(len(self._upgrade(folder)["written"]), int(left == old))
+                self.assertEqual(self._status(folder)["status"], "current")
+        if ON_WINDOWS:
+            folder = self._old("upgrade_held", old.decode())
+            with self._open_in_editor(folder / "helio.conf", 1):  # it can be read, so the move is what fails
+                j = self._upgrade(folder, 3)
+            self.assertEqual((j["written"], j.get("held")), ([], True), j)
+            self.assertEqual((folder / "helio.conf").read_bytes(), old)
+            self.assertEqual(len(self._upgrade(folder)["written"]), 1)
+
+    def test_upgrade_leaves_edited_and_references(self):
+        folder = self._old("upgrade_left")
+        settings = json.dumps({"hooks": {e: [{"hooks": [{"type": "command", "command": "helio hook claude --mine"}]}] for e in ("SessionStart", "UserPromptSubmit")}})
+        self._put(folder / ".claude/settings.json", settings)
+        self._put(folder / "AGENTS.md", "# AGENTS.md\n\n## Rules\n\n- Messages: `helio` custom team rule.\n")
+        names = [f"docs/note-{i}.md" for i in range(5)] + ["docs/" + "long-name-" * 9 + "tail.md"]
+        for name in names:
+            self._put(folder / name, "Run `helio inbox` first.\n")
+        found = sorted(r["file"] for r in self._status(folder)["references"])
+        self.assertTrue(set(names) <= set(found), found)
+        before = self._inv(folder)
+        j = self._upgrade(folder)
+        points = [{"file": ".claude/settings.json", "why": "edited SessionStart and UserPromptSubmit hooks"}, {"file": "AGENTS.md", "why": "edited rule"}]
+        self.assertEqual(j["left"][:2], points)
+        self.assertEqual(sorted(x["file"] for x in j["left"][2:]), found)
+        self.assertEqual({x["why"] for x in j["left"][2:]}, {"mentions helio; look at it yourself"})
+        self.assertEqual({k: v for k, v in self._inv(folder).items() if k != "helio.conf"}, {k: v for k, v in before.items() if k != "helio.conf"})
+        self.assertEqual(self._status(folder)["status"], "edited")
+
+        self._put(folder / ".claude/settings.json", "{broken")
+        self.assertIn("not JSON", self._upgrade(folder)["left"][0]["why"])
+        for conf, why in (("project: os\nlane: apps\nwiring: 1\nwiring: 2\n", "conflicting wiring lines"), ("project: os\nlane: apps\nwiring: 9\n", "wiring must be a whole number")):
+            with self.subTest(why):
+                edited = self._old("upgrade_edited_" + why.split()[0], conf)
+                tree = self._inv(edited)
+                j = self._upgrade(edited)
+                self.assertEqual((j["written"], j["left"][0]["file"], len(j["left"])), ([], "helio.conf", 1))
+                self.assertIn(why, j["left"][0]["why"])
+                self.assertEqual(self._inv(edited), tree)
+
+    def test_upgrade_text(self):
+        folder = self._old("upgrade_text", "project: os\nlane: apps\n")
+        self._put(folder / "AGENTS.md", "# AGENTS.md\n\n## Rules\n\n- Messages: `helio` custom team rule.\n")
+        self._put(folder / "docs/note.md", "Run `helio inbox` first.\n")
+        left = "left: AGENTS.md (edited rule)\nleft: docs/note.md (mentions helio; look at it yourself)\n"
+        told = "written: helio.conf (upgraded, +1/-0)\n--- helio.conf\n+++ helio.conf\n project: os\n lane: apps\n+wiring: 2\n" + left
+        for expected in (told, "nothing to upgrade\n" + left):
+            r = self._run_setup("setup", "--upgrade", str(folder))
+            self.assertEqual((r.returncode, r.stdout.decode().replace("\r\n", "\n")), (0, expected), r.stderr)
+        many = self._old("upgrade_many")
+        for i in range(201):
+            self._put(many / f"docs/n{i:03}.md", "Run `helio inbox` first.\n")
+        said = self._status(many)
+        self.assertFalse(said["references_complete"])
+        r = self._run_setup("setup", "--upgrade", str(many))
+        self.assertIn(f"references: partial ({said['references_partial_reason']})", r.stdout.decode())
+        j = self._upgrade(many)
+        self.assertEqual((j["references_complete"], j["references_partial_reason"], len(j["left"])), (False, said["references_partial_reason"], len(said["references"])))
+        if not ON_WINDOWS:
+            self._put(folder / "docs/a\x1b[31m.md", "Run `helio inbox` first.\n")
+            self.assertNotIn(b"\x1b", self._run_setup("setup", "--upgrade", str(folder)).stdout)
 
 
 class SetupWrites(Base):

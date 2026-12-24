@@ -40,7 +40,7 @@ static const command_spec commands[] = {
     {"wait", 1, 1, {"helio wait [--since <us>] [--timeout <seconds>]"}, {"block until new work waits for this session and print it (given again until helio given)"}},
     {"given", 2, 2, {"helio given <ids>"}, {"say what this session was given, so wait and hook claude leave it out"}},
     {"version", 1, 1, {"helio version"}, {"the program's version and the wiring version it writes"}},
-    {"setup", 2, 2, {"helio setup --check <folder>", "helio setup <folder> --project <project> --lane <lane>"}, {"check how a folder is wired (read-only)", "add missing Heliograph wiring to a folder"}},
+    {"setup", 2, 2, {"helio setup --check <folder>", "helio setup <folder> --project <project> --lane <lane>", "helio setup --upgrade <folder>"}, {"check how a folder is wired (read-only)", "add missing Heliograph wiring to a folder", "bring a folder's old wiring up to date"}},
     {"help", 1, 1, {"helio help"}, {"this text"}},
     {"init", 1, 1, {"helio init"}, {"make the store (once)"}},
     {"archive", 1, 1, {"helio archive"}, {"move closed jobs and expired notes to archive/<YYYY-MM>"}},
@@ -60,7 +60,7 @@ static const command_spec *command_named(const char *name) {
 }
 
 static const char help_tail[] =
-    "Options: --as <project/lane>, --about <paths>, --now or --whenever, --store <folder>,\n--key <text> (sending the same key again sends nothing new), --session <my-session> (who is calling),\n--for-session <target-session> (limit a sent message to one session; show <id> opens visible ids), --all,\n--from-ended (take <id> only: take the job over from its ended taker session),\n--due <minutes> (an overdue job goes back to its sender and the owner),\n--json (any command gives one JSON value),\n--kind <request|handoff> (take only) and --lane <lane> (take or setup),\n--since <us> (feed: changes strictly newer than this Unix microsecond cursor; wait: work sent or last opened at or after it),\n--timeout <seconds> (wait only: 1 to 86400, 3600 when not given),\n--keep (show only: leave the message unseen),\n--check, --project <project>, --repository <name>, --agents <list> (setup only: check or add wiring),\n-- (end of options).\n"
+    "Options: --as <project/lane>, --about <paths>, --now or --whenever, --store <folder>,\n--key <text> (sending the same key again sends nothing new), --session <my-session> (who is calling),\n--for-session <target-session> (limit a sent message to one session; show <id> opens visible ids), --all,\n--from-ended (take <id> only: take the job over from its ended taker session),\n--due <minutes> (an overdue job goes back to its sender and the owner),\n--json (any command gives one JSON value),\n--kind <request|handoff> (take only) and --lane <lane> (take or setup),\n--since <us> (feed: changes strictly newer than this Unix microsecond cursor; wait: work sent or last opened at or after it),\n--timeout <seconds> (wait only: 1 to 86400, 3600 when not given),\n--keep (show only: leave the message unseen),\n--check, --upgrade, --project <project>, --repository <name>, --agents <list> (setup only: check, upgrade or add wiring),\n-- (end of options).\n"
     "HELIO_AS and HELIO_STORE give two of them. <to> is project/lane, project/all or path:<file>.\n"
     "helio summary [--json] is the operator's: it holds every project, so it runs with no lane and any lane is refused. --json gives\n{\"day\", \"at\", \"format\", \"overdue\", \"silent\", \"open\", \"taken\", \"done\", \"refused\", \"held_unseen\", \"overlaps\", \"damaged\"}.\n"
     "helio lanes [--json] is the operator's: it runs with no lane and lists every lane with its sessions and counts.\n"
@@ -97,12 +97,12 @@ static void help_text(text *out) {
 typedef struct options {
     const char *me, *about, *urgency, *folder, *session, *found_agent, *for_session, *key, *due, *kind, *lane_word, *since_word, *timeout_word;
     const char *project_word, *repository_word, *agents_word;
-    bool all, from_default, me_flag, session_flag, for_session_flag, kind_flag, lane_flag, due_flag, since_flag, timeout_flag, check_flag, keep, store_flag;
+    bool all, from_default, me_flag, session_flag, for_session_flag, kind_flag, lane_flag, due_flag, since_flag, timeout_flag, check_flag, upgrade_flag, keep, store_flag;
     bool project_flag, repository_flag, agents_flag, dup_setup_opt, unknown_opt, about_flag, key_flag, urgency_flag;
     uint64_t since;
     bool from_ended; /* take over a job whose taker session has ended */
     bool optioned; /* any option but --json was given */
-    bool other_optioned; /* any option other than --check, --store, --json was given */
+    bool other_optioned; /* any option other than --check, --upgrade, --store, --json was given */
     bool extra_words; /* more than 4 positional words were given */
     char *words[4]; /* the command and what follows it */
     int count;
@@ -310,6 +310,7 @@ static bool parse(options *o, int count, char **args) {
                 continue;
             }
             if (same(args[i], "--check")) { o->check_flag = o->optioned = true; continue; }
+            if (same(args[i], "--upgrade")) { o->upgrade_flag = o->optioned = true; continue; }
             if (same(args[i], "--keep")) { o->keep = o->optioned = o->other_optioned = true; continue; }
             if (same(args[i], "--from-ended")) { o->from_ended = o->optioned = o->other_optioned = true; continue; }
             if (same(args[i], "--all")) { o->all = o->optioned = o->other_optioned = true; continue; }
@@ -3402,6 +3403,80 @@ static int setup_add_command(const options *o) {
     return good ? 0 : fail(OUTPUT_FAILED, 3);
 }
 
+/* What an upgrade leaves alone, one file at a time: the edited points, then every reference. index 0 is helio.conf, 1 the
+   hooks, 2 the rule, and 3 onwards the references. False when there is nothing at that index. */
+static bool upgrade_left(const wiring_report *r, size_t index, const char **file, const char **why) {
+    const wiring_point *start = &r->points[1], *prompt = &r->points[2];
+    bool ss = start->state == WIRING_EDITED, up = prompt->state == WIRING_EDITED;
+    if (index >= 3) {
+        *file = r->refs[index - 3].file ? r->refs[index - 3].file : "", *why = "mentions helio; look at it yourself";
+        return true;
+    }
+    const wiring_point *p = index == 0 ? &r->points[0] : index == 1 ? start : &r->points[3];
+    *file = p->file, *why = p->what;
+    if (index != 1) return p->state == WIRING_EDITED;
+    if (ss && up && same(start->what, prompt->what) && !same(start->what, "edited hook")) return true; /* the whole file, such as "not JSON" */
+    *why = ss && up ? "edited SessionStart and UserPromptSubmit hooks" : ss ? "edited SessionStart hook" : "edited UserPromptSubmit hook";
+    return ss || up;
+}
+
+static bool show_upgrade(const wiring_report *r, const wiring_setup_result *done, bool good) {
+    const char *file = NULL, *why = NULL;
+    if (reply.on) {
+        json_list *f = fields();
+        json_key(f, "written"), add(f->out, "[");
+        if (done->written_count) {
+            json_list wo = json_object(f->out);
+            json_put_text(&wo, "file", done->written[0].file), json_put_text(&wo, "how", done->written[0].how);
+            json_put_number(&wo, "plus", r->upgrade_conf_plus), json_put_number(&wo, "minus", r->upgrade_conf_minus);
+            json_object_end(&wo);
+        }
+        add(f->out, "]"), json_key(f, "left"), add(f->out, "[");
+        bool first = true;
+        for (size_t i = 0; i < 3 + r->ref_count; i++) {
+            if (!upgrade_left(r, i, &file, &why)) continue;
+            if (!first) add(f->out, ",");
+            first = false;
+            json_list lo = json_object(f->out);
+            json_put_text(&lo, "file", file), json_put_text(&lo, "why", why);
+            json_object_end(&lo);
+        }
+        add(f->out, "]");
+        json_put_text(f, "diff", done->written_count && r->upgrade_diff ? r->upgrade_diff : "");
+        json_put_bool(f, "references_complete", r->refs_complete);
+        if (r->refs_complete) json_put_null(f, "references_partial_reason");
+        else json_put_text(f, "references_partial_reason", r->refs_partial_reason);
+        return !f->out->failed;
+    }
+    text out = {0};
+    if (done->written_count) {
+        add(&out, "written: "), add(&out, done->written[0].file), add(&out, " (upgraded, +"), add_number(&out, r->upgrade_conf_plus, 0);
+        add(&out, "/-"), add_number(&out, r->upgrade_conf_minus, 0), add(&out, ")\n");
+        if (r->upgrade_diff) clean(&out, r->upgrade_diff, false);
+    } else if (good) {
+        add(&out, "nothing to upgrade\n");
+    }
+    for (size_t i = 0; i < 3 + r->ref_count; i++)
+        if (upgrade_left(r, i, &file, &why)) add(&out, "left: "), clean(&out, file, true), add(&out, " ("), clean(&out, why, true), add(&out, ")\n");
+    if (!r->refs_complete) add(&out, "references: partial ("), add(&out, r->refs_partial_reason), add(&out, ")\n");
+    return print(&out);
+}
+
+static int setup_upgrade_command(const char *folder) {
+    wiring_report r = {0};
+    wiring_setup_result done = {0};
+    const char *why = NULL;
+    s_result sr = wiring_setup_upgrade(folder, &r, &done, &why);
+    bool shown = !r.points[0].file || show_upgrade(&r, &done, sr == S_OK);
+    wiring_report_free(&r);
+    if (sr == S_REFUSED) return fail(why ? why : "setup refused", 2);
+    if (sr != S_OK) {
+        if (held_now() || done.published_unflushed) reply.damaged = true;
+        return fail(why ? why : "setup failed", 3);
+    }
+    return shown ? 0 : fail(OUTPUT_FAILED, 3);
+}
+
 /* When nothing else names a store, an installed helio.exe reads the one its installer wrote beside it: the whole path in
    UTF-8 and one line end. A file that does not hold that is never guessed at, and no other store is tried. */
 #define STORE_FILE "helio.store"
@@ -3446,9 +3521,14 @@ static int run(options *o, void (*pause)(void *user, const char *stage), void *p
     if (same(command, "setup")) { /* setup reads no store and announces nothing */
         reply.key = NULL;
         if (o->check_flag) {
-            if (o->other_optioned) return fail("setup --check takes no option but --check, --store and --json", 2);
+            if (o->other_optioned || o->upgrade_flag) return fail("setup --check takes no option but --check, --store and --json", 2);
             if (o->count != 2 || o->extra_words) return fail("setup --check needs one folder", 2);
             return setup_check_command(o->words[1]);
+        }
+        if (o->upgrade_flag) {
+            if (o->other_optioned) return fail("setup --upgrade takes no option but --upgrade, --store and --json", 2);
+            if (o->count != 2 || o->extra_words) return fail("setup --upgrade needs one folder", 2);
+            return setup_upgrade_command(o->words[1]);
         }
         if (o->unknown_opt || o->me_flag || o->session_flag || o->for_session_flag || o->kind_flag ||
             o->due_flag || o->since_flag || o->timeout_flag || o->keep || o->from_ended || o->all || o->about_flag || o->key_flag || o->urgency_flag)
@@ -3465,6 +3545,7 @@ static int run(options *o, void (*pause)(void *user, const char *stage), void *p
     if (o->from_ended && (!same(command, "take") || o->count == 1)) return fail("--from-ended is only for take <id>", 2);
     if (o->keep && !same(command, "show")) return fail("--keep is only for show", 2);
     if (o->check_flag && !same(command, "setup")) return fail("--check is only for setup", 2);
+    if (o->upgrade_flag) return fail("--upgrade is only for setup", 2);
     if (same(command, "version")) { /* first: a version reads no folder and no store, and announces nothing */
         if (o->count != command_named("version")->least) return fail("version takes no words", 2);
         if (o->optioned) return fail("version takes no option but --json", 2);

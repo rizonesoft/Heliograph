@@ -4,6 +4,7 @@
 
 enum {
     WIRING_POINT_COUNT = 4,
+    WIRING_CONF_MAX_BYTES = 65536,
     WIRING_REF_MAX_FILES = 200,
     WIRING_REF_MAX_BYTES = 262144,
     WIRING_REF_MAX_ENTRIES = 4096,
@@ -55,6 +56,9 @@ typedef struct {
     size_t upgrade_conf_plus;
     size_t upgrade_conf_minus;
     char *upgrade_diff;
+    char *upgrade_text; /* the whole upgraded helio.conf, and the hash of the bytes it was made from */
+    size_t upgrade_length;
+    char upgrade_hash[65];
     wiring_point points[WIRING_POINT_COUNT];
     wiring_ref *refs;
     size_t ref_count;
@@ -97,7 +101,7 @@ s_result wiring_replace(const char *folder, const char *file, const char *expect
 
 typedef struct {
     char file[64];
-    char how[16]; /* "new" or "merged" */
+    char how[16]; /* "new", "merged" or "upgraded" */
 } wiring_setup_written;
 
 typedef struct {
@@ -120,7 +124,14 @@ typedef struct {
 s_result wiring_setup_add(const char *folder, const char *project, const char *lane, const char *repository,
                           uint8_t agents, wiring_setup_result *out, const char **why);
 
+/* Rewrites every old point of folder to the current wiring through the guarded write of wiring_replace, and leaves edited
+   points, missing points and references alone. report then says what the folder held before: its counts and its diff are
+   those of the write, and what was left is read from it. It is empty (points[0].file is NULL) when the folder was refused
+   or could not be read. The caller frees it with wiring_report_free in every case. */
+s_result wiring_setup_upgrade(const char *folder, wiring_report *report, wiring_setup_result *out, const char **why);
+
 #ifdef HELIO_TEST_HOOKS
+extern const char *wiring_upgrade_other_text; /* bytes to publish in place of the upgraded helio.conf */
 extern void (*wiring_pause_fn)(void *user, const char *stage);
 extern void *wiring_pause_user;
 extern int wiring_fail_ref_list;

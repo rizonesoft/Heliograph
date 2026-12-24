@@ -1399,7 +1399,7 @@ int racer(int count, char **args) {
         if (ctx.timed_out) return p_error("racer: a pause timed out before the test resumed it\n"), PAUSE_TIMED_OUT;
         return code;
     }
-    /* --setup-cli [--stop-after N] [--fail-flush-write N] [--pause STAGE DIR N] -- <helio args...> */
+    /* --setup-cli [--stop-after N] [--fail-flush-write N] [--upgrade-text TEXT] [--pause STAGE DIR N] -- <helio args...> */
     if (count >= 3 && same(args[1], "--setup-cli")) {
         int i = 2;
         int stop_after = 0, fail_flush = 0, pause_hit = 0;
@@ -1409,6 +1409,8 @@ int racer(int count, char **args) {
                 stop_after = parse_small_int(args[++i]); i++;
             } else if (same(args[i], "--fail-flush-write") && i + 1 < count) {
                 fail_flush = parse_small_int(args[++i]); i++;
+            } else if (same(args[i], "--upgrade-text") && i + 1 < count) {
+                wiring_upgrade_other_text = args[++i]; i++;
             } else if (same(args[i], "--pause") && i + 3 < count) {
                 pstage = args[++i]; pdir = args[++i];
                 pause_hit = parse_small_int(args[++i]); i++;
