@@ -61,7 +61,7 @@ public sealed class LiveSettingsTests : IDisposable
                 live.Change(old => part(old, round));
             }
         }, TaskCreationOptions.LongRunning)));
-        Assert.True(live.Settle());
+        Assert.Null(live.Settle());
         foreach (var found in new[] { live.Current, Kept() })
         {
             Assert.Equal((ThemeChoice.Dark, "lane/49", new WindowPlacement(49, 49, 100, 100, false)), (found.Theme, found.SelectedLane, found.WindowPlacement));
@@ -96,11 +96,54 @@ public sealed class LiveSettingsTests : IDisposable
                 Assert.Equal(theme, live.Current.Theme);
             }
             Assert.InRange(took.ElapsedMilliseconds, 0, 100);
-            Assert.False(live.Settle(TimeSpan.FromMilliseconds(100)));
+            Assert.NotNull(live.Settle(TimeSpan.FromMilliseconds(100)));
         }
-        Assert.True(live.Settle());
+        Assert.Null(live.Settle());
         Assert.Equal(ThemeChoice.Dark, Kept().Theme);
         Assert.InRange(writes, 1, 2);  // one that ran and one for all that came since, which bounds the wait at the end
+    }
+
+    [Fact]
+    public void A_save_that_does_not_end_is_told()
+    {
+        using var disk = new ManualResetEventSlim();
+        var live = Live(FileSteps.Real with { Move = (from, to) => { disk.Wait(TimeSpan.FromSeconds(30)); FileSteps.Real.Move(from, to); } });
+        live.Change(old => old with { Theme = ThemeChoice.Dark });
+        var note = live.Settle(TimeSpan.FromMilliseconds(200));
+        disk.Set();
+        Assert.Equal(new SettingsNote(SettingsState.Failed, File_, "the last save did not end in 0.2 s"), note);
+        Assert.Null(live.Settle());
+        Assert.Equal(ThemeChoice.Dark, Kept().Theme);
+    }
+
+    [Fact]
+    public async Task A_failure_stands_until_the_next_change()
+    {
+        using ManualResetEventSlim begun = new(), go = new();
+        var full = true;
+        var live = Live(FileSteps.Real with
+        {
+            Move = (from, to) =>
+            {
+                begun.Set();
+                go.Wait(TimeSpan.FromSeconds(30));
+                if (full) { throw new IOException("There is not enough space on the disk."); }
+                FileSteps.Real.Move(from, to);
+            },
+        });
+        List<Storage> told = [];
+        live.Stored += () => told.Add(live.Storage);
+        var first = live.Change(old => old with { Theme = ThemeChoice.Dark });
+        Assert.True(begun.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
+        var second = live.Change(old => old with { Theme = ThemeChoice.Light });  // while the first is on its way
+        go.Set();
+        Assert.False((await first).Done);
+        Assert.False((await second).Done);
+        Assert.Equal((null, SettingsState.Failed), (told[0].Failure, told[1].Failure!.State));  // the first says nothing of what came after it
+        full = false;
+        var third = live.Change(old => old with { SelectedLane = "a/b" });
+        Assert.True((await third).Done);
+        Assert.Equal((3, null, ThemeChoice.Light), (told.Count, live.Storage.Failure, live.Storage.Kept!.Theme));
     }
 
     [Fact]

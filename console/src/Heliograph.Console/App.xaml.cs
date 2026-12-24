@@ -19,6 +19,9 @@ public partial class App : Application
     /// <summary>What came of reading the settings file.</summary>
     internal SettingsNote? Note { get; private set; }
 
+    /// <summary>Why the last save was not done when the console ended, null when the file holds everything.</summary>
+    internal SettingsNote? Left { get; private set; }
+
     /// <summary>Reads the settings, draws the kept theme and only then makes the window, so it is never seen in another one.</summary>
     internal Window Begin(string settings, IAppModeSource windows, Func<Window> window)
     {
@@ -40,7 +43,7 @@ public partial class App : Application
     {
         _theme?.Dispose();
         _windows?.Dispose();
-        Settings?.Settle();  // the last choice is on its way to the file
+        Left = Settings?.Settle();  // the last choice is on its way to the file
         base.OnExit(e);
     }
 }

@@ -13,6 +13,7 @@ public sealed class ThemeService : IDisposable
     private readonly IAppModeSource _windows;
     private readonly LiveSettings _settings;
     private ResourceDictionary? _theme;
+    private bool _chosen;  // by the owner, in this run
 
     /// <summary>Applies the kept choice at once. Belongs to the thread of the application.</summary>
     public ThemeService(Application application, IAppModeSource windows, LiveSettings settings)
@@ -23,6 +24,7 @@ public sealed class ThemeService : IDisposable
         Draw(Now());
         _windows.Changed += Follow;
         _settings.Reread += Follow;
+        _settings.Stored += Follow;
         Update();  // Windows can have changed before it was followed
     }
 
@@ -31,14 +33,18 @@ public sealed class ThemeService : IDisposable
     /// <summary>Light or Dark, whatever the choice.</summary>
     public ThemeChoice Effective { get; private set; }
 
-    /// <summary>The choice or what it comes to is another one now.</summary>
+    /// <summary>Why the choice of this run is not in the file, null when it is and while a save is on its way.</summary>
+    public SettingsNote? Unsaved { get; private set; }
+
+    /// <summary>The choice, what it comes to or what became of its save is another one now.</summary>
     public event Action? Changed;
 
-    /// <summary>Draws the choice at once and keeps it. The task says what became of the save; null when the choice was there already.</summary>
+    /// <summary>Draws the choice at once and keeps it. The task says what became of the save; null when the choice was there already and kept.</summary>
     public Task<Saved>? Apply(ThemeChoice choice)
     {
         _application.Dispatcher.VerifyAccess();
-        if (choice == Choice) { return null; }
+        if (choice == Choice && Unsaved is null) { return null; }
+        _chosen = true;
         var saved = _settings.Change(old => old with { Theme = choice });
         Update();
         return saved;
@@ -48,6 +54,7 @@ public sealed class ThemeService : IDisposable
     {
         _windows.Changed -= Follow;
         _settings.Reread -= Follow;
+        _settings.Stored -= Follow;
     }
 
     private ThemeChoice Now() => Choice != ThemeChoice.System ? Choice : _windows.IsDark ? ThemeChoice.Dark : ThemeChoice.Light;
@@ -57,10 +64,12 @@ public sealed class ThemeService : IDisposable
     /// <summary>Goes by the choice and the mode of this moment, whatever was told before.</summary>
     private void Update()
     {
-        var before = (Choice, Effective);
+        var before = (Choice, Effective, Unsaved);
         Choice = _settings.Current.Theme;
         if (Now() is var now && now != Effective) { Draw(now); }
-        if (before != (Choice, Effective)) { Changed?.Invoke(); }
+        var storage = _settings.Storage;
+        Unsaved = _chosen && storage.Kept?.Theme != Choice ? storage.Failure : null;
+        if (before != (Choice, Effective, Unsaved)) { Changed?.Invoke(); }
     }
 
     private void Draw(ThemeChoice theme)

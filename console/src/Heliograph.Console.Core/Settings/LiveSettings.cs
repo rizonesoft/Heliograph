@@ -1,4 +1,12 @@
+using System.Globalization;
+
 namespace Heliograph.Console.Core.Settings;
+
+/// <summary>
+/// What the file holds, as far as this run has read or written it (null while it could not be read), and why the last
+/// save was not done (null when it was, and while another one is on its way, which writes all of the settings).
+/// </summary>
+public sealed record Storage(ConsoleSettings? Kept, SettingsNote? Failure);
 
 /// <summary>
 /// The settings of the running console. Every part of it changes them here, since the file is saved as a whole and a
@@ -21,10 +29,17 @@ public sealed class LiveSettings
     public LiveSettings(SettingsStore store, Loaded loaded)
     {
         (_store, Current) = (store, loaded.Settings);
-        if (loaded.Note.State is not (SettingsState.Fine or SettingsState.Damaged)) { _unread = []; }
+        var read = loaded.Note.State is SettingsState.Fine or SettingsState.Damaged;
+        if (!read) { _unread = []; }
+        Storage = new Storage(read ? loaded.Settings : null, null);
     }
 
     public ConsoleSettings Current { get; private set; }
+
+    public Storage Storage { get; private set; }
+
+    /// <summary>A save ended, and <c>Storage</c> says how. Comes on any thread.</summary>
+    public event Action? Stored;
 
     /// <summary>A file that could not be read before was read, and <c>Current</c> holds what it held. Comes on any thread.</summary>
     public event Action? Reread;
@@ -39,6 +54,7 @@ public sealed class LiveSettings
         {
             Current = change(Current);
             _unread?.Add(change);
+            Storage = Storage with { Failure = null };
             if (_next is null)
             {
                 _next = _last.ContinueWith(_ => Save(), CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
@@ -48,18 +64,30 @@ public sealed class LiveSettings
         }
     }
 
-    /// <summary>Waits for the saves that were asked for. False when the disk does not end them.</summary>
-    public bool Settle() => Settle(Longest);
+    /// <summary>Waits for the saves that were asked for. Null when the last one was done, else why it was not.</summary>
+    public SettingsNote? Settle() => Settle(Longest);
 
-    internal bool Settle(TimeSpan patience)
+    internal SettingsNote? Settle(TimeSpan patience)
     {
         Task last;
         lock (_turn) { last = _last; }
-        return Task.WaitAny([last], patience) == 0;
+        return Task.WaitAny([last], patience) == 0
+            ? Storage.Failure
+            : _store.Note(SettingsState.Failed, string.Create(CultureInfo.InvariantCulture, $"the last save did not end in {patience.TotalSeconds:0.#} s"));
     }
 
     private Saved Save()
     {
+        var (saved, kept) = Write();
+        lock (_turn) { Storage = new Storage(kept ?? Storage.Kept, saved.Done || _next is not null ? null : saved.Note); }
+        Stored?.Invoke();
+        return saved;
+    }
+
+    /// <summary>Saves what holds now. Gives what the file is known to hold after it, null when that is what it was before.</summary>
+    private (Saved Saved, ConsoleSettings? Kept) Write()
+    {
+        ConsoleSettings? read = null;
         ConsoleSettings now;
         bool unread;
         SettingsNote? damaged = null;
@@ -67,7 +95,8 @@ public sealed class LiveSettings
         if (unread)
         {
             var loaded = _store.Load();
-            if (loaded.Note.State is not (SettingsState.Fine or SettingsState.Damaged)) { return new Saved(false, loaded.Note); }
+            if (loaded.Note.State is not (SettingsState.Fine or SettingsState.Damaged)) { return (new Saved(false, loaded.Note), null); }
+            read = loaded.Settings;
             if (loaded.Note.State == SettingsState.Damaged) { damaged = loaded.Note; }
             lock (_turn)
             {
@@ -77,6 +106,7 @@ public sealed class LiveSettings
             Reread?.Invoke();
         }
         var saved = _store.Save(now);
-        return saved.Done && damaged is not null ? saved with { Note = damaged } : saved;  // the save finds no file any more, and says nothing of it
+        if (!saved.Done) { return (saved, read); }
+        return (damaged is null ? saved : saved with { Note = damaged }, now);  // the save finds no damaged file any more, and says nothing of it
     }
 }

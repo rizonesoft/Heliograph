@@ -31,6 +31,9 @@ public sealed class ThemeTests : IDisposable
     private sealed class Quiet : App
     {
         protected override void OnStartup(StartupEventArgs e) { }
+
+        /// <summary>What WPF calls when the console ends. The process has one Application, so a test cannot end it.</summary>
+        public void Leave() => OnExit(null!);
     }
 
     /// <summary>The one application that a process can have, empty again for each test.</summary>
@@ -75,7 +78,7 @@ public sealed class ThemeTests : IDisposable
     private static void Ended(App application)
     {
         application.Theme!.Dispose();
-        Assert.True(application.Settings!.Settle());
+        Assert.Null(application.Settings!.Settle());
     }
 
     /// <summary>Runs on the thread of WPF after all that was asked for there before.</summary>
@@ -193,15 +196,7 @@ public sealed class ThemeTests : IDisposable
             var (value, wanted) = at % 2 == 0 ? (0, Token("dark", "bg")) : (1, Token("light", "bg"));
             var took = Stopwatch.StartNew();
             key.SetValue("AppsUseLightTheme", value);
-            var (found, seen) = (default(Color), TimeSpan.Zero);
-            while (found != wanted && seen < TimeSpan.FromSeconds(5))
-            {
-                Sta.Run(() => (found, seen) = (Drawn(panel!), took.Elapsed));  // the time at which it was seen, also after a wait for this thread
-                Thread.Sleep(1);
-            }
-            Assert.Equal(wanted, found);
-            Assert.InRange(seen, TimeSpan.Zero, TimeSpan.FromSeconds(1));
-            TestContext.Current.TestOutputHelper?.WriteLine($"{seen.TotalMilliseconds:F0} ms");
+            Draws(panel!, wanted, took, seconds: 1);
         }
         Sta.Run(() =>
         {
@@ -209,6 +204,152 @@ public sealed class ThemeTests : IDisposable
             Ended((App)Application.Current);
         });
     });
+
+    /// <summary>Waits until the element is drawn in the colour, and judges the time at which that was seen.</summary>
+    private static void Draws(FrameworkElement element, Color wanted, Stopwatch took, int seconds)
+    {
+        var (found, seen) = (default(Color), TimeSpan.Zero);
+        while (found != wanted && seen < TimeSpan.FromSeconds(seconds + 4))
+        {
+            Sta.Run(() => (found, seen) = (Drawn(element), took.Elapsed));  // the time at which it was seen, also after a wait for this thread
+            Thread.Sleep(1);
+        }
+        Assert.Equal(wanted, found);
+        Assert.InRange(seen, TimeSpan.Zero, TimeSpan.FromSeconds(seconds));
+        TestContext.Current.TestOutputHelper?.WriteLine($"{seen.TotalMilliseconds:F0} ms");
+    }
+
+    [Fact]
+    public void A_key_that_comes_back_is_drawn_within_three_seconds() => WithKey(name =>
+    {
+        void Make()
+        {
+            using var key = Registry.CurrentUser.CreateSubKey(name);
+            key.SetValue("AppsUseLightTheme", 0);
+        }
+        Make();
+        using var windows = new WindowsAppMode(name);
+        Window? window = null;
+        Grid? panel = null;
+        Sta.Run(() =>
+        {
+            Bare().Begin(File_, windows, () => window = new Window { Content = panel = new Grid() });  // never shown
+            panel!.SetResourceReference(Panel.BackgroundProperty, "Brush.bg");
+        });
+        for (var at = 0; at < 3; at++)
+        {
+            var took = Stopwatch.StartNew();
+            Registry.CurrentUser.DeleteSubKeyTree(name);
+            Draws(panel!, Token("light", "bg"), took, seconds: 1);
+            Thread.Sleep(100);
+            took.Restart();
+            Make();
+            Draws(panel!, Token("dark", "bg"), took, seconds: 3);
+        }
+        Sta.Run(() =>
+        {
+            window!.Close();
+            Ended((App)Application.Current);
+        });
+    });
+
+    /// <summary>What another console does while it works on the settings.</summary>
+    private FileStream Held() => new(File_ + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+
+    [Fact]
+    public async Task An_unsaved_choice_is_told_until_it_is_kept()
+    {
+        File.WriteAllText(File_, """{"schema_version":1,"theme":"light"}""");
+        App? application = null;
+        Task<Saved>? saved = null;
+        var changes = 0;
+        void Finds(ThemeChoice choice, SettingsState? unsaved, int after) => Later(() => Assert.Equal((choice, unsaved, after), (application!.Theme!.Choice, application.Theme.Unsaved?.State, changes)));
+        Sta.Run(() =>
+        {
+            application = Begun();
+            application.Theme!.Changed += () => changes++;
+        });
+        using (Held())
+        {
+            await application!.Settings!.Change(old => old with { SelectedLane = "a/b" });
+            Finds(ThemeChoice.Light, null, 0);  // the lane was not saved, the theme stands in the file
+            Sta.Run(() => saved = application.Theme!.Apply(ThemeChoice.Dark));
+            Finds(ThemeChoice.Dark, null, 1);
+            await saved!;
+            Finds(ThemeChoice.Dark, SettingsState.Busy, 2);
+            Sta.Run(() => Assert.Equal((ThemeChoice.Dark, Token("dark", "bg")), (application.Theme!.Effective, Background(application))));
+            Sta.Run(() => saved = application.Theme!.Apply(ThemeChoice.Light));
+            Finds(ThemeChoice.Light, null, 3);
+            await saved!;
+            Finds(ThemeChoice.Light, null, 3);  // it was not saved, and the file holds it already
+            Sta.Run(() => saved = application.Theme!.Apply(ThemeChoice.Dark));
+            Finds(ThemeChoice.Dark, null, 4);  // the last answer was about another choice
+            await saved!;
+            Finds(ThemeChoice.Dark, SettingsState.Busy, 5);
+        }
+        Assert.True((await application.Settings.Change(old => old with { SelectedLane = "c/d" })).Done);
+        Finds(ThemeChoice.Dark, null, 6);
+        Assert.Equal((ThemeChoice.Dark, "c/d"), (Fresh().Theme, Fresh().SelectedLane));
+        Sta.Run(() => Ended(application));
+    }
+
+    private ConsoleSettings Fresh() => new SettingsStore(File_).Load().Settings;
+
+    [Fact]
+    public async Task An_unsaved_choice_can_be_chosen_again()
+    {
+        App? application = null;
+        Task<Saved>? saved = null;
+        var changes = 0;
+        ResourceDictionary Theme() => application!.Resources.MergedDictionaries.Single(one => one.Contains("Brush.bg"));
+        using (Held())
+        {
+            Sta.Run(() =>
+            {
+                application = Begun();
+                saved = application.Theme!.Apply(ThemeChoice.Dark);
+            });
+            await saved!;
+        }
+        Later(() =>
+        {
+            Assert.Equal(SettingsState.Busy, application!.Theme!.Unsaved!.State);
+            application.Theme.Changed += () => changes++;
+            var before = Theme();
+            saved = application.Theme.Apply(ThemeChoice.Dark);
+            Assert.Same(before, Theme());
+        });
+        Assert.True((await saved!).Done);
+        Later(() =>
+        {
+            Assert.Equal((null, 1), (application!.Theme!.Unsaved, changes));
+            Assert.Null(application.Theme.Apply(ThemeChoice.Dark));
+            Ended(application);
+        });
+        Assert.Equal(ThemeChoice.Dark, Fresh().Theme);
+    }
+
+    [Fact]
+    public void The_end_waits_for_the_last_save()
+    {
+        foreach (var (choice, released) in new[] { (ThemeChoice.Dark, true), (ThemeChoice.Light, false) })
+        {
+            var held = Held();
+            using var release = new Timer(_ => { if (released) { held.Dispose(); } }, null, Timeout.Infinite, Timeout.Infinite);
+            Sta.Run(() =>
+            {
+                var application = (Quiet)Begun();
+                var saved = application.Theme!.Apply(choice)!;
+                release.Change(300, Timeout.Infinite);
+                application.Leave();
+                Assert.True(saved.IsCompleted, "the console ended with a save on its way");
+                Assert.Equal(released ? null : SettingsState.Busy, application.Left?.State);
+                Assert.False(_windows.IsFollowed);
+            });
+            held.Dispose();
+            Assert.Equal(ThemeChoice.Dark, Fresh().Theme);
+        }
+    }
 
     [Theory]
     [InlineData(ThemeChoice.Light, false)]
@@ -299,16 +440,21 @@ public sealed class ThemeTests : IDisposable
     }
 
     [Fact]
-    public void A_theme_that_could_not_be_read_at_the_start_is_drawn_later()
+    public async Task A_theme_that_could_not_be_read_at_the_start_is_drawn_later()
     {
         File.WriteAllText(File_, """{"schema_version":1,"theme":"dark"}""");
         App? application = null;
-        using (new FileStream(File_ + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None)) { Sta.Run(() => application = Begun()); }
+        using (new FileStream(File_ + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None)) 
+        {
+            Sta.Run(() => application = Begun());
+            Assert.False((await application!.Settings!.Change(old => old with { WatchNewFolders = false })).Done);
+            Later(() => Assert.Null(application.Theme!.Unsaved));  // the owner chose none
+        }
         Later(() =>
         {
             Assert.Equal((ThemeChoice.Light, SettingsState.Busy), (application!.Theme!.Effective, application.Note!.State));
             application.Settings!.Change(old => old with { SelectedLane = "a/b" });
-            Assert.True(application.Settings.Settle());
+            Assert.Null(application.Settings.Settle());
         });
         Later(() =>
         {

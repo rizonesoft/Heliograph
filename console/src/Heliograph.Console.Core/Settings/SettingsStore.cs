@@ -208,7 +208,7 @@ public sealed class SettingsStore
 
     private SettingsNote Fine => Note(SettingsState.Fine);
 
-    private SettingsNote Note(SettingsState state, string? reason = null) => new(state, _path, reason);
+    internal SettingsNote Note(SettingsState state, string? reason = null) => new(state, _path, reason);
 
     private static bool OfTheDisk(Exception error) => error is IOException or UnauthorizedAccessException;
 }
