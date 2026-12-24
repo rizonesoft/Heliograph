@@ -38,7 +38,7 @@ title: "TODO-01 -- Console foundation"
 
 | Order | Section | Deliverable | Depends On | Status |
 | ----- | ------- | ----------- | ---------- | ------ |
-| 1 | §1 | Console solution built from WSL | -- | [ ] |
+| 1 | §1 | Console solution built from WSL | -- | [x] |
 | 2 | §2 | Console tests run from WSL | §1 | [ ] |
 | 3 | §3 | Console build and tests in CI | §2 | [ ] |
 | 4 | §4 | Theme dictionaries generated from the tokens | §1 | [ ] |
@@ -88,9 +88,12 @@ The console is C# and must build with the Windows .NET 11 SDK while the reposito
 - [x] Refuse and fail as stated above. Done when: `ConsoleBuild.test_refusals_and_failures` in `tests/test_console_build.py` makes each happen and compares exit code and line: no `powershell.exe`, no `wslpath`, no `dotnet.exe`, an older Python, settings that name no path, no SDK 11, a link among the sources or in their place (2 each); a Windows folder that cannot be written, a source that cannot be read, a scratch folder that cannot be written, and a copy back that fails half way, which leaves no `program/` (3 each); a run folder held open by another program (a warning, exit 0); a tree that outlives its limit, made with a limit of 0 (3); more than 20 errors (1, with 20 lines and the full log). Cheaper substitute: a Python traceback.
 - [x] Write `tools/console_build.ps1` as stated above (global rule: a child never outlives its test). Done when: `ConsoleBuild.test_no_process_is_left` runs it with a fake `dotnet` that starts a child and writes both process ids, and in each of six cases finds neither id with its start time in Windows afterwards and the folder gone: the time limit (exit 3, naming it), an interrupt of the tool, the tool killed with signal 9, the script killed with `taskkill.exe` (there the folder may stay), a parent that ends with 0 while its child goes on, and the script killed before it let the `cmd.exe` go, where the fake never starts; `test_two_builds` ends one of two that overlap and the other goes on to its end. Cheaper substitute: `taskkill.exe` on the WSL interop process id, which can hit an unrelated Windows process or none.
 - [x] Add `bin/` and `obj/` to `.gitignore`. Done when: `git check-ignore` names `console/src/Heliograph.Console/bin/x` and `obj/x`. Cheaper substitute: none.
-- [ ] Commit: `console: solution that builds on Windows from WSL`
+- [x] Commit: `console: solution that builds on Windows from WSL`
 
 **Test checkpoint:** `bosun run -- python3 tools/console_build.py` exits 0, and `bosun run -- python3 -m unittest tests.test_console_build` passes (the tool itself never asks for a place in the queue), failing when the script lets the job go and leaves the child.
+
+> **Verified:** 2026-12-24 | §1 | 7504d1bf45e217db70c4f70bfd503c810dee2782
+> **Review:** `docs/reviews/d02-t01-s1.json`
 
 ## 2. Console tests run from WSL
 

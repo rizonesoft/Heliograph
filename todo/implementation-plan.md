@@ -120,7 +120,7 @@ Sections: 14 | Checklist items: 80
 
 | Status | Reference   | Deliverable                                   | Needs          | Items |
 | ------ | ----------- | --------------------------------------------- | -------------- | ----- |
-| [ ]    | D02 T01 §1  | Console solution built from WSL               | dotnet-windows | 9     |
+| [x]    | D02 T01 §1  | Console solution built from WSL               | dotnet-windows | 9     |
 | [ ]    | D02 T01 §2  | Console tests run from WSL                    | dotnet-windows | 6     |
 | [ ]    | D02 T01 §3  | Console build and tests in CI                 | dotnet-windows | 4     |
 | [ ]    | D02 T01 §4  | Theme dictionaries generated from the tokens  | dotnet-windows | 5     |
@@ -181,6 +181,6 @@ Sections: 1 | Checklist items: 3
 | ------ | ----------- | ------------------------------------- | -------- | ----- |
 | [ ]    | D02 T01 §15 | Operator check of drag, snap and tray | operator | 3     |
 
-Progress: 64/112 verified sections, 2 ready to run now.
+Progress: 65/112 verified sections, 3 ready to run now.
 
-Checklist: 465/670 items completed (includes Commit items).
+Checklist: 466/670 items completed (includes Commit items).
