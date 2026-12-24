@@ -622,10 +622,10 @@ public sealed class Broken
 
     def test_the_filter(self):
         root = self.checkout()
-        code, built = self.run_tests(root, only="FullyQualifiedName~SmokeTests&(FullyQualifiedName~Core_builds|FullyQualifiedName~Nobody)")
+        code, built = self.run_tests(root, only="FullyQualifiedName~SmokeTests&(FullyQualifiedName~Core_builds|FullyQualifiedName~NoTestHasThisName)")
         self.assertEqual((code, built.summary), (0, "tests: 1 passed, 0 failed, 0 skipped"), built)
         self.assertEqual(set(self.results(built.results)), {"Heliograph.Console.Tests.SmokeTests.Core_builds"})
-        code, said = self.run_tests(root, only="FullyQualifiedName~Nobody")
+        code, said = self.run_tests(root, only="FullyQualifiedName~NoTestHasThisName")
         counts, last = said.splitlines()
         self.assertEqual((code, counts), (1, "tests: 0 passed, 0 failed, 0 skipped"), said)
         self.assertTrue(last.startswith("no test ran, so the filter names none") and last.endswith("/results"), last)
