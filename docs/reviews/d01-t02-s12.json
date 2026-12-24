@@ -1,0 +1,98 @@
+{
+  "ref": "D01 T02 \u00a712",
+  "title": "Setup upgrade of old wiring",
+  "implementation_sha": "8ae8dd642df1f82a97690aeb9842054f2275db58",
+  "date": "2026-12-24",
+  "reviews": [
+    {
+      "round": 1,
+      "report": "docs/reviews/01-heliograph/D01-T02-s12.md",
+      "verdict": "fixed",
+      "writer_model": "claude-opus-5-6"
+    }
+  ],
+  "checks": [
+    "python3 ../SDK/tools/app_build.py . -> on 2600a3d, which adds documents alone to this commit, GitHub Build 51521818237 green on Windows and Linux; on 6326e36, the same program, exit 0 in WSL, Ran 543 tests, OK (skipped=68)",
+    "python3 ../SDK/tools/prove.py . -> on 6326e36, the same program, exit 0, Ran 543 tests, OK (skipped=56)",
+    "Setup.test_upgrade_makes_old_current with the wiring: line not written -> it fails"
+  ],
+  "completion": {
+    "report": "docs/reviews/01-heliograph/D01-T02-s12.md",
+    "verdict": "completed",
+    "candidate": "6326e36d51a948da2867f7ab304dc2a7ab890949",
+    "reviewer": "astra",
+    "model": "gpt-6.3-astra",
+    "filed": [],
+    "writer_model": "claude-opus-5-6"
+  },
+  "rounds_spent": 1,
+  "round_cap": 33,
+  "plan": {
+    "report": "docs/reviews/01-heliograph/D01-T02-s12.md",
+    "candidate": "2904977dcbe75c29dc64efe878013b7f902271d1",
+    "reviewer": "astra",
+    "model": "gpt-6.3-astra",
+    "effort": "medium",
+    "lenses": [
+      "plan"
+    ],
+    "writer_model": "claude-opus-5-6"
+  },
+  "schedule_sha": "2904977dcbe75c29dc64efe878013b7f902271d1",
+  "schedule": {
+    "policy": "three-pass",
+    "pass_cap": 33,
+    "blocking": [
+      "P1",
+      "P2"
+    ],
+    "finding_classes": true,
+    "recurrence_cap": 3,
+    "replan_cap": 2,
+    "threat_model": true,
+    "plan": {
+      "effort": "medium",
+      "lenses": [
+        "plan"
+      ]
+    },
+    "rounds": [
+      {
+        "effort": "medium",
+        "lenses": [
+          "adversarial",
+          "integration",
+          "source-defect",
+          "consistency",
+          "quality",
+          "optimization",
+          "design"
+        ]
+      }
+    ],
+    "completion": {
+      "effort": "low",
+      "lenses": [
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "reconciliation": {
+      "effort": "low",
+      "lenses": [
+        "adversarial",
+        "integration",
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "lenses": {
+      "thread-safety": "Which state is reached from two threads (UI, worker, callback, timer) without one lock or atomic owning it, and which lock order, wait, cancellation or teardown can deadlock or run after its owner is gone?",
+      "memory-safety": "Which pointer, reference, view, handle or iterator can outlive what it refers to, and which size, index or cast is trusted unchecked?"
+    }
+  },
+  "passes_spent": 3,
+  "pass_cap": 33,
+  "writer_model": "claude-opus-5-6",
+  "reconciliations": []
+}
