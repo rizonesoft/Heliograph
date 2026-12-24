@@ -32,7 +32,9 @@ import xml.etree.ElementTree as xml
 from dataclasses import dataclass
 from pathlib import Path
 
-import console_tokens
+if str(Path(__file__).resolve().parent) not in sys.path:  # also when this file is loaded from elsewhere
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import console_tokens  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 

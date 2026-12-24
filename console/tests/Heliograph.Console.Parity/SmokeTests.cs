@@ -15,6 +15,21 @@ public sealed class SmokeTests
     });
 
     [Fact]
+    public async Task Wpf_has_one_thread()
+    {
+        var (threads, inside, most) = (new HashSet<int>(), 0, 0);
+        await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => Task.Run(() => Sta.Run(() =>
+        {
+            most = Math.Max(most, Interlocked.Increment(ref inside));
+            threads.Add(Environment.CurrentManagedThreadId);
+            Thread.Sleep(20);
+            Interlocked.Decrement(ref inside);
+        }))));
+        Assert.Equal((1, 1), (threads.Count, most));
+        Assert.Equal("handed on", Assert.Throws<InvalidOperationException>(() => Sta.Run(() => throw new InvalidOperationException("handed on"))).Message);
+    }
+
+    [Fact]
     public void Finds_the_design()
     {
         var design = Environment.GetEnvironmentVariable("HELIO_CONSOLE_DESIGN");

@@ -12,11 +12,11 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 import re
 import sys
 import tempfile
+from decimal import Decimal
 from pathlib import Path
 from xml.sax.saxutils import escape, quoteattr
 
@@ -55,9 +55,14 @@ def look_for_twice(path: str, value) -> None:
 
 
 def number(path: str, value, least: float = 0, most: float = 10_000) -> str:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not least <= value <= most:
-        raise Refused(f"{path} is no number from {least:g} to {most:g}: {value!r}")
-    return f"{round(value, 6):.6f}".rstrip("0").rstrip(".")
+    """The number as it is written, with nothing rounded: read_tokens gives a fraction as a Decimal."""
+    if type(value) not in (int, Decimal) or not Decimal(value).is_finite() or not least <= value <= most:
+        raise Refused(f"{path} is no number from {least:g} to {most:g}: {value}")
+    plain = Decimal(value)
+    if -plain.as_tuple().exponent > 20:
+        raise Refused(f"{path} has more than 20 decimals")
+    said = f"{plain:f}"
+    return said.rstrip("0").rstrip(".") if "." in said else said
 
 
 def colour(path: str, value) -> str:
@@ -68,6 +73,12 @@ def colour(path: str, value) -> str:
         if max(red, green, blue) <= 255 and alpha <= 1:
             return f"#{int(alpha * 255 + 0.5):02X}{red:02X}{green:02X}{blue:02X}"
     raise Refused(f"{path} is no colour (#RRGGBB or rgba(r,g,b,a)): {value!r}")
+
+
+def words(path: str, value) -> None:
+    """What is written for people is not generated, so it may not hold anything else."""
+    if not isinstance(value, str):
+        raise Refused(f"{path} is no text: {value!r}")
 
 
 def members(path: str, value) -> list[tuple[str, object]]:
@@ -100,8 +111,9 @@ def generate(tokens: dict) -> dict[str, dict[str, str]]:
     groups = {"schema_version", "about", "font", "type", "space", "radius", "size", "motion", "color"}
     if set(tokens) != groups:
         raise Refused(f"{', '.join(sorted(set(tokens) ^ groups))}: not one of the groups that are generated, or missing")
-    if tokens["schema_version"] != 1:
+    if type(tokens["schema_version"]) is not int or tokens["schema_version"] != 1:
         raise Refused(f"schema_version is not 1: {tokens['schema_version']!r}")
+    words("about", tokens["about"])
 
     fonts = {}
     for name, families in members("font", tokens["font"]):
@@ -116,11 +128,11 @@ def generate(tokens: dict) -> dict[str, dict[str, str]]:
         for part, _ in members(path, style):
             if part not in known:
                 raise Refused(f"{path}.{part} is not generated")
-        if style.get("font", "ui") not in fonts:
+        if not isinstance(style.get("font", "ui"), str) or style.get("font", "ui") not in fonts:
             raise Refused(f"{path}.font names no font of the file: {style.get('font', 'ui')!r}")
         size = number(f"{path}.size", style.get("size"), 1, 200)
         weight = style.get("weight")
-        if weight not in range(100, 1000, 100) or isinstance(weight, float):
+        if type(weight) is not int or weight not in range(100, 1000, 100):
             raise Refused(f"{path}.weight is no weight from 100 to 900: {weight!r}")
         setters = [("FontFamily", fonts[style.get("font", "ui")]), ("FontSize", size), ("FontWeight", str(weight))]
         if "line_height" in style:
@@ -145,7 +157,9 @@ def generate(tokens: dict) -> dict[str, dict[str, str]]:
     for name, value in members("size", tokens["size"]):
         double(shared, f"size.{name}", f"Size.{name}", value)
     for name, value in members("motion", tokens["motion"]):
-        if name != "reduced_motion":  # words for people
+        if name == "reduced_motion":
+            words("motion.reduced_motion", value)
+        else:
             double(shared, f"motion.{name}", f"Motion.{name}", value, -10_000)
 
     colours = dict(members("color", tokens["color"]))
@@ -187,7 +201,7 @@ def read(root: Path) -> dict[str, dict[str, str]]:
     except OSError as error:
         raise OSError(f"{path} cannot be read: {error}") from error
     try:
-        tokens = json.loads(content.decode("utf-8"), object_pairs_hook=Group)
+        tokens = json.loads(content.decode("utf-8"), object_pairs_hook=Group, parse_float=Decimal)
         look_for_twice("", tokens)
         return generate(tokens)
     except (UnicodeDecodeError, json.JSONDecodeError) as error:

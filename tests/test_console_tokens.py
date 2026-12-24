@@ -1,5 +1,7 @@
 """D02 T01 §4: every token of the design reaches the console's XAML, and nothing else does."""
+import copy
 import errno
+import functools
 import json
 import re
 import subprocess
@@ -7,6 +9,7 @@ import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as xml
+from decimal import Decimal
 from pathlib import Path
 from unittest import mock
 
@@ -19,17 +22,20 @@ FILES = ("Tokens.Shared.xaml", "Tokens.Light.xaml", "Tokens.Dark.xaml")
 KEY = "{http://schemas.microsoft.com/winfx/2006/xaml}Key"
 
 
+read = functools.partial(json.loads, parse_float=Decimal)  # numbers as they are written
+
+
 class ConsoleTokens(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
-        self.tokens = json.loads((ROOT / "design/tokens.json").read_text(encoding="utf-8"))
+        self.tokens = read((ROOT / "design/tokens.json").read_text(encoding="utf-8"))
         (self.root / "design").mkdir()
         self.put(self.tokens)
 
     def put(self, tokens):
-        (self.root / "design/tokens.json").write_text(tokens if isinstance(tokens, str) else json.dumps(tokens), encoding="utf-8")
+        (self.root / "design/tokens.json").write_text(tokens if isinstance(tokens, str) else json.dumps(tokens, default=float), encoding="utf-8")
 
     def files(self, root=None):
         folder = (root or self.root) / console_tokens.FOLDER
@@ -49,7 +55,8 @@ class ConsoleTokens(unittest.TestCase):
         shared, light, dark = {}, {}, {}
 
         def plain(number):
-            return format(round(number, 6), "f").rstrip("0").rstrip(".") if isinstance(number, float) else str(number)
+            whole = Decimal(number) if isinstance(number, int) else number
+            return str(int(whole)) if whole == int(whole) else format(whole, "f").rstrip("0")
 
         def paint(into, name, value):
             if value.startswith("rgba"):
@@ -70,7 +77,7 @@ class ConsoleTokens(unittest.TestCase):
                 shared[f"Text.{name}.LetterSpacing"] = plain(style["size"] * style["letter_spacing_em"])
             if "case" in style:
                 shared[f"Text.{name}.Case"] = style["case"]
-        shared |= {f"Space.{n}": str(n) for n in tokens["space"]}
+        shared |= {f"Space.{plain(n)}": plain(n) for n in tokens["space"]}
         for group, word in (("radius", "Radius"), ("size", "Size"), ("motion", "Motion")):
             shared |= {f"{word}.{name}": plain(value) for name, value in tokens[group].items() if name != "reduced_motion"}
         for group, values in tokens["color"].items():
@@ -113,6 +120,17 @@ class ConsoleTokens(unittest.TestCase):
         self.assertEqual(set(expected[FILES[1]]), set(expected[FILES[2]]))
         self.assertEqual(self.files(ROOT), files)  # the ones that are committed
 
+    def test_numbers_are_as_they_are_written(self):
+        """A number of another form is the same number, and one that differs in its last place is another."""
+        console_tokens.write(self.root)
+        text = json.dumps(self.tokens, default=float)
+        self.put(text.replace('"space": [2, ', '"space": [2.0, ').replace('"badge": 22', '"badge": 2.2e1'))
+        self.assertEqual(console_tokens.differences(self.root), [])
+        self.put(text.replace('"badge": 22', '"badge": 22.0000004'))
+        self.assertEqual(console_tokens.differences(self.root), [f"{FILES[0]}: Size.badge is not what the tokens say"])
+        console_tokens.write(self.root)
+        self.assertIn(b'<sys:Double x:Key="Size.badge">22.0000004</sys:Double>', self.files()[FILES[0]])
+
     def test_a_token_left_out_is_found(self):
         """The test above fails when the generator drops a colour, a size or a line height."""
         real = console_tokens.generate
@@ -135,7 +153,7 @@ class ConsoleTokens(unittest.TestCase):
         before = self.files()
 
         def change(where, value):
-            tokens = json.loads(json.dumps(self.tokens))
+            tokens = copy.deepcopy(self.tokens)
             *path, last = where
             at = tokens
             for part in path:
@@ -166,9 +184,15 @@ class ConsoleTokens(unittest.TestCase):
                 ("a key shared and in the themes", change(["color", "shared", "scrim"], "#000000"), "scrim is both shared and in a theme"),
                 ("one value of two", change(["color", "shared", "nav"], {"light": "#000000"}), "color.shared.nav"),
                 ("another version", change(["schema_version"], 2), "schema_version"),
-                ("a group twice", json.dumps(self.tokens)[:-1] + ', "size": {}}', ": size is there twice"),
-                ("a part of a style twice", json.dumps(self.tokens).replace('"caption": {', '"caption": {"size": 9, '), "type.caption.size is there twice"),
-                ("a colour twice", json.dumps(self.tokens).replace('"scrim": ', '"scrim": "#000000", "scrim": ', 1), "color.light.scrim is there twice"),
+                ("something else where words belong", change(["about"], {"shadow": 1}), ": about"),
+                ("settings where words belong", change(["motion", "reduced_motion"], {"duration": 30}), "motion.reduced_motion"),
+                ("a yes for the version", change(["schema_version"], True), "schema_version"),
+                ("a list for a font", change(["type", "body", "font"], ["ui"]), "type.body.font"),
+                ("a number that is none", change(["size", "badge"], float("nan")), "size.badge"),
+                ("a number without end", change(["size", "badge"], 1e-30), "size.badge"),
+                ("a group twice", json.dumps(self.tokens, default=float)[:-1] + ', "size": {}}', ": size is there twice"),
+                ("a part of a style twice", json.dumps(self.tokens, default=float).replace('"caption": {', '"caption": {"size": 9, '), "type.caption.size is there twice"),
+                ("a colour twice", json.dumps(self.tokens, default=float).replace('"scrim": ', '"scrim": "#000000", "scrim": ', 1), "color.light.scrim is there twice"),
                 ("no JSON", "{", "is no JSON"),
                 ("a list", "[]", "no group of tokens")):
             with self.subTest(why):
@@ -215,7 +239,7 @@ class ConsoleTokens(unittest.TestCase):
             self.put(self.tokens)
             console_tokens.write(self.root)
             old = self.files()
-            tokens = json.loads(json.dumps(self.tokens))
+            tokens = copy.deepcopy(self.tokens)
             tokens["color"]["shared"]["nav-item"] = tokens["color"]["light"]["scrim"] = tokens["color"]["dark"]["scrim"] = "#010203"
             self.put(tokens)
             calls = []

@@ -463,7 +463,9 @@ class ConsoleBuild(Case):
         """The file is read by Python 3.8 and says what it needs before it imports what that one lacks."""
         path = ROOT / "tools/console_build.py"
         ast.parse(path.read_text(encoding="utf-8"), feature_version=(3, 8))
-        code = f"import runpy, sys; sys.path.insert(0, {str(path.parent)!r}); sys.version_info = (3, 10); sys.modules['tomllib'] = None; sys.argv = ['console_build.py']; runpy.run_path({str(path)!r}, run_name='__main__')"
+        r = subprocess.run([sys.executable, "-c", "from tools import console_build"], cwd=ROOT, capture_output=True, text=True, timeout=60)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))  # and it is loaded as a module of the repository too
+        code = f"import runpy, sys; sys.version_info = (3, 10); sys.modules['tomllib'] = None; sys.argv = ['console_build.py']; runpy.run_path({str(path)!r}, run_name='__main__')"
         r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
         self.assertEqual((r.returncode, r.stderr), (2, "console_build: Python 3.12 or newer is needed\n"))
 
@@ -517,7 +519,8 @@ class ConsoleTests(Case):
     # The suite grows with each section. These tests count with the smoke tests alone, named by a filter.
     ONLY = "FullyQualifiedName~SmokeTests|FullyQualifiedName~"
     SMOKE = {"Heliograph.Console.Tests.SmokeTests.Core_builds", "Heliograph.Console.Parity.SmokeTests.Runs_on_sta",
-               "Heliograph.Console.Parity.SmokeTests.Finds_the_design"}
+               "Heliograph.Console.Parity.SmokeTests.Finds_the_design", "Heliograph.Console.Parity.SmokeTests.Wpf_has_one_thread"}
+    ALL, OF_PARITY = len(SMOKE), sum(".Parity." in name for name in SMOKE)
 
     def run_tests(self, root, tests="all", **more):
         return self.build(root, tests=tests, **more)
@@ -556,7 +559,7 @@ class ConsoleTests(Case):
         said = dict(line.split(": ", 1) for line in out.splitlines())
         self.assertEqual(list(said), ["program", "log", "tests", "results"])
         found = self.results(Path(said["results"]))
-        self.assertLessEqual(self.SMOKE, set(found))
+        self.assertLessEqual(self.SMOKE | {f'Heliograph.Console.Parity.TokenTests.Every_key_is_its_token(theme: "{t}")' for t in ("Light", "Dark")}, set(found))
         self.assertEqual({one.get("outcome") for one in found.values()}, {"Passed"})
         self.assertEqual(said["tests"], f"{len(found)} passed, 0 failed, 0 skipped")
 
@@ -566,7 +569,7 @@ class ConsoleTests(Case):
         smoke.write_text(smoke.read_text().replace('Assert.Equal("Heliograph.Console.Core"', 'Assert.Equal("Another"'))
         code, said = self.run_tests(root, only=self.ONLY + "SmokeTests")
         lines = said.splitlines()
-        self.assertEqual((code, lines[:-1]), (1, ["failed: Heliograph.Console.Tests.SmokeTests.Core_builds", "tests: 2 passed, 1 failed, 0 skipped"]), said)
+        self.assertEqual((code, lines[:-1]), (1, ["failed: Heliograph.Console.Tests.SmokeTests.Core_builds", f"tests: {self.ALL - 1} passed, 1 failed, 0 skipped"]), said)
         self.assertIn(str(self.folder() / "results"), lines[-1])
         self.assertEqual(self.runs(), [])
 
@@ -589,7 +592,7 @@ public sealed class Broken
 """)
         with self.whole_log(("Heliograph.Console.Parity", "Failed")):
             code, said = self.run_tests(root, "parity", only=self.ONLY + "Broken")
-        self.assertEqual((code, said.splitlines()[:2]), (1, ["failed: Heliograph.Console.Parity.Broken.Differs", "tests: 2 passed, 1 failed, 0 skipped"]), said)
+        self.assertEqual((code, said.splitlines()[:2]), (1, ["failed: Heliograph.Console.Parity.Broken.Differs", f"tests: {self.OF_PARITY} passed, 1 failed, 0 skipped"]), said)
         folder = self.folder()
         found = {p.relative_to(folder / "parity-out").as_posix(): p.read_bytes() for p in (folder / "parity-out").rglob("*") if p.is_file()}
         self.assertEqual(found, {"impl-light/deep/render.png": bytes([0, 13, 10, 26, 255]), "impl-light/reference.png": bytes([1, 2])})
@@ -597,7 +600,7 @@ public sealed class Broken
         log = [line.strip() for line in (folder / "test.log").read_text(errors="replace").splitlines() if line.strip()]
         self.assertTrue(log[0].startswith("Running tests from "), log[0])
         self.assertTrue(log[-1].startswith("Test run completed with non-success exit code: 2"), log[-1])
-        for line in ("the lane list differs", "Test run summary: Failed!", "total: 3", "failed: 1", "succeeded: 2"):
+        for line in ("the lane list differs", "Test run summary: Failed!", f"total: {self.OF_PARITY + 1}", "failed: 1", f"succeeded: {self.OF_PARITY}"):
             self.assertIn(line, log)
         self.assertEqual(self.runs(), [])
 
@@ -609,7 +612,7 @@ public sealed class Broken
         with self.whole_log(("Heliograph.Console.Tests", "Failed"), ("Heliograph.Console.Parity", "Passed")):
             code, said = self.run_tests(root, only=self.ONLY + "Mixed")
         *names, counts, last = said.splitlines()
-        self.assertEqual((code, counts), (1, "tests: 3 passed, 25 failed, 3 skipped"), said)
+        self.assertEqual((code, counts), (1, f"tests: {self.ALL} passed, 25 failed, 3 skipped"), said)
         self.assertEqual((len(names), len(set(names))), (20, 20))
         self.assertTrue(all(re.fullmatch(r"failed: Heliograph\.Console\.Tests\.Mixed\.Fails\d\d", name) for name in names), names)
         self.assertTrue(last.endswith(f": {self.folder() / 'results'}"), last)

@@ -50,7 +50,7 @@ public sealed class TokenTests
             all.Add($"Brush.{name}", new SolidColorBrush(Read(value)));
         }
         foreach (var one in tokens.GetProperty("size").EnumerateObject()) { all.Add($"Size.{one.Name}", one.Value.GetDouble()); }
-        foreach (var one in tokens.GetProperty("space").EnumerateArray()) { all.Add($"Space.{one.GetRawText()}", one.GetDouble()); }
+        foreach (var one in tokens.GetProperty("space").EnumerateArray()) { all.Add(string.Create(CultureInfo.InvariantCulture, $"Space.{one.GetDouble()}"), one.GetDouble()); }
         foreach (var one in tokens.GetProperty("radius").EnumerateObject()) { all.Add($"Radius.{one.Name}", new CornerRadius(one.Value.GetDouble())); }
         foreach (var one in tokens.GetProperty("motion").EnumerateObject())
         {
@@ -99,7 +99,7 @@ public sealed class TokenTests
                 case JsonElement style: Check(Assert.IsType<Style>(found[key]), style); break;
                 case SolidColorBrush brush: Assert.Equal(brush.Color, Assert.IsType<SolidColorBrush>(found[key]).Color); break;
                 case FontFamily family: Assert.Equal(family.Source, Assert.IsType<FontFamily>(found[key]).Source); break;
-                case double number: Assert.Equal(number, Assert.IsType<double>(found[key]), 6); break;
+                case double number: Assert.Equal(number, Assert.IsType<double>(found[key]), 1e-12); break;
                 default: Assert.Equal(value, found[key]); break;
             }
         }
@@ -112,7 +112,7 @@ public sealed class TokenTests
         Assert.Equal(Families(Tokens(), token.TryGetProperty("font", out var font) ? font.GetString()! : "ui"), text.FontFamily.Source);
         Assert.Equal(size, text.FontSize);
         Assert.Equal(token.GetProperty("weight").GetInt32(), text.FontWeight.ToOpenTypeWeight());
-        if (token.TryGetProperty("line_height", out var height)) { Assert.Equal(height.GetDouble() * size, text.LineHeight, 6); }
+        if (token.TryGetProperty("line_height", out var height)) { Assert.Equal(height.GetDouble() * size, text.LineHeight, 1e-12); }
         else { Assert.True(double.IsNaN(text.LineHeight)); }
     }
 }

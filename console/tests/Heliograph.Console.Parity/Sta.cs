@@ -1,25 +1,27 @@
-using System.Runtime.ExceptionServices;
 using System.Windows.Threading;
 
 namespace Heliograph.Console.Parity;
 
-/// <summary>WPF asks for an STA thread, and the threads that run tests are none.</summary>
+/// <summary>
+/// The one STA thread on which every test uses WPF. The threads that run tests are not STA, and two STA threads that begin
+/// with WPF at the same time can wait for each other without end, since WPF sets itself up once for the whole process.
+/// </summary>
 public static class Sta
 {
-    /// <summary>Runs the body on an STA thread of its own and hands on what it throws.</summary>
-    public static void Run(Action body)
+    private static readonly Lazy<Dispatcher> Wpf = new(() =>
     {
-        ExceptionDispatchInfo? thrown = null;
+        var ready = new TaskCompletionSource<Dispatcher>();
         var thread = new Thread(() =>
         {
-            try { body(); }
-            catch (Exception error) { thrown = ExceptionDispatchInfo.Capture(error); }
-            finally { Dispatcher.CurrentDispatcher.InvokeShutdown(); }
+            ready.SetResult(Dispatcher.CurrentDispatcher);
+            Dispatcher.Run();
         })
-        { IsBackground = true };
+        { IsBackground = true, Name = "WPF" };
         thread.SetApartmentState(ApartmentState.STA);
         thread.Start();
-        thread.Join();
-        thrown?.Throw();
-    }
+        return ready.Task.GetAwaiter().GetResult();
+    });
+
+    /// <summary>Runs the body there, one body at a time, and hands on what it throws.</summary>
+    public static void Run(Action body) => Wpf.Value.Invoke(body);
 }
