@@ -429,22 +429,27 @@ A point that is missing is neither old nor edited: it is not added and not liste
 
 ## 13. Feeds and setup docs reconciled
 
+> **Started:** 2026-12-24T06:43Z
+
 Each command was documented in its own section; this one reads the whole set again so the README, the help and the design tell one story.
+
+**Corrected 2026-12-24 (validation before the build):** every command, option and field is documented already by its own section, and `DocsMatchProgram` holds those texts to the program. What is missing is the row of the status table and one dated note in the design that says what the console reads and calls. `DocsMatchProgram` passes today without either, so each gets a test that fails without it.
 
 **Phase:** 5
 **Needs:** none
 **Surface:** no
+**Threat model:** Platforms: the documents are read by people and by `tests/test_helio.py` with Python 3.12 or newer on Linux and Windows; no program file changes. Concurrent writers: none beyond the one run that writes this repository. Hostile or special filesystem objects: none, since only files of this checkout are read. Input origin: the documents and the sources of this repository.
 
 **Build order:**
 
-1. Reconcile. Done when: `README.md` "What works today?" has a row for the console feeds and setup, and `docs/specs/2026-11-23-heliograph-design.md` has a dated "Console feeds" note.
-2. Prove. Done when: `DocsMatchProgram` passes.
+1. Reconcile. Done when: the row and the note below are there.
+2. Prove. Done when: `DocsMatchProgram` passes and fails without either.
 
-- [ ] Add a "What works today?" row for setup and the console feeds in `README.md`, linking `docs/specs/2026-11-30-heliograph-console-design.md`. Done when: the row is present and `DocsMatchProgram` passes. Cheaper substitute: none.
-- [ ] Add a dated "Console feeds" note to `docs/specs/2026-11-23-heliograph-design.md` naming `wiring:`, `host:`, `steps`, `seen_by`, `unread_targets`, `feed` and the three setup forms. Done when: the note names each. Cheaper substitute: none.
+- [ ] Add the row `Console feeds and setup` to the table under "What works today?" in `README.md`, linking `docs/specs/2026-11-30-heliograph-console-design.md`, and say in `DocsMatchProgram.STATUS_SECTIONS` of `tests/test_helio.py` which sections of `todo/01-heliograph/TODO-02-console-feeds.md` it stands on (§1 to §12), read from the order table of that file. Done when: `DocsMatchProgram.test_the_readme_status_does_not_plan_what_is_shipped` passes, and fails without the row, with the mark `📋` in place of `✅`, and with one of those sections open. Cheaper substitute: a row that the test does not know.
+- [ ] Add one paragraph that opens `**Console feeds, added 2026-12-24:**` to "Commands" in `docs/specs/2026-11-23-heliograph-design.md`: `wiring: <n>` in `helio.conf`, `host:` in a session record and `hosts` in the reply, `steps`, `seen_by` and `unread_targets` of the operator's log, `helio lanes`, `helio feed`, and the three forms of setup (`helio setup --check <folder>`, `helio setup <folder>` with its project and lane, `helio setup --upgrade <folder>`), each with what it is for and whether it writes. Done when: `DocsMatchProgram.test_the_design_names_what_the_console_reads` finds that paragraph with each of these names, finds each field in a real reply of the program (`helio lanes --json`, `helio log --all --json`) and each line in a real `helio.conf` and session record, and fails when a name is taken out of the paragraph. Cheaper substitute: a list of names that nothing compares with the program.
 - [ ] Commit: `docs: console feeds and setup reconciled`
 
-**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0 with `DocsMatchProgram` passing, and failing when the `feed` README row is removed.
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0 with `DocsMatchProgram` passing, and failing when the `helio feed` row of the README, the row `Console feeds and setup` or the paragraph is removed.
 
 ## 14. Unbounded zero-padded wiring token
 
