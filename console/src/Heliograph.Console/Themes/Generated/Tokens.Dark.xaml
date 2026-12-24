@@ -1,0 +1,104 @@
+<!-- Generated from design/tokens.json by tools/console_tokens.py. Do not edit: change the token and run it again. -->
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:sys="clr-namespace:System;assembly=System.Runtime">
+  <Color x:Key="Color.bg">#FF0A1430</Color>
+  <SolidColorBrush x:Key="Brush.bg" Color="#FF0A1430" />
+  <Color x:Key="Color.surface">#FF101D3F</Color>
+  <SolidColorBrush x:Key="Brush.surface" Color="#FF101D3F" />
+  <Color x:Key="Color.text">#FFE8F1FF</Color>
+  <SolidColorBrush x:Key="Brush.text" Color="#FFE8F1FF" />
+  <Color x:Key="Color.text-2">#FFA9BBDD</Color>
+  <SolidColorBrush x:Key="Brush.text-2" Color="#FFA9BBDD" />
+  <Color x:Key="Color.border">#FF22376A</Color>
+  <SolidColorBrush x:Key="Brush.border" Color="#FF22376A" />
+  <Color x:Key="Color.line">#FF17284F</Color>
+  <SolidColorBrush x:Key="Brush.line" Color="#FF17284F" />
+  <Color x:Key="Color.soft">#FF0C1836</Color>
+  <SolidColorBrush x:Key="Brush.soft" Color="#FF0C1836" />
+  <Color x:Key="Color.selected">#FF1A3272</Color>
+  <SolidColorBrush x:Key="Brush.selected" Color="#FF1A3272" />
+  <Color x:Key="Color.chip">#FF1B2E5E</Color>
+  <SolidColorBrush x:Key="Brush.chip" Color="#FF1B2E5E" />
+  <Color x:Key="Color.chip-text">#FFC9D6F0</Color>
+  <SolidColorBrush x:Key="Brush.chip-text" Color="#FFC9D6F0" />
+  <Color x:Key="Color.control-border">#FF2E4479</Color>
+  <SolidColorBrush x:Key="Brush.control-border" Color="#FF2E4479" />
+  <Color x:Key="Color.status">#FF081127</Color>
+  <SolidColorBrush x:Key="Brush.status" Color="#FF081127" />
+  <Color x:Key="Color.primary">#FF1F6FDB</Color>
+  <SolidColorBrush x:Key="Brush.primary" Color="#FF1F6FDB" />
+  <Color x:Key="Color.accent">#FF62A8FF</Color>
+  <SolidColorBrush x:Key="Brush.accent" Color="#FF62A8FF" />
+  <Color x:Key="Color.scrim">#9E020612</Color>
+  <SolidColorBrush x:Key="Brush.scrim" Color="#9E020612" />
+  <Color x:Key="Color.kind-request">#FF5AA9FF</Color>
+  <SolidColorBrush x:Key="Brush.kind-request" Color="#FF5AA9FF" />
+  <Color x:Key="Color.kind-handoff">#FFB79BFF</Color>
+  <SolidColorBrush x:Key="Brush.kind-handoff" Color="#FFB79BFF" />
+  <Color x:Key="Color.kind-headsup">#FFF2C14E</Color>
+  <SolidColorBrush x:Key="Brush.kind-headsup" Color="#FFF2C14E" />
+  <Color x:Key="Color.kind-finding">#FFFF9466</Color>
+  <SolidColorBrush x:Key="Brush.kind-finding" Color="#FFFF9466" />
+  <Color x:Key="Color.kind-answer">#FF62D99C</Color>
+  <SolidColorBrush x:Key="Brush.kind-answer" Color="#FF62D99C" />
+  <sys:Double x:Key="Opacity.kind-chip-alpha">0.16</sys:Double>
+  <Color x:Key="Color.state-open">#FF5AA9FF</Color>
+  <SolidColorBrush x:Key="Brush.state-open" Color="#FF5AA9FF" />
+  <Color x:Key="Color.state-taken">#FF62DDF9</Color>
+  <SolidColorBrush x:Key="Brush.state-taken" Color="#FF62DDF9" />
+  <Color x:Key="Color.state-done">#FF62D99C</Color>
+  <SolidColorBrush x:Key="Brush.state-done" Color="#FF62D99C" />
+  <Color x:Key="Color.state-refused">#FFFF9466</Color>
+  <SolidColorBrush x:Key="Brush.state-refused" Color="#FFFF9466" />
+  <Color x:Key="Color.state-silent">#FFF2C14E</Color>
+  <SolidColorBrush x:Key="Brush.state-silent" Color="#FFF2C14E" />
+  <Color x:Key="Color.event-send">#FF5AA9FF</Color>
+  <SolidColorBrush x:Key="Brush.event-send" Color="#FF5AA9FF" />
+  <Color x:Key="Color.event-take">#FF62DDF9</Color>
+  <SolidColorBrush x:Key="Brush.event-take" Color="#FF62DDF9" />
+  <Color x:Key="Color.event-done">#FF62D99C</Color>
+  <SolidColorBrush x:Key="Brush.event-done" Color="#FF62D99C" />
+  <Color x:Key="Color.event-refuse">#FFFF9466</Color>
+  <SolidColorBrush x:Key="Brush.event-refuse" Color="#FFFF9466" />
+  <Color x:Key="Color.event-landed">#FFB79BFF</Color>
+  <SolidColorBrush x:Key="Brush.event-landed" Color="#FFB79BFF" />
+  <Color x:Key="Color.event-working">#FFA9BBDD</Color>
+  <SolidColorBrush x:Key="Brush.event-working" Color="#FFA9BBDD" />
+  <Color x:Key="Color.event-overlap">#FFF2C14E</Color>
+  <SolidColorBrush x:Key="Brush.event-overlap" Color="#FFF2C14E" />
+  <Color x:Key="Color.event-silent">#FFF2C14E</Color>
+  <SolidColorBrush x:Key="Brush.event-silent" Color="#FFF2C14E" />
+  <Color x:Key="Color.event-held">#FFFF8FA0</Color>
+  <SolidColorBrush x:Key="Brush.event-held" Color="#FFFF8FA0" />
+  <Color x:Key="Color.wiring-current">#FF62D99C</Color>
+  <SolidColorBrush x:Key="Brush.wiring-current" Color="#FF62D99C" />
+  <Color x:Key="Color.wiring-current-bg">#2462D99C</Color>
+  <SolidColorBrush x:Key="Brush.wiring-current-bg" Color="#2462D99C" />
+  <Color x:Key="Color.wiring-old">#FFF2C14E</Color>
+  <SolidColorBrush x:Key="Brush.wiring-old" Color="#FFF2C14E" />
+  <Color x:Key="Color.wiring-old-bg">#29F2C14E</Color>
+  <SolidColorBrush x:Key="Brush.wiring-old-bg" Color="#29F2C14E" />
+  <Color x:Key="Color.wiring-none">#FFA9BBDD</Color>
+  <SolidColorBrush x:Key="Brush.wiring-none" Color="#FFA9BBDD" />
+  <Color x:Key="Color.wiring-none-bg">#1AA9BBDD</Color>
+  <SolidColorBrush x:Key="Brush.wiring-none-bg" Color="#1AA9BBDD" />
+  <Color x:Key="Color.diff-plus">#FF62D99C</Color>
+  <SolidColorBrush x:Key="Brush.diff-plus" Color="#FF62D99C" />
+  <Color x:Key="Color.diff-minus">#FFFF9466</Color>
+  <SolidColorBrush x:Key="Brush.diff-minus" Color="#FFFF9466" />
+  <Color x:Key="Color.avatar-claude">#FFF0B48C</Color>
+  <SolidColorBrush x:Key="Brush.avatar-claude" Color="#FFF0B48C" />
+  <Color x:Key="Color.avatar-claude-text">#FF0B1B44</Color>
+  <SolidColorBrush x:Key="Brush.avatar-claude-text" Color="#FF0B1B44" />
+  <Color x:Key="Color.avatar-codex">#FF7FE0D0</Color>
+  <SolidColorBrush x:Key="Brush.avatar-codex" Color="#FF7FE0D0" />
+  <Color x:Key="Color.avatar-codex-text">#FF0B1B44</Color>
+  <SolidColorBrush x:Key="Brush.avatar-codex-text" Color="#FF0B1B44" />
+  <Color x:Key="Color.avatar-antigravity">#FFC9B3FF</Color>
+  <SolidColorBrush x:Key="Brush.avatar-antigravity" Color="#FFC9B3FF" />
+  <Color x:Key="Color.avatar-antigravity-text">#FF0B1B44</Color>
+  <SolidColorBrush x:Key="Brush.avatar-antigravity-text" Color="#FF0B1B44" />
+  <Color x:Key="Color.nav">#FF070F26</Color>
+  <SolidColorBrush x:Key="Brush.nav" Color="#FF070F26" />
+</ResourceDictionary>

@@ -23,6 +23,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 import console_build  # noqa: E402
+import console_tokens  # noqa: E402
 
 CORE, WPF = "console/src/Heliograph.Console.Core", "console/src/Heliograph.Console"
 HERE = all(shutil.which(name) for name in ("wslpath", "cmd.exe", "powershell.exe", "dotnet.exe"))
@@ -68,6 +69,9 @@ class Case(unittest.TestCase):
         for part in console_build.SOURCES:
             (root / part).mkdir(parents=True)
             (root / part / "file.txt").write_text("text")
+        for part in ("design/tokens.json", console_tokens.FOLDER):  # the build asks for the theme files first
+            (root / part).parent.mkdir(parents=True, exist_ok=True)
+            (shutil.copytree if (ROOT / part).is_dir() else shutil.copyfile)(ROOT / part, root / part)
         return root
 
     def fake(self, body):
@@ -353,6 +357,20 @@ class ConsoleBuild(Case):
         with self.subTest("and the same build works"):
             self.assertEqual(self.build(root, dotnet=good)[0], 0)
 
+    def test_the_copy_is_checked(self):
+        """A token that changes between the first check and the copying does not get into a program with the old theme."""
+        root, real = self.checkout(), console_build.copy_sources
+
+        def changed(source, run):
+            path = source / "design/tokens.json"
+            path.write_text(path.read_text().replace('"badge": 22', '"badge": 23'))
+            real(source, run)
+
+        with mock.patch.object(console_build, "copy_sources", changed):
+            code, said = self.build(root, dotnet=self.fake("Set-Content \"$here\\started.txt\" 'x'\nexit 0"))
+        self.assertEqual((code, said.splitlines()[0]), (2, "Tokens.Shared.xaml: Size.badge is not what the tokens say"), said)
+        self.assertEqual((self.runs(), (self.temp / "started.txt").exists()), ([], False))
+
     def test_a_held_folder_is_a_warning(self):
         output = console_build.OUTPUT.removeprefix("console/").replace("/", "\\")
         dotnet = self.fake("(Get-Location).Path | Set-Content -Encoding ascii \"$here\\part.txt\"\nRename-Item \"$here\\part.txt\" 'where.txt'\n"
@@ -445,7 +463,7 @@ class ConsoleBuild(Case):
         """The file is read by Python 3.8 and says what it needs before it imports what that one lacks."""
         path = ROOT / "tools/console_build.py"
         ast.parse(path.read_text(encoding="utf-8"), feature_version=(3, 8))
-        code = f"import runpy, sys; sys.version_info = (3, 10); sys.modules['tomllib'] = None; sys.argv = ['console_build.py']; runpy.run_path({str(path)!r}, run_name='__main__')"
+        code = f"import runpy, sys; sys.path.insert(0, {str(path.parent)!r}); sys.version_info = (3, 10); sys.modules['tomllib'] = None; sys.argv = ['console_build.py']; runpy.run_path({str(path)!r}, run_name='__main__')"
         r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
         self.assertEqual((r.returncode, r.stderr), (2, "console_build: Python 3.12 or newer is needed\n"))
 
@@ -496,7 +514,9 @@ class ConsoleBuild(Case):
 @unittest.skipUnless(HERE, "the console is tested in WSL with the .NET SDK of Windows")
 class ConsoleTests(Case):
     TESTS, PARITY = "console/tests/Heliograph.Console.Tests", "console/tests/Heliograph.Console.Parity"
-    SHIPPED = {"Heliograph.Console.Tests.SmokeTests.Core_builds", "Heliograph.Console.Parity.SmokeTests.Runs_on_sta",
+    # The suite grows with each section. These tests count with the smoke tests alone, named by a filter.
+    ONLY = "FullyQualifiedName~SmokeTests|FullyQualifiedName~"
+    SMOKE = {"Heliograph.Console.Tests.SmokeTests.Core_builds", "Heliograph.Console.Parity.SmokeTests.Runs_on_sta",
                "Heliograph.Console.Parity.SmokeTests.Finds_the_design"}
 
     def run_tests(self, root, tests="all", **more):
@@ -536,14 +556,15 @@ class ConsoleTests(Case):
         said = dict(line.split(": ", 1) for line in out.splitlines())
         self.assertEqual(list(said), ["program", "log", "tests", "results"])
         found = self.results(Path(said["results"]))
-        self.assertEqual({name: one.get("outcome") for name, one in found.items()}, dict.fromkeys(self.SHIPPED, "Passed"))
-        self.assertEqual(said["tests"], "3 passed, 0 failed, 0 skipped")
+        self.assertLessEqual(self.SMOKE, set(found))
+        self.assertEqual({one.get("outcome") for one in found.values()}, {"Passed"})
+        self.assertEqual(said["tests"], f"{len(found)} passed, 0 failed, 0 skipped")
 
     def test_a_failing_test(self):
         root = self.checkout()
         smoke = root / self.TESTS / "SmokeTests.cs"
         smoke.write_text(smoke.read_text().replace('Assert.Equal("Heliograph.Console.Core"', 'Assert.Equal("Another"'))
-        code, said = self.run_tests(root)
+        code, said = self.run_tests(root, only=self.ONLY + "SmokeTests")
         lines = said.splitlines()
         self.assertEqual((code, lines[:-1]), (1, ["failed: Heliograph.Console.Tests.SmokeTests.Core_builds", "tests: 2 passed, 1 failed, 0 skipped"]), said)
         self.assertIn(str(self.folder() / "results"), lines[-1])
@@ -567,7 +588,7 @@ public sealed class Broken
 }
 """)
         with self.whole_log(("Heliograph.Console.Parity", "Failed")):
-            code, said = self.run_tests(root, "parity")
+            code, said = self.run_tests(root, "parity", only=self.ONLY + "Broken")
         self.assertEqual((code, said.splitlines()[:2]), (1, ["failed: Heliograph.Console.Parity.Broken.Differs", "tests: 2 passed, 1 failed, 0 skipped"]), said)
         folder = self.folder()
         found = {p.relative_to(folder / "parity-out").as_posix(): p.read_bytes() for p in (folder / "parity-out").rglob("*") if p.is_file()}
@@ -586,7 +607,7 @@ public sealed class Broken
             f'    [Fact] public void Fails{i:02}() => Assert.Fail("no {i:02}");\n' for i in range(25)) + "".join(
             f'    [Fact(Skip = "later")] public void Later{i}() {{ }}\n' for i in range(3)) + "}\n")
         with self.whole_log(("Heliograph.Console.Tests", "Failed"), ("Heliograph.Console.Parity", "Passed")):
-            code, said = self.run_tests(root)
+            code, said = self.run_tests(root, only=self.ONLY + "Mixed")
         *names, counts, last = said.splitlines()
         self.assertEqual((code, counts), (1, "tests: 3 passed, 25 failed, 3 skipped"), said)
         self.assertEqual((len(names), len(set(names))), (20, 20))
@@ -616,8 +637,10 @@ public sealed class Broken
 
     def test_parity_alone(self):
         code, built = self.run_tests(self.checkout(), "parity")
-        self.assertEqual((code, built.summary), (0, "tests: 2 passed, 0 failed, 0 skipped"), built)
-        self.assertEqual(set(self.results(built.results)), {name for name in self.SHIPPED if ".Parity." in name})
+        found = set(self.results(built.results))
+        self.assertEqual((code, built.summary), (0, f"tests: {len(found)} passed, 0 failed, 0 skipped"), built)
+        self.assertLessEqual({name for name in self.SMOKE if ".Parity." in name}, found)
+        self.assertEqual([name for name in found if ".Parity." not in name], [])
 
     def test_two_at_once(self):
         root = self.checkout()

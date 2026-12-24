@@ -32,6 +32,8 @@ import xml.etree.ElementTree as xml
 from dataclasses import dataclass
 from pathlib import Path
 
+import console_tokens
+
 ROOT = Path(__file__).resolve().parent.parent
 
 SOURCES = ("console", "design", "brand")
@@ -127,6 +129,17 @@ def _raise(error: OSError):
     raise error
 
 
+def check_theme(root: Path) -> None:
+    try:
+        old = console_tokens.differences(root)
+    except console_tokens.Refused as error:
+        raise Stop(2, str(error)) from error
+    except OSError as error:
+        raise Stop(3, str(error)) from error
+    if old:
+        raise Stop(2, "\n".join([*old[:MOST_ERRORS], f"the theme files in {root} are not made from its tokens: run python3 tools/console_tokens.py"]))
+
+
 def errors_in(log: Path) -> list[str]:
     lines = [line.strip() for line in log.read_text(encoding="utf-8", errors="replace").splitlines() if line.strip()]
     found = list(dict.fromkeys(line for line in lines if re.search(r"\berror\b[^:]*:", line)))
@@ -188,6 +201,7 @@ def build(root: Path = ROOT, *, tests: str = "", only: str = "", temp: Path | No
     temp, dotnet, limit and end are for the tests of this file."""
     if only and not FILTER.fullmatch(only):
         raise Stop(2, "a filter has letters, digits, spaces and ._~=!&|()*,+- alone, and does not begin with -")
+    check_theme(root)
     found = tools()
     temp = temp or windows_temp(found)
     name = secrets.token_hex(8)
@@ -227,6 +241,7 @@ def build(root: Path = ROOT, *, tests: str = "", only: str = "", temp: Path | No
         if not ours:
             raise Stop(3, f"the Windows side of the build did not start in {run}: {first_words(steps)}")
         copy_sources(root, run)
+        check_theme(run)  # the copy is what is built, and the checkout can have changed meanwhile
         helper.stdin.write(b"g")
         helper.stdin.flush()
         said = step(2, limit + end + SLACK)
