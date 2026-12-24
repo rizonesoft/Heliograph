@@ -42,17 +42,18 @@ public sealed partial class FixtureSource : IStoreSource
 
     public IReadOnlyList<HeldEvent> Held { get; }
 
-    public Task<Reading<StoreSnapshot>> Snapshot(CancellationToken stop = default) => Good(_snapshot);
+    public Task<Reading<StoreSnapshot>> Snapshot(CancellationToken stop = default) => Good(_snapshot, stop);
 
-    public Task<Reading<IReadOnlyList<LaneInfo>>> Lanes(CancellationToken stop = default) => Good(_snapshot.Lanes);
+    public Task<Reading<IReadOnlyList<LaneInfo>>> Lanes(CancellationToken stop = default) => Good(_snapshot.Lanes, stop);
 
     public Task<Reading<FeedInfo>> Changes(ulong since, CancellationToken stop = default)
     {
         var newer = _changes.Where(one => one.Time > since).ToList();
-        return Good(new FeedInfo(newer, newer.Count == 0 ? since : newer[^1].Time - Overlap));
+        return Good(new FeedInfo(newer, newer.Count == 0 ? since : newer[^1].Time - Overlap), stop);
     }
 
-    private static Task<Reading<T>> Good<T>(T value) where T : class => Task.FromResult(new Reading<T>(value, null, HelioState.Ok));
+    private static Task<Reading<T>> Good<T>(T value, CancellationToken stop) where T : class =>
+        stop.IsCancellationRequested ? Task.FromCanceled<Reading<T>>(stop) : Task.FromResult(new Reading<T>(value, null, HelioState.Ok));
 
     private DateTimeOffset At(string time) => new(
         DateOnly.ParseExact(_fixture.Clock.Date, "yyyy-MM-dd", CultureInfo.InvariantCulture).ToDateTime(TimeOnly.Parse(time, CultureInfo.InvariantCulture)),

@@ -14,10 +14,10 @@ public sealed class HelioSource(HelioRunner runner) : IStoreSource
         var (reading, logging) = (Lanes(stop), Read(new("log", "--all"), HelioReader.Log, stop));
         await Task.WhenAll(reading, logging).ConfigureAwait(false);
         var (lanes, log) = (await reading.ConfigureAwait(false), await logging.ConfigureAwait(false));
-        // Half a snapshot would show old and new numbers as one.
-        if (!lanes.Read) { return new(null, lanes.Reason, lanes.State); }
-        if (!log.Read) { return new(null, log.Reason, log.State); }
-        return new(new(helio.Value, lanes.Value, log.Value), null, HelioState.Ok);
+        if (lanes.Read && log.Read) { return new(new(helio.Value, lanes.Value, log.Value), null, HelioState.Ok); }
+        // Half a snapshot would show old and new numbers as one. A held folder is told first: the console logs each.
+        var (reason, state) = lanes.Read || (!log.Read && log.State == HelioState.Held) ? (log.Reason, log.State) : (lanes.Reason, lanes.State);
+        return new(null, reason, state);
     }
 
     public Task<Reading<IReadOnlyList<LaneInfo>>> Lanes(CancellationToken stop = default) => Read(new("lanes"), HelioReader.Lanes, stop);

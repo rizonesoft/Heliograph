@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.Versioning;
 using System.Text.Json;
@@ -12,6 +13,8 @@ namespace Heliograph.Console.Tests;
 public sealed class SourceTests : IDisposable
 {
     private const string Version = """{"version":"0.0.0","wiring":2}""", NoLanes = """{"lanes":[]}""", NoLog = """{"messages":[]}""";
+
+    private const int Gone = -1;  // an install took the program away since the call before
 
     private readonly string _folder = Directory.CreateTempSubdirectory("helio console source ").FullName;
     private readonly ConcurrentQueue<string> _asked = [];
@@ -30,6 +33,7 @@ public sealed class SourceTests : IDisposable
             var command = start.ArgumentList[0];
             _asked.Enqueue(string.Join(' ', start.ArgumentList));
             var (_, exit, reply) = script.Single(one => one.Command == command);
+            if (exit == Gone) { throw new Win32Exception(2); }
             start.ArgumentList.Clear();
             foreach (var word in new[] { "reply", $"{exit}", reply, "" }) { start.ArgumentList.Add(word); }
             return Process.Start(start);
@@ -79,6 +83,7 @@ public sealed class SourceTests : IDisposable
                 (damaged.Exit, damaged.Reply, HelioState.Failed, $"helio {command}: the message has no body"),
                 (refused.Exit, refused.Reply, HelioState.Refused, $"helio {command}: say who you are: --as project/lane or HELIO_AS"),
                 (3, command == "lanes" ? NoLanes : NoLog, HelioState.Failed, $"helio {command}: helio failed beside its reply, exit 3"),
+                (Gone, "", HelioState.Missing, $"helio {command}: "),
                 (0, "{}", HelioState.Failed, $"the reply of helio {command} cannot be read: "),
             })
             {
@@ -88,6 +93,13 @@ public sealed class SourceTests : IDisposable
                 Assert.StartsWith(reason, reading.Reason, StringComparison.Ordinal);
             }
         }
+        var both = await Scripted(("version", 0, Version), ("lanes", damaged.Exit, damaged.Reply), ("log", held.Exit, held.Reply)).Snapshot(Stop);
+        Assert.Equal((HelioState.Held, "helio log: a store folder is held by another program; try again"), (both.State, both.Reason));
+        both = await Scripted(("version", 0, Version), ("lanes", held.Exit, held.Reply), ("log", damaged.Exit, damaged.Reply)).Snapshot(Stop);
+        Assert.Equal((HelioState.Held, "helio lanes: a store folder is held by another program; try again"), (both.State, both.Reason));
+        both = await Scripted(("version", 0, Version), ("lanes", damaged.Exit, damaged.Reply), ("log", refused.Exit, refused.Reply)).Snapshot(Stop);
+        Assert.Equal((HelioState.Failed, "helio lanes: the message has no body"), (both.State, both.Reason));
+
         _asked.Clear();
         var whole = await Scripted(("version", 0, Version), ("lanes", 1, NoLanes), ("log", 1, NoLog)).Snapshot(Stop);
         Assert.Equal((true, HelioState.Ok, null), (whole.Read, whole.State, whole.Reason));

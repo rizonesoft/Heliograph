@@ -17,6 +17,7 @@ namespace Heliograph.Console.Parity;
 
 #pragma warning disable WPF0001 // ThemeMode is marked as one that can still change
 
+[Collection(TheApplication.Name)]
 public sealed class ThemeTests : IDisposable
 {
     private readonly string _folder = Directory.CreateTempSubdirectory("helio console theme ").FullName;
@@ -70,7 +71,7 @@ public sealed class ThemeTests : IDisposable
     private App Begun()
     {
         var application = Bare();
-        application.Begin(File_, _windows, () => new Window()).Close();
+        application.Begin(File_, _windows, () => new Window(), []).Close();
         return application;
     }
 
@@ -101,7 +102,7 @@ public sealed class ThemeTests : IDisposable
         var application = Bare();
         var foreign = new ResourceDictionary { ["Foreign"] = "kept" };
         application.Resources.MergedDictionaries.Add(foreign);
-        application.Begin(File_, _windows, () => new Window()).Close();
+        application.Begin(File_, _windows, () => new Window(), []).Close();
         var theme = application.Theme!;
         var changes = 0;
         theme.Changed += () => changes++;
@@ -188,7 +189,7 @@ public sealed class ThemeTests : IDisposable
         Sta.Run(() =>
         {
             var application = Bare();
-            application.Begin(File_, windows, () => window = new Window { Content = panel = new Grid() });  // never shown
+            application.Begin(File_, windows, () => window = new Window { Content = panel = new Grid() }, []);  // never shown
             panel!.SetResourceReference(Panel.BackgroundProperty, "Brush.bg");
         });
         for (var at = 0; at < 6; at++)
@@ -233,7 +234,7 @@ public sealed class ThemeTests : IDisposable
         Grid? panel = null;
         Sta.Run(() =>
         {
-            Bare().Begin(File_, windows, () => window = new Window { Content = panel = new Grid() });  // never shown
+            Bare().Begin(File_, windows, () => window = new Window { Content = panel = new Grid() }, []);  // never shown
             panel!.SetResourceReference(Panel.BackgroundProperty, "Brush.bg");
         });
         for (var at = 0; at < 3; at++)
@@ -516,7 +517,7 @@ public sealed class ThemeTests : IDisposable
             {
                 found = Background(application);
                 return new Window();
-            });
+            }, []);
             Assert.Equal((Token("dark", "bg"), window), (found, application.MainWindow));
             window.Close();
             Ended(application);

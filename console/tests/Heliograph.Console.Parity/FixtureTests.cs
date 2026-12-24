@@ -6,6 +6,7 @@ using Xunit;
 
 namespace Heliograph.Console.Parity;
 
+[Collection(TheApplication.Name)]
 public sealed class FixtureTests
 {
     [Theory]
@@ -26,7 +27,7 @@ public sealed class FixtureTests
             Assert.Equal(demo, application.Runner is null);
             if (demo)
             {
-                Assert.IsType<FixtureSource>(application.Source);
+                Assert.Equal(10, Assert.IsType<FixtureSource>(application.Source).Snapshot(TestContext.Current.CancellationToken).Result.Value!.Messages.Count);
                 Assert.Equal(new DateTime(2026, 11, 30, 13, 4, 0), application.Clock.GetLocalNow().DateTime);
             }
             else

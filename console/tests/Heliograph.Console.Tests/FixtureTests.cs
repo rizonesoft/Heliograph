@@ -36,6 +36,13 @@ public sealed class FixtureTests
     }
 
     [Fact]
+    public async Task A_caller_who_stops_gets_nothing()
+    {
+        var over = new CancellationToken(canceled: true);
+        foreach (var read in new Func<Task>[] { () => Fixture.Snapshot(over), () => Fixture.Lanes(over), () => Fixture.Changes(0, over) }) { await Assert.ThrowsAnyAsync<OperationCanceledException>(read); }
+    }
+
+    [Fact]
     public void Counts_match_design()
     {
         Assert.Equal(

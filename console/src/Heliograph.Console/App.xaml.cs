@@ -39,7 +39,7 @@ public partial class App : Application
     internal SettingsNote? Left { get; private set; }
 
     /// <summary>Reads the settings, draws the kept theme and only then makes the window, so it is never seen in another one.</summary>
-    internal Window Begin(string settings, IAppModeSource windows, Func<Window> window, params string[] arguments)
+    internal Window Begin(string settings, IAppModeSource windows, Func<Window> window, string[] arguments)
     {
         var store = new SettingsStore(settings);
         var loaded = store.Load();

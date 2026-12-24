@@ -25,3 +25,9 @@ public static class Sta
     /// <summary>Runs the body there, one body at a time, and hands on what it throws.</summary>
     public static void Run(Action body) => Wpf.Value.Invoke(body);
 }
+
+/// <summary>A process has one Application, so the tests that begin the console run one after the other, across their classes.</summary>
+internal static class TheApplication
+{
+    public const string Name = "the one application";
+}
