@@ -316,24 +316,42 @@ Every read and action goes through `helio`, so one runner owns finding it, calli
 
 ## 8. Readers of real helio JSON
 
+> **Started:** 2026-12-24T17:33Z
+
 The console's models are read from what helio really prints, proven against output captured from a real store.
 
 **Phase:** 6
 **Needs:** dotnet-windows
 **Surface:** no
+**Threat model:** Platforms: Windows; the readers are plain .NET, and the capture tool runs from WSL and calls `helio.exe`. Input origin: replies of the installed `helio.exe`, whose subjects, texts, paths and names other lanes wrote, so any character is possible; an older or newer helio can leave out a field, add one or change its kind. The runner of §7 bounds a reply at 64 Mi characters. Concurrent writers: none; a reader keeps nothing. Hostile or special filesystem objects: outside; the readers open no file, and the capture works in a new folder of its own.
+
+**Corrected 2026-12-24 (measured on a scratch store with sessions, a silent taker, an overdue job, paths and an overlap):**
+
+- **The set of captured files** is five: `version.json`, `lanes.json`, `log.json` and `feed.json`, each the reply as `helio.exe` wrote it, beside the `refusals.json` of §7. Refusals and held replies are there already. `log --since` does not exist: `log --all` gives all and `feed` the changes.
+- **`seen_by` and `unread_targets` stand in the log,** not in `lanes`: the broken form that the checkpoint names belongs to `Reads_captured_log`.
+- **The names of the tests** are `HelioReaderTests`: `ReaderTests` is the message reader's in D02 T02 §12.
+- **What the feed holds** is seven kinds: `post`, `step`, `landed`, `seen`, `silent`, `working` and `overlap`. A silent taker, a silent addressee, an overdue job and an overlap come only from sessions in folders with a `helio.conf` (`silent: 1`) and a wait of a minute, so the capture has two such folders and waits once for all.
+- **What may be null** in a reply that ended well: `due`, `taker`, `closed_by`, `session` and `silent_target`. `state`, `landed`, `steps`, `seen_by` and `unread_targets` are null only in a reply that failed (exit 3), which the refresh loop never reads. So a null there is refused, never read as an empty list, which would say that nothing is unread. A session that was never heard has an empty `last`, which is no time.
+- **What is tolerated** is a field that the console does not know. A field that is missing, of another kind, twice in one object, a null in a list, an unknown kind, state or urgency, and a text that is no JSON are refused with the place in the reply. A refusal is a value with its reason, not an exception, since §10 shows it as stale.
+- **The version** that the console knows is a constant beside the reader. A test compares it with `app.json`, so that a raise of the version is a look at the readers. An older helio is read; what it lacks is refused by name.
 
 **Build order:**
 
-1. Capture real output. Done when: `tools/console_capture.py` seeds a scratch store with the built helio and writes `version`, `lanes`, the operator `log --all` and `feed --since` JSON, and refusal and held replies, into `console/tests/Heliograph.Console.Tests/Captured/`.
-2. Read it. Done when: `VersionReader`, `LanesReader`, `LogReader` and `FeedReader` in `console/src/Heliograph.Console.Core/Store/` read every captured file into `HelioVersion`, `LaneInfo`, `SessionInfo`, `MessageInfo`, `JobStep`, `ReaderTarget` and `Change` records.
+1. Capture real output. Done when: `python3 tools/console_capture.py` seeds a scratch store with a real `helio.exe` and writes the five files into `console/tests/Heliograph.Console.Tests/Captured/`, all or none.
+2. Read it. Done when: `HelioReader.Version`, `Lanes`, `Log` and `Feed` in `console/src/Heliograph.Console.Core/Store/HelioReader.cs` read every captured file into `HelioVersion`, `LaneInfo`, `SessionInfo`, `MessageInfo`, `JobInfo`, `JobStep`, `ReaderTarget` and `Change` records.
+3. Refuse what is wrong. Done when: every required field, taken out of its captured reply one at a time, is refused by its name.
 
-- [ ] Write `tools/console_capture.py` that runs helio with `HELIO_STORE` set to a new scratch folder, sends a request, a handoff, a heads-up, a finding and an answer, takes, lands and finishes a job, refuses one, marks two seen, and saves each JSON output. Done when: the folder holds the four files and the script deletes its store. Cheaper substitute: hand-written JSON, which proves nothing about helio.
-- [ ] Write the records and readers with `System.Text.Json` source generation, failing on a missing required field with its name. Done when: `ReaderTests.Reads_captured_lanes` and `ReaderTests.Reads_captured_log` pass. Cheaper substitute: `dynamic` reads that fail late.
-- [ ] Read `steps`, `seen_by`, `unread_targets`, `taker`, `state`, `silent`, `overdue`, `landed` and `urgency` of every message, and each feed change with its identity. Done when: `ReaderTests.Reads_job_states` finds open, taken, done, refused, the landed commit and a four-step chain, and `ReaderTests.Reads_feed_changes` finds a post, a step and a seen mark by identity. Cheaper substitute: subject and body only.
-- [ ] Refuse a newer version than the console knows (`helio <v> is newer than this console`) as a stale state rather than a crash. Done when: `ReaderTests.Newer_helio_is_reported` passes. Cheaper substitute: none.
+- [ ] Extend `tools/console_capture.py`: without `--refusals` it also makes two folders with a `helio.conf` of one minute's silence, announces two sessions that work on one path, sends a request, a handoff, a heads-up, a finding and an answer, takes, lands and finishes a job, refuses one, leaves one open past its due time and one with a silent taker, marks one seen by two sessions, waits until the minute is over, and saves the reply of `version`, `lanes`, `log --all` and `feed`. Done when: `python3 tools/console_capture.py` exits 0 within two minutes and leaves no folder of its own. Cheaper substitute: hand-written JSON, which proves nothing about helio.
+- [ ] Check in `reads_wrong` of `tools/console_capture.py`, before anything is written, that the replies hold all four job states, the landed commit, all five message kinds, all seven change kinds, an overdue and a silent job and a session on `windows`, and write no file when one is missing. Done when: `tests/test_console_capture.py` finds each of them named when it is taken out of the kept capture, with the old files as they were. Cheaper substitute: a capture that lost a case unseen.
+- [ ] Write the records in `console/src/Heliograph.Console.Core/Store/HelioRecords.cs` and `HelioReader` with `System.Text.Json` source generation, returning `Reading<T>` with the value or the reason. Done when: `HelioReaderTests.Reads_captured_version`, `Reads_captured_lanes` and `Reads_captured_log` pass on values of the capture, among them the sessions, their hosts and counts, `seen_by` with its two sessions, `unread_targets`, `urgency`, `due`, `silent` and `overdue`. Cheaper substitute: `dynamic` reads that fail late.
+- [ ] Give a request and a handoff their `JobInfo` (`state`, `taker`, `closed_by`, `withdrawn`, `session`, `landed`, `steps`) and every other kind none. Done when: `HelioReaderTests.Reads_job_states` finds open, taken, done, refused, the landed commit and a chain of sent, taken, landed and done, and a job without `steps` is refused by that name. Cheaper substitute: subject and body only.
+- [ ] Read each change of the feed with its identity, its time in microseconds and the record of its kind, and the cursor `next`. Done when: `HelioReaderTests.Reads_feed_changes` finds every kind by its identity with its own fields. Cheaper substitute: a change as raw JSON, which fails in a view.
+- [ ] Refuse a reply that is not what the reader knows, with the place in it. Done when: `HelioReaderTests.What_is_missing_is_named` takes each required field out of each captured reply in turn and finds it in the reason, and `HelioReaderTests.What_is_wrong_is_refused` covers null, another kind of value, a field twice, a null in a list, an unknown kind, state, urgency and change, an empty reply, a cut one and one that is a list; a field nobody knows changes nothing. Cheaper substitute: defaults such as 0 unread for what is missing.
+- [ ] Say of a newer helio `helio <v> is newer than this console` in the reason and refuse a version that is no version. Done when: `HelioReaderTests.Newer_helio_is_reported` passes for a newer first, second and third number, `0.0.10` against `0.0.9` among them, and `tests/test_console_capture.py` finds the known version equal to that of `app.json`. Cheaper substitute: none.
+- [ ] Read a store that the real `helio.exe` made in the test. Done when: `HelioReaderTests.Reads_the_real_helio` sends a job through `HelioRunner` and reads `version`, `lanes`, `log --all` and `feed` of that store, so a change of helio's replies fails here and not in the owner's window. Cheaper substitute: the captured files alone, which grow old.
 - [ ] Commit: `console: models read from real helio output`
 
-**Test checkpoint:** `python3 tools/console_build.py --test --filter ReaderTests` exits 0, and `Reads_captured_lanes` fails when `seen_by` is read from the wrong key.
+**Test checkpoint:** `python3 tools/console_build.py --test --filter HelioReaderTests` exits 0 with nothing skipped, and `Reads_captured_log` fails when `seen_by` is read from the wrong key.
 
 ## 9. Fixture data source with a fixed clock
 
