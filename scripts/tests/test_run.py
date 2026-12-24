@@ -320,12 +320,61 @@ class RunTest(unittest.TestCase):
     def end_everything(self):
         for server in (TMUX, ["tmux"]):  # the runs' own server and the private default one a test may start
             subprocess.run([*server, "kill-server"], capture_output=True, timeout=30, creationflags=windowless())
-        for path in (self.child_file, Path(str(self.child_file) + ".detached")):
-            if path.exists():
+        for path in (self.child_file, Path(str(self.child_file) + ".detached")):  # all a system without /proc can name
+            if path.exists() and not Path("/proc/self/environ").exists():
                 try:
                     os.kill(int(path.read_text()), signal.SIGKILL)
                 except (ProcessLookupError, ValueError):
                     pass  # already gone
+        deadline = time.monotonic() + 15
+        while self.end_leftovers() and time.monotonic() < deadline:  # again: one may start a child as it is ended
+            time.sleep(0.05)
+
+    def end_leftovers(self):
+        """SIGKILL every process this test started that still runs, and say how many there were: an agent and its
+        children ignore the SIGHUP of a closed server, and a second start overwrites the file that names the first
+        one's child. All carry this test's own `bin` folder on their PATH."""
+        mine, found = os.fsencode(str(self.bin)), 0
+        for entry in Path("/proc").glob("[0-9]*"):
+            if int(entry.name) == os.getpid():
+                continue
+            try:
+                handle = os.pidfd_open(int(entry.name))  # held before the look, so a reused number is never hit
+            except OSError:
+                continue  # it ended meanwhile
+            try:
+                values = (entry / "environ").read_bytes().split(b"\0")
+                if any(value.startswith(b"PATH=") and mine in value[5:].split(b":") for value in values):
+                    found += 1
+                    kill_pidfd(handle)
+            except OSError:
+                pass  # it ended meanwhile, or belongs to another user
+            finally:
+                os.close(handle)
+        return found
+
+    @unittest.skipUnless(Path("/proc/self/environ").exists(), "needs /proc")
+    def test_a_test_leaves_no_process_behind(self):
+        # 2026-12-24: nine stub agents of finished tests still slept on a machine full of runs.
+        children, agents = [], []
+        for number in (1, 2):  # the second start overwrites the first one's child file
+            agents.append(subprocess.Popen([str(self.bin / "claude")], env=self.env, start_new_session=True,
+                                           stdin=subprocess.DEVNULL, creationflags=windowless()))
+            self.addCleanup(agents[-1].wait, 30)
+            detached, deadline = Path(str(self.child_file) + ".detached"), time.monotonic() + 15
+            while not (detached.exists() and detached.read_text()) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            children += [int(self.child_file.read_text()), int(detached.read_text())]
+            if number == 1:
+                self.child_file.unlink()
+                detached.unlink()
+        self.end_everything()
+        self.assertEqual([agent.wait(30) for agent in agents], [-signal.SIGKILL] * 2)
+        self.assertEqual(self.end_leftovers(), 0)
+        self.assertEqual(len(set(children)), 4)
+        for pid in children:  # its new parent may still have to collect it
+            state = Path(f"/proc/{pid}/stat")
+            self.assertTrue(not state.exists() or state.read_text().rsplit(")", 1)[1].split()[0] == "Z", pid)
 
     def launcher(self, *args, env=None, heartbeat=False):
         # These tests drive one start at a time; the heartbeat's own tests (HeartbeatRunTest) leave it running.

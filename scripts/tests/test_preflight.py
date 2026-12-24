@@ -550,7 +550,7 @@ class ProfileCommandsTest(Fixture):
             {"name": "bad", "command": self.command("import sys; print('broken'); sys.exit(3)"), "timeout_seconds": 30},
             {"name": "quiet", "command": self.command("pass"), "timeout_seconds": 30},
             {"name": "absent", "command": ["/no/such/program", "x"], "timeout_seconds": 30})
-        self.assertEqual(lines[:3], ["PASS check ok: exit 0: all good", "FAIL check bad: exit 3: broken",
+        self.assertEqual(lines[:3], ["PASS check ok: exit 0: all good", "FAIL check bad: exit 3, full output in build/preflight/bad.log: broken",
                                      "PASS check quiet: exit 0: no output"])
         self.assertTrue(lines[3].startswith("FAIL check absent: exit 127: could not start /no/such/program"), lines)
 
@@ -604,6 +604,25 @@ class ProfileCommandsTest(Fixture):
                                    self.root)
         self.assertEqual((code, last), (0, "done"))
         self.assertTrue(wait_gone(int(pid_file.read_text())), "a child left behind outlived its check")
+
+    def test_a_failed_check_keeps_its_whole_output_and_names_the_file(self):
+        # Impossible Screensavers, 2026-12-17: three starts refused with a timing line, and nothing said which test failed.
+        script = "print('FAIL: test_cliff'); print('timing: 3 s'); raise SystemExit(1)"
+        check = {"name": "build all", "command": self.command(script), "timeout_seconds": 30}
+        report = pre.Report(io.StringIO())
+        pre.check_profile_commands(self.root, {"preflight": [check]}, report)
+        said = " ".join(self.lines(report))
+        self.assertIn("FAIL check build all: exit 1, full output in build/preflight/build-all.log: timing: 3 s", said)
+        self.assertIn("FAIL: test_cliff", (self.root / "build/preflight/build-all.log").read_text(encoding="utf-8"))
+
+    def test_the_log_of_a_check_is_bounded_and_never_stops_it(self):
+        check = {"name": "flood", "command": self.command("print('x' * 5000)"), "timeout_seconds": 30}
+        with unittest.mock.patch.object(pre, "LOG_BYTES", 100):
+            self.assertEqual(pre.run_check(check, self.root)[0], 0)
+        self.assertEqual((self.root / "build/preflight/flood.log").stat().st_size, 100)
+        shutil.rmtree(self.root / "build/preflight")
+        (self.root / "build/preflight").write_text("in the way", encoding="utf-8")
+        self.assertEqual(pre.run_check(check, self.root)[0], 0)
 
     def test_output_is_a_bounded_tail_held_in_memory(self):
         flood = "import sys\nfor _ in range(800):\n    sys.stdout.write('x' * 65536)\nsys.stdout.write('\\nlast line')\n"
