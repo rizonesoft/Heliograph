@@ -97,25 +97,35 @@ The console is C# and must build with the Windows .NET 11 SDK while the reposito
 
 ## 2. Console tests run from WSL
 
-Every later section proves itself with `dotnet test`, so the runner must take a filter, run unit and parity tests, and bring results and failure images back to WSL.
+> **Started:** 2026-12-24T10:18Z
+
+Every later section proves itself with the console's own tests, so the tool of §1 must run them on Windows with a filter and bring results and failure images back to WSL.
 
 **Phase:** 6
 **Needs:** dotnet-windows
 **Surface:** no
+**Threat model:** As in §1, which this extends: the same run folder, job object, time limit and clean-up hold for the tests, so concurrent runs share nothing and a hanging test is ended with every process it started. Input origin: besides the sources, the filter that the caller types; it reaches `cmd.exe`, so any character outside letters, digits, space and `._~=!&|()*,+-` is refused before anything starts. Hostile or special filesystem objects: the results and images are read from the run's folder, which only this run's processes write; a link among them is refused as among the sources.
+
+**Corrected 2026-12-24 (measured with SDK 11.0.101 and xunit.v3 4.0.4):** `dotnet test --logger trx` is the way of VSTest, which this SDK refuses for a project on the Microsoft Testing Platform. So `console/global.json` names that platform as the runner, the only test package is `xunit.v3`, and the results come from `--report-xunit-trx`. Measured exit codes of `dotnet test`: 0 all passed, 2 a test failed, 8 no test ran; a filter that matches in one project of two is 0.
+
+- **The run:** after the build of §1, in the same job and under the same limit, `dotnet test --solution Heliograph.Console.sln -c Release --no-build --no-progress --no-ansi --report-xunit-trx --results-directory ..\results [--filter "<expr>"]`; `--parity` names the parity project (`--project`) in place of the solution. The filter is the one of VSTest (`FullyQualifiedName~Name`, with `&`, `|`, `!` and brackets), which the platform reads.
+- **What comes back** beside the program and `build.log`: `test.log`, whole, `results/` with the TRX files, and `parity-out/` when a test wrote into it. The tests learn both folders from the environment: `HELIO_CONSOLE_DESIGN` is the copied `design/`, `HELIO_CONSOLE_PARITY_OUT` the folder for images.
+- **What it prints:** one line for each failed test, at most 20, with its name; then `tests: <n> passed, <n> failed, <n> skipped`, added up from the TRX files; then the folder of the results. Exit codes are those of §1, with 1 for a failed test and for a filter that matches none, and 3 when `dotnet` calls the run a success and a test project wrote no TRX file.
 
 **Build order:**
 
 1. Add the test projects. Done when: `console/tests/Heliograph.Console.Tests` (xUnit v3, net11.0) and `console/tests/Heliograph.Console.Parity` (xUnit v3, net11.0-windows, WPF) build in the solution.
-2. Run them. Done when: `python3 tools/console_build.py --test [--filter <expr>]` runs `dotnet.exe test`, prints the pass and fail counts, and copies the TRX results and the `parity-out` folder to the scratch folder.
+2. Run them. Done when: `bosun run -- python3 tools/console_build.py --test` exits 0 and prints `tests: 3 passed, 0 failed, 0 skipped`.
 
-- [ ] Create `console/tests/Heliograph.Console.Tests/Heliograph.Console.Tests.csproj` referencing Core, with a first `SmokeTests.Core_builds` test. Done when: it passes under `--test`. Cheaper substitute: none.
-- [ ] Create `console/tests/Heliograph.Console.Parity/Heliograph.Console.Parity.csproj` referencing the WPF project, with `StaFact` support through a small `StaTheoryAttribute` helper that runs a test on its own STA thread. Done when: `Parity.SmokeTests.Runs_on_sta` asserts `Thread.CurrentThread.GetApartmentState() == STA`. Cheaper substitute: a WPF test on the pool thread, which throws.
-- [ ] Add `--test`, `--filter` and `--parity` (parity tests only) to `tools/console_build.py`, passing `--logger trx` and `--results-directory`, and copying results back. Done when: a failing test makes the command exit 1 and print its name. Cheaper substitute: printing the whole `dotnet test` log, which floods the terminal.
-- [ ] Name the console's build and test commands in the "This repository" list of `AGENTS.md` (`python3 tools/console_build.py --test` and `--parity`). Done when: the line is there. Cheaper substitute: leaving agents to find the tool.
-- [ ] Set `HELIO_CONSOLE_DESIGN` for the tests to the copied `design/` folder so tests find references without a relative climb. Done when: the parity smoke test reads `design/console/states.json` through it. Cheaper substitute: `../../../..` paths, which break in CI.
+- [ ] Name the runner in `console/global.json` and create `console/tests/Heliograph.Console.Tests/Heliograph.Console.Tests.csproj` with `xunit.v3`, its lock file and a reference to the core, with a first `SmokeTests.Core_builds` that loads the core. Done when: `ConsoleTests.test_the_tests` in `tests/test_console_build.py` finds it passed in the TRX files that came back. Cheaper substitute: none.
+- [ ] Create `console/tests/Heliograph.Console.Parity/Heliograph.Console.Parity.csproj` with `xunit.v3`, its lock file and a reference to the WPF project, and `Sta.Run`, which runs the body of a test on an STA thread of its own and hands on what it throws. Done when: `Parity.SmokeTests.Runs_on_sta` makes a WPF `Button` there and asserts `ApartmentState.STA`, and `ConsoleTests.test_a_failing_test` finds a failure inside `Sta.Run` reported as one. Cheaper substitute: a WPF test on the pool thread, which throws.
+- [ ] Add `--test`, `--parity` and `--filter` to `tools/console_build.py` and the second step to `tools/console_build.ps1`, as stated above. Done when: `ConsoleTests.test_the_tests` compares the printed counts with the TRX files; `test_a_failing_test` breaks `Core_builds` in a copy, gets exit 1 and its name and not the whole log; `test_the_filter` runs one of the tests with `&` and brackets in the filter, gets exit 1 for one that matches none and exit 2, before anything starts, for one with `"` or `%`; `test_parity_alone` runs the parity project only. Cheaper substitute: printing the whole log, which floods the terminal.
+- [ ] End a hanging test like a hanging build. Done when: `ConsoleTests.test_a_hanging_test` puts a test that starts a child and sleeps into a copy, and the tool exits 3 at its limit with neither process left and no run folder. Cheaper substitute: the timeout of the test platform, which leaves the child.
+- [ ] Set `HELIO_CONSOLE_DESIGN` and `HELIO_CONSOLE_PARITY_OUT` for the tests, so that they find references without a relative climb. Done when: `Parity.SmokeTests.Finds_the_design` reads `console/states.json` through the first, and `ConsoleTests.test_images_come_back` gets a file that a test in a copy wrote into the second. Cheaper substitute: `../../../..` paths, which break in CI.
+- [ ] Name the console's build and test commands in the "This repository" list of `AGENTS.md` (`bosun run -- python3 tools/console_build.py --test`, `--parity` and `--filter`). Done when: `ConsoleTests.test_agents_know_the_commands` finds each option of the line in the tool's own `--help`. Cheaper substitute: leaving agents to find the tool.
 - [ ] Commit: `console: unit and parity test projects run from WSL`
 
-**Test checkpoint:** `python3 tools/console_build.py --test` exits 0 with two passing tests, and exits 1 when `SmokeTests.Core_builds` asserts false.
+**Test checkpoint:** `bosun run -- python3 tools/console_build.py --test` exits 0 with three passing tests, and `bosun run -- python3 -m unittest tests.test_console_build` passes, failing when the exit code of `dotnet test` is not read.
 
 ## 3. Console build and tests in CI
 
