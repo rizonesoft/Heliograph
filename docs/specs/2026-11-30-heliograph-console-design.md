@@ -60,7 +60,7 @@ All in the engine, so the console, the installer and any agent read and wire the
 
 ## Build, test and install
 
-The repository lives in WSL. `python3 tools/console_build.py` copies `console/`, `design/` and `brand/` to a build folder on the Windows disk and starts `tools/console_build.ps1` there, which owns `dotnet.exe build` and `dotnet.exe test` (unit and parity) and stops their whole Windows process tree on timeout; the test results and any parity failure images come back to the scratch folder. CI runs the same on its Windows runner. `python3 tools/install.py --console` publishes the console beside the Windows `helio.exe` and adds a Start menu shortcut.
+The repository lives in WSL. `python3 tools/console_build.py` copies `console/`, `design/` and `brand/` to a new folder on the Windows disk for each run (corrected 2026-12-24) and starts `tools/console_build.ps1` there, which owns `dotnet.exe build` and `dotnet.exe test` (unit and parity) and stops their whole Windows process tree on timeout; the test results and any parity failure images come back to the scratch folder. CI runs the same on its Windows runner. `python3 tools/install.py --console` publishes the console beside the Windows `helio.exe` and adds a Start menu shortcut.
 
 The parity tests never show a window, take focus, move the mouse or send a key: they render each page's root element off screen with `RenderTargetBitmap` and invoke controls through UI Automation patterns, as `design/SPEC.md` describes.
 

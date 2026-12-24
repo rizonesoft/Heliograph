@@ -116,11 +116,11 @@ Sections: 13 | Checklist items: 128
 
 ### Phase 6: Console foundation
 
-Sections: 14 | Checklist items: 79
+Sections: 14 | Checklist items: 80
 
 | Status | Reference   | Deliverable                                   | Needs          | Items |
 | ------ | ----------- | --------------------------------------------- | -------------- | ----- |
-| [ ]    | D02 T01 §1  | Console solution built from WSL               | dotnet-windows | 8     |
+| [ ]    | D02 T01 §1  | Console solution built from WSL               | dotnet-windows | 9     |
 | [ ]    | D02 T01 §2  | Console tests run from WSL                    | dotnet-windows | 6     |
 | [ ]    | D02 T01 §3  | Console build and tests in CI                 | dotnet-windows | 4     |
 | [ ]    | D02 T01 §4  | Theme dictionaries generated from the tokens  | dotnet-windows | 5     |
@@ -183,4 +183,4 @@ Sections: 1 | Checklist items: 3
 
 Progress: 64/112 verified sections, 2 ready to run now.
 
-Checklist: 457/669 items completed (includes Commit items).
+Checklist: 457/670 items completed (includes Commit items).
