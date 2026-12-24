@@ -427,6 +427,14 @@ def _tmux_session_id(name: str) -> tuple[str, tuple[str, str] | None, str | None
     return "absent", None, None
 
 
+def _says_session_gone(err: str) -> bool:
+    """Whether tmux says that the session or its whole server ended, in the words of any of its commands:
+    `show-environment` says "no such session" where `kill-session` says "can't find session"."""
+    low = err.lower()
+    return ("permission denied" not in low and "operation not permitted" not in low
+            and any(gone in low for gone in ("can't find session", "no such session", "no server running", "no such file or directory")))
+
+
 def _inspect_session(name: str) -> tuple[str, tuple[str, str] | None, str | None]:
     """Inspect a tmux session by name and read its CONCLAVE_UNATTENDED_ROOT using its immutable session_id.
     Returns ('absent', None, None), ('present', (server_pid, sid), recorded_root_or_none), or ('error', ref, reason)."""
@@ -448,11 +456,9 @@ def _inspect_session(name: str) -> tuple[str, tuple[str, str] | None, str | None
             return "present", ref, None
         return "error", ref, f"unexpected show-environment output: {line!r}"
     err = (shown.stderr or shown.stdout or "").strip()
-    low = err.lower()
-    if "unknown variable" in low:
+    if "unknown variable" in err.lower():
         return "present", ref, None
-    if ("permission denied" not in low and "operation not permitted" not in low
-            and ("can't find session" in low or "no server running" in low or "no such file or directory" in low)):
+    if _says_session_gone(err):
         return "absent", None, None
     return "error", ref, err or f"tmux show-environment exited {shown.returncode}"
 
@@ -470,9 +476,7 @@ def _tmux_guarded_kill(ref: tuple[str, str], name: str, out) -> bool:
     if res.returncode == 0:
         return True
     err = (res.stderr or res.stdout or "").strip()
-    low = err.lower()
-    if ("permission denied" not in low and "operation not permitted" not in low
-            and ("can't find session" in low or "no server running" in low or "no such file or directory" in low)):
+    if _says_session_gone(err):
         return True
     print(f"stop: failed to kill tmux session {name} ({sid}): {err or f'exit {res.returncode}'}", file=out)
     return False
