@@ -77,7 +77,7 @@ class ConsoleTokens(unittest.TestCase):
                 shared[f"Text.{name}.LetterSpacing"] = plain(style["size"] * style["letter_spacing_em"])
             if "case" in style:
                 shared[f"Text.{name}.Case"] = style["case"]
-        shared |= {f"Space.{plain(n)}": plain(n) for n in tokens["space"]}
+        shared |= {f"Space.{n}": str(n) for n in tokens["space"]}
         for group, word in (("radius", "Radius"), ("size", "Size"), ("motion", "Motion")):
             shared |= {f"{word}.{name}": plain(value) for name, value in tokens[group].items() if name != "reduced_motion"}
         for group, values in tokens["color"].items():
@@ -124,7 +124,7 @@ class ConsoleTokens(unittest.TestCase):
         """A number of another form is the same number, and one that differs in its last place is another."""
         console_tokens.write(self.root)
         text = json.dumps(self.tokens, default=float)
-        self.put(text.replace('"space": [2, ', '"space": [2.0, ').replace('"badge": 22', '"badge": 2.2e1'))
+        self.put(text.replace('"badge": 22', '"badge": 2.2e1'))
         self.assertEqual(console_tokens.differences(self.root), [])
         for alpha, said in (("0.7", b"#B3"), ("0.1", b"#1A"), ("0.69999999999999999999", b"#B2"), ("1.0", b"#FF")):  # 0.7 and 0.1 are half ways
             with self.subTest(alpha=alpha):
@@ -188,6 +188,8 @@ class ConsoleTokens(unittest.TestCase):
                 ("a font that is none", change(["type", "body", "font"], "serif"), "type.body.font"),
                 ("a font with markup", change(["font", "ui"], ["Segoe <UI>"]), "font.ui"),
                 ("a name with markup", change(["size", 'a"b'], 1), 'size.a"b'),
+                *((f"a space written {n}", json.dumps(self.tokens, default=float).replace('"space": [2, ', f'"space": [{n}, '), ": space[0] is no whole number") for n in ("2.0", "2e0", "0.5", "-0.0", "1e-5")),
+                ("a space below zero", change(["space"], [-2]), "space[0]"),
                 ("a space twice", change(["space"], [2, 4, 2]), "space[2] is there twice"),
                 ("a key in one theme", change(["color", "dark", "scrim"], None), "scrim is in one theme only"),
                 ("a key shared and in the themes", change(["color", "shared", "scrim"], "#000000"), "scrim is both shared and in a theme"),

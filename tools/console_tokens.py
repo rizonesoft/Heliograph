@@ -61,7 +61,7 @@ def number(path: str, value, least: float = 0, most: float = 10_000) -> str:
     plain = Decimal(value)
     if -plain.as_tuple().exponent > 20:
         raise Refused(f"{path} has more than 20 decimals")
-    said = f"{plain:f}"
+    said = f"{plain:f}" if plain else "0"  # and not -0
     return said.rstrip("0").rstrip(".") if "." in said else said
 
 
@@ -151,7 +151,9 @@ def generate(tokens: dict) -> dict[str, dict[str, str]]:
     if not isinstance(tokens["space"], list) or not tokens["space"]:
         raise Refused("space is no list of numbers")
     for at, value in enumerate(tokens["space"]):
-        double(shared, f"space[{at}]", f"Space.{number(f'space[{at}]', value)}", value)
+        if type(value) is not int:  # it names its own key, and only a whole number has one way to be written
+            raise Refused(f"space[{at}] is no whole number: {value}")
+        double(shared, f"space[{at}]", f"Space.{value}", value)
     for name, value in members("radius", tokens["radius"]):
         put(shared, f"radius.{name}", f"Radius.{name}", f'<CornerRadius x:Key="Radius.{name}">{number(f"radius.{name}", value)}</CornerRadius>')
     for name, value in members("size", tokens["size"]):

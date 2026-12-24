@@ -40,17 +40,6 @@ public sealed class TokenTests
         return Color.FromArgb((byte)Math.Round(alpha * 255, MidpointRounding.AwayFromZero), byte.Parse(parts[0]), byte.Parse(parts[1]), byte.Parse(parts[2]));
     }
 
-    /// <summary>A number in a key: no exponent and no zeros at its end, however the tokens write it.</summary>
-    private static string Plain(JsonElement number) => number.GetDecimal().ToString("0." + new string('#', 28), CultureInfo.InvariantCulture);
-
-    [Theory]
-    [InlineData("2", "2")]
-    [InlineData("2.0", "2")]
-    [InlineData("2.2e1", "22")]
-    [InlineData("0.00001", "0.00001")]
-    [InlineData("0.00000000000000000001", "0.00000000000000000001")]
-    public void A_key_has_a_plain_number(string written, string key) => Assert.Equal(key, Plain(JsonDocument.Parse(written).RootElement));
-
     [Theory]
     [InlineData("0.7", 179)]
     [InlineData("0.1", 26)]
@@ -67,7 +56,7 @@ public sealed class TokenTests
             all.Add($"Brush.{name}", new SolidColorBrush(Read(value)));
         }
         foreach (var one in tokens.GetProperty("size").EnumerateObject()) { all.Add($"Size.{one.Name}", one.Value.GetDouble()); }
-        foreach (var one in tokens.GetProperty("space").EnumerateArray()) { all.Add($"Space.{Plain(one)}", one.GetDouble()); }
+        foreach (var one in tokens.GetProperty("space").EnumerateArray()) { all.Add(string.Create(CultureInfo.InvariantCulture, $"Space.{one.GetInt32()}"), one.GetDouble()); }
         foreach (var one in tokens.GetProperty("radius").EnumerateObject()) { all.Add($"Radius.{one.Name}", new CornerRadius(one.Value.GetDouble())); }
         foreach (var one in tokens.GetProperty("motion").EnumerateObject())
         {
