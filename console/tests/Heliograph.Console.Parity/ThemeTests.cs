@@ -193,14 +193,15 @@ public sealed class ThemeTests : IDisposable
             var (value, wanted) = at % 2 == 0 ? (0, Token("dark", "bg")) : (1, Token("light", "bg"));
             var took = Stopwatch.StartNew();
             key.SetValue("AppsUseLightTheme", value);
-            Color found = default;
-            while (found != wanted && took.Elapsed < TimeSpan.FromSeconds(1))
+            var (found, seen) = (default(Color), TimeSpan.Zero);
+            while (found != wanted && seen < TimeSpan.FromSeconds(5))
             {
-                Sta.Run(() => found = Drawn(panel!));
+                Sta.Run(() => (found, seen) = (Drawn(panel!), took.Elapsed));  // the time at which it was seen, also after a wait for this thread
                 Thread.Sleep(1);
             }
-            Assert.True(found == wanted, "the element is not drawn in the new theme a second after the change");
-            TestContext.Current.TestOutputHelper?.WriteLine($"{took.ElapsedMilliseconds} ms");
+            Assert.Equal(wanted, found);
+            Assert.InRange(seen, TimeSpan.Zero, TimeSpan.FromSeconds(1));
+            TestContext.Current.TestOutputHelper?.WriteLine($"{seen.TotalMilliseconds:F0} ms");
         }
         Sta.Run(() =>
         {
