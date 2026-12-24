@@ -297,10 +297,12 @@ class ConsoleTokens(unittest.TestCase):
             console_tokens.write(self.root)
             self.assertEqual(console_tokens.differences(self.root), [])
         for path, words in ((folder / FILES[2], ["--check"]), (self.root / "design/tokens.json", [])):
-            with self.subTest("a file that may not be read", path=path.name):
-                path.chmod(0)
+            with self.subTest("a file that cannot be read", path=path.name):  # a folder in its place, which no system reads
+                aside = path.rename(self.root / "aside")
+                path.mkdir()
                 code, said = self.run_tool(*words)
-                path.chmod(0o644)
+                path.rmdir()
+                aside.rename(path)
                 self.assertEqual((code, f"{path} cannot be read" in said, said.count("\n")), (3, True, 1), said)
         for name in FILES:
             (folder / name).unlink()
@@ -318,20 +320,29 @@ class ConsoleTokens(unittest.TestCase):
 
         def brush():
             path = folder / FILES[2]
-            path.write_text(re.sub(r'(<SolidColorBrush x:Key="Brush.scrim" Color=")[^"]*', r"\1#FF000000", path.read_text()))
+            path.write_bytes(re.sub(rb'(<SolidColorBrush x:Key="Brush.scrim" Color=")[^"]*', rb"\1#FF000000", path.read_bytes()))
 
         def gone():
             (folder / FILES[1]).unlink()
 
         def more():
             path = folder / FILES[0]
-            path.write_text(path.read_text().replace("</ResourceDictionary>", '  <sys:Double x:Key="Size.mine">1</sys:Double>\n</ResourceDictionary>'))
+            path.write_bytes(path.read_bytes().replace(b"</ResourceDictionary>", b'  <sys:Double x:Key="Size.mine">1</sys:Double>\n</ResourceDictionary>'))
 
         def line():
             path = folder / FILES[0]
-            path.write_text(path.read_text() + "\n")
+            path.write_bytes(path.read_bytes() + b"\n")
 
-        for change, words in ((token, "Size.badge"), (brush, "Brush.scrim"), (gone, f"{FILES[1]} is missing"), (more, "Size.mine"), (line, FILES[0])):
+        def editor():
+            brush()
+            path = folder / FILES[2]
+            path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
+
+        def ends():
+            path = folder / FILES[0]
+            path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
+
+        for change, words in ((token, "Size.badge"), (brush, "Brush.scrim"), (gone, f"{FILES[1]} is missing"), (more, "Size.mine"), (line, FILES[0]), (editor, "Brush.scrim"), (ends, FILES[0])):
             self.put(self.tokens)
             console_tokens.write(self.root)
             change()

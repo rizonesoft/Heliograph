@@ -231,8 +231,8 @@ def differences(root: Path = ROOT) -> list[str]:
             raise OSError(f"{path} cannot be read: {error}") from error
         if there == text(elements):
             continue
-        blocks = {}
-        for block in re.split(r"\n(?=  <[^/])", there.partition(">\n")[2]):
+        blocks = {}  # an editor of Windows can have changed every line end, which is no other value
+        for block in re.split(r"\n(?=  <[^/])", there.replace("\r\n", "\n").partition(">\n")[2]):
             if m := re.search(r'x:Key="([^"]*)"', block):
                 blocks[m[1]] = block.replace("</ResourceDictionary>", "").strip()
         wrong = [key for key in {**elements, **blocks} if elements.get(key) != blocks.get(key)]
