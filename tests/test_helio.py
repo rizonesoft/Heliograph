@@ -19877,11 +19877,14 @@ class Setup(Base):
         path.parent.mkdir(parents=True, exist_ok=True)
         put(path, text)
 
-    def _inv(self, root: Path):
+    def _inv(self, root: Path, temporary=True):
+        """Every name under root with what it holds; temporary=False leaves out the .part file of a write that stands still."""
         out = {}
         if not root.exists():
             return out
         for p in sorted(root.rglob("*")):
+            if not temporary and p.name.endswith(".part"):
+                continue
             rel = str(p.relative_to(root)).replace("\\", "/")
             if p.is_symlink():
                 out[rel] = ("symlink", os.readlink(p))
@@ -20642,7 +20645,7 @@ class Setup(Base):
                 folder = self._old(f"upgrade_{name}")
                 with self._paused_upgrade(folder) as go:
                     change(folder / "helio.conf")
-                    after = {k: v for k, v in self._inv(folder).items() if not k.endswith(".part")}  # its own temporary file, gone at the end
+                    after = self._inv(folder, temporary=False)
                     code, j = go()
                 self.assertEqual((code, j["written"]), (2, []))
                 self.assertIn("helio.conf changed while setup was running; nothing was written to it", j["error"])
@@ -20736,10 +20739,16 @@ class Setup(Base):
                 self.assertEqual(self._status(folder)["status"], "current")
         if ON_WINDOWS:
             folder = self._old("upgrade_held", old.decode())
-            with self._open_in_editor(folder / "helio.conf", 1):  # it can be read, so the move is what fails
-                j = self._upgrade(folder, 3)
-            self.assertEqual((j["written"], j.get("held")), ([], True), j)
-            self.assertEqual((folder / "helio.conf").read_bytes(), old)
+            # open to readers alone it can be read and not replaced, which Windows refuses as it does a permission; open to
+            # nobody it cannot be read, and only that is known to be another program's hold
+            for share, said, held in ((1, "cannot write file", None), (0, "another program", True)):
+                with self.subTest(share=share):
+                    with self._open_in_editor(folder / "helio.conf", share):
+                        j = self._upgrade(folder, 3)
+                    self.assertIn(said, j["error"])
+                    self.assertEqual((j.get("written", []), j.get("held")), ([], held), j)
+                    self.assertEqual((folder / "helio.conf").read_bytes(), old)
+                    self.assertEqual([p.name for p in folder.glob("*.part")], [])
             self.assertEqual(len(self._upgrade(folder)["written"]), 1)
 
     def test_upgrade_leaves_edited_and_references(self):
