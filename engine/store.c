@@ -588,15 +588,17 @@ static bool gap(const store *s, const char *id, unsigned links) {
     return found;
 }
 
-bool store_apply_step_info(const message *m, job *now, char *data, char what_out[16], char by_out[72], char session_out[72], char when_out[24]) {
+bool store_step_note(const char *data, char note[MOST_NOTE + 1]) { return store_kv_field(data, "note", note, MOST_NOTE + 1); }
+
+bool store_apply_step_info(const message *m, job *now, char *data, char what_out[16], char by_out[72], char session_out[72], char when_out[24], char note_out[MOST_NOTE + 1]) {
     static const char *const states[] = {"taken", "released", "done", "refused"};
     static const job_state after[] = {TAKEN, OPEN, DONE, REFUSED};
-    char what[16], by[72], session[72], repo[40] = {0}, end[8], when[24], instead[72] = {0};
+    char what[16], by[72], session[72], repo[40] = {0}, end[8], when[24], instead[72] = {0}, note[MOST_NOTE + 1];
     field_state rs = keep_opt(repo, sizeof repo, data, "repository"), is = keep_opt(instead, sizeof instead, data, "instead-of");
     bool repo_valid = rs == FIELD_MISSING || (rs == FIELD_OK && (!*repo || repo_ok(repo)));
     bool good = keep(what, sizeof what, data, "state") && keep(by, sizeof by, data, "by") && address_ok(by, false)
                 && keep(session, sizeof session, data, "session") && repo_valid && keep(when, sizeof when, data, "time")
-                && read_time(when, &now->when) && keep(end, sizeof end, data, "end") && same(end, "yes")
+                && read_time(when, &now->when) && store_step_note(data, note) && keep(end, sizeof end, data, "end") && same(end, "yes")
                 && (is == FIELD_MISSING || (is == FIELD_OK && *instead && !twice(data, "instead-of") && session_ok(session) && (same(what, "taken") || same(what, "released"))));
     int step = 0;
     while (good && step < 4 && !same(what, states[step])) step++;
@@ -618,6 +620,7 @@ bool store_apply_step_info(const message *m, job *now, char *data, char what_out
     if (by_out) copy_to(by_out, by);
     if (session_out) copy_to(session_out, session);
     if (when_out) copy_to(when_out, when);
+    if (note_out) copy_to(note_out, note);
     return true;
 }
 
@@ -627,7 +630,7 @@ uint64_t job_since(const message *m, const job *now) {
 }
 
 bool store_apply_step(const message *m, job *now, char *data) {
-    return store_apply_step_info(m, now, data, NULL, NULL, NULL, NULL);
+    return store_apply_step_info(m, now, data, NULL, NULL, NULL, NULL, NULL);
 }
 
 /* Replays the chain from the disk, because others write meanwhile. A step counts
@@ -1955,20 +1958,22 @@ typedef struct {
     char time_iso[24];
     char commit[65];
     uint64_t time_us;
+    size_t note, note_length; /* in the notes of its step_vec */
 } job_step;
 
 typedef struct {
     job_step *items;
     size_t count, cap;
+    text notes; /* one behind the other: a job can have 1000 steps, and few have a note */
     bool failed;
 } step_vec;
 
 static void step_vec_free(step_vec *v) {
-    p_free(v->items);
+    p_free(v->items), text_free(&v->notes);
     *v = (step_vec){0};
 }
 
-static bool step_vec_push(step_vec *v, const char *what, const char *lane, const char *session, const char *time_iso, const char *commit) {
+static bool step_vec_push(step_vec *v, const char *what, const char *lane, const char *session, const char *time_iso, const char *commit, const char *note) {
     if (v->count == v->cap) {
         size_t next = v->cap ? v->cap * 2 : 8;
         job_step *grown = p_alloc(next * sizeof *grown);
@@ -1985,11 +1990,14 @@ static bool step_vec_push(step_vec *v, const char *what, const char *lane, const
     copy_to(st->time_iso, nz(time_iso));
     copy_to(st->commit, nz(commit));
     read_time(st->time_iso, &st->time_us);
-    return true;
+    st->note = v->notes.length, st->note_length = len(note);
+    add(&v->notes, note);
+    if (v->notes.failed) v->failed = true;
+    return !v->failed;
 }
 
-static bool collect_arch_step_cb(void *user, const char *what, const char *lane, const char *session, const char *time_iso) {
-    return step_vec_push((step_vec *)user, what, lane, session, time_iso, "");
+static bool collect_arch_step_cb(void *user, const char *what, const char *lane, const char *session, const char *time_iso, const char *note) {
+    return step_vec_push((step_vec *)user, what, lane, session, time_iso, "", note);
 }
 
 static bool step_vec_has_commit(const step_vec *v, const char *commit) {
@@ -2001,7 +2009,7 @@ static bool step_vec_has_commit(const step_vec *v, const char *commit) {
 static bool collect_arch_landed_step_cb(void *user, const char *lane, const char *session, const char *time_iso, const char *commit) {
     step_vec *v = user;
     if (step_vec_has_commit(v, commit)) return true;
-    return step_vec_push(v, "landed", lane, session, time_iso, commit);
+    return step_vec_push(v, "landed", lane, session, time_iso, commit, "");
 }
 
 static void sort_landed_steps(step_vec *v) {
@@ -2019,7 +2027,7 @@ static void sort_landed_steps(step_vec *v) {
     }
 }
 
-static void emit_step_json(json_list *arr, size_t n, const char *what, const char *lane, const char *session, const char *time_iso, const char *commit, text *step_actors) {
+static void emit_step_json(json_list *arr, size_t n, const char *what, const char *lane, const char *session, const char *time_iso, const char *commit, const char *note, size_t note_length, text *step_actors) {
     json_key(arr, NULL);
     json_list o = json_object(arr->out);
     json_put_number(&o, "n", (uint64_t)n);
@@ -2028,6 +2036,7 @@ static void emit_step_json(json_list *arr, size_t n, const char *what, const cha
     json_put_text(&o, "session", nz(session));
     json_put_text(&o, "time", nz(time_iso));
     json_put_text(&o, "commit", nz(commit));
+    json_put_bytes(&o, "note", note, note_length);
     json_object_end(&o);
     if (step_actors && *nz(session)) add(step_actors, nz(lane)), add(step_actors, "\t"), add(step_actors, session), add(step_actors, "\n");
 }
@@ -2058,11 +2067,11 @@ s_result store_job_steps(store *s, const message *m, const job *now, text *out, 
                 break;
             }
             if (r != S_OK) { res = r; break; }
-            char what[16], by[72], session[72], when[24];
-            bool ok = store_apply_step_info(m, &cur, data, what, by, session, when);
+            char what[16], by[72], session[72], when[24], note[MOST_NOTE + 1];
+            bool ok = store_apply_step_info(m, &cur, data, what, by, session, when, note);
             p_free(data);
             if (!ok) { res = say(s, S_DAMAGED, "a step of this job is damaged"); break; }
-            if (!step_vec_push(&chain, what, by, session, when, "")) { res = say(s, S_DAMAGED, "out of memory"); break; }
+            if (!step_vec_push(&chain, what, by, session, when, "", note)) { res = say(s, S_DAMAGED, "out of memory"); break; }
         }
         if (res == S_OK && cur.links == MOST_LINKS) res = live_post(s, m->id);
     }
@@ -2141,20 +2150,20 @@ s_result store_job_steps(store *s, const message *m, const job *now, text *out, 
     }
     json_list arr = json_array(out);
     size_t seq = 0;
-    emit_step_json(&arr, seq++, "sent", m->from, "", m->time, "", step_actors);
+    emit_step_json(&arr, seq++, "sent", m->from, "", m->time, "", "", 0, step_actors);
     for (size_t li = 0; li < landed.count; li++) {
         if (slots[li] == 0) {
             const job_step *ls = &landed.items[li];
-            emit_step_json(&arr, seq++, "landed", ls->lane, ls->session, ls->time_iso, ls->commit, step_actors);
+            emit_step_json(&arr, seq++, "landed", ls->lane, ls->session, ls->time_iso, ls->commit, "", 0, step_actors);
         }
     }
     for (size_t ci = 0; ci < chain.count; ci++) {
         const job_step *cs = &chain.items[ci];
-        emit_step_json(&arr, seq++, cs->what, cs->lane, cs->session, cs->time_iso, "", step_actors);
+        emit_step_json(&arr, seq++, cs->what, cs->lane, cs->session, cs->time_iso, "", chain.notes.data ? chain.notes.data + cs->note : "", cs->note_length, step_actors);
         for (size_t li = 0; li < landed.count; li++) {
             if (slots[li] == ci + 1) {
                 const job_step *ls = &landed.items[li];
-                emit_step_json(&arr, seq++, "landed", ls->lane, ls->session, ls->time_iso, ls->commit, step_actors);
+                emit_step_json(&arr, seq++, "landed", ls->lane, ls->session, ls->time_iso, ls->commit, "", 0, step_actors);
             }
         }
     }

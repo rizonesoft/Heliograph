@@ -2986,6 +2986,7 @@ static int lanes_command(options *o, void (*pause)(void *user, const char *stage
     }
     if (reply.on) {
         json_list *f = fields();
+        json_put_text(f, "store", o->folder);
         json_key(f, "lanes");
         json_list arr = json_array(f->out);
         for (size_t i = 0; i < st.count; i++) {

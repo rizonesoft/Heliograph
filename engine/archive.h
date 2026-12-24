@@ -23,7 +23,7 @@ s_result archive_lane_any_seen(store *s, const char *id, const char *lane, bool 
 /* Visits every validated non-alert archived seen mark event name for id in sorted order. */
 s_result archive_each_seen_mark(const char *folder, const char *id, bool (*each)(void *user, const char *event), void *user, const char **why);
 /* Visits every archived link step of a job in exact link order, validating chain continuity and terminal state. */
-s_result archive_each_step(store *s, const message *m, bool (*each)(void *user, const char *what, const char *lane, const char *session, const char *time_iso), void *user);
+s_result archive_each_step(store *s, const message *m, bool (*each)(void *user, const char *what, const char *lane, const char *session, const char *time_iso, const char *note), void *user);
 
 /* Checks archive/<YYYY-MM>/<id>.landed.<commit>. Returns S_OK (valid), S_NOTHING (missing), or S_DAMAGED. */
 s_result archive_read_landed_one(const char *folder, const char *id, const char *commit);

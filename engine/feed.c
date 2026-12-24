@@ -388,11 +388,11 @@ static bool parse_link_num(const char *s, unsigned *out) {
 static void handle_link(feed_ctx *c, const char *id, unsigned link_n, char *data, size_t length, uint64_t mtime_us, bool from_live) {
     (void)mtime_us;
     if (len(data) != length) { p_free(data); feed_note_damage(c, "a step of this job is damaged"); return; }
-    char what[16], by[72], session[72], when[24], end[8];
+    char what[16], by[72], session[72], when[24], note[MOST_NOTE + 1], end[8];
     uint64_t step_us = 0;
     bool ok = store_kv_field(data, "state", what, sizeof what) && store_kv_field(data, "by", by, sizeof by) && address_ok(by, false)
               && store_kv_field(data, "session", session, sizeof session) && session_ok(session)
-              && store_kv_field(data, "time", when, sizeof when) && read_time(when, &step_us)
+              && store_kv_field(data, "time", when, sizeof when) && read_time(when, &step_us) && store_step_note(data, note)
               && store_kv_field(data, "end", end, sizeof end) && same(end, "yes")
               && (same(what, "taken") || same(what, "released") || same(what, "done") || same(what, "refused"));
     p_free(data);
@@ -408,6 +408,7 @@ static void handle_link(feed_ctx *c, const char *id, unsigned link_n, char *data
         json_put_text(&o, "lane", by);
         json_put_text(&o, "session", session);
         json_put_text(&o, "time", when);
+        json_put_text(&o, "note", note);
         json_object_end(&o);
         if (ident.failed || pay.failed) c->oom = true, c->damaged = true;
         else feed_add(c, event_us, ident.data, "step", pay.data, from_live ? 2 : 1);
@@ -828,8 +829,11 @@ static bool read_archived_link_repo(feed_ctx *c, const char *id, const char *kkk
     p_result rr = p_dir_read(mdir, lnm.data, MOST_FILE, &ldata, &llen);
     text_free(&lnm);
     if (rr == P_OK) {
-        if (len(ldata) == llen) (void)store_kv_field(ldata, "repository", repo_out, repo_room);
+        char note[MOST_NOTE + 1];
+        bool ok = len(ldata) == llen && store_step_note(ldata, note);
+        if (ok) (void)store_kv_field(ldata, "repository", repo_out, repo_room);
         p_free(ldata);
+        if (!ok) { p_dir_close(mdir); feed_note_damage(c, "a step of this job is damaged"); return false; }
     } else if (rr != P_MISSING) {
         p_dir_close(mdir);
         feed_note_damage(c, rr == P_HELD ? FOLDER_HELD : "a step of this job cannot be read");
@@ -977,12 +981,12 @@ static bool read_msg_link_step(feed_ctx *c, const char *id, unsigned k, uint64_t
     text_free(&lp);
     if (rr == P_MISSING) return true;
     if (rr != P_OK) { feed_note_damage(c, rr == P_HELD ? FOLDER_HELD : "a step of this job cannot be read"); return false; }
-    char what[16], by[72], sess[72], when[24], lend[8], repo[40] = {0};
+    char what[16], by[72], sess[72], when[24], lend[8], repo[40] = {0}, note[MOST_NOTE + 1];
     uint64_t step_us = 0;
     bool ok = len(ldata) == llen && store_kv_field(ldata, "state", what, sizeof what)
               && store_kv_field(ldata, "by", by, sizeof by) && address_ok(by, false)
               && store_kv_field(ldata, "session", sess, sizeof sess) && session_ok(sess)
-              && store_kv_field(ldata, "time", when, sizeof when) && read_time(when, &step_us)
+              && store_kv_field(ldata, "time", when, sizeof when) && read_time(when, &step_us) && store_step_note(ldata, note)
               && store_kv_field(ldata, "end", lend, sizeof lend) && same(lend, "yes");
     (void)store_kv_field(ldata, "repository", repo, sizeof repo);
     p_free(ldata);

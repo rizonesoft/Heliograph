@@ -4038,7 +4038,7 @@ static void snap_scan_prefix(const dir_snap *snap, const char *prefix, bool (*ea
 }
 
 s_result archive_each_step(store *s, const message *m,
-                           bool (*each)(void *user, const char *what, const char *lane, const char *session, const char *time_iso),
+                           bool (*each)(void *user, const char *what, const char *lane, const char *session, const char *time_iso, const char *note),
                            void *user) {
     job cur = {.state = OPEN};
     char month[8];
@@ -4090,14 +4090,14 @@ s_result archive_each_step(store *s, const message *m,
             s->why = r == P_HELD ? FOLDER_HELD : "a step of this job cannot be read";
             return S_DAMAGED;
         }
-        char what[16], by[72], session[72], when[24];
-        bool ok = store_apply_step_info(m, &cur, data, what, by, session, when);
+        char what[16], by[72], session[72], when[24], note[MOST_NOTE + 1];
+        bool ok = store_apply_step_info(m, &cur, data, what, by, session, when, note);
         p_free(data);
         if (!ok) {
             s->why = "a step of this job is damaged";
             return S_DAMAGED;
         }
-        if (!each(user, what, by, session, when)) {
+        if (!each(user, what, by, session, when, note)) {
             s->why = "out of memory";
             return S_DAMAGED;
         }

@@ -124,7 +124,9 @@ s_result store_was_seen(store *s, const char *id, actor me, bool alert, unsigned
 s_result store_job(store *s, const message *m, job *out);
 void clean(text *out, const char *in, bool one_line);
 s_result store_parse_post(char *data, size_t length, const char *id, message *out, const char **why);
-bool store_apply_step_info(const message *m, job *now, char *data, char what[16], char by[72], char session[72], char when[24]);
+/* The note of a step's file. False when the line is missing or longer than add_link writes one: then the step is damaged. */
+bool store_step_note(const char *data, char note[MOST_NOTE + 1]);
+bool store_apply_step_info(const message *m, job *now, char *data, char what[16], char by[72], char session[72], char when[24], char note[MOST_NOTE + 1]);
 bool store_apply_step(const message *m, job *now, char *data);
 bool store_kv_field(const char *data, const char *key, char *out, size_t room);
 s_result store_ensure_feed_seeded(store *s);
