@@ -71,10 +71,12 @@ class ConsoleBuild(unittest.TestCase):
         return root
 
     def fake(self, body):
-        """A dotnet that says it is SDK 11 and then runs these lines of PowerShell; $here is the folder of its files."""
+        """A dotnet that says it is SDK 11 and then runs these lines of PowerShell; $here is the folder of its files, and
+        what the tool asked of dotnet stands in HELIO_ASKED."""
+        (self.temp / "core").mkdir(exist_ok=True)
         (self.temp / "fake.ps1").write_text(f"$ErrorActionPreference = 'Stop'\n$here = '{windows(self.temp)}'\n{body}\n")
         path = self.temp / "fake.cmd"
-        path.write_text('@if "%1"=="--version" (echo 11.0.100& exit /b 0)\r\n@powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0fake.ps1"\r\n')
+        path.write_text('@if "%1"=="--version" (echo 11.0.100& exit /b 0)\r\n@set "HELIO_ASKED=%*"\r\n@powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0fake.ps1"\r\n')
         return str(path)
 
     def build(self, root, **more):
@@ -192,10 +194,13 @@ Rename-Item "$here\\part.txt" 'ids.txt'
         root = self.checkout()
         name = Path(CORE).name
         self.build(root, dotnet=self.fake(f"& dotnet.exe build src/{name}/{name}.csproj -c Release --disable-build-servers -p:RestoreLockedMode=true\n"
-                                          f"Copy-Item src/{name}/obj/project.assets.json $here\nSet-Content \"$here\\files.txt\" (Get-ChildItem src/{name}/bin -Recurse -Name)"))
-        frameworks = json.loads((self.temp / "project.assets.json").read_text(encoding="utf-8-sig"))["project"]["frameworks"]
+                                          f"Copy-Item -Recurse src/{name}/bin, src/{name}/obj \"$here\\core\""))
+        frameworks = json.loads((self.temp / "core/obj/project.assets.json").read_text(encoding="utf-8-sig"))["project"]["frameworks"]
         self.assertEqual([list(f["frameworkReferences"]) for f in frameworks.values()], [["Microsoft.NETCore.App"]])
-        self.assertIn(f"{name}.dll", (self.temp / "files.txt").read_text())
+        written = [p for p in (self.temp / "core").rglob("*") if p.is_file()]
+        self.assertLessEqual({f"{name}.dll", f"{name}.pdb", f"{name}.deps.json", "project.assets.json", f"{name}.csproj.nuget.g.props"}, {p.name for p in written})
+        desktop = ("Microsoft.WindowsDesktop", "PresentationFramework", "PresentationCore", "System.Windows.Forms")
+        self.assertEqual([(p.name, n) for p in written for n in desktop if n.encode() in (b := p.read_bytes()) or n.encode("utf-16-le") in b], [])
         project = root / CORE / "Heliograph.Console.Core.csproj"
         project.write_text(project.read_text().replace("<ImplicitUsings>", "<UseWPF>true</UseWPF>\n    <ImplicitUsings>"))
         code, said = self.build(root)
@@ -213,8 +218,10 @@ Rename-Item "$here\\part.txt" 'ids.txt'
         project = root / CORE / "Heliograph.Console.Core.csproj"
         project.write_text(project.read_text().replace("</Project>", '<ItemGroup><PackageReference Include="Newtonsoft.Json" Version="13.0.3" /></ItemGroup></Project>'))
         before = (root / CORE / "packages.lock.json").read_bytes()
-        code, said = self.build(root)
+        dotnet = self.fake(f"cmd /d /c \"dotnet.exe $env:HELIO_ASKED\"\n$code = $LASTEXITCODE\nCopy-Item '{CORE.removeprefix('console/')}/packages.lock.json' $here\nexit $code")
+        code, said = self.build(root, dotnet=dotnet)  # the real build, as the tool asks for it, and then the lock file that it read
         self.assertEqual((code, "NU1004" in said), (1, True), said)
+        self.assertEqual((self.temp / "packages.lock.json").read_bytes(), before)
         self.assertEqual((root / CORE / "packages.lock.json").read_bytes(), before)
 
     def test_many_errors_are_cut_to_twenty_lines(self):
