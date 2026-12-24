@@ -289,6 +289,7 @@ An optional `wiring: <n>` line in `helio.conf` accepts a whole number from 1 to 
 | `engine/` | The store, the jobs, routing and the commands. It calls no system function |
 | `src/` | Windows and Linux, each in one file, and the program's entry |
 | `tests/` | What must stay true, with a racer for both systems |
+| `console/` | The console, a Windows program under construction, built from WSL by `tools/console_build.py` |
 | `mods/` | The [Claude Code mod](mods/heliograph/README.md); nothing else depends on it |
 | `brand/`, `identity/`, `tools/` | The [identity](brand/README.md), the banners and the script that renders them |
 | `todo/`, `docs/` | The work list, the design, and how it is worked on |
