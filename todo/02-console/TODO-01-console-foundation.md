@@ -232,23 +232,34 @@ The console's own state (theme, watched folders, watch flag, selected lane, wind
 
 ## 6. Theme service for Light, Dark and System
 
+> **Started:** 2026-12-24T14:59Z
+
 The theme is applied to the whole window at once, and System follows the Windows app mode while the console runs.
 
 **Phase:** 6
 **Needs:** dotnet-windows
 **Surface:** no
+**Threat model:** Platforms: Windows 10 1809 and later. Input origin: the registry value `AppsUseLightTheme` of this user, which can be missing, of another type or go away while it is watched, and `console.json` through §5. Concurrent writers: Windows changes the value at any moment and tells it on another thread; the owner changes the choice on the window's thread, where every change of the theme is made. Hostile or special filesystem objects: outside, as in §5.
+
+**Corrected 2026-12-24 (read against §5, §11 and §12):**
+
+- **One holder of the settings:** the theme, the placement (§11) and the folders (D02 T03 §1) each change one part of one file that is saved as a whole. `LiveSettings` in the core holds the settings of the running console; `Change` takes a function from the old settings to the new, saves them, keeps them for the running window also when the save is not `Done`, and returns what the store said. So one part never saves an old state of another, and the next change tries again.
+- **Following Windows:** the source watches the registry key itself (`RegNotifyChangeKeyValue`), which Windows signals when the value is set. `SystemEvents` would need a hidden window and could be proved only by changing the owner's own theme; the watch is proved on a key of the test's own. No value, or one that is no number, is light, which is what Windows draws then.
+- **`ThemeMode` of WPF** puts dictionaries of its own into `Application.Resources`, so the service finds its own by reference and never by place, and sets Light or Dark, never System, which would follow Windows a second time.
+- **At start:** `App` makes the settings and the theme before it makes the window, in place of `StartupUri`.
 
 **Build order:**
 
 1. Apply a theme. Done when: `ThemeService.Apply(ThemeChoice)` swaps the generated Light or Dark dictionary into `Application.Resources` and sets WPF's `ThemeMode` to match.
-2. Follow Windows. Done when: with System, a change of `AppsUseLightTheme` (read through `SystemEvents.UserPreferenceChanged` and the registry value) swaps the dictionary within a second.
+2. Follow Windows. Done when: with System, a change of `AppsUseLightTheme` swaps the dictionary within a second.
 
-- [ ] Write `ThemeService` in `console/src/Heliograph.Console/Themes/ThemeService.cs` with `Choice`, `Effective` (Light or Dark) and `Changed`. Done when: `ThemeTests.Apply_dark_swaps_dictionary` (parity project, STA) finds `Brush.bg` equal to `#0A1430`. Cheaper substitute: per-control triggers on a theme flag.
-- [ ] Read the Windows app mode through an `IAppModeSource` with a registry implementation and a fixed one for tests. Done when: `ThemeTests.System_follows_app_mode` flips Effective when the fixed source flips. Cheaper substitute: reading the registry once at start.
-- [ ] Save the choice through `SettingsStore` and apply the saved one at start before the window is drawn. Done when: `ThemeTests.Choice_is_kept` passes. Cheaper substitute: applying after show, which flashes the wrong theme.
+- [ ] Write `LiveSettings` in `console/src/Heliograph.Console.Core/Settings/LiveSettings.cs` with `Current` and `Change`. Done when: `LiveSettingsTests.Parts_do_not_undo_each_other` changes two parts one after the other, one in the middle of the other, and from two threads 50 times each, and a fresh store finds both each time; `LiveSettingsTests.A_failed_save_keeps_the_choice` finds the new value in `Current`, the note returned, and both changes in the file after the next save that works. Cheaper substitute: each part loading and saving the file for itself.
+- [ ] Write `ThemeService` in `console/src/Heliograph.Console/Themes/ThemeService.cs` with `Choice`, `Effective` (Light or Dark), `Apply` and `Changed`, with the shared dictionary put in once and the theme's one replaced. Done when: `ThemeTests.Apply_dark_swaps_dictionary` (parity project, STA, a real `Application`) finds `Brush.bg` equal to `color.dark.bg` of the tokens, an element with a `DynamicResource` drawn in it, one shared and one theme dictionary after ten changes, `ThemeMode` Dark, and `Changed` raised once for each change of `Choice` or `Effective` and not for a choice that is there already. Cheaper substitute: per-control triggers on a theme flag.
+- [ ] Read the Windows app mode through an `IAppModeSource` with a registry implementation, `WindowsAppMode`, and a fixed one for tests. Done when: `ThemeTests.System_follows_app_mode` flips the fixed source from another thread and finds `Effective` and the brush flipped on the window's thread, and with Light or Dark chosen finds them unchanged; `ThemeTests.The_registry_is_followed` uses a key of its own below `HKCU\Software`, removed after it, and sees each of 0, 1, a text, no value and 0 again within a second, no event for a value that stays, none after `Dispose`, and light for a key that is not there. Cheaper substitute: reading the registry once at start.
+- [ ] Save the choice through `LiveSettings` and apply the saved one at start before the window is made. Done when: `ThemeTests.Choice_is_kept` applies Dark, prepares a second start from the same file with a source that says light, and finds Dark in the resources before any window exists; a damaged file starts with System and the note of §5. Cheaper substitute: applying after show, which flashes the wrong theme.
 - [ ] Commit: `console: Light, Dark and System themes`
 
-**Test checkpoint:** `python3 tools/console_build.py --test --filter ThemeTests` exits 0, and `System_follows_app_mode` fails when the change event is not subscribed.
+**Test checkpoint:** `bosun run -- python3 tools/console_build.py --test` exits 0 with `ThemeTests` and `LiveSettingsTests`, and `System_follows_app_mode` fails when the change event is not subscribed.
 
 ## 7. Helio runner with limits and exit mapping
 
