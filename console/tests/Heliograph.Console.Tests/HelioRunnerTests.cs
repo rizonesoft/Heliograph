@@ -64,16 +64,7 @@ public sealed class HelioRunnerTests : IDisposable
 
     private HelioRunner Runner(HelioInstall? install = null, double seconds = 30) => new(install ?? Fake, _log, TimeSpan.FromSeconds(seconds));
 
-    /// <summary>A copy of the real helio beside a helio.store of this test, never the owner's. Skips where there is no helio.</summary>
-    private HelioInstall Real(string storeFile)
-    {
-        var program = Environment.GetEnvironmentVariable("HELIO_CONSOLE_HELIO") is { Length: > 0 } named ? named : HelioInstall.Default.Program;
-        Assert.SkipUnless(File.Exists(program), $"there is no helio at {program}");
-        var copy = Path.Combine(Directory.CreateDirectory(Path.Combine(_folder, "real")).FullName, "helio.exe");
-        File.Copy(program, copy, overwrite: true);
-        File.WriteAllText(Path.Combine(_folder, "real", "helio.store"), storeFile);
-        return new HelioInstall(copy);
-    }
+    private HelioInstall Real(string storeFile) => RealHelio.Beside(storeFile, _folder);
 
     private static JsonElement Json(string reply)
     {

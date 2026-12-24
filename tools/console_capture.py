@@ -2,22 +2,25 @@
 """Captures what the real helio says, for the tests of the console.
 
     python3 tools/console_capture.py --refusals [--helio PATH]   one reply of each way a call can end
+    python3 tools/console_capture.py --reads [--helio PATH]      what the console reads, of a store with every case in it
 
-It works on a store of its own in the Windows folder for temporary files and removes it. The replies go to
-console/tests/Heliograph.Console.Tests/Captured/refusals.json, each with its arguments, exit code and text as helio.exe
-wrote it, only the times and ids of the run in it. PATH is a helio.exe; without it that of the Windows install.
+It works on a store of its own in the Windows folder for temporary files and removes it; --reads waits a minute, since
+only time makes a job overdue and a session silent. The replies go to refusals.json or reads.json in
+console/tests/Heliograph.Console.Tests/Captured, each with its arguments, exit code and text as helio.exe wrote it, only
+the times and ids of the run in it. PATH is a helio.exe; without it that of the Windows install.
 """
 from __future__ import annotations
 
 import argparse
-import json
 import contextlib
+import json
 import os
-import select
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -45,10 +48,10 @@ class Store:
         folder.mkdir()  # wslpath names only what is there
         self.name = windows(folder)
 
-    def run(self, *words: str, body: str = "", store: bool = True) -> dict:
+    def run(self, *words: str, body: str = "", store: bool = True, cwd: str | Path = "/mnt/c") -> dict:
         arguments = [*words, "--json"]
         env = {key: value for key, value in os.environ.items() if key not in ("HELIO_AS", "HELIO_SESSION", "HELIO_STORE")}
-        ran = subprocess.run([str(self.helio), *arguments, *(["--store", self.name] if store else [])], cwd="/mnt/c", env=env,
+        ran = subprocess.run([str(self.helio), *arguments, *(["--store", self.name] if store else [])], cwd=cwd, env=env,
                              input=body.encode(), capture_output=True, timeout=LIMIT)
         return {"arguments": arguments, "exit": ran.returncode, "reply": ran.stdout.decode()}
 
@@ -62,11 +65,16 @@ def quoted(text: str) -> str:
 def holding(command: list[str]):
     """While this command holds a file: from its word `held` to the end of its input."""
     holder = subprocess.Popen(command, cwd="/", stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    late = threading.Timer(LIMIT, holder.kill)  # its end is the end of the line that is waited for
+    late.start()
     try:
-        if not select.select([holder.stdout], [], [], LIMIT)[0] or holder.stdout.readline().strip() != b"held":
+        held = holder.stdout.readline().strip() == b"held"
+        late.cancel()
+        if not held:
             raise SystemExit("console_capture: the message could not be held")
         yield
     finally:
+        late.cancel()
         try:
             holder.communicate(timeout=LIMIT)
         except subprocess.TimeoutExpired:
@@ -117,9 +125,91 @@ def wrong(kept: dict[str, dict]) -> list[str]:
     return found
 
 
+class Side:
+    """A folder whose helio.conf names a lane and falls silent after a minute."""
+
+    def __init__(self, store: Store, lane: str):
+        self.store, self.folder = store, store.folder.parent / lane
+        self.folder.mkdir()
+        (self.folder / "helio.conf").write_text(f"project: demo\nlane: {lane}\nrepository: app\nsilent: 1\n", encoding="utf-8")
+
+    def run(self, session: str, *words: str, body: str = "") -> str:
+        """The id in the reply, when there is one."""
+        ran = self.store.run(*words, "--session", session, body=body, cwd=self.folder)
+        if ran["exit"] != 0:
+            raise SystemExit(f"console_capture: helio {words[0]} ended with {ran['exit']}: {ran['reply']}")
+        return json.loads(ran["reply"]).get("id", "")
+
+
+def reads(store: Store) -> dict[str, dict]:
+    store.run("init")
+    api, web = Side(store, "api"), Side(store, "web")
+    api.run("s1", "hello", "claude")
+    web.run("w1", "hello", "codex")
+    web.run("w2", "hello", "claude")
+    api.run("s1", "working", "src/api")
+    web.run("w1", "working", "src/api/page.c")
+    done, refused, withdrawn = (api.run("s1", "ask", "demo/web", subject, body=f"{subject}, please.\n") for subject in ("Build the page", "Drop the table", "Look again"))
+    released, taken = (api.run("s1", "hand", "demo/web", subject, "--about", "src/web", body="It is yours.\n") for subject in ("The page", "The style"))
+    for job in (done, released, taken):
+        web.run("w1", "take", job)
+    web.run("w1", "landed", done, "0123456789abcdef0123456789abcdef01234567")
+    web.run("w1", "done", done, "it is there")
+    web.run("w2", "refuse", refused, "it holds data")
+    api.run("s1", "withdraw", withdrawn)
+    web.run("w1", "release", released)
+    web.run("w1", "answer", done, "It is built", body="See \"page\" in C:\\web.\n")
+    web.run("w2", "find", "demo/api", "A slow call", "--now", body="It takes 3 s: d\u00e9j\u00e0 vu.\n")
+    note = api.run("s1", "tell", "demo/all", "A break at noon", "--whenever", body="Until one.\n")
+    for session in ("w1", "w2"):
+        web.run(session, "show", note)
+    api.run("s1", "ask", "demo/web", "Within a minute", "--due", "1", body="Now.\n")
+    api.run("s1", "ask", "demo/web", "Only for you", "--for-session", "w1", body="You know it.\n")
+    time.sleep(MINUTE)
+    return {"version": store.run("version", store=False), "lanes": store.run("lanes"), "log": store.run("log", "--all"), "feed": store.run("feed")}
+
+
+MINUTE = 63  # the times of helio are whole seconds
+
+
+def cases(kept: dict[str, dict]) -> dict[str, bool]:
+    """What the replies of the console's reads have to hold, by name, and whether it is there."""
+    said = {name: json.loads(kept[name]["reply"]) for name in ("version", "lanes", "log", "feed")}
+    messages, changes = said["log"]["messages"], said["feed"]["changes"]
+    jobs = [one for one in messages if one["kind"] in ("request", "handoff")]
+    steps = [[step["what"] for step in one["steps"]] for one in jobs]
+    found = {f"{name} ended well": kept[name]["exit"] == 0 and "error" not in said[name] for name in said}
+    found |= {f"a {kind} message": any(one["kind"] == kind for one in messages) for kind in ("request", "handoff", "headsup", "finding", "answer")}
+    found |= {f"a {urgency} message": any(one["urgency"] == urgency for one in messages) for urgency in ("now", "next", "whenever")}
+    found |= {f"a job {state}": any(one["state"] == state and not one["withdrawn"] for one in jobs) for state in ("open", "taken", "done", "refused")}
+    found |= {f"a change {kind}": any(one["kind"] == kind for one in changes) for kind in ("post", "step", "landed", "seen", "silent", "working", "overlap")}
+    return found | {
+        "a version": bool(said["version"]["version"]),
+        "a job withdrawn": any(one["withdrawn"] for one in jobs),
+        "a job released": ["sent", "taken", "released"] in steps,
+        "a landed commit": ["sent", "taken", "landed", "done"] in steps and any(one["landed"] for one in jobs),
+        "an overdue job": any(one["overdue"] for one in jobs),
+        "a silent taker": any(one["silent"] for one in jobs) and any(one["kind"] == "silent" and not one["payload"]["target"] for one in changes),
+        "a silent addressee": any(one["kind"] == "silent" and one["payload"]["target"] for one in changes),
+        "two readers of one message": any(len(one["seen_by"]) == 2 for one in messages),
+        "a reader still to come": any(one["unread_targets"] for one in messages),
+        "a session on windows": any("windows" in one["hosts"] for lane in said["lanes"]["lanes"] for one in lane["sessions"]),
+    }
+
+
+def reads_wrong(kept: dict[str, dict]) -> list[str]:
+    """The cases that the replies do not hold."""
+    try:
+        return [name for name, there in cases(kept).items() if not there]
+    except (AttributeError, KeyError, TypeError, ValueError) as error:
+        return [f"a reply that can be read ({type(error).__name__}: {error})"]
+
+
 def main(arguments: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--refusals", action="store_true", required=True)
+    what = parser.add_mutually_exclusive_group(required=True)
+    what.add_argument("--refusals", action="store_true")
+    what.add_argument("--reads", action="store_true")
     parser.add_argument("--helio", type=Path)
     given = parser.parse_args(arguments)
     helio = (given.helio or windows_folder("LOCALAPPDATA") / "Heliograph" / "helio.exe").resolve()
@@ -128,17 +218,24 @@ def main(arguments: list[str] | None = None) -> int:
         return 2
     scratch = Path(tempfile.mkdtemp(prefix="helio-capture-", dir=windows_folder("TEMP")))
     try:
-        kept = refusals(Store(helio, scratch / "store"))
+        store = Store(helio, scratch / "store")
+        kept = refusals(store) if given.refusals else reads(store)
     finally:
         shutil.rmtree(scratch)
-    if bad := wrong(kept):
-        print(f"console_capture: helio did not end as asked for {', '.join(bad)}; nothing was written", file=sys.stderr)
+    if bad := wrong(kept) if given.refusals else reads_wrong(kept):
+        print(f"console_capture: helio's replies are not as asked for: {', '.join(bad)}; nothing was written", file=sys.stderr)
         return 1
     CAPTURED.mkdir(parents=True, exist_ok=True)
-    target = CAPTURED / "refusals.json"
+    target = CAPTURED / ("refusals.json" if given.refusals else "reads.json")
     fresh = target.with_suffix(".tmp")
-    fresh.write_text(json.dumps(kept, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
-    os.replace(fresh, target)
+    try:
+        fresh.write_text(json.dumps(kept, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
+        os.replace(fresh, target)
+    except OSError as error:
+        print(f"console_capture: {target} stays as it was: {error}", file=sys.stderr)
+        return 1
+    finally:
+        fresh.unlink(missing_ok=True)
     print(f"captured: {target}")
     return 0
 

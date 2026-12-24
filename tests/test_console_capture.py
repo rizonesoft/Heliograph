@@ -1,4 +1,4 @@
-"""D02 T01 §7: a captured reply is the ending that its name says, or the old capture stays."""
+"""D02 T01 §7 and §8: a captured reply is what its name says, or the old capture stays."""
 import copy
 import io
 import json
@@ -22,18 +22,20 @@ class ConsoleCapture(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
         self.kept = json.loads((console_capture.CAPTURED / "refusals.json").read_text(encoding="utf-8"))
+        self.reads = json.loads((console_capture.CAPTURED / "reads.json").read_text(encoding="utf-8"))
         (self.root / "helio.exe").touch()
         (self.root / "temp").mkdir()
 
-    def capture(self, kept):
+    def capture(self, kept, what="refusals"):
         """The tool with these replies in place of helio's: its exit, its words and what stands in the file."""
-        said, target = io.StringIO(), self.root / "captured" / "refusals.json"
+        said, target = io.StringIO(), self.root / "captured" / f"{what}.json"
         target.parent.mkdir(exist_ok=True)
         target.write_text("before", encoding="utf-8")
         with mock.patch.object(console_capture, "CAPTURED", target.parent), mock.patch.object(console_capture, "windows_folder", lambda name: self.root / "temp"), \
-                mock.patch.object(console_capture, "windows", str), mock.patch.object(console_capture, "refusals", kept if callable(kept) else lambda store: kept), \
+                mock.patch.object(console_capture, "windows", str), mock.patch.object(console_capture, what, kept if callable(kept) else lambda store: kept), \
                 redirect_stderr(said), redirect_stdout(said):
-            code = console_capture.main(["--refusals", "--helio", str(self.root / "helio.exe")])
+            code = console_capture.main([f"--{what}", "--helio", str(self.root / "helio.exe")])
+        self.assertEqual([target], list(target.parent.iterdir()), "a file of the capture is left")
         return code, said.getvalue(), target.read_text(encoding="utf-8")
 
     def tearDown(self):
@@ -62,7 +64,69 @@ class ConsoleCapture(unittest.TestCase):
             with self.subTest(at=at, name=name):
                 code, said, file = self.capture(kept)
                 self.assertEqual((1, "before"), (code, file))
-                self.assertIn(f"as asked for {name}; nothing was written", said)
+                self.assertIn(f"as asked for: {name}; nothing was written", said)
+
+    def test_the_kept_reads_hold_every_case(self):
+        code, _, file = self.capture(self.reads, "reads")
+        self.assertEqual((0, self.reads), (code, json.loads(file)))
+
+    def test_a_case_that_is_gone_is_named_and_leaves_the_old_file(self):
+        def without(name, change):
+            kept = copy.deepcopy(self.reads)
+            new = json.loads(kept[name]["reply"])
+            change(new)
+            kept[name]["reply"] = json.dumps(new)
+            return kept
+
+        def messages(gone):
+            return without("log", lambda log: log.update(messages=[one for one in log["messages"] if not gone(one)]))
+
+        def changes(gone):
+            return without("feed", lambda feed: feed.update(changes=[one for one in feed["changes"] if not gone(one)]))
+
+        def each(change):
+            return without("log", lambda log: [change(one) for one in log["messages"]])
+
+        def steps(one):
+            return [step["what"] for step in one.get("steps", [])]
+
+        gone = {f"a {kind} message": messages(lambda one, kind=kind: one["kind"] == kind) for kind in ("request", "handoff", "headsup", "finding", "answer")}
+        gone |= {f"a {urgency} message": messages(lambda one, urgency=urgency: one["urgency"] == urgency) for urgency in ("now", "next", "whenever")}
+        gone |= {f"a job {state}": messages(lambda one, state=state: one.get("state") == state and not one["withdrawn"]) for state in ("open", "taken", "done", "refused")}
+        gone |= {f"a change {kind}": changes(lambda one, kind=kind: one["kind"] == kind) for kind in ("post", "step", "landed", "seen", "silent", "working", "overlap")}
+        gone |= {f"{name} ended well": {**self.reads, name: {**self.reads[name], "exit": 3}} for name in self.reads}
+        gone |= {
+            "a version": without("version", lambda one: one.update(version="")),
+            "a job withdrawn": messages(lambda one: one.get("withdrawn")),
+            "a job released": messages(lambda one: "released" in steps(one)),
+            "a landed commit": messages(lambda one: "landed" in steps(one)),
+            "an overdue job": messages(lambda one: one["overdue"]),
+            "a silent taker": messages(lambda one: one["silent"]),
+            "a silent addressee": changes(lambda one: one["kind"] == "silent" and one["payload"]["target"]),
+            "two readers of one message": each(lambda one: one.update(seen_by=one["seen_by"][:1])),
+            "a reader still to come": each(lambda one: one.update(unread_targets=[])),
+            "a session on windows": without("lanes", lambda one: [session.update(hosts=["linux"]) for lane in one["lanes"] for session in lane["sessions"]]),
+        }
+        self.assertEqual(set(console_capture.cases(self.reads)), set(gone))
+        for name, kept in gone.items():
+            with self.subTest(case=name):
+                code, said, file = self.capture(kept, "reads")
+                self.assertEqual((1, "before"), (code, file))
+                self.assertIn(name, said)
+        for name in self.reads:
+            with self.subTest(error=name):
+                code, said, file = self.capture(without(name, lambda one: one.update(error="late")), "reads")
+                self.assertEqual((1, "before"), (code, file))
+                self.assertIn(f"{name} ended well", said)
+        for kept in ({}, {**self.reads, "log": {**self.reads["log"], "reply": "{"}}, {**self.reads, "log": {**self.reads["log"], "reply": "[]"}}):
+            self.assertEqual((1, "before"), self.capture(kept, "reads")[::2])
+
+    def test_a_move_that_fails_leaves_the_old_file(self):
+        with mock.patch.object(console_capture.os, "replace", side_effect=OSError("the file is held")):
+            code, said, file = self.capture(self.reads, "reads")
+        self.assertEqual((1, "before"), (code, file))
+        self.assertIn("reads.json stays as it was: the file is held", said)
+        self.assertEqual(0, self.capture(self.reads, "reads")[0])
 
     def test_the_holder_is_waited_for_and_ended(self):
         for body, limit in (("time.sleep(30)", 0.5), ("print('other')", 5)):
@@ -87,7 +151,12 @@ class ConsoleCapture(unittest.TestCase):
             self.capture(breaks)
 
 
-class ConsoleRunner(unittest.TestCase):
+class ConsoleAndProgram(unittest.TestCase):
+    def test_the_console_knows_this_version(self):
+        """A raise of the version is a look at the readers: what helio prints may have changed with it."""
+        reader = (ROOT / "console/src/Heliograph.Console.Core/Store/HelioReader.cs").read_text(encoding="utf-8")
+        self.assertEqual(json.loads((ROOT / "app.json").read_text(encoding="utf-8"))["version"], re.search(r'string Known = "([^"]*)"', reader)[1])
+
     def test_every_variable_that_names_a_caller_or_a_store_is_cleared(self):
         """helio takes the session of an agent from its environment, and an agent can start the console."""
         engine = "".join(file.read_text(encoding="utf-8") for file in sorted((ROOT / "engine").glob("*.c")))
