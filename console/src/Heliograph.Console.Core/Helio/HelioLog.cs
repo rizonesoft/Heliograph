@@ -33,7 +33,7 @@ public sealed class HelioLog(string path, int most = 1 << 20)
 
     private void Call(string ending, IEnumerable<string> arguments, TimeSpan took, string? reason)
     {
-        var line = Line(string.Create(CultureInfo.InvariantCulture, $"helio {ending} {took.TotalMilliseconds:F0} ms {Cut(string.Join(' ', arguments.Select(Quoted)))}"), reason);
+        var line = Line(string.Create(CultureInfo.InvariantCulture, $"helio {ending} {took.TotalMilliseconds:F0} ms {Words(arguments)}"), reason);
         lock (_ring)
         {
             _last.Enqueue(line);
@@ -46,16 +46,39 @@ public sealed class HelioLog(string path, int most = 1 << 20)
     public void Settings(string when, SettingsNote? note)
     {
         if (note is null or { State: SettingsState.Fine }) { return; }
-        Write(Line($"settings at the {when} {note.State} {Quoted(note.Path)}", note.Reason));
+        Write(Line($"settings at the {when} {note.State} {Quoted(note.Path, MostOfWords)}", note.Reason));
     }
 
     private static string Line(string what, string? reason) =>
-        $"{DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture)} {what}{(reason is null ? "" : $" because {Quoted(Cut(reason, MostOfReason))}")}";
+        $"{DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture)} {what}{(reason is null ? "" : $" because {Quoted(reason, MostOfReason)}")}";
 
-    private static string Cut(string text, int most = MostOfWords) => text.Length > most ? text[..most] : text;
+    private static string Words(IEnumerable<string> arguments)
+    {
+        var said = new StringBuilder();
+        foreach (var word in arguments)
+        {
+            if (said.Length >= MostOfWords) { return said.Append(" ...").ToString(); }
+            said.Append(said.Length > 0 ? " " : "").Append(Quoted(word, MostOfWords - said.Length));
+        }
+        return said.ToString();
+    }
 
-    // As JSON, so that a line stays one line whatever a subject or a path holds.
-    private static string Quoted(string word) => JsonSerializer.Serialize(Cut(word));
+    // As JSON, so that a line stays one line whatever a subject or a path holds. One that is longer than that, as it is
+    // written, ends at a whole letter, and three dots after its quote say so.
+    private static string Quoted(string word, int most)
+    {
+        var kept = word.Length > most ? word[..most] : word;
+        var whole = JsonSerializer.Serialize(kept);
+        if (kept.Length == word.Length && whole.Length <= most + 2) { return whole; }
+        var text = new StringBuilder();
+        foreach (var letter in kept.EnumerateRunes())
+        {
+            var next = JsonSerializer.Serialize(letter.ToString())[1..^1];
+            if (text.Length + next.Length > most) { break; }
+            text.Append(next);
+        }
+        return $"\"{text}\"...";
+    }
 
     private void Write(string line)
     {

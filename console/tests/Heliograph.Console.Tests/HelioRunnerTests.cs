@@ -4,6 +4,7 @@ using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Heliograph.Console.Core.Helio;
 using Heliograph.Console.Core.Settings;
 using Xunit;
@@ -399,14 +400,17 @@ public sealed class HelioRunnerTests : IDisposable
         Assert.Equal(HelioState.Failed, refused.State);
         Assert.StartsWith($"{Fake.Program} did not start: ", refused.Reason, StringComparison.Ordinal);
         log.Call([.. Enumerable.Repeat(new string('\u00e9', 100_000), 3)], new(HelioState.Refused, "", new string('\u00e9', 100_000), 2), TimeSpan.Zero);
+        log.Call([new string('a', 3990) + "\U0001F600 and more"], new(HelioState.Ok, "", null, 0), TimeSpan.Zero);  // the limit lies within the letter
         log.Settings("start", new(SettingsState.Damaged, new string('\u00e9', 100_000), "why"));
         var files = Directory.GetFiles(_folder, "console.log*").Order().ToList();
         Assert.All(files, file => Assert.InRange(new FileInfo(file).Length, 1, limit));
         var lines = files.OrderDescending().SelectMany(Lines).ToList();
-        Assert.Equal(3, lines.Count);
-        Assert.Matches("""Z helio Failed exit none \d+ ms "tell" "p/a" "--json" "--" "a{3900,4000} because ".* did not start: """, lines[0]);
-        Assert.Matches("""Z helio Refused exit 2 0 ms "(\\u00E9)+.* because "(\\u00E9){1000}"$""", lines[1]);
-        Assert.Matches("""Z settings at the start Damaged "(\\u00E9){4000}" because "why"$""", lines[2]);
+        Assert.Equal(4, lines.Count);
+        Assert.Matches("""Z helio Failed exit none \d+ ms "tell" "p/a" "--json" "--" "a{3900,4000}"\.\.\. because ".* did not start: """, lines[0]);
+        Assert.Matches("""Z helio Refused exit 2 0 ms "(\\u00E9){666}"\.\.\. \.\.\. because "(\\u00E9){166}"\.\.\.$""", lines[1]);
+        Assert.Matches("""Z helio Ok exit 0 0 ms "a{3990}"\.\.\.$""", lines[2]);
+        Assert.Matches("""Z settings at the start Damaged "(\\u00E9){666}"\.\.\. because "why"$""", lines[3]);
+        Assert.All(lines, line => Assert.DoesNotMatch("""["\\]""", Regex.Replace(line, """"("(?:[^"\\]|\\u[0-9A-F]{4}|\\[^u])*")"""", "")));  // every quote is closed and every escape whole
     }
 
     [Fact]
