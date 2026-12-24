@@ -20753,6 +20753,8 @@ class Setup(Base):
                 self._put(folder / "helio.conf", old.decode())
                 r = run_group([str(RACER), switch, "setup", "--upgrade", str(folder)], timeout=30)
                 self.assertEqual((r.returncode, b"written: helio.conf (upgraded, +1/-0)" in r.stdout, b"nothing to upgrade" in r.stdout), (3, left == new, False), r.stdout + r.stderr)
+                self.assertIn(said, r.stderr.decode())
+                self.assertEqual((folder / "helio.conf").read_bytes(), left)
                 self.assertEqual(len(self._upgrade(folder)["written"]), int(left == old))
                 self.assertEqual(self._status(folder)["status"], "current")
         if ON_WINDOWS:
