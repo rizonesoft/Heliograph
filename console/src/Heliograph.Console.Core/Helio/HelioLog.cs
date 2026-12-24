@@ -17,30 +17,29 @@ public sealed class HelioLog(string path, int most = 1 << 20)
     private const int MostOfReason = 1000;
     private static readonly TimeSpan Patience = TimeSpan.FromMilliseconds(50);
 
-    private readonly Lock _turn = new();
+    private readonly Lock _ring = new(), _file = new();
     private readonly Queue<string> _last = new();
 
     /// <summary>The last calls, the oldest first.</summary>
-    public IReadOnlyList<string> Last { get { lock (_turn) { return [.. _last]; } } }
+    public IReadOnlyList<string> Last { get { lock (_ring) { return [.. _last]; } } }
 
     public void Call(IEnumerable<string> arguments, HelioResult result, TimeSpan took)
     {
         var exit = result.Exit?.ToString(CultureInfo.InvariantCulture) ?? "none";
         var line = Line(string.Create(CultureInfo.InvariantCulture, $"helio {result.State} exit {exit} {took.TotalMilliseconds:F0} ms {string.Join(' ', arguments.Select(Quoted))}"), result.Reason);
-        lock (_turn)
+        lock (_ring)
         {
             _last.Enqueue(line);
             if (_last.Count > Kept) { _last.Dequeue(); }
-            Write(line);
         }
+        Write(line);
     }
 
     /// <summary>Writes what became of the settings at the start, a save or the end, and nothing when that is fine.</summary>
     public void Settings(string when, SettingsNote? note)
     {
         if (note is null or { State: SettingsState.Fine }) { return; }
-        var line = Line($"settings at the {when} {note.State} {Quoted(note.Path)}", note.Reason);
-        lock (_turn) { Write(line); }
+        Write(Line($"settings at the {when} {note.State} {Quoted(note.Path)}", note.Reason));
     }
 
     private static string Line(string what, string? reason) =>
@@ -51,7 +50,14 @@ public sealed class HelioLog(string path, int most = 1 << 20)
 
     private void Write(string line)
     {
-        var (bytes, waited) = (Encoding.UTF8.GetBytes(line + "\n"), Stopwatch.StartNew());
+        var waited = Stopwatch.StartNew();
+        if (!_file.TryEnter(Patience)) { return; }  // the wait for the others of this console counts too
+        try { Write(Encoding.UTF8.GetBytes(line + "\n"), waited); }
+        finally { _file.Exit(); }
+    }
+
+    private void Write(byte[] bytes, Stopwatch waited)
+    {
         while (true)
         {
             try

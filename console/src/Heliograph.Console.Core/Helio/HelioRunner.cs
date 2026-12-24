@@ -15,7 +15,12 @@ public sealed class HelioRunner(HelioInstall install, HelioLog log, TimeSpan? li
     private const string HeldReason = "a store folder is held by another program; try again";
     private const int MostOfComplaint = 1 << 16;
     private const int NoFile = 2, NoFolder = 3;  // the words of Windows for a program that is not there
-    private static readonly string[] OfASession = ["HELIO_AS", "HELIO_SESSION", "HELIO_STORE", "HELIO_DEFAULT_STORE", "HELIO_DEFAULT_STORE_HEX"];
+    // The last three name an agent's session, which helio takes for the caller's: an agent can start the console.
+    private static readonly string[] OfASession =
+    [
+        "HELIO_AS", "HELIO_SESSION", "HELIO_STORE", "HELIO_DEFAULT_STORE", "HELIO_DEFAULT_STORE_HEX",
+        "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDE_CODE_SESSION_ID",
+    ];
 
     private readonly TimeSpan _limit = limit ?? TimeSpan.FromSeconds(10);
 
@@ -52,14 +57,19 @@ public sealed class HelioRunner(HelioInstall install, HelioLog log, TimeSpan? li
         };
         foreach (var name in OfASession) { start.Environment.Remove(name); }
 
-        using var over = CancellationTokenSource.CreateLinkedTokenSource(stop);
-        over.CancelAfter(_limit);
-        var starting = Task.Run(() => Start(start)!, CancellationToken.None);
+        using var late = new CancellationTokenSource(_limit);
+        using var both = CancellationTokenSource.CreateLinkedTokenSource(stop, late.Token);
+        var over = both.Token;
+        var starting = Task.Run(() =>
+        {
+            over.ThrowIfCancellationRequested();  // ending a program does not undo what it did
+            return Start(start)!;
+        }, over);
         Process process;
-        try { process = await starting.WaitAsync(over.Token).ConfigureAwait(false); }
+        try { process = await starting.WaitAsync(over).ConfigureAwait(false); }
         catch (OperationCanceledException)  // Windows can hold a start, as for a file that it wants to ask the owner about
         {
-            _ = starting.ContinueWith(late => { using (late.Result) { End(late.Result); } }, CancellationToken.None, TaskContinuationOptions.OnlyOnRanToCompletion, TaskScheduler.Default);
+            _ = starting.ContinueWith(started => { using (started.Result) { End(started.Result); } }, CancellationToken.None, TaskContinuationOptions.OnlyOnRanToCompletion, TaskScheduler.Default);
             stop.ThrowIfCancellationRequested();
             return OutOfTime();
         }
@@ -72,9 +82,9 @@ public sealed class HelioRunner(HelioInstall install, HelioLog log, TimeSpan? li
             try
             {
                 // All at once: a program that writes before it has read would wait for ever for one that does them in turn.
-                var said = Read(process, process.StandardOutput, MostOfReply, endsIt: true, over.Token);
-                var complained = Read(process, process.StandardError, MostOfComplaint, endsIt: false, over.Token);
-                await Task.WhenAll(said, complained, Tell(process, body, over.Token), process.WaitForExitAsync(over.Token)).WaitAsync(over.Token).ConfigureAwait(false);
+                var said = Read(process, process.StandardOutput, MostOfReply, endsIt: true, over);
+                var complained = Read(process, process.StandardError, MostOfComplaint, endsIt: false, over);
+                await Task.WhenAll(said, complained, Tell(process, body, over), process.WaitForExitAsync(over)).WaitAsync(over).ConfigureAwait(false);
                 return await said.ConfigureAwait(false) is { } reply
                     ? Judge(process.ExitCode, reply, (await complained.ConfigureAwait(false))!)
                     : new(HelioState.Failed, "", string.Create(CultureInfo.InvariantCulture, $"helio's reply is longer than {MostOfReply} characters"), null);

@@ -32,7 +32,7 @@
       "--json"
     ],
     "exit": 3,
-    "reply": "{\"lanes\":[{\"lane\":\"demo/api\",\"sessions\":[{\"session\":\"\",\"agent\":\"\",\"hosts\":[\"windows\"],\"repository\":\"\",\"live\":true,\"last\":\"2026-12-24T16:58:24Z\"}],\"unread\":0,\"now\":0,\"open\":0,\"silent\":0,\"overdue\":0},{\"lane\":\"demo/web\",\"sessions\":[{\"session\":\"\",\"agent\":\"\",\"hosts\":[\"windows\"],\"repository\":\"\",\"live\":true,\"last\":\"2026-12-24T16:58:24Z\"}],\"unread\":0,\"now\":0,\"open\":0,\"silent\":0,\"overdue\":0}],\"held\":true,\"error\":\"a store folder is held by another program; try again\",\"code\":3,\"problems\":[\"the message cannot be read\"]}\n"
+    "reply": "{\"lanes\":[{\"lane\":\"demo/api\",\"sessions\":[{\"session\":\"\",\"agent\":\"\",\"hosts\":[\"windows\"],\"repository\":\"\",\"live\":true,\"last\":\"2026-12-24T17:23:13Z\"}],\"unread\":0,\"now\":0,\"open\":0,\"silent\":0,\"overdue\":0},{\"lane\":\"demo/web\",\"sessions\":[{\"session\":\"\",\"agent\":\"\",\"hosts\":[\"windows\"],\"repository\":\"\",\"live\":true,\"last\":\"2026-12-24T17:23:12Z\"}],\"unread\":0,\"now\":0,\"open\":0,\"silent\":0,\"overdue\":0}],\"held\":true,\"error\":\"a store folder is held by another program; try again\",\"code\":3,\"problems\":[\"the message cannot be read\"]}\n"
   },
   "damaged": {
     "arguments": [
@@ -40,6 +40,6 @@
       "--json"
     ],
     "exit": 3,
-    "reply": "{\"lanes\":[{\"lane\":\"demo/api\",\"sessions\":[{\"session\":\"\",\"agent\":\"\",\"hosts\":[\"windows\"],\"repository\":\"\",\"live\":true,\"last\":\"2026-12-24T16:58:24Z\"}],\"unread\":0,\"now\":0,\"open\":0,\"silent\":0,\"overdue\":0},{\"lane\":\"demo/web\",\"sessions\":[{\"session\":\"\",\"agent\":\"\",\"hosts\":[\"windows\"],\"repository\":\"\",\"live\":true,\"last\":\"2026-12-24T16:58:24Z\"}],\"unread\":0,\"now\":0,\"open\":0,\"silent\":0,\"overdue\":0}],\"damaged\":true,\"error\":\"the message has no body\",\"code\":3}\n"
+    "reply": "{\"lanes\":[{\"lane\":\"demo/api\",\"sessions\":[{\"session\":\"\",\"agent\":\"\",\"hosts\":[\"windows\"],\"repository\":\"\",\"live\":true,\"last\":\"2026-12-24T17:23:13Z\"}],\"unread\":0,\"now\":0,\"open\":0,\"silent\":0,\"overdue\":0},{\"lane\":\"demo/web\",\"sessions\":[{\"session\":\"\",\"agent\":\"\",\"hosts\":[\"windows\"],\"repository\":\"\",\"live\":true,\"last\":\"2026-12-24T17:23:12Z\"}],\"unread\":0,\"now\":0,\"open\":0,\"silent\":0,\"overdue\":0}],\"damaged\":true,\"error\":\"the message has no body\",\"code\":3}\n"
   }
 }

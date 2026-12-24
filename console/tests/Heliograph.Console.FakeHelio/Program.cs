@@ -42,7 +42,7 @@ switch (args.FirstOrDefault())
         using (var input = Console.OpenStandardInput())
         using (var body = new StreamReader(input, new UTF8Encoding(false, throwOnInvalidBytes: true)))
         {
-            var variables = Environment.GetEnvironmentVariables().Cast<DictionaryEntry>().Select(one => (string)one.Key).Where(name => name.StartsWith("HELIO_", StringComparison.Ordinal));
+            var variables = Environment.GetEnvironmentVariables().Cast<DictionaryEntry>().Select(one => (string)one.Key);
             Say(output, JsonSerializer.Serialize(new { args, body = body.ReadToEnd(), folder = Environment.CurrentDirectory, variables }));
         }
         return 0;

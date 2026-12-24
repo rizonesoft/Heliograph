@@ -18,18 +18,35 @@ public sealed class HelioRunnerTests : IDisposable
     private readonly string _folder = Directory.CreateTempSubdirectory("helio console runner ").FullName;
     private readonly HelioLog _log;
 
-    static HelioRunnerTests()
+    // What a session, and a person, can have set where the console starts. No name of a real store or lane.
+    private static readonly string[] OfASession =
+    [
+        "HELIO_AS", "HELIO_SESSION", "HELIO_STORE", "HELIO_DEFAULT_STORE", "HELIO_DEFAULT_STORE_HEX",
+        "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDE_CODE_SESSION_ID",
+    ];
+
+    private readonly Dictionary<string, string?> _before = [];
+
+    public HelioRunnerTests()
     {
-        // What a session, and a person, can have set where the console starts. No name of a real store or lane.
-        foreach (var name in new[] { "HELIO_AS", "HELIO_SESSION", "HELIO_STORE", "HELIO_DEFAULT_STORE", "HELIO_DEFAULT_STORE_HEX" }) { Environment.SetEnvironmentVariable(name, "wrong/lane"); }
-        Environment.SetEnvironmentVariable("HELIO_CACHE", "off");
+        _log = new HelioLog(LogFile);
+        foreach (var name in OfASession) { Set(name, "wrong/lane"); }
+        Set("HELIO_CACHE", "off");
     }
 
-    public HelioRunnerTests() => _log = new HelioLog(LogFile);
+    private void Set(string name, string value)
+    {
+        _before[name] = Environment.GetEnvironmentVariable(name);
+        Environment.SetEnvironmentVariable(name, value);
+    }
 
     private string LogFile => Path.Combine(_folder, "console.log");
 
-    public void Dispose() => Directory.Delete(_folder, recursive: true);
+    public void Dispose()
+    {
+        foreach (var (name, value) in _before) { Environment.SetEnvironmentVariable(name, value); }
+        Directory.Delete(_folder, recursive: true);
+    }
 
     private static CancellationToken Stop => TestContext.Current.CancellationToken;
 
@@ -80,7 +97,9 @@ public sealed class HelioRunnerTests : IDisposable
             Assert.Equal(["tell", "p/a", "--json", "--as", "p/b", "--session", "s 1", "--", text], Words(found.GetProperty("args")));
             Assert.Equal(body, found.GetProperty("body").GetString());
             Assert.Equal(Environment.SystemDirectory, found.GetProperty("folder").GetString(), ignoreCase: true);
-            Assert.Equal(["HELIO_CACHE"], Words(found.GetProperty("variables")).Except(["HELIO_CONSOLE_HELIO", "HELIO_CONSOLE_DESIGN", "HELIO_CONSOLE_PARITY_OUT"]));
+            var variables = Words(found.GetProperty("variables"));
+            Assert.Empty(variables.Intersect(OfASession, StringComparer.OrdinalIgnoreCase));
+            Assert.Contains("HELIO_CACHE", variables);
         }
     }
 
@@ -93,6 +112,8 @@ public sealed class HelioRunnerTests : IDisposable
         Assert.Equal((HelioState.Ok, null), (sent.State, sent.Reason));
         var message = Json((await runner.Run(new HelioCall("inbox") { Lane = "demo/web" }, Stop)).Reply).GetProperty("messages")[0];
         Assert.Equal(("--store x", "demo/api"), (message.GetProperty("subject").GetString(), message.GetProperty("from").GetString()));
+        var lanes = Json((await runner.Run(new("lanes"), Stop)).Reply).GetProperty("lanes").EnumerateArray();
+        Assert.All(lanes.SelectMany(lane => lane.GetProperty("sessions").EnumerateArray()), session => Assert.Equal("", session.GetProperty("session").GetString()));
     }
 
     [Fact]
@@ -164,9 +185,8 @@ public sealed class HelioRunnerTests : IDisposable
         return [.. File.ReadAllText(file).Split(' ').Select(int.Parse)];
     }
 
-    private static async Task Ends(int[] processes)
+    private static async Task Ends(params int[] processes)
     {
-        Assert.Equal(2, processes.Length);
         for (var waited = Stopwatch.StartNew(); !processes.All(Gone); await Task.Delay(20, Stop)) { Assert.True(waited.Elapsed.TotalSeconds < 5, "a process of the call is still there"); }
     }
 
@@ -178,7 +198,9 @@ public sealed class HelioRunnerTests : IDisposable
         var result = await Runner(seconds: 4).Run(new("hang", file), Stop);
         Assert.Equal((HelioState.Failed, "helio did not answer in 4 s", null), (result.State, result.Reason, result.Exit));
         Assert.InRange(took.Elapsed.TotalSeconds, 3.9, 9);
-        await Ends(await Started(file));
+        var processes = await Started(file);
+        Assert.Equal(2, processes.Length);
+        await Ends(processes);
     }
 
     [Fact]
@@ -199,8 +221,17 @@ public sealed class HelioRunnerTests : IDisposable
         var result = await runner.Run(new("sleep"), Stop).WaitAsync(TimeSpan.FromSeconds(10), Stop);
         Assert.Equal((HelioState.Failed, "helio did not answer in 1 s"), (result.State, result.Reason));
         asked.Set();
-        var process = await started.Task.WaitAsync(TimeSpan.FromSeconds(10), Stop);
-        for (var waited = Stopwatch.StartNew(); !Gone(process); await Task.Delay(20, Stop)) { Assert.True(waited.Elapsed.TotalSeconds < 5, "a program that started too late runs on"); }
+        await Ends(await started.Task.WaitAsync(TimeSpan.FromSeconds(10), Stop));
+    }
+
+    [Fact]
+    public async Task What_is_over_is_not_started()
+    {
+        var started = 0;
+        var runner = new HelioRunner(Fake, _log, TimeSpan.Zero) { Start = start => { Interlocked.Increment(ref started); return Process.Start(start); } };
+        for (var at = 0; at < 20; at++) { Assert.Equal((HelioState.Failed, "helio did not answer in 0 s"), await runner.Run(new("version"), Stop) is var result ? (result.State, result.Reason) : default); }
+        await Task.Delay(300, Stop);  // for a start that would still be on its way
+        Assert.Equal(0, started);
     }
 
     [Fact]
@@ -222,13 +253,23 @@ public sealed class HelioRunnerTests : IDisposable
     [Fact]
     public async Task A_reply_without_end_is_cut()
     {
-        Process? fake = null;
-        var runner = new HelioRunner(Fake, _log, TimeSpan.FromSeconds(40)) { MostOfReply = 1 << 20, Start = start => fake = Process.Start(start) };
+        var id = 0;
+        var runner = new HelioRunner(Fake, _log, TimeSpan.FromSeconds(40))
+        {
+            MostOfReply = 1 << 20,
+            Start = start =>
+            {
+                var fake = Process.Start(start)!;
+                id = fake.Id;
+                return fake;
+            },
+        };
         var took = Stopwatch.StartNew();
         var result = await runner.Run(new("endless"), Stop);
         Assert.Equal((HelioState.Failed, "helio's reply is longer than 1048576 characters"), (result.State, result.Reason));
         Assert.InRange(took.Elapsed.TotalSeconds, 0, 20);
-        Assert.NotNull(fake);
+        Assert.NotEqual(0, id);
+        await Ends(id);
     }
 
     [Fact]
@@ -404,6 +445,24 @@ public sealed class HelioRunnerTests : IDisposable
         Directory.Delete(LogFile);
         await Calls();
         Assert.Equal(2, Lines(LogFile).Length);
+    }
+
+    [Fact]
+    public void Many_lines_wait_no_longer_than_one()
+    {
+        using var held = new FileStream(LogFile, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
+        using var together = new Barrier(100);
+        var longest = 0L;
+        var writers = Enumerable.Range(0, 100).Select(_ => new Thread(() =>
+        {
+            together.SignalAndWait(TimeSpan.FromSeconds(20));
+            var took = Stopwatch.StartNew();
+            _log.Settings("end", new SettingsNote(SettingsState.Failed, "a", "b"));
+            lock (together) { longest = Math.Max(longest, took.ElapsedMilliseconds); }
+        })).ToList();
+        writers.ForEach(writer => writer.Start());
+        writers.ForEach(writer => writer.Join());
+        Assert.InRange(longest, 0, 2000);  // one after the other they would take 5 s
     }
 
     [Fact]

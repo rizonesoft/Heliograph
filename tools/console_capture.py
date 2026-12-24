@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import contextlib
 import os
+import select
 import shutil
 import subprocess
 import sys
@@ -51,6 +53,27 @@ class Store:
         return {"arguments": arguments, "exit": ran.returncode, "reply": ran.stdout.decode()}
 
 
+def quoted(text: str) -> str:
+    """One word of PowerShell that is this text and nothing else."""
+    return "'" + "".join(sign * 2 if sign in "'\u2018\u2019\u201a\u201b" else sign for sign in text) + "'"
+
+
+@contextlib.contextmanager
+def holding(command: list[str]):
+    """While this command holds a file: from its word `held` to the end of its input."""
+    holder = subprocess.Popen(command, cwd="/", stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        if not select.select([holder.stdout], [], [], LIMIT)[0] or holder.stdout.readline().strip() != b"held":
+            raise SystemExit("console_capture: the message could not be held")
+        yield
+    finally:
+        try:
+            holder.communicate(timeout=LIMIT)
+        except subprocess.TimeoutExpired:
+            holder.kill()
+            holder.communicate()
+
+
 def refusals(store: Store) -> dict[str, dict]:
     kept = {"ok": store.run("version", store=False)}
     store.run("init")
@@ -59,18 +82,8 @@ def refusals(store: Store) -> dict[str, dict]:
     kept["refused"] = store.run("show", "0")
     post, = (store.folder / "messages").glob("*.post")
     whole = post.read_bytes()
-    holder = subprocess.Popen(["powershell.exe", "-NoProfile", "-Command", f"& {{{HOLD}}} '{windows(post)}'"], cwd="/mnt/c",
-                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-    try:
-        if holder.stdout.readline().strip() != "held":
-            raise SystemExit("console_capture: the message could not be held")
+    with holding(["powershell.exe", "-NoProfile", "-Command", f"& {{{HOLD}}} {quoted(windows(post))}"]):
         kept["held"] = store.run("lanes")
-    finally:
-        try:
-            holder.communicate("\n", timeout=LIMIT)
-        except subprocess.TimeoutExpired:
-            holder.kill()
-            holder.wait()
     post.write_bytes(b"broken")
     kept["damaged"] = store.run("lanes")
     post.write_bytes(whole)
@@ -83,18 +96,21 @@ ENDINGS = {
     "ok": (0, lambda reply: "error" not in reply and reply["version"] and reply["wiring"]),
     "nothing": (1, lambda reply: "error" not in reply and reply["messages"] == []),
     "refused": (2, lambda reply: reply["code"] == 2 and reply["error"].startswith("say who you are")),
-    "damaged": (3, lambda reply: reply["code"] == 3 and reply["damaged"] is True and reply["error"] not in ("", HELD) and len(reply["lanes"]) == 2),
+    "damaged": (3, lambda reply: reply["code"] == 3 and reply["damaged"] is True and reply["error"] != HELD and len(reply["lanes"]) == 2),
     "held": (3, lambda reply: reply["code"] == 3 and reply["held"] is True and reply["error"] == HELD and len(reply["lanes"]) == 2),
 }
 
 
 def wrong(kept: dict[str, dict]) -> list[str]:
     """The endings that are not what their name says."""
+    def errs(reply: dict) -> bool:
+        return isinstance(reply["error"], str) and reply["error"] != ""
+
     found = []
     for name, (code, says) in ENDINGS.items():
         try:
-            right = kept[name]["exit"] == code and says(json.loads(kept[name]["reply"]))
-        except (KeyError, TypeError, ValueError):
+            right = kept[name]["exit"] == code and says(reply := json.loads(kept[name]["reply"])) and (code < 2 or errs(reply))
+        except (AttributeError, KeyError, TypeError, ValueError):
             right = False
         if not right:
             found.append(name)
