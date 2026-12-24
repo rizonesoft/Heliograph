@@ -77,7 +77,7 @@ class ConsoleTokens(unittest.TestCase):
                 shared[f"Text.{name}.LetterSpacing"] = plain(style["size"] * style["letter_spacing_em"])
             if "case" in style:
                 shared[f"Text.{name}.Case"] = style["case"]
-        shared |= {f"Space.{n}": str(n) for n in tokens["space"]}
+        shared |= {f"Space.{plain(n)}": plain(n) for n in tokens["space"]}
         for group, word in (("radius", "Radius"), ("size", "Size"), ("motion", "Motion")):
             shared |= {f"{word}.{name}": plain(value) for name, value in tokens[group].items() if name != "reduced_motion"}
         for group, values in tokens["color"].items():
@@ -119,6 +119,22 @@ class ConsoleTokens(unittest.TestCase):
             self.assertIn(b"tools/console_tokens.py. Do not edit", content.splitlines()[0])
         self.assertEqual(set(expected[FILES[1]]), set(expected[FILES[2]]))
         self.assertEqual(self.files(ROOT), files)  # the ones that are committed
+
+    def test_a_number_has_one_name(self):
+        """Every way to write a number gives the name that the shared table has for it; the proof in WPF reads the same table."""
+        table = json.loads((ROOT / "console/tests/number-names.json").read_text(encoding="utf-8"))
+        text = json.dumps(self.tokens, default=float)
+        for written, name in table["names"].items():
+            with self.subTest(written=written):
+                self.put(re.sub(r'"space": \[[^]]*\]', f'"space": [{written}]', text))
+                console_tokens.write(self.root)
+                content = self.files()[FILES[0]].decode()
+                self.assertEqual(re.findall(r'<sys:Double x:Key="Space\.(.*?)">(.*?)<', content), [(name, name)])
+        for written in table["refused"]:
+            with self.subTest(refused=written):
+                self.put(re.sub(r'"space": \[[^]]*\]', f'"space": [{written}]', text))
+                with self.assertRaisesRegex(console_tokens.Refused, r"space\[0\]"):
+                    console_tokens.differences(self.root)
 
     def test_numbers_are_as_they_are_written(self):
         """A number of another form is the same number, and one that differs in its last place is another."""
@@ -188,7 +204,7 @@ class ConsoleTokens(unittest.TestCase):
                 ("a font that is none", change(["type", "body", "font"], "serif"), "type.body.font"),
                 ("a font with markup", change(["font", "ui"], ["Segoe <UI>"]), "font.ui"),
                 ("a name with markup", change(["size", 'a"b'], 1), 'size.a"b'),
-                *((f"a space written {n}", json.dumps(self.tokens, default=float).replace('"space": [2, ', f'"space": [{n}, '), ": space[0] is no whole number") for n in ("2.0", "2e0", "0.5", "-0.0", "1e-5")),
+                ("a space twice in two ways", json.dumps(self.tokens, default=float).replace('"space": [2, ', '"space": [2, 2.0, '), "space[1] is there twice"),
                 ("a space below zero", change(["space"], [-2]), "space[0]"),
                 ("a space twice", change(["space"], [2, 4, 2]), "space[2] is there twice"),
                 ("a key in one theme", change(["color", "dark", "scrim"], None), "scrim is in one theme only"),

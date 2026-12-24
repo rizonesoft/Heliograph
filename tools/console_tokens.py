@@ -55,7 +55,11 @@ def look_for_twice(path: str, value) -> None:
 
 
 def number(path: str, value, least: float = 0, most: float = 10_000) -> str:
-    """The number as it is written, with nothing rounded: read_tokens gives a fraction as a Decimal."""
+    """The one name of a number, with nothing rounded: read_tokens gives a fraction as a Decimal.
+
+    What passes here has at most 5 digits before the point and 20 after it, so a decimal of .NET holds it whole too, and
+    the console can give it the same name. console/tests/number-names.json holds both sides to that.
+    """
     if type(value) not in (int, Decimal) or not Decimal(value).is_finite() or not least <= value <= most:
         raise Refused(f"{path} is no number from {least:g} to {most:g}: {value}")
     plain = Decimal(value)
@@ -151,9 +155,7 @@ def generate(tokens: dict) -> dict[str, dict[str, str]]:
     if not isinstance(tokens["space"], list) or not tokens["space"]:
         raise Refused("space is no list of numbers")
     for at, value in enumerate(tokens["space"]):
-        if type(value) is not int:  # it names its own key, and only a whole number has one way to be written
-            raise Refused(f"space[{at}] is no whole number: {value}")
-        double(shared, f"space[{at}]", f"Space.{value}", value)
+        double(shared, f"space[{at}]", f"Space.{number(f'space[{at}]', value)}", value)
     for name, value in members("radius", tokens["radius"]):
         put(shared, f"radius.{name}", f"Radius.{name}", f'<CornerRadius x:Key="Radius.{name}">{number(f"radius.{name}", value)}</CornerRadius>')
     for name, value in members("size", tokens["size"]):

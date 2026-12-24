@@ -40,6 +40,18 @@ public sealed class TokenTests
         return Color.FromArgb((byte)Math.Round(alpha * 255, MidpointRounding.AwayFromZero), byte.Parse(parts[0]), byte.Parse(parts[1]), byte.Parse(parts[2]));
     }
 
+    /// <summary>The one name of a number. A decimal holds each number whole that the generator lets through.</summary>
+    private static string Name(JsonElement number) => number.GetDecimal() is var value && value == 0 ? "0" : value.ToString("0." + new string('#', 28), CultureInfo.InvariantCulture);
+
+    [Fact]
+    public void A_number_has_one_name()
+    {
+        using var file = typeof(TokenTests).Assembly.GetManifestResourceStream("number-names.json")!;
+        var names = JsonDocument.Parse(file).RootElement.GetProperty("names").EnumerateObject().ToList();
+        Assert.NotEmpty(names);
+        Assert.All(names, one => Assert.Equal(one.Value.GetString(), Name(JsonDocument.Parse(one.Name).RootElement)));
+    }
+
     [Theory]
     [InlineData("0.7", 179)]
     [InlineData("0.1", 26)]
@@ -56,7 +68,7 @@ public sealed class TokenTests
             all.Add($"Brush.{name}", new SolidColorBrush(Read(value)));
         }
         foreach (var one in tokens.GetProperty("size").EnumerateObject()) { all.Add($"Size.{one.Name}", one.Value.GetDouble()); }
-        foreach (var one in tokens.GetProperty("space").EnumerateArray()) { all.Add(string.Create(CultureInfo.InvariantCulture, $"Space.{one.GetInt32()}"), one.GetDouble()); }
+        foreach (var one in tokens.GetProperty("space").EnumerateArray()) { all.Add($"Space.{Name(one)}", one.GetDouble()); }
         foreach (var one in tokens.GetProperty("radius").EnumerateObject()) { all.Add($"Radius.{one.Name}", new CornerRadius(one.Value.GetDouble())); }
         foreach (var one in tokens.GetProperty("motion").EnumerateObject())
         {

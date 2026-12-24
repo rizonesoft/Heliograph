@@ -9,5 +9,6 @@
     <PackageReference Include="xunit.v3" Version="4.0.4" />
     <ProjectReference Include="..\..\src\Heliograph.Console\Heliograph.Console.csproj" />
     <None Include="..\xunit.runner.json" Link="xunit.runner.json" CopyToOutputDirectory="PreserveNewest" />
+    <EmbeddedResource Include="..\number-names.json" LogicalName="number-names.json" />
   </ItemGroup>
 </Project>
