@@ -189,24 +189,38 @@ Every colour, font, size, space, radius and motion value that the console draws 
 
 ## 5. Settings file with atomic write and read-back
 
+> **Started:** 2026-12-24T14:01Z
+
 The console's own state (theme, watched folders, watch flag, selected lane, window placement) lives in one file that survives a crash.
 
 **Phase:** 6
 **Needs:** dotnet-windows
 **Surface:** no
+**Threat model:** Platforms: Windows; the store is plain .NET with no Windows call, and its tests run through §2. Input origin: `console.json`, which a person can edit and a crash or a full disk can cut short: any content is possible, and none may stop the console from starting. Concurrent writers: two consoles, or a console and a test, which take turns through a lock file beside it (`console.json.lock`, opened for one alone, waited for at most 2 s). Hostile or special filesystem objects: outside, since whoever can write in `%LOCALAPPDATA%\Heliograph` can also replace the console there.
+
+**Corrected 2026-12-24 (read against the SPEC and the sections after it):**
+
+- **First start:** the store does not call WSL. `WatchedFolders` is null while nobody has decided it, and the store's `Start(home)` fills it from the home that a function handed in gives (`FirstHome`: distribution and absolute path); D02 T03 §1 hands in the real one, which is the one D02 T03 §2 describes. If WSL gives no answer the list stays null and is asked for again at the next start; an empty list is the owner's own choice and stays empty.
+- **Read-back:** the bytes of the temporary file are flushed to the disk and read back before the move, so a write that went wrong never replaces a whole file, and the file is read once more after the move, under the same lock.
+- **What went wrong is returned:** §7 comes after this section and needs nothing of it, so `Load` and `Save` return what happened (`SettingsNote`: none, damaged, newer, unreadable, busy, failed, with the path and the reason) and never throw for a file. §7 writes the note in its log, once per start.
+- **A file that is there and cannot be read** (held, no right) is not damaged: defaults are used, nothing is moved, and `Save` refuses until a load has succeeded, since it would replace settings nobody has seen.
+- **Damaged:** no JSON, no object, no whole `schema_version`, or a value of a wrong form. A list of values counts as damaged when one of them is. The file moves to `console.json.damaged`, over an older one, so that one is kept and they do not pile up. If the move fails, the note says so and `Save` refuses.
+- **Newer:** a `schema_version` above 1 gives defaults for this run and `Save` refuses. It is looked at again under the lock at each save, since a newer console can have written meanwhile.
+- **Unknown keys** of version 1 are read past and written back as they were, so an older build of the same version does not drop them.
+- **Two consoles:** the last save wins as a whole; nothing is merged. A temporary file that a crash left behind is removed at the next save, which is safe under the lock.
 
 **Build order:**
 
-1. Model and store. Done when: `ConsoleSettings` and `SettingsStore` in `console/src/Heliograph.Console.Core/Settings/` load and save `%LOCALAPPDATA%\Heliograph\console.json`.
-2. Prove safety. Done when: a save writes a temporary file, replaces the old one, and reads it back; a damaged file loads defaults and is kept as `console.json.damaged`.
+1. Model and store. Done when: `ConsoleSettings` and `SettingsStore` in `console/src/Heliograph.Console.Core/Settings/` load and save the file they are given, and `SettingsStore.Default` is `%LOCALAPPDATA%\Heliograph\console.json`.
+2. Prove safety. Done when: a save writes a temporary file, reads it back, moves it over the old one and reads that; a damaged file loads defaults and is kept as `console.json.damaged`.
 
-- [ ] Define `ConsoleSettings` (`Theme` Light, Dark or System; `WatchedFolders` list of host, WSL distribution and absolute path; `WatchNewFolders`; `SelectedLane`; `WindowPlacement`) with System, `~/impossible` in the default WSL distribution resolved to its absolute path at first start, and true as the first-start values (SPEC "Themes", "Implementations page"). Done when: `SettingsTests.Defaults_match_the_contract` passes with a fake distribution whose home is `/home/u`. Cheaper substitute: storing `~/impossible` unresolved, which another distribution reads differently.
-- [ ] Save to a uniquely named temporary file beside it (`console.json.<guid>.tmp`), then `File.Move(tmp, path, overwrite: true)`, which both creates the file on first save and replaces it after, then read it back and compare. Done when: `SettingsTests.First_save_creates`, `SettingsTests.Save_reads_back` and `SettingsTests.Interrupted_save_keeps_old_file` (a writer that throws after the temp write) pass from an empty settings folder, and two instances saving at once leave one whole file. Cheaper substitute: `File.Replace`, which fails when the file does not exist yet, or `File.WriteAllText` on the real file.
-- [ ] Load a file that is not valid JSON as defaults, after moving it to `console.json.damaged`, and report it once through the runner log of §7. Done when: `SettingsTests.Damaged_file_is_kept_aside` passes. Cheaper substitute: throwing on start, which locks the owner out.
-- [ ] Ignore unknown keys and keep a newer `schema_version` file untouched (load defaults, never overwrite it). Done when: `SettingsTests.Newer_file_is_not_overwritten` passes. Cheaper substitute: writing over a newer console's settings.
+- [ ] Define `ConsoleSettings` (`Theme` Light, Dark or System; `WatchedFolders` list of host, WSL distribution and absolute path, or null; `WatchNewFolders`; `SelectedLane`; `WindowPlacement` with left, top, width, height and maximized) with System, null and true as its defaults (SPEC "Themes", "Implementations page"). Done when: `SettingsTests.Defaults_match_the_contract` passes, and with a home of `/home/u` in the distribution `Ubuntu` the first start gives the one folder WSL, `Ubuntu`, `/home/u/impossible`; without a home it stays null and is asked for again; an empty list stays empty. Cheaper substitute: storing `~/impossible` unresolved, which another distribution reads differently.
+- [ ] Save under the lock: a uniquely named temporary file beside it (`console.json.<guid>.tmp`), flushed to the disk, read back and compared, then `File.Move(tmp, path, overwrite: true)`, which both creates the file on first save and replaces it after, then read once more. Done when: from an empty settings folder `SettingsTests.First_save_creates` and `SettingsTests.Save_reads_back` (every value of the model, and a writer that spoils one byte is a failed save with the old file whole) pass; `SettingsTests.Interrupted_save_keeps_old_file` breaks the write, the read-back and the move, and each time finds the old file whole, no temporary file and the note `failed`; `SettingsTests.Two_at_once` saves 50 times from each of two stores on two threads and finds one whole file of one of them, no temporary file, and no save failed; `SettingsTests.A_held_lock_is_busy` gets `busy` within 4 s. Cheaper substitute: `File.Replace`, which fails when the file does not exist yet, or `File.WriteAllText` on the real file.
+- [ ] Load a damaged file as defaults after moving it to `console.json.damaged`, with the note `damaged`. Done when: `SettingsTests.Damaged_file_is_kept_aside` passes for an empty file, cut JSON, a list, no version, a version that is a text, a theme nobody knows, a folder without a path, a WSL folder without a distribution, a placement with a text for its width, and bytes that are no UTF-8, each found again byte for byte in the file beside it, and a save after it works; a second damaged file replaces the first. Cheaper substitute: throwing on start, which locks the owner out.
+- [ ] Keep what is not ours: unknown keys of version 1, a newer file and one that cannot be read. Done when: `SettingsTests.Unknown_keys_are_kept` finds them after a save, `SettingsTests.Newer_file_is_not_overwritten` finds the bytes unchanged after a load and a save, also when the newer file came after the load, and `SettingsTests.Unreadable_file_is_left_alone` finds a held file unchanged, in its place, and the save refused. Cheaper substitute: writing over a newer console's settings.
 - [ ] Commit: `console: settings with atomic save and read-back`
 
-**Test checkpoint:** `python3 tools/console_build.py --test --filter SettingsTests` exits 0, and `Save_reads_back` fails when the read-back is removed and the writer corrupts the file.
+**Test checkpoint:** `bosun run -- python3 tools/console_build.py --test --filter SettingsTests` exits 0, and `Save_reads_back` fails when the read-back is removed and the writer corrupts the file.
 
 ## 6. Theme service for Light, Dark and System
 
