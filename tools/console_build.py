@@ -41,7 +41,7 @@ PROGRAM = ("Heliograph.Console.exe", "Heliograph.Console.dll", "Heliograph.Conso
 LIMIT = 15 * 60  # seconds for one build
 SLACK = 30  # seconds that the script has to start and to remove the folder
 MOST_ERRORS = 20
-REPORTS = {"all": 2, "parity": 1}  # each test project writes one file of results, also when no test of it ran
+PROJECTS = {"all": ("Tests", "Parity"), "parity": ("Parity",)}  # each writes one file of results, also when no test of it ran
 FILTER = re.compile(r"[\w ._~=!&|()*,+][\w ._~=!&|()*,+-]*", re.ASCII)  # what cmd leaves alone inside quotes
 
 
@@ -105,15 +105,17 @@ def copy_sources(root: Path, run: Path) -> None:
         copy_tree(root, name, run, 2, ("bin", "obj"))
 
 
-def copy_tree(root: Path, name: str, into: Path, code: int, without: tuple[str, ...] = ()) -> None:
-    """Copies the folder of this name; a link in it or in its place is refused with this exit code."""
+def copy_tree(root: Path, name: str, into: Path, code: int, without: tuple[str, ...] = (), names: int | None = None) -> None:
+    """Copies the folder of this name; a link in it or in its place is refused with this exit code, and with `names` so is
+    a file that has more names than that."""
     if not stat.S_ISDIR((root / name).lstat().st_mode):
         raise Stop(code, f"{name} is a link or no folder, and is not followed")
     for folder, folders, files in os.walk(root / name, onerror=_raise):
         here = Path(folder)
         folders[:] = [f for f in folders if f not in without]
         for entry in (*folders, *files):
-            if not stat.S_ISDIR(mode := (here / entry).lstat().st_mode) and not stat.S_ISREG(mode):
+            at = (here / entry).lstat()
+            if not stat.S_ISDIR(at.st_mode) and (not stat.S_ISREG(at.st_mode) or names and at.st_nlink > names):
                 raise Stop(code, f"{(here / entry).relative_to(root)} is a link or no plain file, and is not followed")
         to = into / here.relative_to(root)
         to.mkdir()
@@ -146,32 +148,33 @@ def take_program(run: Path, out: Path) -> Path:
     return out / "program"
 
 
-def judge(results: Path, log: Path, code: str, tests: str) -> str:
-    """The counts of a run that passed. Its exit code and its files have to agree, or it is a Stop."""
+def judge(results: Path, log: Path, codes: list[str], tests: str) -> str:
+    """The counts of a run that passed. Exit codes and files have to agree, project by project, or it is a Stop."""
     counts, failed, broken = {"Passed": 0, "Failed": 0, "NotExecuted": 0}, [], ""
-    files = sorted(results.glob("*.trx")) if results.is_dir() else []
-    for file in files:
-        try:
-            tree = xml.parse(file).getroot()
-            found = [(one.get("testName"), one.get("outcome")) for one in tree.iterfind("{*}Results/{*}UnitTestResult")]
-            total = int(tree.find("{*}ResultSummary/{*}Counters").get("total"))
-        except (xml.ParseError, AttributeError, TypeError, ValueError) as error:
-            broken = broken or f"{file} cannot be read: {error}"
-            continue
-        if total != len(found) or any(outcome not in counts for _, outcome in found):
-            broken = broken or f"{file} does not hold the {total} results it counts"
-        for name, outcome in found:
-            counts[outcome] = counts.get(outcome, 0) + 1
-            if outcome == "Failed":
-                failed.append(f"failed: {name}")
-    if len(files) != REPORTS[tests]:
-        broken = broken or f"{results} holds {len(files)} files of results and not {REPORTS[tests]}"
+    for project in PROJECTS[tests]:
+        files = sorted((results / project).glob("*.trx"))
+        if len(files) != 1:
+            broken = broken or f"{results / project} holds {len(files)} files of results and not one"
+        for file in files:
+            try:
+                tree = xml.parse(file).getroot()
+                found = [(one.get("testName"), one.get("outcome")) for one in tree.iterfind("{*}Results/{*}UnitTestResult")]
+                said = [int(tree.find("{*}ResultSummary/{*}Counters").get(name)) for name in ("total", "passed", "failed")]
+            except (xml.ParseError, AttributeError, TypeError, ValueError) as error:
+                broken = broken or f"{file} cannot be read: {error}"
+                continue
+            outcomes = [outcome for _, outcome in found]
+            if said != [len(found), outcomes.count("Passed"), outcomes.count("Failed")] or not set(outcomes) <= set(counts):
+                broken = broken or f"{file} counts other results than it holds"
+            for name, outcome in found:
+                counts[outcome] = counts.get(outcome, 0) + 1
+                if outcome == "Failed":
+                    failed.append(f"failed: {name}")
     summary = f"tests: {counts['Passed']} passed, {counts['Failed']} failed, {counts['NotExecuted']} skipped"
-    if code == "8":
-        raise Stop(1, f"no test ran, so the filter names none: {log}")
-    if code != "0":
-        why = "tests failed" if failed else "no test says that it failed, and the run did"
-        raise Stop(1, "\n".join([*failed[:MOST_ERRORS], summary, f"{why} (dotnet exit {code}, {log}): {results}"]))
+    bad = [code for code in codes if code not in ("0", "8")]  # 8: no test of this project ran, which a filter may want
+    if bad or all(code == "8" for code in codes):
+        why = "no test ran, so the filter names none" if not bad else "tests failed" if failed else "no test says that it failed, and the run did"
+        raise Stop(1, "\n".join([*failed[:MOST_ERRORS], summary, f"{why} (dotnet exit {(bad or codes)[0]}, {log}): {results}"]))
     if failed:
         raise Stop(3, f"dotnet called the run a success and {failed[0].removeprefix('failed: ')} failed: {results}")
     if broken:
@@ -245,14 +248,17 @@ def build(root: Path = ROOT, *, tests: str = "", only: str = "", temp: Path | No
         if what == "build" and code != "0":
             raise Stop(1, "\n".join([*errors_in(log), f"the build failed (dotnet exit {code}): {log}"]))
         for name in ("results", "parity-out") if tests else ():
-            if os.path.lexists(run / name):
-                copy_tree(run, name, out, 3)
+            try:
+                (run / name).lstat()
+            except FileNotFoundError:  # and no other error: a folder that cannot be looked at is not a missing one
+                continue
+            copy_tree(run, name, out, 3, names=1)
         program = take_program(run, out)
         if not tests:
             return Built(program, log)
         if what != "test" or not (out / "test.log").is_file():
             raise Stop(3, f"the tests did not run: {out}")
-        return Built(program, log, out / "results", judge(out / "results", out / "test.log", code, tests))
+        return Built(program, log, out / "results", judge(out / "results", out / "test.log", code.split(","), tests))
     except (OSError, shutil.Error) as error:
         raise Stop(3, f"the build broke off: {error}") from error
     except KeyboardInterrupt:

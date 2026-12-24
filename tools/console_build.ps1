@@ -63,7 +63,7 @@ function Invoke-Dotnet([string]$arguments, [string]$log) {
     $start = New-Object Diagnostics.ProcessStartInfo
     $start.FileName = Join-Path $env:SystemRoot 'System32\cmd.exe'
     # cmd waits for a line and only then starts dotnet; the end of the input, when this script dies first, is a failure of set
-    $start.Arguments = "/d /s /c `"set /p go= && `"$Dotnet`" $arguments > `"..\$log`" 2>&1`""
+    $start.Arguments = "/d /s /c `"set /p go= && `"$Dotnet`" $arguments >> `"..\$log`" 2>&1`""
     $start.WorkingDirectory = Join-Path $Run 'console'
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
@@ -93,10 +93,14 @@ if ("$code" -eq '0' -and (Get-Content (Join-Path $Run 'sdk.log') -Raw) -match '^
     $code = Invoke-Dotnet 'build Heliograph.Console.sln -c Release -m:2 --disable-build-servers -p:RestoreLockedMode=true' 'build.log'
 }
 if ($step -eq 'build' -and "$code" -eq '0' -and $Test) {
-    $step = 'test'
-    $what = if ($Test -eq 'parity') { '--project tests\Heliograph.Console.Parity\Heliograph.Console.Parity.csproj' } else { '--solution Heliograph.Console.sln' }
-    if ($Filter) { $what += " --filter `"$Filter`"" }
-    $code = Invoke-Dotnet "test $what -c Release --no-build --no-progress --no-ansi --max-parallel-test-modules 1 --report-xunit-trx --results-directory ..\results" 'test.log'
+    $step, $codes = 'test', @()
+    $which = if ($Filter) { " --filter `"$Filter`"" } else { '' }
+    foreach ($project in $(if ($Test -eq 'all') { 'Tests' }), 'Parity' | Where-Object { $_ }) {  # one after the other, each with results of its own
+        $code = Invoke-Dotnet "test --project tests\Heliograph.Console.$project\Heliograph.Console.$project.csproj -c Release --no-build --no-progress --no-ansi --report-xunit-trx --results-directory ..\results\$project$which" 'test.log'
+        if ($code -in 'limit', 'stopped') { break }
+        $codes += $code
+    }
+    if ($codes -and $code -notin 'limit', 'stopped') { $code = $codes -join ',' }
 }
 $job.End()
 $ending = [Diagnostics.Stopwatch]::StartNew()

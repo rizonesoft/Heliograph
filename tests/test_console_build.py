@@ -87,6 +87,23 @@ class Case(unittest.TestCase):
             return stop.code, str(stop)
         return 0, (built if more.get("tests") else (built.program, built.log))
 
+    def command(self, *words):
+        """The command as a person runs it, with the folder of this test for %TEMP%. It ends with everything it started."""
+        env = {**os.environ, "TEMP": str(self.temp), "WSLENV": "TEMP/p", "TMPDIR": str(self.here)}
+        tool = subprocess.Popen([sys.executable, str(ROOT / "tools/console_build.py"), *words], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True)
+        try:
+            out, err = tool.communicate(timeout=300)
+        except BaseException:
+            tool.kill()  # the Windows side sees it, ends its processes and removes the folder
+            tool.communicate()
+            until = time.monotonic() + 60
+            while self.runs() and time.monotonic() < until:
+                time.sleep(0.2)
+            self.assertEqual(self.runs(), [])
+            raise
+        return tool.returncode, out, err
+
     def runs(self):
         return [p.name for p in self.temp.glob("Heliograph-console-*")]
 
@@ -163,10 +180,9 @@ class ConsoleBuild(Case):
 
     def test_the_command(self):
         """The command as a person runs it: two paths last, and both lead to what they say."""
-        r = subprocess.run([sys.executable, str(ROOT / "tools/console_build.py")], capture_output=True, text=True, timeout=300)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        program, log = (Path(re.fullmatch(name + ": (.*)", line).group(1)) for name, line in zip(("program", "log"), r.stdout.splitlines()[-2:], strict=True))
-        self.addCleanup(shutil.rmtree, program.parent, True)
+        code, out, err = self.command()
+        self.assertEqual(code, 0, err)
+        program, log = (Path(re.fullmatch(name + ": (.*)", line).group(1)) for name, line in zip(("program", "log"), out.splitlines()[-2:], strict=True))
         self.assertTrue((program / "Heliograph.Console.exe").is_file() and log.is_file())
         r = subprocess.run([sys.executable, str(ROOT / "tools/console_build.py")], capture_output=True, text=True, timeout=60, env={"PATH": "/usr/bin:/bin"})
         self.assertEqual((r.returncode, r.stdout, len(r.stderr.splitlines())), (2, "", 1), r.stderr)
@@ -483,7 +499,7 @@ class ConsoleTests(Case):
     SHIPPED = {"Heliograph.Console.Tests.SmokeTests.Core_builds", "Heliograph.Console.Parity.SmokeTests.Runs_on_sta",
                "Heliograph.Console.Parity.SmokeTests.Finds_the_design"}
 
-    def test(self, root, tests="all", **more):
+    def run_tests(self, root, tests="all", **more):
         return self.build(root, tests=tests, **more)
 
     def folder(self):
@@ -494,14 +510,13 @@ class ConsoleTests(Case):
 
     @staticmethod
     def results(folder):
-        return {one.get("testName"): one for file in folder.glob("*.trx") for one in xml.parse(file).getroot().iterfind("{*}Results/{*}UnitTestResult")}
+        return {one.get("testName"): one for file in folder.glob("*/*.trx") for one in xml.parse(file).getroot().iterfind("{*}Results/{*}UnitTestResult")}
 
     def test_the_tests(self):
-        r = subprocess.run([sys.executable, str(ROOT / "tools/console_build.py"), "--test"], capture_output=True, text=True, timeout=300)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        said = dict(line.split(": ", 1) for line in r.stdout.splitlines())
+        code, out, err = self.command("--test")
+        self.assertEqual(code, 0, err)
+        said = dict(line.split(": ", 1) for line in out.splitlines())
         self.assertEqual(list(said), ["program", "log", "tests", "results"])
-        self.addCleanup(shutil.rmtree, Path(said["results"]).parent, True)
         found = self.results(Path(said["results"]))
         self.assertEqual({name: one.get("outcome") for name, one in found.items()}, dict.fromkeys(self.SHIPPED, "Passed"))
         self.assertEqual(said["tests"], "3 passed, 0 failed, 0 skipped")
@@ -510,7 +525,7 @@ class ConsoleTests(Case):
         root = self.checkout()
         smoke = root / self.TESTS / "SmokeTests.cs"
         smoke.write_text(smoke.read_text().replace('Assert.Equal("Heliograph.Console.Core"', 'Assert.Equal("Another"'))
-        code, said = self.test(root)
+        code, said = self.run_tests(root)
         lines = said.splitlines()
         self.assertEqual((code, lines[:-1]), (1, ["failed: Heliograph.Console.Tests.SmokeTests.Core_builds", "tests: 2 passed, 1 failed, 0 skipped"]), said)
         self.assertIn(str(self.folder() / "results"), lines[-1])
@@ -533,13 +548,17 @@ public sealed class Broken
     });
 }
 """)
-        code, said = self.test(root, "parity")
+        code, said = self.run_tests(root, "parity")
         self.assertEqual((code, said.splitlines()[:2]), (1, ["failed: Heliograph.Console.Parity.Broken.Differs", "tests: 2 passed, 1 failed, 0 skipped"]), said)
         folder = self.folder()
         found = {p.relative_to(folder / "parity-out").as_posix(): p.read_bytes() for p in (folder / "parity-out").rglob("*") if p.is_file()}
         self.assertEqual(found, {"impl-light/deep/render.png": bytes([0, 13, 10, 26, 255]), "impl-light/reference.png": bytes([1, 2])})
         self.assertIn("the lane list differs", "".join(self.results(folder / "results")["Heliograph.Console.Parity.Broken.Differs"].itertext()))
-        self.assertIn("Test run summary: Failed!", (folder / "test.log").read_text(errors="replace"))
+        log = [line.strip() for line in (folder / "test.log").read_text(errors="replace").splitlines() if line.strip()]
+        self.assertTrue(log[0].startswith("Running tests from "), log[0])
+        self.assertTrue(log[-1].startswith("Test run completed with non-success exit code: 2"), log[-1])
+        for line in ("the lane list differs", "Test run summary: Failed!", "total: 3", "failed: 1", "succeeded: 2"):
+            self.assertIn(line, log)
         self.assertEqual(self.runs(), [])
 
     def test_mixed_results(self):
@@ -547,7 +566,7 @@ public sealed class Broken
         (root / self.TESTS / "Mixed.cs").write_text("using Xunit;\nnamespace Heliograph.Console.Tests;\npublic sealed class Mixed\n{\n" + "".join(
             f'    [Fact] public void Fails{i:02}() => Assert.Fail("no {i:02}");\n' for i in range(25)) + "".join(
             f'    [Fact(Skip = "later")] public void Later{i}() {{ }}\n' for i in range(3)) + "}\n")
-        code, said = self.test(root)
+        code, said = self.run_tests(root)
         *names, counts, last = said.splitlines()
         self.assertEqual((code, counts), (1, "tests: 3 passed, 25 failed, 3 skipped"), said)
         self.assertEqual((len(names), len(set(names))), (20, 20))
@@ -558,15 +577,17 @@ public sealed class Broken
 
     def test_the_filter(self):
         root = self.checkout()
-        code, built = self.test(root, only="FullyQualifiedName~SmokeTests&(FullyQualifiedName~Core_builds|FullyQualifiedName~Nobody)")
+        code, built = self.run_tests(root, only="FullyQualifiedName~SmokeTests&(FullyQualifiedName~Core_builds|FullyQualifiedName~Nobody)")
         self.assertEqual((code, built.summary), (0, "tests: 1 passed, 0 failed, 0 skipped"), built)
         self.assertEqual(set(self.results(built.results)), {"Heliograph.Console.Tests.SmokeTests.Core_builds"})
-        code, said = self.test(root, only="FullyQualifiedName~Nobody")
-        self.assertEqual((code, "no test ran, so the filter names none" in said), (1, True), said)
+        code, said = self.run_tests(root, only="FullyQualifiedName~Nobody")
+        counts, last = said.splitlines()
+        self.assertEqual((code, counts), (1, "tests: 0 passed, 0 failed, 0 skipped"), said)
+        self.assertTrue(last.startswith("no test ran, so the filter names none") and last.endswith("/results"), last)
         shutil.rmtree(self.scratch)
         for bad in ('a"b', "a%TEMP%", "a^b", "a>b", "a<b", "-Run", "a\nb", "\u00e9"):
             with self.subTest(bad=bad):
-                code, said = self.test(root, only=bad)
+                code, said = self.run_tests(root, only=bad)
                 self.assertEqual((code, said.startswith("a filter has letters")), (2, True), said)
         self.assertEqual((self.runs(), self.scratch.exists()), ([], False))
         for words in (["--filter", "a"], ["--test", "--filter", ""], ["--test", "--parity"]):
@@ -574,7 +595,7 @@ public sealed class Broken
             self.assertEqual((r.returncode, r.stdout), (2, ""), words)
 
     def test_parity_alone(self):
-        code, built = self.test(self.checkout(), "parity")
+        code, built = self.run_tests(self.checkout(), "parity")
         self.assertEqual((code, built.summary), (0, "tests: 2 passed, 0 failed, 0 skipped"), built)
         self.assertEqual(set(self.results(built.results)), {name for name in self.SHIPPED if ".Parity." in name})
 
@@ -593,7 +614,7 @@ public sealed class Broken
     }}
 }}
 """ for i in range(8)))
-        code, built = self.test(root, only="FullyQualifiedName~Busy")
+        code, built = self.run_tests(root, only="FullyQualifiedName~Busy")
         self.assertEqual(code, 0, built)
         spans = [tuple(map(int, p.read_text().split())) for p in (self.folder() / "parity-out").iterdir()]
         self.assertEqual(len(spans), 16)
@@ -603,8 +624,11 @@ public sealed class Broken
         output = console_build.OUTPUT.removeprefix("console/").replace("/", "\\")
         program = "".join(f"Set-Content '{output}\\{n}' 'x'\n" for n in console_build.PROGRAM)
         kept = "<TestRun xmlns='http://microsoft.com/schemas/VisualStudio/TeamTest/2010'><Results><UnitTestResult testName='{0}' outcome='{1}'/></Results>" \
-               "<ResultSummary><Counters total='{2}'/></ResultSummary></TestRun>"
-        one, two = f'Set-Content ..\\results\\1.trx "{kept.format("One", "Passed", 1)}"\n', f'Set-Content ..\\results\\2.trx "{kept.format("Two", "Passed", 1)}"\n'
+               "<ResultSummary><Counters total='{2}' passed='{3}' failed='{4}'/></ResultSummary></TestRun>"
+        def trx(project, *what, name="1.trx", cut=None):
+            return f'Set-Content ..\\results\\{project}\\{name} "{kept.format(*what)[:cut]}"\n'
+
+        one, two = trx("Tests", "One", "Passed", 1, 1, 0), trx("Parity", "Two", "Passed", 1, 1, 0)
         outside = self.temp / "outside"
         outside.mkdir()
         (outside / "secret.txt").write_text("not for the results")
@@ -612,21 +636,26 @@ public sealed class Broken
         out = "[void](New-Item -ItemType Directory ..\\parity-out)\n"
 
         def run(body):
-            return self.test(root, dotnet=self.fake(f"if ($env:HELIO_ASKED -like 'build*') {{\n[void](New-Item -ItemType Directory '{output}')\n{program}exit 0 }}\n"
-                                                    f"[void](New-Item -ItemType Directory ..\\results)\n{body}"))
+            # dotnet is asked three times: to build, and for each project; the body stands for both and is run with the second
+            return self.run_tests(root, dotnet=self.fake(f"if ($env:HELIO_ASKED -like 'build*') {{\n[void](New-Item -ItemType Directory '{output}')\n{program}exit 0 }}\n"
+                                                      f"if ($env:HELIO_ASKED -like '*Tests.csproj*') {{ exit 0 }}\n"
+                                                      f"[void](New-Item -ItemType Directory ..\\results\\Tests, ..\\results\\Parity)\n{body}"))
 
         self.assertEqual(run(one + two + "exit 0")[0], 0)
         for why, code, words, body in (
                 ("a code of 2 and nothing failed", 1, "no test says that it failed, and the run did (dotnet exit 2", one + two + "exit 2"),
                 ("a test host that died", 1, "(dotnet exit 134", one + two + "exit 134"),
-                ("one file missing", 3, "holds 1 files of results and not 2", one),
-                ("no results", 3, "holds 0 files of results and not 2", ""),
-                ("an empty file", 3, "2.trx cannot be read", one + "[void](New-Item ..\\results\\2.trx)\n"),
-                ("a cut file", 3, "2.trx cannot be read", one + f'Set-Content ..\\results\\2.trx "{kept.format("Two", "Passed", 1)[:-30]}"\n'),
-                ("a file without its counters", 3, "2.trx cannot be read", one + "Set-Content ..\\results\\2.trx '<TestRun/>'\n"),
-                ("a file that counts more than it holds", 3, "does not hold the 7 results it counts", one + f'Set-Content ..\\results\\2.trx "{kept.format("Two", "Passed", 7)}"\n'),
-                ("a file that nobody may read", 3, "2.trx", one + two + "[void](icacls ..\\results\\2.trx /deny \"$($env:USERNAME):(RD)\")\n"),
-                ("a failure in a success", 3, "called the run a success and Two failed", one + f'Set-Content ..\\results\\2.trx "{kept.format("Two", "Failed", 1)}"\n'),
+                ("one file missing", 3, "Parity holds 0 files of results and not one", one),
+                ("two files of one project and none of the other", 3, "Tests holds 2 files of results and not one", one + trx("Tests", "One", "Passed", 1, 1, 0, name="2.trx")),
+                ("no results", 3, "Tests holds 0 files of results and not one", ""),
+                ("an empty file", 3, "Parity/1.trx cannot be read", one + "[void](New-Item ..\\results\\Parity\\1.trx)\n"),
+                ("a cut file", 3, "Parity/1.trx cannot be read", one + trx("Parity", "Two", "Passed", 1, 1, 0, cut=-30)),
+                ("a file without its counters", 3, "Parity/1.trx cannot be read", one + "Set-Content ..\\results\\Parity\\1.trx '<TestRun/>'\n"),
+                ("a file that counts more than it holds", 3, "counts other results than it holds", one + trx("Parity", "Two", "Passed", 7, 7, 0)),
+                ("a file that counts a failure it does not hold", 3, "counts other results than it holds", one + trx("Parity", "Two", "Passed", 1, 1, 1)),
+                ("a file that nobody may read", 3, "1.trx", one + two + "[void](icacls ..\\results\\Parity\\1.trx /deny \"$($env:USERNAME):(RD)\")\n"),
+                ("a failure in a success", 3, "called the run a success and Two failed", one + trx("Parity", "Two", "Failed", 1, 0, 1)),
+                ("an image that is a second name of another file", 3, "parity-out/image.png is a link", one + two + out + f"[void](New-Item -ItemType HardLink ..\\parity-out\\image.png -Target '{windows(outside)}\\secret.txt')\n"),
                 ("a linked folder", 3, "parity-out/linked is a link", one + two + out + f"cmd /d /c \"mklink /J ..\\parity-out\\linked \"\"{windows(outside)}\"\"\"\n"),
                 ("a linked folder in the place of the images", 3, "parity-out is a link", one + two + f"cmd /d /c \"mklink /J ..\\parity-out \"\"{windows(outside)}\"\"\"\n")):
             shutil.rmtree(self.scratch, True)
@@ -639,19 +668,41 @@ public sealed class Broken
             shutil.rmtree(self.scratch, True)
             real = console_build.copy_tree
 
-            def linked(top, name, *more):
+            def linked(top, name, *more, **others):
                 if name == "parity-out":
                     (top / name / "image.png").symlink_to(outside / "secret.txt")
-                return real(top, name, *more)
+                return real(top, name, *more, **others)
 
             with mock.patch.object(console_build, "copy_tree", linked):
                 code, said = run(one + two + out)
             self.assertEqual((code, "parity-out/image.png is a link" in str(said), list(self.scratch.rglob("image.png")), self.runs()), (3, True, [], []), said)
+        with self.subTest("an image that is gone while it is copied"):
+            copy = shutil.copyfile
+
+            def gone(source, target, **more):
+                if source.name == "image.png":
+                    raise FileNotFoundError(errno.ENOENT, "No such file or directory", str(source))
+                return copy(source, target, **more)
+
+            with mock.patch.object(console_build.shutil, "copyfile", gone):
+                code, said = run(one + two + out + "Set-Content ..\\parity-out\\image.png 'x'\n")
+            self.assertEqual((code, "image.png" in str(said), self.runs()), (3, True, []), said)
+        with self.subTest("images that cannot be looked at"):
+            look = Path.lstat
+
+            def refused(path):
+                if path.name == "parity-out":
+                    raise PermissionError(errno.EACCES, "Permission denied", str(path))
+                return look(path)
+
+            with mock.patch.object(console_build.Path, "lstat", refused):
+                code, said = run(one + two + out)
+            self.assertEqual((code, "parity-out" in str(said), self.runs()), (3, True, []), said)
         with self.subTest("a full disk while the results are copied"):
             copy = shutil.copyfile
 
             def full(source, target, **more):
-                if str(target).endswith("2.trx"):
+                if str(target).endswith("Parity/1.trx"):
                     raise OSError(errno.ENOSPC, "No space left on device", str(target))
                 return copy(source, target, **more)
 
@@ -670,20 +721,26 @@ public sealed class Hangs
     {
         var child = Process.Start(new ProcessStartInfo("powershell.exe", "-NoProfile -Command Start-Sleep 300") { CreateNoWindow = true })!;
         var me = Process.GetCurrentProcess();
-        File.WriteAllText(@"HERE\part.txt", $"{me.Id} {me.StartTime.Ticks} {child.Id} {child.StartTime.Ticks} 0");
-        File.Move(@"HERE\part.txt", @"HERE\ids.txt");
+        File.WriteAllText(@"HERE\\part.txt", $"{me.Id} {me.StartTime.Ticks} {child.Id} {child.StartTime.Ticks} 0");
+        File.Move(@"HERE\\part.txt", @"HERE\\ids.txt");
         Thread.Sleep(300_000);
     }
 }
 """.replace("HERE", windows(self.temp)))
         result = []
-        tool = threading.Thread(target=lambda: result.append(self.test(root, only="FullyQualifiedName~Forever", limit=60)))
+        tool = threading.Thread(target=lambda: result.append(self.run_tests(root, only="FullyQualifiedName~Forever", limit=60)))
         tool.start()
         processes, _ = self.ids()
         self.assertEqual(self.left(processes, 0), processes)
         tool.join(120)
         self.assertEqual((result[0][0], "longer than 60 s" in result[0][1]), (3, True), result)
         self.assertEqual((self.left(processes, 0), self.runs()), ([], []))
+
+    def test_only_tests_are_found(self):
+        """A helper whose name begins with test would be run as one."""
+        for case in (ConsoleBuild, ConsoleTests):
+            for name in unittest.defaultTestLoader.getTestCaseNames(case):
+                self.assertEqual((name[:5], getattr(case, name).__code__.co_argcount), ("test_", 1), name)
 
     def test_agents_know_the_commands(self):
         lines = [line for line in (ROOT / "AGENTS.md").read_text(encoding="utf-8").splitlines() if "bosun run -- python3 tools/console_build.py --test" in line]
