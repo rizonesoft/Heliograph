@@ -56,12 +56,12 @@ public sealed class LiveSettingsTests : IDisposable
         {
             for (var at = 0; at < 50; at++)
             {
-                together.SignalAndWait(TimeSpan.FromSeconds(30));
+                Assert.True(together.SignalAndWait(TimeSpan.FromSeconds(30)), "the two did not meet");
                 var round = at;
                 live.Change(old => part(old, round));
             }
         }, TaskCreationOptions.LongRunning)));
-        Assert.True(live.Settle(TimeSpan.FromSeconds(30)));
+        Assert.True(live.Settle());
         foreach (var found in new[] { live.Current, Kept() })
         {
             Assert.Equal((ThemeChoice.Dark, "lane/49", new WindowPlacement(49, 49, 100, 100, false)), (found.Theme, found.SelectedLane, found.WindowPlacement));
@@ -85,7 +85,8 @@ public sealed class LiveSettingsTests : IDisposable
     [Fact]
     public void A_change_does_not_wait_for_the_file()
     {
-        var live = Live();
+        var writes = 0;
+        var live = Live(FileSteps.Real with { Create = path => { writes++; return FileSteps.Real.Create(path); } });
         using (Lock())
         {
             var took = Stopwatch.StartNew();
@@ -97,8 +98,9 @@ public sealed class LiveSettingsTests : IDisposable
             Assert.InRange(took.ElapsedMilliseconds, 0, 100);
             Assert.False(live.Settle(TimeSpan.FromMilliseconds(100)));
         }
-        Assert.True(live.Settle(TimeSpan.FromSeconds(10)));
+        Assert.True(live.Settle());
         Assert.Equal(ThemeChoice.Dark, Kept().Theme);
+        Assert.InRange(writes, 1, 2);  // one that ran and one for all that came since, which bounds the wait at the end
     }
 
     [Fact]
@@ -116,6 +118,18 @@ public sealed class LiveSettingsTests : IDisposable
         }
         Assert.True((await live.Change(old => old with { WatchNewFolders = true })).Done);
         Assert.Equal((1, true), (told, Kept().WatchNewFolders));
+    }
+
+    [Fact]
+    public async Task A_damaged_file_held_at_the_start_is_told()
+    {
+        File.WriteAllText(File_, "{");
+        LiveSettings live;
+        using (Lock()) { live = Live(); }
+        var saved = await live.Change(old => old with { Theme = ThemeChoice.Dark });
+        Assert.Equal((true, SettingsState.Damaged, ThemeChoice.Dark), (saved.Done, saved.Note.State, Kept().Theme));
+        Assert.Equal("{", File.ReadAllText(File_ + ".damaged"));
+        Assert.Equal(SettingsState.Fine, (await live.Change(old => old with { SelectedLane = "a/b" })).Note.State);
     }
 
     [Fact]

@@ -74,7 +74,7 @@ public sealed class ThemeTests : IDisposable
     private static void Ended(App application)
     {
         application.Theme!.Dispose();
-        Assert.True(application.Settings!.Settle(TimeSpan.FromSeconds(10)));
+        Assert.True(application.Settings!.Settle());
     }
 
     /// <summary>Runs on the thread of WPF after all that was asked for there before.</summary>
@@ -157,8 +157,14 @@ public sealed class ThemeTests : IDisposable
         _windows.Set(dark: false);
         _windows.Set(dark: true);
         Finds(ThemeChoice.Light, 2);
-        Sta.Run(() => theme!.Apply(ThemeChoice.System));
+        Sta.Run(() => theme!.Apply(ThemeChoice.Dark));
         Finds(ThemeChoice.Dark, 3);
+        _windows.Set(dark: false);
+        Finds(ThemeChoice.Dark, 3);
+        Sta.Run(() => theme!.Apply(ThemeChoice.System));
+        Finds(ThemeChoice.Light, 4);
+        _windows.Set(dark: true);
+        Finds(ThemeChoice.Dark, 5);
         Sta.Run(() =>
         {
             window.Close();
@@ -265,7 +271,7 @@ public sealed class ThemeTests : IDisposable
         {
             Assert.Equal((ThemeChoice.Light, SettingsState.Busy), (application!.Theme!.Effective, application.Note!.State));
             application.Settings!.Change(old => old with { SelectedLane = "a/b" });
-            Assert.True(application.Settings.Settle(TimeSpan.FromSeconds(10)));
+            Assert.True(application.Settings.Settle());
         });
         Later(() =>
         {
@@ -329,6 +335,25 @@ public sealed class ThemeTests : IDisposable
         mode.Dispose();
         key.SetValue("AppsUseLightTheme", 0);
         Assert.False(seen.TryTake(out _, 300, TestContext.Current.CancellationToken));
+    });
+
+    [Fact]
+    public void Nothing_is_told_after_the_end() => WithKey(name =>
+    {
+        using var key = Registry.CurrentUser.CreateSubKey(name);
+        var mode = new WindowsAppMode(name);
+        using ManualResetEventSlim telling = new(), told = new();
+        mode.Changed += () =>
+        {
+            telling.Set();
+            told.Wait(TimeSpan.FromSeconds(10));
+        };
+        key.SetValue("AppsUseLightTheme", 0);
+        Assert.True(telling.Wait(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+        var end = Task.Run(mode.Dispose, TestContext.Current.CancellationToken);
+        Assert.False(end.Wait(300, TestContext.Current.CancellationToken), "the end did not wait for what was being told");
+        told.Set();
+        Assert.True(end.Wait(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
     });
 
     [Fact]

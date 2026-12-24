@@ -36,6 +36,7 @@ public sealed class WindowsAppMode : IAppModeSource, IDisposable
 
     public bool IsDark { get; private set; }
 
+    /// <summary>Comes on a thread of the pool, and <c>Dispose</c> waits for it, so a handler never waits for the one that disposes.</summary>
     public event Action? Changed;
 
     public void Dispose()
@@ -58,9 +59,8 @@ public sealed class WindowsAppMode : IAppModeSource, IDisposable
             _wait?.Unregister(null);
             var before = IsDark;
             Follow();
-            if (IsDark == before) { return; }
+            if (IsDark != before) { Changed?.Invoke(); }  // in the turn, so that Dispose ends after it and nothing comes later
         }
-        Changed?.Invoke();
     }
 
     /// <summary>Asks for the next change, then reads, so that none falls between the two. What cannot be watched is tried again.</summary>

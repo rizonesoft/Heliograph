@@ -55,7 +55,7 @@ internal sealed record FileSteps(Func<string, FileStream> Create, Func<string, b
 /// </summary>
 public sealed class SettingsStore
 {
-    private static readonly TimeSpan Patience = TimeSpan.FromSeconds(2);
+    internal static readonly TimeSpan Patience = TimeSpan.FromSeconds(2);
 
     private readonly string _path;
     private readonly FileSteps _steps;

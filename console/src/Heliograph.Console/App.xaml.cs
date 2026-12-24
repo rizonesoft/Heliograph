@@ -40,7 +40,7 @@ public partial class App : Application
     {
         _theme?.Dispose();
         _windows?.Dispose();
-        Settings?.Settle(TimeSpan.FromSeconds(5));  // the last choice is on its way to the file
+        Settings?.Settle();  // the last choice is on its way to the file
         base.OnExit(e);
     }
 }
