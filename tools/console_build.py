@@ -14,6 +14,7 @@ A full build waits its turn: bosun run -- python3 tools/console_build.py
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import re
 import secrets
@@ -26,8 +27,6 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / ".conclave"))
-from local_settings import LocalSettingsError, read_local_settings  # noqa: E402
 
 SOURCES = ("console", "design", "brand")
 OUTPUT = "console/src/Heliograph.Console/bin/Release/net11.0-windows"
@@ -57,7 +56,7 @@ def answer(command: list[str], encoding="utf-8", cwd=None) -> str:
 
 
 def tools() -> dict[str, str]:
-    if sys.version_info < (3, 12):
+    if sys.version_info < (3, 12):  # before anything that an older one lacks is imported
         raise Stop(2, "Python 3.12 or newer is needed")
     found = {name: shutil.which(name) for name in ("wslpath", "cmd.exe", "powershell.exe", "dotnet.exe")}
     for name, path in found.items():
@@ -73,15 +72,22 @@ def windows_temp(found: dict[str, str]) -> Path:
 
 
 def scratch_folder() -> Path:
+    sys.path.insert(0, str(ROOT / ".conclave"))
+    from local_settings import LocalSettingsError, read_local_settings
     try:
-        named = read_local_settings(ROOT).get("paths", {}).get("scratch")
+        paths = read_local_settings(ROOT).get("paths", {})
     except LocalSettingsError as error:
         raise Stop(2, str(error)) from error
+    named = paths.get("scratch", "") if isinstance(paths, dict) else None
+    if not isinstance(named, str):
+        raise Stop(2, "paths.scratch in the local settings is no path")
     return Path(named or tempfile.gettempdir())
 
 
 def copy_sources(root: Path, run: Path) -> None:
     for name in SOURCES:
+        if not stat.S_ISDIR((root / name).lstat().st_mode):
+            raise Stop(2, f"{name} is a link or no folder, and is not followed")
         for folder, folders, files in os.walk(root / name, onerror=_raise):
             here = Path(folder)
             folders[:] = [f for f in folders if f not in ("bin", "obj")]
@@ -124,75 +130,92 @@ def build(root: Path = ROOT, *, temp: Path | None = None, scratch: Path | None =
     """Builds the sources of root; gives the program's folder and the log. temp, dotnet, limit and end are for the tests."""
     found = tools()
     temp = temp or windows_temp(found)
-    name = f"Heliograph-console-{secrets.token_hex(8)}"
-    run, helper = temp / name, None
-    out = (scratch or scratch_folder()) / name
-    steps = out / "steps.txt"
+    name = secrets.token_hex(8)
+    run, out = temp / f"Heliograph-console-{name}", (scratch or scratch_folder()) / f"console-build-{name}"
     try:
         out.mkdir(parents=True)
     except OSError as error:
         raise Stop(3, f"the scratch folder cannot be written: {error}") from error
+    steps, helper, ours = out / "steps.txt", None, False
+
+    def windows(path) -> str:
+        return answer([found["wslpath"], "-w", str(path)])
+
+    def step(number: int, seconds: int) -> list[str]:
+        """The words of this line of the script, or none when it ends or hangs without saying it."""
+        until = time.monotonic() + seconds
+        while True:
+            over = helper.poll() is not None or time.monotonic() > until
+            lines = steps.read_bytes().decode("utf-8", "replace").split("\n")
+            if len(lines) > number:
+                return lines[number - 1].split()
+            if over:
+                return []
+            time.sleep(0.1)
+
     try:
-        run.mkdir()
-        copy_sources(root, run)
-        shutil.copyfile(Path(__file__).with_suffix(".ps1"), run / "console_build.ps1")
-
-        def windows(path) -> str:
-            return answer([found["wslpath"], "-w", str(path)])
-
         # A session of its own: an interrupt reaches this program alone, which then closes the pipe that the script watches.
         # The script speaks into a file: WSL ends a Windows program whose output nobody reads any more, and when this program
         # is killed the script still has to remove the folder.
         with steps.open("wb") as spoken:
             helper = subprocess.Popen(
-                [found["powershell.exe"], "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", windows(run / "console_build.ps1"),
-                 "-Run", windows(run), "-Dotnet", windows(dotnet or found["dotnet.exe"]), "-LimitSeconds", str(limit), "-EndSeconds", str(end)],
+                [found["powershell.exe"], "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", windows(Path(__file__).resolve().with_suffix(".ps1")),
+                 "-Run", f"{windows(temp)}\\{run.name}", "-Dotnet", windows(dotnet or found["dotnet.exe"]), "-LimitSeconds", str(limit), "-EndSeconds", str(end)],
                 stdin=subprocess.PIPE, stdout=spoken, stderr=spoken, cwd=temp, start_new_session=True)
-        most = time.monotonic() + limit + end + SLACK  # the script keeps its own limits; this one is for a script that hangs
-        while helper.poll() is None and b"\n" not in steps.read_bytes() and time.monotonic() < most:
-            time.sleep(0.1)
-        said = steps.read_bytes().decode("utf-8", "replace").partition("\n")[0].split()
+        ours = step(1, SLACK) == ["ready"]
+        if not ours:
+            raise Stop(3, f"the Windows side of the build did not start in {run}: {first_words(steps)}")
+        copy_sources(root, run)
+        helper.stdin.write(b"g")
+        helper.stdin.flush()
+        said = step(2, limit + end + SLACK)
         for log in ("sdk.log", "build.log"):
             if (run / log).is_file():
                 shutil.copyfile(run / log, out / log)
         log = out / "build.log"
-        match said:
-            case ["build", "0"]:
-                return take_program(run, out), log
-            case ["build", code] if code.lstrip("-").isdigit():
-                raise Stop(1, "\n".join([*errors_in(log), f"the build failed (dotnet exit {code}): {log}"]))
-            case ["sdk", code] if code.lstrip("-").isdigit():
-                raise Stop(2, f"dotnet.exe finds no SDK 11.0, which console/global.json asks for: {out / 'sdk.log'}")
-            case [_, "limit"]:
-                raise Stop(3, f"the build took longer than {limit} s and was ended: {out}")
-            case ["alive", _]:
-                raise Stop(3, f"processes of the build did not end within {end} s: {run}")
-            case _:
-                raise Stop(3, f"the Windows side of the build stopped: {' '.join(said) or 'it said nothing'}")
+        what, code = said if len(said) == 2 else ("", "")
+        if what == "alive":
+            raise Stop(3, f"processes of the build did not end within {end} s: {run}")
+        if code == "limit":
+            raise Stop(3, f"the build took longer than {limit} s and was ended: {out}")
+        if what == "sdk" and code != "stopped":
+            raise Stop(2, f"dotnet.exe chose no SDK 11.0: {first_words(out / 'sdk.log')}")
+        if what != "build" or code == "stopped":
+            raise Stop(3, f"the Windows side of the build stopped: {' '.join(said) or 'it said nothing'}")
+        if not log.is_file():
+            raise Stop(3, f"the build wrote no {log.name}")
+        if code != "0":
+            raise Stop(1, "\n".join([*errors_in(log), f"the build failed (dotnet exit {code}): {log}"]))
+        return take_program(run, out), log
     except (OSError, shutil.Error) as error:
         raise Stop(3, f"the build broke off: {error}") from error
     except KeyboardInterrupt:
         raise Stop(3, "the build was interrupted") from None
     finally:
-        clear(helper, run)
+        clear(helper, run if ours else None)
         steps.unlink(missing_ok=True)
-        if out.is_dir() and not any(out.iterdir()):
+        if not any(out.iterdir()):
             out.rmdir()  # nothing came back
 
 
-def clear(helper: subprocess.Popen | None, run: Path) -> None:
-    """The script removes the run's folder; without one, or when it was killed, this does."""
+def first_words(path: Path) -> str:
+    lines = path.read_text(encoding="utf-8", errors="replace").split("\n") if path.is_file() else []
+    return next((line.strip() for line in lines if line.strip()), "it said nothing")
+
+
+def clear(helper: subprocess.Popen | None, run: Path | None) -> None:
+    """The script removes the run's folder; when it was killed, this does."""
     if helper:
-        if not helper.stdin.closed:
+        with contextlib.suppress(OSError):  # a script that is gone takes no more input
             helper.stdin.close()
         try:
             helper.wait(SLACK)
         except subprocess.TimeoutExpired:  # WSL waits for every Windows process that still holds the script's output
             helper.kill()
             helper.wait()
-    if run.is_dir():
+    if run and run.is_dir():
         shutil.rmtree(run, ignore_errors=True)
-    if run.exists():
+    if run and run.exists():
         print(f"console_build: warning: another program holds a file in {run}, which stays", file=sys.stderr)
 
 

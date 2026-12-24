@@ -1,7 +1,8 @@
-# The Windows side of tools/console_build.py, which copies it into the run's folder and starts it there.
+# The Windows side of tools/console_build.py. It makes the run's folder and owns it from its first moment: it says `ready`,
+# the tool copies the sources in and sends one byte, and at the end, or as soon as the tool's end of standard input closes,
+# the folder goes.
 # It runs `dotnet` in a job object, so no process of a build outlives the build: the job is ended when the build ends, when
-# the time is up, when the tool's end of standard input closes, and by Windows itself when this script is killed.
-# It says one line for each step on standard output and removes the run's folder when the tool has taken what it needs.
+# the time is up, when that input closes, and by Windows itself when this script is killed.
 param(
     [Parameter(Mandatory)][string]$Run,
     [Parameter(Mandatory)][string]$Dotnet,
@@ -51,7 +52,7 @@ public sealed class Job
 
 $job = New-Object Job
 $clock = [Diagnostics.Stopwatch]::StartNew()
-$closed = [Console]::OpenStandardInput().ReadAsync((New-Object byte[] 1), 0, 1)  # it ends when the tool closes its end or dies
+$tool = [Console]::OpenStandardInput()
 
 function Say([string]$line) { [Console]::Out.WriteLine($line); [Console]::Out.Flush() }
 
@@ -77,9 +78,13 @@ function Invoke-Dotnet([string]$arguments, [string]$log) {
     return $process.ExitCode
 }
 
-$step = 'sdk'
-$code = Invoke-Dotnet '--version' 'sdk.log'
-if ("$code" -eq '0') {
+[void](New-Item -ItemType Directory -Path $Run)  # an error when it is there already: then it is not ours
+$step, $code = 'sdk', 'stopped'
+Say 'ready'
+$go = $tool.Read((New-Object byte[] 1), 0, 1)
+$closed = $tool.ReadAsync((New-Object byte[] 1), 0, 1)  # it ends when the tool closes its end or dies
+if ($go) { $code = Invoke-Dotnet '--version' 'sdk.log' }
+if ("$code" -eq '0' -and (Get-Content (Join-Path $Run 'sdk.log') -Raw) -match '^11\.0\.') {
     $step = 'build'
     $code = Invoke-Dotnet 'build Heliograph.Console.sln -c Release -m:2 --disable-build-servers -p:RestoreLockedMode=true' 'build.log'
 }

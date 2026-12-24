@@ -1,8 +1,10 @@
 """D02 T01 §1: the console builds with the .NET SDK of Windows from WSL, and nothing of a build outlives it."""
+import ast
 import contextlib
 import errno
 import io
 import json
+import os
 import re
 import secrets
 import shutil
@@ -26,8 +28,13 @@ HERE = all(shutil.which(name) for name in ("wslpath", "cmd.exe", "powershell.exe
 
 
 def powershell(command, timeout=60):
-    return subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command], stdin=subprocess.DEVNULL, capture_output=True,
-                          timeout=timeout, cwd="/mnt/c").stdout.decode("utf-8", "replace").replace("\r", "").strip()
+    """What these words of PowerShell print. A command that fails is an error here, and never an empty answer."""
+    r = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", f"$ErrorActionPreference = 'Stop'; {command}; 'asked and answered'"],
+                       stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, cwd="/mnt/c")
+    said, end, _ = r.stdout.decode("utf-8", "replace").replace("\r", "").rpartition("asked and answered")
+    if r.returncode or not end:
+        raise AssertionError(f"PowerShell gave no answer: {r.stdout + r.stderr}")
+    return said.strip()
 
 
 def windows(path):
@@ -110,7 +117,7 @@ Rename-Item "$here\\part.txt" 'ids.txt'
         """Which of these processes, by id and start time, still run after a while."""
         until = time.monotonic() + wait
         while True:
-            alive = [p for p in processes if powershell(f"(Get-Process -Id {p[0]} -ErrorAction SilentlyContinue).StartTime.Ticks") == p[1]]
+            alive = [p for p in processes if powershell(f"Get-Process | Where-Object Id -eq {p[0]} | ForEach-Object {{ $_.StartTime.Ticks }}") == p[1]]
             if not alive or time.monotonic() > until:
                 return alive
 
@@ -135,6 +142,9 @@ Rename-Item "$here\\part.txt" 'ids.txt'
         self.assertIn("Build succeeded", log.read_text(errors="replace"))
         self.assertEqual(sorted(set(console_build.PROGRAM) - {p.name for p in program.iterdir()}), [])
         self.assertEqual(self.runs(), [])
+        core = (program / "Heliograph.Console.Core.dll").read_bytes()
+        self.assertIn(b"System.Runtime", core)  # the names of what it needs are in it
+        self.assertEqual([n for n in (b"PresentationFramework", b"PresentationCore", b"WindowsBase", b"System.Windows") if n in core], [])
         exe = (program / "Heliograph.Console.exe").read_bytes()
         self.assertEqual(struct.unpack_from("<H", exe, struct.unpack_from("<I", exe, 0x3C)[0] + 24 + 68)[0], 2)  # no console window
         icon = (ROOT / "brand/icon.ico").read_bytes()
@@ -157,10 +167,7 @@ Rename-Item "$here\\part.txt" 'ids.txt'
         self.assertEqual((r.returncode, r.stdout, len(r.stderr.splitlines())), (2, "", 1), r.stderr)
 
     def test_the_projects(self):
-        run = self.temp / "projects"
         root = self.checkout()
-        run.mkdir()
-        console_build.copy_sources(root, run)
         solution = (root / "console/Heliograph.Console.sln").read_text()
         for project, target, desktop in ((CORE, "net11.0", ""), (WPF, "net11.0-windows", "true")):
             name = Path(project).name
@@ -168,18 +175,27 @@ Rename-Item "$here\\part.txt" 'ids.txt'
             guid = re.search(rf'"{re.escape(name)}\.csproj"|"{re.escape(name)}", "[^"]*", "(\{{[^"]*\}})"', solution).group(1)
             self.assertIn(f"{guid}.Release|Any CPU.Build.0 = Release|Any CPU", solution)
             asked = "TargetFramework,Nullable,TreatWarningsAsErrors,LangVersion,Deterministic,RestorePackagesWithLockFile,UseWPF,UseWindowsForms"
-            r = subprocess.run(["dotnet.exe", "msbuild", f"src/{name}/{name}.csproj", "-p:Configuration=Release", f"-getProperty:{asked}"], cwd=run / "console",
-                               stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
-            found = json.loads(r.stdout)["Properties"]
+            # through the tool, whose job ends what a hanging SDK would leave
+            self.build(root, dotnet=self.fake(f"& dotnet.exe msbuild src/{name}/{name}.csproj -p:Configuration=Release '-getProperty:{asked}' | Set-Content \"$here\\said.json\""))
+            found = json.loads((self.temp / "said.json").read_text(encoding="utf-8-sig"))["Properties"]
             self.assertEqual([found[p].lower() for p in asked.split(",")], [target, "enable", "true", "latest", "true", "true", desktop, desktop], name)
         (root / "console/global.json").write_text('{"sdk": {"version": "12.0.100", "rollForward": "latestFeature"}}')
         code, said = self.build(root)
-        self.assertEqual((code, "no SDK 11.0" in said), (2, True), said)
+        self.assertEqual((code, "chose no SDK 11.0" in said), (2, True), said)
+        newer = self.temp / "newer.cmd"  # where an SDK 12 is there, it answers, and is refused all the same
+        newer.write_text("@echo 12.0.100\r\n")
+        self.assertEqual(self.build(self.bare(), dotnet=str(newer)), (2, "dotnet.exe chose no SDK 11.0: 12.0.100"))
         self.assertEqual(self.runs(), [])
 
     def test_core_has_no_desktop(self):
-        """The target of the core is no Windows one, so the SDK itself refuses the desktop in it."""
+        """The core needs the plain framework alone, and its target makes the SDK refuse the desktop in it."""
         root = self.checkout()
+        name = Path(CORE).name
+        self.build(root, dotnet=self.fake(f"& dotnet.exe build src/{name}/{name}.csproj -c Release --disable-build-servers -p:RestoreLockedMode=true\n"
+                                          f"Copy-Item src/{name}/obj/project.assets.json $here\nSet-Content \"$here\\files.txt\" (Get-ChildItem src/{name}/bin -Recurse -Name)"))
+        frameworks = json.loads((self.temp / "project.assets.json").read_text(encoding="utf-8-sig"))["project"]["frameworks"]
+        self.assertEqual([list(f["frameworkReferences"]) for f in frameworks.values()], [["Microsoft.NETCore.App"]])
+        self.assertIn(f"{name}.dll", (self.temp / "files.txt").read_text())
         project = root / CORE / "Heliograph.Console.Core.csproj"
         project.write_text(project.read_text().replace("<ImplicitUsings>", "<UseWPF>true</UseWPF>\n    <ImplicitUsings>"))
         code, said = self.build(root)
@@ -240,6 +256,34 @@ Rename-Item "$here\\part.txt" 'ids.txt'
             code, said = self.build(root)
             self.assertEqual((code, "design/link is a link" in said), (2, True), said)
             (root / "design/link").unlink()
+        for part in console_build.SOURCES:
+            with self.subTest("a source folder that is a link", part=part):
+                (root / part).rename(self.here / "elsewhere")
+                (root / part).symlink_to(self.here / "elsewhere")
+                self.assertEqual(self.build(root), (2, f"{part} is a link or no folder, and is not followed"))
+                (root / part).unlink()
+                (self.here / "elsewhere").rename(root / part)
+        for paths in (1, {"scratch": 42}):
+            with self.subTest("settings that name no path", paths=paths), mock.patch.dict(sys.modules):
+                sys.path.insert(0, str(ROOT / ".conclave"))
+                self.addCleanup(sys.path.remove, str(ROOT / ".conclave"))
+                import local_settings
+                with mock.patch.object(local_settings, "read_local_settings", lambda root, paths=paths: {"paths": paths}), self.assertRaises(console_build.Stop) as caught:
+                    console_build.scratch_folder()
+                self.assertEqual((caught.exception.code, str(caught.exception)), (2, "paths.scratch in the local settings is no path"))
+        with self.subTest("a folder of that name that is not ours"), mock.patch.object(console_build.secrets, "token_hex", lambda n: "taken"):
+            (self.temp / "Heliograph-console-taken").mkdir()
+            (self.temp / "Heliograph-console-taken/theirs.txt").write_text("theirs")
+            code, said = self.build(root)
+            self.assertEqual((code, "did not start in" in said), (3, True), said)
+            self.assertEqual((self.temp / "Heliograph-console-taken/theirs.txt").read_text(), "theirs")
+            shutil.rmtree(self.temp / "Heliograph-console-taken")
+        with self.subTest("the scratch folder is the Windows one"):
+            with self.assertRaises(console_build.Stop) as caught:
+                console_build.build(root, temp=self.temp, scratch=self.temp, dotnet=self.fake("exit 7"))
+            self.assertEqual((caught.exception.code, "dotnet exit 7" in str(caught.exception)), (1, True))
+            for made in self.temp.glob("console-build-*"):
+                shutil.rmtree(made)
         with self.subTest("a source that cannot be read"):
             (root / "design/file.txt").chmod(0)
             code, said = self.build(root)
@@ -275,6 +319,11 @@ Rename-Item "$here\\part.txt" 'ids.txt'
         with self.subTest("processes that outlive their limit"):
             code, said = self.build(root, dotnet=good, end=0)
             self.assertEqual((code, "did not end within 0 s" in said), (3, True), said)
+        with self.subTest("a success whose log is gone"):
+            # the log is open while the fake runs, so what is asked for is what the tool does when it is not there
+            real = Path.is_file
+            with mock.patch.object(console_build.Path, "is_file", lambda p: p.name != "build.log" and real(p)):
+                self.assertEqual(self.build(root, dotnet=good), (3, "the build wrote no build.log"))
         with self.subTest("and the same build works"):
             self.assertEqual(self.build(root, dotnet=good)[0], 0)
 
@@ -349,14 +398,42 @@ Rename-Item "$here\\part.txt" 'ids.txt'
             self.assertEqual((code, "wrote no" in said), (3, True), said)
             self.assertEqual((self.left(processes, 0), self.runs()), ([], []))
 
+    def test_a_tool_killed_while_it_copies_leaves_nothing(self):
+        root = self.bare()
+        code = f"import sys, time; sys.path.insert(0, {str(ROOT / 'tools')!r}); import console_build as c\nfrom pathlib import Path as P\n" \
+               "real = c.shutil.copyfile\ndef slow(a, b): real(a, b); print('copied', flush=True); time.sleep(60)\n" \
+               f"c.shutil.copyfile = slow\nc.build(P({str(root)!r}), temp=P({str(self.temp)!r}), scratch=P({str(self.scratch)!r}))"
+        process = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+        try:
+            self.assertEqual(process.stdout.readline(), b"copied\n")
+            self.assertEqual(len(self.runs()), 1)
+        finally:
+            process.kill()
+            process.communicate(timeout=30)
+        until = time.monotonic() + 20
+        while self.runs() and time.monotonic() < until:
+            time.sleep(0.2)
+        self.assertEqual(self.runs(), [])
+
+    def test_an_older_python_is_told_so(self):
+        """The file is read by Python 3.8 and says what it needs before it imports what that one lacks."""
+        path = ROOT / "tools/console_build.py"
+        ast.parse(path.read_text(encoding="utf-8"), feature_version=(3, 8))
+        code = f"import runpy, sys; sys.version_info = (3, 10); sys.modules['tomllib'] = None; sys.argv = ['console_build.py']; runpy.run_path({str(path)!r}, run_name='__main__')"
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+        self.assertEqual((r.returncode, r.stderr), (2, "console_build: Python 3.12 or newer is needed\n"))
+
     def test_nothing_starts_when_the_script_dies_first(self):
         run = self.temp / "Heliograph-console-held"
-        (run / "console").mkdir(parents=True)
         dotnet = self.temp / "early.cmd"
         dotnet.write_text('@echo started> "%~dp0started.txt"\r\n')
         script = subprocess.Popen(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", windows(ROOT / "tools/console_build.ps1"), "-Run", windows(run),
                                    "-Dotnet", windows(dotnet), "-HoldSeconds", "120"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd="/mnt/c")
         try:
+            self.assertEqual(script.stdout.readline().strip(), b"ready")
+            (run / "console").mkdir()
+            script.stdin.write(b"g")
+            script.stdin.flush()
             word, waiting = script.stdout.readline().split()
             self.assertEqual(word, b"waiting")
             started, parent = powershell(f"$p = Get-CimInstance Win32_Process -Filter 'ProcessId={int(waiting)}'; \"$((Get-Process -Id {int(waiting)}).StartTime.Ticks) $($p.ParentProcessId)\"").split()
@@ -367,16 +444,23 @@ Rename-Item "$here\\part.txt" 'ids.txt'
         self.assertFalse((self.temp / "started.txt").exists())
 
     def test_two_builds(self):
-        """Two real builds overlap; the one that is ended takes nothing from the other."""
-        root, results = self.checkout(), {}
-        ended = threading.Thread(target=lambda: results.update(ended=self.build(root, limit=4)))
-        whole = threading.Thread(target=lambda: results.update(whole=self.build(root)))
-        for t in (ended, whole):
-            t.start()
-        for t in (ended, whole):
-            t.join(300)
-        self.assertEqual((results["ended"][0], results["whole"][0]), (3, 0), results)
-        self.assertEqual(self.runs(), [])
+        """The one is killed with a real build done and its processes alive, while the other compiles; the other goes on to its end."""
+        root = self.checkout()
+        real = "& dotnet.exe build Heliograph.Console.sln -c Release -m:2 --disable-build-servers -p:RestoreLockedMode=true\nif ($LASTEXITCODE) { exit $LASTEXITCODE }\n"
+        first = self.started(root, self.fake(real + self.CHILD + "Start-Sleep 300"))
+        processes, _ = self.ids()
+        self.assertEqual(len(self.runs()), 1)
+        result = []
+        second = threading.Thread(target=lambda: result.append(self.build(root)))
+        second.start()
+        until = time.monotonic() + 60
+        while len(list(self.temp.glob(f"*/{WPF}/obj/Release"))) < 2:
+            self.assertLess(time.monotonic(), until, "the second build did not begin to compile")
+        self.assertEqual((self.left(processes, 0), result), (processes, []))  # both are at work
+        first.kill()
+        second.join(300)
+        self.assertEqual(result[0][0], 0, result)
+        self.assertEqual(self.left(processes), [])
 
     def test_the_outputs_are_ignored(self):
         for name in ("bin/x", "obj/x"):
