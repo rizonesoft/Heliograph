@@ -145,8 +145,9 @@ Rename-Item "$here\\part.txt" 'ids.txt'
                 return alive
 
     def started(self, root, dotnet):
-        """The tool in a process of its own, which a test can end."""
-        code = f"import sys; sys.path.insert(0, {str(ROOT / 'tools')!r}); import console_build as c\nfrom pathlib import Path as P\n" \
+        """The tool in a process of its own, which a test can end. A shell that starts the tests in the background has them
+        ignore an interrupt, and so would the tool, as it should; here it is one that a person started."""
+        code = f"import signal, sys; signal.signal(signal.SIGINT, signal.default_int_handler); sys.path.insert(0, {str(ROOT / 'tools')!r}); import console_build as c\nfrom pathlib import Path as P\n" \
                f"try: c.build(P({str(root)!r}), temp=P({str(self.temp)!r}), scratch=P({str(self.scratch)!r}), dotnet={dotnet!r})\n" \
                "except c.Stop as stop: print(stop); sys.exit(stop.code)"
         process = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
