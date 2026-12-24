@@ -132,7 +132,7 @@ public sealed class LiveSettingsTests : IDisposable
             },
         });
         List<Storage> told = [];
-        live.Stored += () => told.Add(live.Storage);
+        live.Stored += _ => told.Add(live.Storage);
         var first = live.Change(old => old with { Theme = ThemeChoice.Dark });
         Assert.True(begun.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
         var second = live.Change(old => old with { Theme = ThemeChoice.Light });  // while the first is on its way

@@ -10,6 +10,8 @@ Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "Heliograph.Console.Tests", 
 EndProject
 Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "Heliograph.Console.Parity", "tests\Heliograph.Console.Parity\Heliograph.Console.Parity.csproj", "{117A706E-5775-4E35-85E4-6FDA13C98B04}"
 EndProject
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "Heliograph.Console.FakeHelio", "tests\Heliograph.Console.FakeHelio\Heliograph.Console.FakeHelio.csproj", "{5D0B7C1E-3C0F-4E0C-9A55-0E5B8F1C7A21}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -32,5 +34,9 @@ Global
 		{117A706E-5775-4E35-85E4-6FDA13C98B04}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{117A706E-5775-4E35-85E4-6FDA13C98B04}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{117A706E-5775-4E35-85E4-6FDA13C98B04}.Release|Any CPU.Build.0 = Release|Any CPU
+		{5D0B7C1E-3C0F-4E0C-9A55-0E5B8F1C7A21}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{5D0B7C1E-3C0F-4E0C-9A55-0E5B8F1C7A21}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{5D0B7C1E-3C0F-4E0C-9A55-0E5B8F1C7A21}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{5D0B7C1E-3C0F-4E0C-9A55-0E5B8F1C7A21}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 EndGlobal

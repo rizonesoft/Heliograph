@@ -1,5 +1,7 @@
 using System;
+using System.IO;
 using System.Windows;
+using Heliograph.Console.Core.Helio;
 using Heliograph.Console.Core.Settings;
 using Heliograph.Console.Shell;
 using Heliograph.Console.Themes;
@@ -16,6 +18,9 @@ public partial class App : Application
 
     internal ThemeService? Theme => _theme;
 
+    /// <summary>What the console did, beside its settings.</summary>
+    internal HelioLog? Log { get; private set; }
+
     /// <summary>What came of reading the settings file.</summary>
     internal SettingsNote? Note { get; private set; }
 
@@ -28,6 +33,9 @@ public partial class App : Application
         var store = new SettingsStore(settings);
         var loaded = store.Load();
         (Settings, Note) = (new LiveSettings(store, loaded), loaded.Note);
+        var log = Log = new HelioLog(Path.Combine(Path.GetDirectoryName(settings)!, "console.log"));
+        log.Settings("start", Note);
+        Settings.Stored += note => log.Settings("save", note);
         _theme = new ThemeService(this, windows, Settings);
         return MainWindow = window();
     }
@@ -44,6 +52,7 @@ public partial class App : Application
         _theme?.Dispose();
         _windows?.Dispose();
         Left = Settings?.Settle();  // the last choice is on its way to the file
+        Log?.Settings("end", Left);
         base.OnExit(e);
     }
 }

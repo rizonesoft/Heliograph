@@ -62,6 +62,8 @@ public sealed class ThemeService : IDisposable
 
     private ThemeChoice Now() => Choice != ThemeChoice.System ? Choice : _windows.IsDark ? ThemeChoice.Dark : ThemeChoice.Light;
 
+    private void Follow(SettingsNote _) => Follow();
+
     private void Follow() => _application.Dispatcher.BeginInvoke(Update, DispatcherPriority.Normal);
 
     /// <summary>Goes by the choice and the mode of this moment, whatever was told before.</summary>

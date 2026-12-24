@@ -38,8 +38,11 @@ public sealed class LiveSettings
 
     public Storage Storage { get; private set; }
 
-    /// <summary>A save ended, and <c>Storage</c> says how. Comes on any thread.</summary>
-    public event Action? Stored;
+    /// <summary>
+    /// A save ended with this note, which a damaged file has also when the save was done. <c>Storage</c> says what holds now.
+    /// Comes on any thread.
+    /// </summary>
+    public event Action<SettingsNote>? Stored;
 
     /// <summary>A file that could not be read before was read, and <c>Current</c> holds what it held. Comes on any thread.</summary>
     public event Action? Reread;
@@ -80,7 +83,7 @@ public sealed class LiveSettings
     {
         var (saved, kept) = Write();
         lock (_turn) { Storage = new Storage(kept, saved.Done || _next is not null ? null : saved.Note); }
-        Stored?.Invoke();
+        Stored?.Invoke(saved.Note);
         return saved;
     }
 

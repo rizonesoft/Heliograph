@@ -394,6 +394,26 @@ public sealed class ThemeTests : IDisposable
     }
 
     [Fact]
+    public void A_lost_setting_stands_in_the_log()
+    {
+        File.WriteAllText(File_, "{");
+        FileStream? held = null;
+        Sta.Run(() =>
+        {
+            var application = (Quiet)Begun();
+            held = Held();
+            application.Theme!.Apply(ThemeChoice.Dark);
+            application.Leave();
+        });
+        held!.Dispose();
+        var lines = File.ReadAllLines(Path.Combine(_folder, "console.log"));
+        Assert.Equal(3, lines.Length);
+        Assert.Contains("settings at the start Damaged", lines[0]);
+        Assert.Contains("settings at the save Busy", lines[1]);
+        Assert.Contains("settings at the end Busy", lines[2]);
+    }
+
+    [Fact]
     public void The_end_waits_for_the_last_save()
     {
         foreach (var (choice, released) in new[] { (ThemeChoice.Dark, true), (ThemeChoice.Light, false) })

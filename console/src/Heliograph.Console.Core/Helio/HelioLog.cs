@@ -1,0 +1,78 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+using Heliograph.Console.Core.Settings;
+
+namespace Heliograph.Console.Core.Helio;
+
+/// <summary>
+/// What the console did, for whoever looks for a fault: the last calls in memory, and every line in a file that starts over
+/// at its limit and keeps the one before. The text of a message never stands in it. A line that cannot be written is
+/// dropped, since a log changes no result and holds nobody up.
+/// </summary>
+public sealed class HelioLog(string path, int most = 1 << 20)
+{
+    private const int Kept = 200;
+    private const int MostOfReason = 1000;
+    private static readonly TimeSpan Patience = TimeSpan.FromMilliseconds(50);
+
+    private readonly Lock _turn = new();
+    private readonly Queue<string> _last = new();
+
+    /// <summary>The last calls, the oldest first.</summary>
+    public IReadOnlyList<string> Last { get { lock (_turn) { return [.. _last]; } } }
+
+    public void Call(IEnumerable<string> arguments, HelioResult result, TimeSpan took)
+    {
+        var exit = result.Exit?.ToString(CultureInfo.InvariantCulture) ?? "none";
+        var line = Line(string.Create(CultureInfo.InvariantCulture, $"helio {result.State} exit {exit} {took.TotalMilliseconds:F0} ms {string.Join(' ', arguments.Select(Quoted))}"), result.Reason);
+        lock (_turn)
+        {
+            _last.Enqueue(line);
+            if (_last.Count > Kept) { _last.Dequeue(); }
+            Write(line);
+        }
+    }
+
+    /// <summary>Writes what became of the settings at the start, a save or the end, and nothing when that is fine.</summary>
+    public void Settings(string when, SettingsNote? note)
+    {
+        if (note is null or { State: SettingsState.Fine }) { return; }
+        var line = Line($"settings at the {when} {note.State} {Quoted(note.Path)}", note.Reason);
+        lock (_turn) { Write(line); }
+    }
+
+    private static string Line(string what, string? reason) =>
+        $"{DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture)} {what}{(reason is null ? "" : $" because {Quoted(reason.Length > MostOfReason ? reason[..MostOfReason] : reason)}")}";
+
+    // As JSON, so that a line stays one line whatever a subject or a path holds.
+    private static string Quoted(string word) => JsonSerializer.Serialize(word);
+
+    private void Write(string line)
+    {
+        var (bytes, waited) = (Encoding.UTF8.GetBytes(line + "\n"), Stopwatch.StartNew());
+        while (true)
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                // Alone while it writes: two consoles have one log. Whoever finds it full moves it away under the open file.
+                using var file = new FileStream(path, FileMode.OpenOrCreate, FileAccess.Write, FileShare.Read | FileShare.Delete);
+                if (file.Length > 0 && file.Length + bytes.Length > most)
+                {
+                    File.Move(path, path + ".1", overwrite: true);
+                    continue;
+                }
+                file.Seek(0, SeekOrigin.End);
+                file.Write(bytes);
+                return;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                if (waited.Elapsed >= Patience) { return; }
+                Thread.Sleep(5);
+            }
+        }
+    }
+}

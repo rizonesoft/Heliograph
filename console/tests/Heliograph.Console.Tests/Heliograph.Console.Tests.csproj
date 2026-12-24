@@ -7,6 +7,8 @@
   <ItemGroup>
     <PackageReference Include="xunit.v3" Version="4.0.4" />
     <ProjectReference Include="..\..\src\Heliograph.Console.Core\Heliograph.Console.Core.csproj" />
+    <ProjectReference Include="..\Heliograph.Console.FakeHelio\Heliograph.Console.FakeHelio.csproj" ReferenceOutputAssembly="false" />
+    <None Include="Captured\*.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\xunit.runner.json" Link="xunit.runner.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

@@ -1,0 +1,45 @@
+{
+  "ok": {
+    "arguments": [
+      "version",
+      "--json"
+    ],
+    "exit": 0,
+    "reply": "{\"version\":\"0.0.0\",\"wiring\":2}\n"
+  },
+  "nothing": {
+    "arguments": [
+      "inbox",
+      "--as",
+      "demo/web",
+      "--json"
+    ],
+    "exit": 1,
+    "reply": "{\"messages\":[],\"held\":0,\"held_jobs\":0,\"held_open_jobs\":0,\"held_answers\":0,\"held_notes\":0,\"more\":false,\"lane\":\"demo/web\",\"session\":\"\"}\n"
+  },
+  "refused": {
+    "arguments": [
+      "show",
+      "0",
+      "--json"
+    ],
+    "exit": 2,
+    "reply": "{\"error\":\"say who you are: --as project/lane or HELIO_AS\",\"code\":2}\n"
+  },
+  "held": {
+    "arguments": [
+      "lanes",
+      "--json"
+    ],
+    "exit": 3,
+    "reply": "{\"lanes\":[{\"lane\":\"demo/api\",\"sessions\":[{\"session\":\"\",\"agent\":\"\",\"hosts\":[\"windows\"],\"repository\":\"\",\"live\":true,\"last\":\"2026-12-24T16:58:24Z\"}],\"unread\":0,\"now\":0,\"open\":0,\"silent\":0,\"overdue\":0},{\"lane\":\"demo/web\",\"sessions\":[{\"session\":\"\",\"agent\":\"\",\"hosts\":[\"windows\"],\"repository\":\"\",\"live\":true,\"last\":\"2026-12-24T16:58:24Z\"}],\"unread\":0,\"now\":0,\"open\":0,\"silent\":0,\"overdue\":0}],\"held\":true,\"error\":\"a store folder is held by another program; try again\",\"code\":3,\"problems\":[\"the message cannot be read\"]}\n"
+  },
+  "damaged": {
+    "arguments": [
+      "lanes",
+      "--json"
+    ],
+    "exit": 3,
+    "reply": "{\"lanes\":[{\"lane\":\"demo/api\",\"sessions\":[{\"session\":\"\",\"agent\":\"\",\"hosts\":[\"windows\"],\"repository\":\"\",\"live\":true,\"last\":\"2026-12-24T16:58:24Z\"}],\"unread\":0,\"now\":0,\"open\":0,\"silent\":0,\"overdue\":0},{\"lane\":\"demo/web\",\"sessions\":[{\"session\":\"\",\"agent\":\"\",\"hosts\":[\"windows\"],\"repository\":\"\",\"live\":true,\"last\":\"2026-12-24T16:58:24Z\"}],\"unread\":0,\"now\":0,\"open\":0,\"silent\":0,\"overdue\":0}],\"damaged\":true,\"error\":\"the message has no body\",\"code\":3}\n"
+  }
+}
