@@ -14,6 +14,7 @@ public sealed class ThemeService : IDisposable
     private readonly LiveSettings _settings;
     private ResourceDictionary? _theme;
     private bool _chosen;  // by the owner, in this run
+    private bool _over;
 
     /// <summary>Applies the kept choice at once. Belongs to the thread of the application.</summary>
     public ThemeService(Application application, IAppModeSource windows, LiveSettings settings)
@@ -50,8 +51,10 @@ public sealed class ThemeService : IDisposable
         return saved;
     }
 
+    /// <summary>Nothing is drawn or told after it, also not what already waits for the thread of the application.</summary>
     public void Dispose()
     {
+        _over = true;
         _windows.Changed -= Follow;
         _settings.Reread -= Follow;
         _settings.Stored -= Follow;
@@ -64,6 +67,7 @@ public sealed class ThemeService : IDisposable
     /// <summary>Goes by the choice and the mode of this moment, whatever was told before.</summary>
     private void Update()
     {
+        if (_over) { return; }
         var before = (Choice, Effective, Unsaved);
         Choice = _settings.Current.Theme;
         if (Now() is var now && now != Effective) { Draw(now); }

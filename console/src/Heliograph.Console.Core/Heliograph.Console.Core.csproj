@@ -6,5 +6,6 @@
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Heliograph.Console.Tests" />
+    <InternalsVisibleTo Include="Heliograph.Console.Parity" />
   </ItemGroup>
 </Project>

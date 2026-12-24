@@ -286,14 +286,78 @@ public sealed class ThemeTests : IDisposable
             Finds(ThemeChoice.Dark, null, 4);  // the last answer was about another choice
             await saved!;
             Finds(ThemeChoice.Dark, SettingsState.Busy, 5);
+            Task<Saved>? later = null;
+            Sta.Run(() => saved = application.Theme!.Apply(ThemeChoice.Dark));
+            Finds(ThemeChoice.Dark, null, 6);
+            Thread.Sleep(200);  // the save of Dark waits for the file by now
+            Sta.Run(() => later = application.Theme!.Apply(ThemeChoice.System));
+            Assert.False((await saved!).Done);
+            Assert.False(later!.IsCompleted);
+            Finds(ThemeChoice.System, null, 7);  // the answer that came is about Dark
+            await later;
+            Finds(ThemeChoice.System, SettingsState.Busy, 8);
+            Sta.Run(() => saved = application.Theme!.Apply(ThemeChoice.Dark));
+            await saved!;
+            Finds(ThemeChoice.Dark, SettingsState.Busy, 10);
         }
         Assert.True((await application.Settings.Change(old => old with { SelectedLane = "c/d" })).Done);
-        Finds(ThemeChoice.Dark, null, 6);
+        Finds(ThemeChoice.Dark, null, 11);
         Assert.Equal((ThemeChoice.Dark, "c/d"), (Fresh().Theme, Fresh().SelectedLane));
         Sta.Run(() => Ended(application));
     }
 
     private ConsoleSettings Fresh() => new SettingsStore(File_).Load().Settings;
+
+    [Fact]
+    public async Task What_the_file_holds_is_not_guessed()
+    {
+        File.WriteAllText(File_, """{"schema_version":1,"theme":"light"}""");
+        var (seen, unseen) = (false, false);
+        var store = new SettingsStore(File_, FileSteps.Real with
+        {
+            Move = (from, to) =>
+            {
+                FileSteps.Real.Move(from, to);
+                unseen = !seen;
+            },
+            Read = path => unseen && path == File_ ? throw new IOException("The process cannot access the file.") : FileSteps.Real.Read(path),
+        });
+        var live = new LiveSettings(store, store.Load());
+        ThemeService? theme = null;
+        Task<Saved>? saved = null;
+        Sta.Run(() =>
+        {
+            theme = new ThemeService(Bare(), _windows, live);
+            saved = theme.Apply(ThemeChoice.Dark);
+        });
+        Assert.Equal(SettingsState.Unproven, (await saved!).Note.State);  // Dark stands in the file, and was not read again
+        using (Held())
+        {
+            Sta.Run(() => saved = theme!.Apply(ThemeChoice.Light));
+            Assert.Equal(SettingsState.Busy, (await saved!).Note.State);
+            Later(() => Assert.Equal(SettingsState.Busy, theme!.Unsaved?.State));
+        }
+        (seen, unseen) = (true, false);
+        Sta.Run(() => saved = theme!.Apply(ThemeChoice.Light));
+        Assert.True((await saved!).Done);
+        Assert.Equal(ThemeChoice.Light, Fresh().Theme);
+        Sta.Run(theme!.Dispose);
+    }
+
+    [Fact]
+    public void Nothing_is_drawn_after_the_end()
+    {
+        App? application = null;
+        var changes = 0;
+        Sta.Run(() =>
+        {
+            application = Begun();
+            application.Theme!.Changed += () => changes++;
+            _windows.Set(dark: true);  // stands in the queue of this thread
+            Ended(application);
+        });
+        Later(() => Assert.Equal((0, Token("light", "bg")), (changes, Background(application!))));
+    }
 
     [Fact]
     public async Task An_unsaved_choice_can_be_chosen_again()
@@ -444,7 +508,7 @@ public sealed class ThemeTests : IDisposable
     {
         File.WriteAllText(File_, """{"schema_version":1,"theme":"dark"}""");
         App? application = null;
-        using (new FileStream(File_ + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None)) 
+        using (new FileStream(File_ + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
         {
             Sta.Run(() => application = Begun());
             Assert.False((await application!.Settings!.Change(old => old with { WatchNewFolders = false })).Done);

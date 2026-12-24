@@ -3,7 +3,7 @@ using System.Globalization;
 namespace Heliograph.Console.Core.Settings;
 
 /// <summary>
-/// What the file holds, as far as this run has read or written it (null while it could not be read), and why the last
+/// What the file holds, as far as this run has read or written it (null while that is not known), and why the last
 /// save was not done (null when it was, and while another one is on its way, which writes all of the settings).
 /// </summary>
 public sealed record Storage(ConsoleSettings? Kept, SettingsNote? Failure);
@@ -79,15 +79,15 @@ public sealed class LiveSettings
     private Saved Save()
     {
         var (saved, kept) = Write();
-        lock (_turn) { Storage = new Storage(kept ?? Storage.Kept, saved.Done || _next is not null ? null : saved.Note); }
+        lock (_turn) { Storage = new Storage(kept, saved.Done || _next is not null ? null : saved.Note); }
         Stored?.Invoke();
         return saved;
     }
 
-    /// <summary>Saves what holds now. Gives what the file is known to hold after it, null when that is what it was before.</summary>
+    /// <summary>Saves what holds now, and gives what the file is known to hold after it.</summary>
     private (Saved Saved, ConsoleSettings? Kept) Write()
     {
-        ConsoleSettings? read = null;
+        var kept = Storage.Kept;
         ConsoleSettings now;
         bool unread;
         SettingsNote? damaged = null;
@@ -95,8 +95,8 @@ public sealed class LiveSettings
         if (unread)
         {
             var loaded = _store.Load();
-            if (loaded.Note.State is not (SettingsState.Fine or SettingsState.Damaged)) { return (new Saved(false, loaded.Note), null); }
-            read = loaded.Settings;
+            if (loaded.Note.State is not (SettingsState.Fine or SettingsState.Damaged)) { return (new Saved(false, loaded.Note), kept); }
+            kept = loaded.Settings;
             if (loaded.Note.State == SettingsState.Damaged) { damaged = loaded.Note; }
             lock (_turn)
             {
@@ -106,7 +106,7 @@ public sealed class LiveSettings
             Reread?.Invoke();
         }
         var saved = _store.Save(now);
-        if (!saved.Done) { return (saved, read); }
+        if (!saved.Done) { return (saved, saved.Note.State == SettingsState.Unproven ? null : kept); }  // then the new file is there, and nobody has seen what it holds
         return (damaged is null ? saved : saved with { Note = damaged }, now);  // the save finds no damaged file any more, and says nothing of it
     }
 }
