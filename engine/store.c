@@ -67,10 +67,14 @@ static void path(const store *s, text *out, const char *id, const char *event) {
     add(out, s->folder), add(out, "/messages/"), add(out, id), add(out, "."), add(out, event);
 }
 
+static bool being_written(const char *name) { /* or left by a crash */
+    size_t n = len(name);
+    return n > 5 && same(name + n - 5, ".part");
+}
+
 static bool gather(void *user, const char *name) {
     store *s = user;
-    size_t n = len(name);
-    if (n > 5 && same(name + n - 5, ".part")) return true; /* being written, or left by a crash */
+    if (being_written(name)) return true;
     if (s->count >= store_max_names) {
         s->failed = true;
         return false;
@@ -86,7 +90,7 @@ static bool gather(void *user, const char *name) {
         p_free(s->names);
         s->names = names, s->capacity = capacity;
     }
-    if (!(s->names[s->count] = copy(name, n))) {
+    if (!(s->names[s->count] = copy(name, len(name)))) {
         s->failed = true;
         return false;
     }
@@ -107,7 +111,7 @@ static void sift(char **a, size_t i, size_t n) {
 
 static bool gather_file(void *user, const char *name, uint64_t mtime_us, uint64_t size) {
     store *s = user;
-    cache_listed(s->cache, name, mtime_us, size);
+    if (!being_written(name)) cache_listed(s->cache, name, mtime_us, size);
     return gather(user, name);
 }
 
@@ -121,6 +125,7 @@ struct session_files {
     char **names;
     size_t count, capacity;
     bool listed, failed;
+    bool moved; /* a file that the listing names is gone */
 };
 
 s_result store_open_fixed(store *s, const char *folder) {
@@ -132,15 +137,15 @@ s_result store_open_fixed(store *s, const char *folder) {
     return S_OK;
 }
 
-static void fetch(const store *s, struct cache *c, const char *part) {
+static void fetch(const store *s, struct cache *c, const char *part, size_t most) {
     text folder = {0};
     add(&folder, s->folder), add(&folder, part);
-    if (!folder.failed) cache_fill(c, folder.data);
+    if (!folder.failed) cache_fill(c, folder.data, most);
     text_free(&folder);
 }
 
 void store_fetch(store *s) {
-    if (s->fixed) fetch(s, s->cache, "/messages");
+    if (s->fixed) fetch(s, s->cache, "/messages", MOST_FILE);
 }
 
 static void forget_sessions(struct session_files *f) {
@@ -151,6 +156,7 @@ static void forget_sessions(struct session_files *f) {
 
 static bool gather_session(void *user, const char *name, uint64_t mtime_us, uint64_t size) {
     struct session_files *f = user;
+    if (being_written(name)) return true;
     if (f->count == f->capacity) {
         size_t capacity = f->capacity ? f->capacity * 2 : 256;
         char **names = p_alloc(capacity * sizeof *names);
@@ -182,7 +188,7 @@ p_result store_each_session_file(const store *s, bool (*each)(void *user, const 
         cache_listing_done(f->cache);
         f->listed = true;
         if (s->pause) s->pause(s->pause_user, "sessions-listed");
-        fetch(s, f->cache, "/sessions");
+        fetch(s, f->cache, "/sessions", MOST_SESSION_FILE);
     }
     for (size_t i = 0; i < f->count; i++)
         if (!each(user, f->names[i])) break;
@@ -197,7 +203,7 @@ p_result store_read_session_file(const store *s, const char *name, size_t most, 
     p_result r = at.failed ? P_FAILED : p_read(at.data, most, data, length);
     text_free(&at);
     if (f && r == P_OK && *length) cache_put(f->cache, name, *data, *length);
-    if (f && r == P_MISSING) f->listed = false; /* the session has moved on to its next file */
+    if (f && r == P_MISSING) f->listed = false, f->moved = true; /* the session has moved on to its next file */
     return r;
 }
 
@@ -596,7 +602,7 @@ static s_result event_of(store *s, const char *id, const char *event, char **dat
 s_result store_look_again(store *s) {
     if (!s->fixed) return S_OK;
     if (s->pause) s->pause(s->pause_user, "look-again");
-    if (s->moved) return say(s, S_REFUSED, "it was archived");
+    if (s->moved || s->sessions->moved) return say(s, S_REFUSED, "a file is gone");
     store now;
     s_result result = store_open(&now, s->folder);
     if (result != S_OK) s->why = now.why;

@@ -1,6 +1,6 @@
 #include "place.h"
 
-enum { MOST_SESSION_FILE = 2048, MOST_CAS_ATTEMPTS = 64 };
+enum { MOST_CAS_ATTEMPTS = 64 };
 
 static bool take_word(char *to, size_t room, const char **at) {
     while (**at == ' ') ++*at;

@@ -4,7 +4,7 @@
 #pragma once
 #include "base.h"
 
-enum { MOST_BODY = 16384, MOST_FILE = 32768, MOST_NOTE = 1000, MOST_LINKS = 1000, MOST_NAMES = 500000 };
+enum { MOST_BODY = 16384, MOST_FILE = 32768, MOST_SESSION_FILE = 2048, MOST_NOTE = 1000, MOST_LINKS = 1000, MOST_NAMES = 500000 };
 typedef enum { S_OK, S_NOTHING, S_REFUSED, S_DAMAGED } s_result; /* also the exit codes */
 typedef enum { OPEN, TAKEN, DONE, REFUSED } job_state;
 
@@ -29,7 +29,7 @@ typedef struct store {
     struct session_files *sessions; /* one listing of sessions/ for the whole read, or NULL: each reader looks itself */
     struct archive_month_names *months; /* of a fixed read: see archive_may_hold */
     bool fixed; /* all is read from the listing made at the start: store_open_fixed */
-    bool moved; /* a file that listing names is gone */
+    bool moved; /* a file of messages/ that listing names is gone */
 } store;
 
 /* Who acts. A lane may have several sessions after each other; when both the
@@ -71,7 +71,8 @@ void store_fetch(store *s);
    use. S_DAMAGED: messages/ cannot be listed. S_OK at once for a store that was not opened fixed. */
 s_result store_look_again(store *s);
 /* The names in sessions/, and one of its files: from the fixed listing and the cache, or from the store. A file that the
-   listing names and that is gone is P_MISSING, and the next call of store_each_session_file lists the folder again. */
+   listing names and that is gone is P_MISSING: the next call of store_each_session_file lists the folder again, so that
+   its reader comes to an end, and store_look_again throws the answer away, which would mix two listings. */
 p_result store_each_session_file(const store *s, bool (*each)(void *user, const char *name), void *user);
 p_result store_read_session_file(const store *s, const char *name, size_t most, char **data, size_t *length);
 void store_close(store *s);

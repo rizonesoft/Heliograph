@@ -354,19 +354,19 @@ static void fill_one(void *user, size_t index, const char *data, size_t length) 
     if (length) cache_put(f->c, f->names[index], data, length); /* an empty one is being written */
 }
 
-void cache_fill(cache *c, const char *folder) {
+void cache_fill(cache *c, const char *folder, size_t most) {
     if (!c || c->broken || !c->count) return;
     filling f = {c, room(c->count * sizeof *f.names)};
     if (!f.names) return;
     size_t count = 0, bytes = c->bytes;
     for (size_t i = 0; i < c->count; i++) {
         const entry *e = &c->entries[i];
-        if (!e->listed || e->data) continue;
+        if (!e->listed || e->data || e->size > most) continue;
         size_t more = cost(e->name, e->size);
         if (c->files + count >= cache_most_files || bytes > cache_most_bytes || more > cache_most_bytes - bytes) continue;
         f.names[count++] = e->name, bytes += more;
     }
-    p_read_many(folder, f.names, count, MOST_FILE, fill_one, &f);
+    p_read_many(folder, f.names, count, most, fill_one, &f);
     p_free(f.names);
 }
 

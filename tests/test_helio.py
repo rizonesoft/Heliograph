@@ -15371,6 +15371,9 @@ class OperatorLog(Base):
         """D01 T02 §26: a step whose note is gone or too long is damaged to every reader, and the feed gives it once it is whole."""
         t0 = 1_800_000_000_000_000
         live, other = closed_with(self, t0, "done", "a note"), closed_with(self, t0 + 10_000_000, "done", "whole")
+        asked = run_at(self.store, t0 + 15_000_000, "ask", "os/dev", "Healthy and open", me="os/lead", body=b"b")
+        self.assertEqual(asked.returncode, 0, asked.stderr)
+        healthy = asked.stdout.decode().strip()
         now, damage = t0 + 20_000_000, "a step of this job is damaged"
 
         def calls(at, link, readers):
@@ -15388,6 +15391,7 @@ class OperatorLog(Base):
                                 self.assertEqual([job for job, m in rows.items() if m.get("damaged")], [live])
                                 if words[0] == "log":
                                     self.assertEqual((rows[live]["steps"], rows[other]["steps"][-1]["note"]), (None, "whole"))
+                                self.assertEqual([rows[healthy][k] for k in ("state", "subject", "from", "to")], ["open", "Healthy and open", "os/lead", "os/dev"])
                             else:
                                 self.assertIn(damage, (r.stdout + r.stderr).decode())
                             if words[0] == "feed":
@@ -15858,6 +15862,7 @@ class Feed(Base):
         def steps(out):
             return in_order((c["identity"], c["payload"]) for c in json.loads(out)["changes"] if c["kind"] == "step")
 
+        self.assertEqual(run_at(self.store, t0 + 3_000_000, "show", jobs["done"], me="os/dev").returncode, 0)  # a mark that must stay as it is
         since, before = ("--since", str(t0 + 1_500_000), "--json"), self.store_snapshot()
         r = self.feed_at(t0 + 4_000_000, *since)
         self.assertEqual((r.returncode, steps(r.stdout)), (0, in_order(closing)), r.stderr)
@@ -15865,7 +15870,11 @@ class Feed(Base):
         self.assertEqual((r.returncode, steps(r.stdout)), (0, in_order([*closing, step("done", 0, "taken", 1)])), r.stderr)
         self.assertEqual(self.store_snapshot(), before)
 
-        later = t0 + 31 * 86400 * 1_000_000
+        def marks():  # wherever the archive has moved them
+            return sorted(p.name for p in self.store.rglob("*.seen*"))
+
+        marked, later = marks(), t0 + 31 * 86400 * 1_000_000
+        self.assertTrue(marked)
         feed = subprocess.Popen([str(RACER), "--now", str(later), "--pause-cli", "after-feed-list", str(self.store), "feed", *since, "--store", str(self.store)],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.neutral)
         try:
@@ -15885,8 +15894,11 @@ class Feed(Base):
                 feed.communicate(timeout=10)
             for name in ("paused.after-feed-list", "resume.after-feed-list"):
                 (self.store / name).unlink(missing_ok=True)
+        self.assertEqual(marks(), marked, "a feed during an archive marks nothing seen")
+        archived = self.store_snapshot()
         r = self.feed_at(later + 1_000_000, *since)
         self.assertEqual((r.returncode, steps(r.stdout)), (0, in_order(closing)), r.stderr)
+        self.assertEqual(self.store_snapshot(), archived)
 
     def test_a_step_without_its_note_seeds_nothing(self):
         """D01 T02 §26: the history made for a store of an older helio takes no step that its readers refuse."""
@@ -22578,6 +22590,52 @@ class ShareCache(unittest.TestCase):
                 self.good("release", job)
                 note = self.good("tell", "web/site", "For the mark again", me="web/main")
 
+    def test_a_sign_of_life_after_the_listing_is_in_the_answer(self):
+        """messages/ is listed first and sessions/ after it, so a session that speaks between them has spoken."""
+        self.seed()
+        old = int(time.time() * 1_000_000) - 3 * 3600 * 1_000_000
+        for words, stage in ((("lanes", "--json"), "lanes-read"), (("log", "--all", "--json"), "log-read")):
+            with self.subTest(words=words):
+                name = f"s-{stage}"
+
+                def alive(*clock):
+                    said = self.call("hello", "claude", "--session", name, cache="off", me="os/quiet", racer=clock)
+                    self.assertEqual(said.returncode, 0, said.stderr)
+                alive("--now", str(old))
+                said = self.call("ask", "os/quiet", "For one session", "--for-session", name, cache="off", me="os/main", racer=("--now", str(old)))
+                self.assertEqual(said.returncode, 0, said.stderr)
+                job = said.stdout.decode().strip()
+                said = self.call("take", job, "--session", name, cache="off", me="os/quiet", racer=("--now", str(old)))
+                self.assertEqual(said.returncode, 0, said.stderr)
+
+                def silent(said):
+                    self.assertEqual(said.returncode, 0, said.stderr)
+                    told = json.loads(said.stdout)
+                    if words[0] == "log":
+                        return next(m["silent"] for m in told["messages"] if m["id"] == job)
+                    return not next(s["live"] for row in told["lanes"] for s in row["sessions"] if s["session"] == name)
+                self.assertTrue(silent(self.call(*words, me=None)))
+                self.assertFalse(silent(self.paused(words, (stage, alive))))
+
+    def test_what_is_being_written_is_not_fetched(self):
+        self.seed()
+        self.announce()
+        put(self.store / "messages/1800000000000000-aaaaaa.post.1.part", "half")
+        put(self.store / "sessions/os+x+aa.1.part", "half")
+        read, _ = self.reads("lanes", me=None)
+        self.assertTrue(read and self.session_reads)
+        self.assertEqual([n for n in (*read, *self.session_reads) if n.endswith(".part")], [])
+
+    def test_a_session_file_over_its_limit_is_refused_from_a_copy_too(self):
+        self.announce()
+        for size, code in ((2048, 0), (2049, 3)):
+            with self.subTest(size=size):
+                victim = next((self.store / "sessions").glob("web+old+*"))
+                victim.write_bytes(victim.read_bytes().rstrip(b"\n") + b"\n" * (size - len(victim.read_bytes().rstrip(b"\n"))))
+                shutil.rmtree(self.folder, ignore_errors=True)
+                self.assertEqual(self.same_as_off("lanes", "--json", me=None).returncode, code)
+                self.same_as_off("lanes", "--json", me=None)
+
     def test_half_archived(self):
         self.seed()
         for words, first in ((("lanes", "--json"), "lanes-read"), (("log", "--all", "--json"), "log-read")):
@@ -22676,9 +22734,14 @@ class ShareCache(unittest.TestCase):
                     self.assertEqual(shown(self.call("lanes", "--json", me=None)), [stamp(old)])
                 log = self.root / "moving.log"
                 log.unlink(missing_ok=True)
-                said = self.paused(("lanes", "--json"), ("sessions-listed", lambda: alive(old + 60_000_000)), racer=("--log-reads", str(log)))
+
+                def change():
+                    self.good("hello", "claude", "--session", f"s-{start}", me="os/newcomer")
+                    alive(old + 60_000_000)
+                said = self.paused(("lanes", "--json"), ("sessions-listed", change), racer=("--log-reads", str(log)))
                 listings = [line for line in log.read_text(encoding="utf-8").splitlines() if line.startswith("-\t") and "sessions" in line[-10:]]
-                self.assertEqual((shown(said), len(listings)), (([stamp(old + 60_000_000)], 2) if start == "empty" else ([stamp(old)], 1)))
+                self.assertEqual((shown(said), len(listings)), (([stamp(old + 60_000_000)], 3) if start == "empty" else ([stamp(old)], 1)))
+                self.assertEqual(f"s-{start}".encode() in said.stdout, start == "empty", "one moment of sessions/, never two")
                 self.assertEqual(shown(self.same_as_off("lanes", "--json", me=None)), [stamp(old + 60_000_000)])
                 old += 120_000_000
                 alive(old)

@@ -10,8 +10,9 @@ typedef struct cache cache;
    is none: HELIO_CACHE names a folder, or "off"; without it a store on a network path has one beside the program. Each
    part has a file of its own, since a call that lists one part cannot say what the other still holds. */
 cache *cache_open(const char *store_folder, const char *part);
-/* Reads what is listed and has no copy yet, as far as the limits allow, from this folder: for a read that needs nearly all. */
-void cache_fill(cache *c, const char *folder);
+/* Reads what is listed and has no copy yet, as far as the limits allow, from this folder: for a read that needs nearly
+   all. A file of more than `most` bytes is left to its reader, who refuses it. */
+void cache_fill(cache *c, const char *folder, size_t most);
 /* A new listing begins: what the one before it named counts no more. */
 void cache_listing_begin(cache *c);
 /* Tells of one file as the folder lists it. Only a file told of is answered or kept. */
