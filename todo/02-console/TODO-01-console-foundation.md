@@ -355,23 +355,40 @@ The console's models are read from what helio really prints, proven against outp
 
 ## 9. Fixture data source with a fixed clock
 
+> **Started:** 2026-12-24T17:50Z
+
 The parity tests must draw exactly the design's data; a fixture source reads `design/console/fixture.json` behind the same interface the live source implements.
 
 **Phase:** 6
 **Needs:** dotnet-windows
 **Surface:** no
+**Threat model:** Platforms: Windows; the sources are plain .NET. Input origin: the live source gets the replies of helio through §7 and §8, with any text of other lanes in them; the fixture is built into the program from the repository's own file, so no other file can be read in its place. The one argument is `--demo`, which whoever starts the console gives. Concurrent writers: an install or a lane can change the store between the calls of one read, and calls of one source run side by side. Hostile or special filesystem objects: none; no path is opened.
+
+**Corrected 2026-12-24 (read against `design/console/fixture.json`, §8, §10, §11 and D02 T02 and T03):**
+
+- **The clock** is .NET's `TimeProvider`, which gives the time, the zone and the timers of §10 in one and needs no interface of ours; `FixedClock` is one that stands still. The live clock is `TimeProvider.System`.
+- **A source answers** with a `Reading<T>` of §8, which gets the `HelioState` of the call: §10 tells a held folder from other failures. It gives the whole snapshot (version, lanes, log), the lanes alone and the changes since a cursor, which is all that §10 asks for. `version` is read first, and a newer helio ends the read there; `lanes` and the log then run side by side. An empty store is a good reading.
+- **What the fixture says otherwise than helio:** a job `silent` is a taken job whose taker is silent, and its last line (`SILENT since 10:52`) is a change of the feed, not a step; `Landed 4be19a2` is a step with a commit; times are SAST without a date; a time without seconds gets those of its `send` line. `f02c11` is unread by its sender although it is closed, which helio never says: the fixture keeps it, since the design counts it. `toLabel` of `17be6d` names the path that it was sent to, which helio resolves and does not keep: the source gives the lane, as the live one does, and D02 T02 §8 settles the label.
+- **The counts of a lane** come from the messages of the fixture (`unreadBy`, `urgency`, `state`, `alertFor`), as helio counts them from its marks.
+- **The held line of the log** is an event of the console itself (§10), which the source gives beside the snapshot.
+- **Folders, implementations and the last scan** have no records before D02 T03 §3, which adds them to this source.
+- **In the demo** the console makes no runner, so nothing that is pressed there can reach the real store.
 
 **Build order:**
 
-1. Define the source. Done when: `IStoreSource` (snapshot, changes) and `IClock` in Core have a live implementation (runner, real clock) and a fixture implementation.
-2. Read the fixture. Done when: `FixtureSource` loads lanes, messages, log, folders, implementations and the store card of the fixture, and `FixedClock` reads 13:04 SAST on 2026-11-30.
+1. Define the source. Done when: `IStoreSource` has a live implementation over the runner and a fixture implementation, and both give the same records.
+2. Read the fixture. Done when: `FixtureSource` gives lanes, messages, changes, the held event and the store's path of the fixture, and `FixedClock` reads 13:04 SAST on 2026-11-30.
+3. Label it. Done when: `--demo` is the only way to it in the program, and the window says so.
 
-- [ ] Write `IStoreSource`, `StoreSnapshot` and `IClock` in `console/src/Heliograph.Console.Core/Store/`. Done when: the live source compiles against them. Cheaper substitute: view models reading files directly.
-- [ ] Write `FixtureSource` mapping each fixture field to the records of §8 (`unreadBy` to `seen_by` as its complement over each message's lanes). Done when: `FixtureTests.Counts_match_design` finds apps 2, main 2 (one NOW), owner 3, plans 1, brand 1, neon-a 0 unread, as `design/console/reference/messages-light.json` shows. Cheaper substitute: a second hand-made sample.
-- [ ] Label the fixture as sample data: it loads only in tests and when the console starts with `--demo`, which shows `Sample data` in the title strip. Done when: `FixtureTests.Demo_is_labelled` passes (AGENTS.md: demo data stays behind an explicit demo mode, labelled). Cheaper substitute: a hidden switch.
+- [ ] Write `IStoreSource` and `StoreSnapshot` in `console/src/Heliograph.Console.Core/Store/IStoreSource.cs` and `HelioSource` over `HelioRunner` in `HelioSource.cs`, and give `Reading<T>` its `HelioState`. Done when: `SourceTests.Live_source_reads_all` reads a store that the real `helio.exe` made, and `SourceTests.Failures_keep_their_state` finds held, damaged, missing and a reply that cannot be read each with its state and reason, and no call after a newer version. Cheaper substitute: view models calling the runner.
+- [ ] Write `FixedClock` in `console/src/Heliograph.Console.Core/Store/FixedClock.cs`. Done when: `FixtureTests.Clock_stands_at_the_design` reads 2026-11-30 13:04 with +02:00 as the local time, twice the same, on a PC of any zone. Cheaper substitute: `DateTime.Now` in a view.
+- [ ] Write `FixtureSource` in `console/src/Heliograph.Console.Core/Store/FixtureSource.cs` with the fixture as a resource of the program, mapping lanes and messages (`unreadBy` to `unread_targets`, and its complement over the lanes of the message to `seen_by`). Done when: `FixtureTests.Counts_match_design` finds apps 2, main 2 (one NOW), owner 3, plans 1, brand 1 and neon-a 0 unread and the silent job at brand and owner, and reads the same badges out of `design/console/reference/messages-light.json`. Cheaper substitute: a second hand-made sample.
+- [ ] Map the chains to steps and the `working`, `overlap`, `silent` and `held` lines of the log to changes and the held event. Done when: `FixtureTests.Every_log_line_has_its_record` finds each of the 18 lines in a message, a step, a change or the held event, at its second, and `FixtureTests.Chains_match_design` reads the four steps of `5d3b18` with the commit. Cheaper substitute: the text of the log lines alone.
+- [ ] Answer `Changes(since)` of the fixture as helio does. Done when: `FixtureTests.Changes_are_newer_than_the_cursor` gets three changes from 0, fewer after the time of the first, none after the last, and a `next` at or after `since`. Cheaper substitute: all of them each time, which draws a beam for ever.
+- [ ] Start with the fixture on `--demo` alone in `App.OnStartup`, with `Sample data` in the title of the window until §11 has its own strip. Done when: `FixtureTests.Demo_is_labelled` starts the console with a program folder that has no helio, finds the fixture as the source, `Sample data` in the title and no runner, and with no argument or another one the live source, the plain title and a runner. Cheaper substitute: a hidden switch.
 - [ ] Commit: `console: fixture source with the design's data and clock`
 
-**Test checkpoint:** `python3 tools/console_build.py --test --filter FixtureTests` exits 0, and `Counts_match_design` fails when seen marks are not applied.
+**Test checkpoint:** `python3 tools/console_build.py --test` exits 0 with nothing skipped, and `Counts_match_design` fails when seen marks are not applied.
 
 ## 10. Store refresh loop and freshness
 
@@ -415,7 +432,7 @@ The window: own title strip with breadcrumb and window buttons, the navy navigat
 - [ ] Set `WindowChrome` on `console/src/Heliograph.Console/Shell/MainWindow.xaml` with `CaptionHeight` 40 and the three buttons marked `WindowChrome.IsHitTestVisibleInChrome`, and answer `WM_NCHITTEST` through `ShellHitTest.Answer(point)`: `HTMAXBUTTON` over Maximize, `HTCAPTION` over the strip's empty part, `HTCLIENT` over controls. Done when: `ShellTests.Hit_test_answers` checks points over each part with no window shown and no input. Cheaper substitute: `WindowStyle=None` with a drag handler, which loses snap layouts.
 - [ ] Switch pages with `Implementations` and `Messages` in the navigation through `NavigateCommand`, keeping each page's selection and starting a scan on the first visit to Implementations. Done when: `ShellTests.Navigation_round_trip` invokes both items through their peers from the application root and finds the lane selection kept and one scan started. Cheaper substitute: two separate windows.
 - [ ] Build `Shell/NavPane.xaml` with the header (mark from `brand/icon/icon-24.svg` converted to a XAML `DrawingImage`, `Heliograph`, `Console`) and the store card bound to Freshness (`Store OK, checked <time>` or `Stale since <time>, retrying`), with AutomationIds `nav` and `nav.store`. Done when: `ShellTests.Shell_boxes_match_reference` arranges the shell at 1440 by 940 and finds `nav`, `nav.store` and `status` within 2 px of `design/console/reference/messages-light.json`. Cheaper substitute: a PNG of the mark, which blurs at 125%.
-- [ ] Build `Shell/TitleStrip.xaml` with the breadcrumb (`Console / <lane>` with the lane in the code font) and the window buttons. Done when: the breadcrumb text equals the reference. Cheaper substitute: the system title bar.
+- [ ] Build `Shell/TitleStrip.xaml` with the breadcrumb (`Console / <lane>` with the lane in the code font), the window buttons and, in the demo of §9, `Sample data` beside the breadcrumb. Done when: the breadcrumb text equals the reference, and `Sample data` stands in the strip with `--demo` and nowhere without it. Cheaper substitute: the system title bar.
 - [ ] Build `Shell/StatusBar.xaml` (`status`) with `Latest` and the newest log line, and `Tray: <n> unread, <m> NOW`, bound to the snapshot. Done when: its box and text match `messages-light.json`. Cheaper substitute: none.
 - [ ] Enforce the 1100 by 720 minimum and restore the saved placement on a visible monitor. Done when: `ShellTests.Placement_off_screen_is_reset` passes. Cheaper substitute: none.
 - [ ] Save the placement through the `LiveSettings` of `App.Begin` (§6), never a store of its own, when the window closes: its normal bounds, also while it is maximized, and whether it is. Done when: `ShellTests.Placement_is_kept` closes and opens with a store of its own each time and finds the same bounds and state and a theme chosen in the same run, and a save that is not `Done` is logged and does not stop the closing. Cheaper substitute: restoring what nothing ever saved.

@@ -116,11 +116,12 @@ Sections: 13 | Checklist items: 128
 
 ### Phase 6: Console foundation
 
-Sections: 15 | Checklist items: 109
+Sections: 16 | Checklist items: 117
 
 | Status | Reference   | Deliverable                                              | Needs          | Items |
 | ------ | ----------- | -------------------------------------------------------- | -------------- | ----- |
 | [ ]    | D01 T02 §25 | Lane counts and the operator log from Windows in seconds | windows-host   | 10    |
+| [ ]    | D01 T02 §26 | The note of a step in the operator log and the feed      | windows-host   | 5     |
 | [x]    | D02 T01 §1  | Console solution built from WSL                          | dotnet-windows | 9     |
 | [x]    | D02 T01 §2  | Console tests run from WSL                               | dotnet-windows | 8     |
 | [ ]    | D02 T01 §3  | Console build and tests in CI                            | dotnet-windows | 5     |
@@ -129,7 +130,7 @@ Sections: 15 | Checklist items: 109
 | [x]    | D02 T01 §6  | Theme service for Light, Dark and System                 | dotnet-windows | 9     |
 | [ ]    | D02 T01 §7  | Helio runner with limits and exit mapping                | dotnet-windows | 10    |
 | [ ]    | D02 T01 §8  | Readers of real helio JSON                               | dotnet-windows | 9     |
-| [ ]    | D02 T01 §9  | Fixture data source with a fixed clock                   | dotnet-windows | 4     |
+| [ ]    | D02 T01 §9  | Fixture data source with a fixed clock                   | dotnet-windows | 7     |
 | [ ]    | D02 T01 §10 | Store refresh loop and freshness                         | dotnet-windows | 6     |
 | [ ]    | D02 T01 §11 | Window shell and navigation frame                        | dotnet-windows | 8     |
 | [ ]    | D02 T01 §12 | Theme switch in the title strip                          | dotnet-windows | 6     |
@@ -138,7 +139,7 @@ Sections: 15 | Checklist items: 109
 
 ### Phase 7: Console pages
 
-Sections: 31 | Checklist items: 129
+Sections: 31 | Checklist items: 130
 
 | Status | Reference   | Deliverable                           | Needs          | Items |
 | ------ | ----------- | ------------------------------------- | -------------- | ----- |
@@ -159,7 +160,7 @@ Sections: 31 | Checklist items: 129
 | [ ]    | D02 T02 §15 | Messages parity states                | dotnet-windows | 4     |
 | [ ]    | D02 T03 §1  | Watched folders and their chips       | dotnet-windows | 5     |
 | [ ]    | D02 T03 §2  | Add a watched folder inline           | dotnet-windows | 5     |
-| [ ]    | D02 T03 §3  | Folder scanner over setup check       | dotnet-windows | 5     |
+| [ ]    | D02 T03 §3  | Folder scanner over setup check       | dotnet-windows | 6     |
 | [ ]    | D02 T03 §4  | Watch for new folders                 | dotnet-windows | 3     |
 | [ ]    | D02 T03 §5  | Scan now and last scan                | dotnet-windows | 4     |
 | [ ]    | D02 T03 §6  | Implementations table and agent chips | dotnet-windows | 4     |
@@ -182,6 +183,6 @@ Sections: 1 | Checklist items: 3
 | ------ | ----------- | ------------------------------------- | -------- | ----- |
 | [ ]    | D02 T01 §15 | Operator check of drag, snap and tray | operator | 3     |
 
-Progress: 69/113 verified sections, 5 ready to run now.
+Progress: 69/114 verified sections, 6 ready to run now.
 
-Checklist: 511/700 items completed (includes Commit items).
+Checklist: 511/709 items completed (includes Commit items).

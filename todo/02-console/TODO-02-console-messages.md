@@ -45,7 +45,7 @@ title: "TODO-02 -- Console Messages page"
 | 6 | §6 | Tabs with counts | §1 | [ ] |
 | 7 | §7 | Message rows for Inbox, Sent and Jobs | §6 | [ ] |
 | 8 | §8 | Log tab | §6 | [ ] |
-| 9 | §9 | Reader of one message | §7 | [ ] |
+| 9 | §9 | Reader of one message | §7, D01 T02 §26 | [ ] |
 | 10 | §10 | Answer composer | §9 | [ ] |
 | 11 | §11 | Mark seen | §9 | [ ] |
 | 12 | §12 | Copy id | §9 | [ ] |
@@ -244,7 +244,7 @@ Every event newest first, with its event chip and text in the code font, for the
 1. Events. Done when: `LogViewModel` builds events from the feed and the operator log (send, take, release, done, refuse, landed, working, overlap, silent) and from the refresh loop's own `held` events, with their text.
 2. Draw. Done when: the tab matches `messages-log-light`.
 
-- [ ] Write `LogViewModel` mapping posts and `steps` to send, take, release, landed, done and refuse rows, working and silent changes to their rows, and the refresh loop's `held` events to held rows. Done when: `LogTests.Events_match_fixture` reads the nine apps events and `LogTests.Events_from_captured_feed` reads the captured feed of D02 T01 §8. Cheaper substitute: messages only, or a `show` call per job, which marks it seen.
+- [ ] Write `LogViewModel` mapping posts and `steps` to send, take, release, landed, done and refuse rows, working and silent changes to their rows, and the refresh loop's `held` events to held rows. Done when: `LogTests.Events_match_fixture` reads the nine apps events and `LogTests.Events_from_captured_feed` reads the captured feed of D02 T01 §8. A message sent to a path names the lane it went to: helio resolves the path when it sends and keeps the lane alone (found in D02 T01 §9), so the line of `17be6d` in the design's source and fixture changes to `impossible/main` and its references are rendered again with `tools/design_reference.py`. Cheaper substitute: messages only, or a `show` call per job, which marks it seen.
 - [ ] Build `Messages/LogView.xaml` (`log`). Done when: its box and first rows match `messages-log-light.json`. Cheaper substitute: none.
 - [ ] Commit: `console: log tab`
 
@@ -267,7 +267,7 @@ The reader: subject, kind, urgency and state chips, the from card, the body as w
 1. Content. Done when: `ReaderViewModel` gives every field of the selected message and its job chain (`step <n>`, label, who, time, last dot in the state colour).
 2. Draw. Done when: the reader matches the references for a heads-up and a job.
 
-- [ ] Write `ReaderViewModel`, drawing the job chain from the message's `steps`. Done when: `ReaderTests.Job_chain_matches_fixture` reads the chain of 5d3b18 with four steps and the done colour, and `ReaderTests.Chain_from_captured_steps` reads a captured done job. Cheaper substitute: the subject and body only.
+- [ ] Write `ReaderViewModel`, drawing the job chain from the message's `steps`, with the note of a step after its name (`Refused: one file per deliverable`), which D01 T02 §26 gives and `JobStep` reads from then on. Done when: `ReaderTests.Job_chain_matches_fixture` reads the chain of 5d3b18 with four steps and the done colour, and `ReaderTests.Chain_from_captured_steps` reads a captured done job. Cheaper substitute: the subject and body only.
 - [ ] Build `Messages/Reader.xaml` with AutomationIds `reader`, `reader.subject`, `reader.from`, `reader.body`, `reader.chain`, and times with a UTC tooltip. Done when: the boxes match `messages-light.json` and `messages-job-light.json`. Cheaper substitute: none.
 - [ ] Show `Nothing here.` when no message is selected. Done when: `ReaderTests.Empty_state` passes. Cheaper substitute: a blank card.
 - [ ] Commit: `console: message reader`
