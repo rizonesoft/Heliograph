@@ -306,7 +306,7 @@
     },
     ".conclave/reviewers.toml": {
       "kit": "reviewer",
-      "sha256": "2e70bd0e31192550125f73d311b6a2275a1f72de77c09068335a017116ae54f1"
+      "sha256": "598b32558fa02f5604bd60e34b05d83c6ac3997283ce94683257ff4c4b4b3e16"
     },
     ".conclave/unattended.json": {
       "kit": "unattended",
