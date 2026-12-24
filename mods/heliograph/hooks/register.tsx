@@ -271,6 +271,8 @@ async function hand($: EngineInterface, all: readonly HelioMessage[], turn: numb
       await run.quiet
       return true
     }
+    // While the last records were written the session may have been cleared, or its hook have told some of these.
+    if (turn !== run.turn || rows.some(m => run.told.has(receipt(m)))) return true
     for (const m of rows) run.handing.add(receipt(m))
     // Asked not to wait for a turn that begins at the same moment: behind that turn it could stand for hours.
     const entered = await $.prompt.submit({ text: prompt(rows), wait: false })

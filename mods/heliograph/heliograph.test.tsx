@@ -335,7 +335,9 @@ test('work that arrives during a turn waits for its end, and is not told again w
   expect(w.lines.at(-1)).toBe('1 open job, 1 message arrived')
   await $.prompt.attachment(attachment(hookText(NOTE))) // the person sent a prompt of their own
   await $.turn.complete(TURN)
-  await clock.advance(2_000)
+  await clock.advance(1_999)
+  expect(w.prompts).toEqual([])
+  await clock.advance(1)
   expect(w.prompts.length).toBe(1)
   expect(w.prompts[0]).toContain(JOB)
   expect(w.prompts[0]).not.toContain(NOTE)
@@ -375,6 +377,32 @@ test('nor is it sent when the wait ends just after the turn, before the queued o
   expect(w.prompts).toEqual([])
   expect(calls(w, 'given').map(r => r.argv[2])).toContain(`${NOTE}@0`)
 })
+
+for (const what of ['the hook tells it', 'the session is cleared'] as const)
+  test(`work found is not sent when ${what} while an earlier record is written`, async ($, on) => {
+    const clock = mock.clock(on)
+    let arrive = () => {}
+    let written = () => {}
+    let slow: Promise<void> | undefined
+    const after = new Promise<void>(done => (arrive = done))
+    const w = world(on, { waits: [{ ...found(message(NOTE), job()), after }], slow: async () => slow })
+    await $.session.start(START)
+    await $.prompt.attachment(attachment(hookText(NOTE)))
+    await clock.settle()
+    slow = new Promise<void>(done => (written = done))
+    arrive()
+    await clock.settle() // the wait told both, and the record of the first hangs
+    if (what === 'the hook tells it') await $.prompt.attachment(attachment(hookText(JOB)))
+    else {
+      w.session = 's-2'
+      await $.classic.SessionStart({ hook_event_name: 'SessionStart', source: 'clear', session_id: 's-2' } as never)
+    }
+    slow = undefined
+    written()
+    await clock.advance(10_000)
+    expect(w.prompts).toEqual([])
+    expect(w.waits.length).toBe(2) // and helio wait is asked again at once
+  })
 
 test('the prompt is submitted without waiting for a turn', async ($, on) => {
   const clock = mock.clock(on)
