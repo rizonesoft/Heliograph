@@ -39,7 +39,7 @@ title: "TODO-01 -- Console foundation"
 | Order | Section | Deliverable | Depends On | Status |
 | ----- | ------- | ----------- | ---------- | ------ |
 | 1 | §1 | Console solution built from WSL | -- | [x] |
-| 2 | §2 | Console tests run from WSL | §1 | [ ] |
+| 2 | §2 | Console tests run from WSL | §1 | [x] |
 | 3 | §3 | Console build and tests in CI | §2 | [ ] |
 | 4 | §4 | Theme dictionaries generated from the tokens | §1 | [ ] |
 | 5 | §5 | Settings file with atomic write and read-back | §2 | [ ] |
@@ -124,9 +124,12 @@ Every later section proves itself with the console's own tests, so the tool of �
 - [x] End a hanging test like a hanging build. Done when: `ConsoleTests.test_a_hanging_test` puts a test that starts a child and sleeps into a copy, and the tool exits 3 at its limit with neither process left and no run folder. Cheaper substitute: the timeout of the test platform, which leaves the child.
 - [x] Set `HELIO_CONSOLE_DESIGN` and `HELIO_CONSOLE_PARITY_OUT` for the tests, so that they find references without a relative climb. Done when: `Parity.SmokeTests.Finds_the_design` reads `console/states.json` through the first, and `ConsoleTests.test_a_failing_parity_test` gets the images that a test wrote into the second. Cheaper substitute: `../../../..` paths, which break in CI.
 - [x] Name the console's build and test commands in the "This repository" list of `AGENTS.md` (`bosun run -- python3 tools/console_build.py --test`, `--parity` and `--filter`). Done when: `ConsoleTests.test_agents_know_the_commands` finds one line there with that command and all three options, and each of the three in the tool's own `--help`. Cheaper substitute: leaving agents to find the tool.
-- [ ] Commit: `console: unit and parity test projects run from WSL`
+- [x] Commit: `console: unit and parity test projects run from WSL`
 
 **Test checkpoint:** `bosun run -- python3 tools/console_build.py --test` exits 0 with three passing tests, and `bosun run -- python3 -m unittest tests.test_console_build` passes, failing when the exit code of `dotnet test` is not read and, apart from that, when the TRX files are not.
+
+> **Verified:** 2026-12-24 | §2 | 5fe2868077dce69b86542e1efe5ef3f51cf7a783
+> **Review:** `docs/reviews/d02-t01-s2.json`
 
 ## 3. Console build and tests in CI
 
