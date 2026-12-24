@@ -860,6 +860,7 @@ bool store_kv_field(const char *data, const char *key, char *out, size_t room) {
     while (*p) {
         const char *nl = p;
         while (*nl && *nl != '\n') nl++;
+        if (!*nl) return false; /* a line that is cut short: what it says is not all of it */
         size_t ln = (size_t)(nl - p);
         if (ln >= kn + 2) {
             bool match = true;
@@ -873,7 +874,7 @@ bool store_kv_field(const char *data, const char *key, char *out, size_t room) {
                 return true;
             }
         }
-        p = *nl ? nl + 1 : nl;
+        p = nl + 1;
     }
     return false;
 }
@@ -990,12 +991,12 @@ s_result store_ensure_feed_seeded(store *s) {
                 p_result rr = (!id || p.failed) ? P_FAILED : p_read(p.data, MOST_FILE, &data, &length);
                 text_free(&p);
                 if (rr == P_OK) {
-                    char st[16], by[72], sess[72], repo[40] = {0}, when[24], end[8];
+                    char st[16], by[72], sess[72], repo[40] = {0}, when[24], note[MOST_NOTE + 1], end[8];
                     uint64_t step_us = 0;
                     if (len(data) == length && store_kv_field(data, "state", st, sizeof st)
                         && store_kv_field(data, "by", by, sizeof by)
                         && store_kv_field(data, "session", sess, sizeof sess)
-                        && store_kv_field(data, "time", when, sizeof when) && read_time(when, &step_us)
+                        && store_kv_field(data, "time", when, sizeof when) && read_time(when, &step_us) && store_step_note(data, note)
                         && store_kv_field(data, "end", end, sizeof end) && same(end, "yes")) {
                         (void)store_kv_field(data, "repository", repo, sizeof repo);
                         text fnm = {0}, fbody = {0};

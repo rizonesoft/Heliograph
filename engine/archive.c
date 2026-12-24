@@ -854,11 +854,11 @@ static bool archive_write_feed_imm(const char *folder, const char *name, const c
 }
 
 static bool archive_preserve_feed_link(const char *folder, const char *id, const char *kkkk, const char *ldata, size_t llen) {
-    char st[16], by[72], sess[72], repo[40] = {0}, when[24], end[8];
+    char st[16], by[72], sess[72], repo[40] = {0}, when[24], note[MOST_NOTE + 1], end[8];
     uint64_t step_us = 0;
     if (len(ldata) != llen || !store_kv_field(ldata, "state", st, sizeof st)
         || !store_kv_field(ldata, "by", by, sizeof by) || !store_kv_field(ldata, "session", sess, sizeof sess)
-        || !store_kv_field(ldata, "time", when, sizeof when) || !read_time(when, &step_us)
+        || !store_kv_field(ldata, "time", when, sizeof when) || !read_time(when, &step_us) || !store_step_note(ldata, note)
         || !store_kv_field(ldata, "end", end, sizeof end) || !same(end, "yes"))
         return true;
     (void)store_kv_field(ldata, "repository", repo, sizeof repo);

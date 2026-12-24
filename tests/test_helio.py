@@ -117,6 +117,22 @@ def run_at(folder, now_us, *arguments, me=None, body=b"", cwd=None, racer=(), ex
     return res
 
 
+# What a lane says when it closes a job: every way to do it, each with a note that is hard on some reader. The second is as long as a note can be.
+NOTES = {"refuse": 'one file per "deliverable" \\ größer 日本', "done": "a" * 998 + "ß", "withdraw": "not needed"}
+
+
+def closed_with(case, t0, how, *note):
+    """A job that ends this way, two seconds after t0: its id."""
+    r = run_at(case.store, t0, "ask", "os/dev", "Job", me="os/lead", body=b"b")
+    case.assertEqual(r.returncode, 0, r.stderr)
+    job = r.stdout.decode().strip()
+    if how == "done":
+        case.assertEqual(run_at(case.store, t0 + 1_000_000, "take", job, "--session", "s1", me="os/dev").returncode, 0)
+    r = run_at(case.store, t0 + 2_000_000, how, job, *note, "--session", "s1", me="os/lead" if how == "withdraw" else "os/dev")
+    case.assertEqual(r.returncode, 0, r.stderr)
+    return job
+
+
 def group_kwargs():
     """What starts a child in a group (Windows: a tree) of its own, for end_group."""
     return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if ON_WINDOWS else {"start_new_session": True}
@@ -14728,6 +14744,21 @@ exec {shlex.quote(str(PROGRAM))} "$@"
         self.assertEqual([name for name in ("seen_by", "unread_targets", "steps") if name in own], [])
         self.assertIn("leaves these out when it is given a lane", note[0])
 
+    def test_the_readme_gives_the_fields_that_the_console_reads(self):
+        """D01 T02 §26: the shapes in the README are those of the replies, field by field and in their order."""
+        job = closed_with(self, 1_800_000_000_000_000, "done", "why")
+        folder = Path(tempfile.mkdtemp(prefix="helio-neutral-"))
+        self.addCleanup(shutil.rmtree, folder, True)
+        lanes, log, feed = (json.loads(run_at(self.store, 1_800_000_010_000_000, *words, "--json", cwd=folder).stdout) for words in (("lanes",), ("log", "--all"), ("feed",)))
+        lane = next(one for one in lanes["lanes"] if one["sessions"])
+        fields = lambda one: ", ".join(f'"{name}"' for name in one)
+        readme = self.readme()
+        self.assertEqual(list(lanes), ["store", "lanes"])
+        self.assertIn('{"store", "lanes": [{' + fields(lane).replace('"sessions"', '"sessions": [{' + fields(lane["sessions"][0]) + "}]") + "}]}", readme)
+        self.assertIn("`steps: [{" + fields(log["messages"][0]["steps"][0]) + "}]`", readme)
+        self.assertEqual([c["payload"]["note"] for c in feed["changes"] if c["identity"] == f"step:{job}:1"], ["why"])
+        self.assertIn("the payload of a `step` has its `note`", readme)
+
     def test_no_dashes_in_the_docs(self):
         for text in (self.readme(), self.design()):
             self.assertNotIn("\u2014", text)
@@ -15290,25 +15321,12 @@ class OperatorLog(Base):
             if p.is_file()
         }
 
-    MOST = 1000 - len("ß".encode())
-
-    def closed_with(self, t0, how, *note):
-        """A job that ends this way, two seconds after t0: its id."""
-        r = run_at(self.store, t0, "ask", "os/dev", "Job", me="os/lead", body=b"b")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        job = r.stdout.decode().strip()
-        if how == "done":
-            self.assertEqual(run_at(self.store, t0 + 1_000_000, "take", job, "--session", "s1", me="os/dev").returncode, 0)
-        r = run_at(self.store, t0 + 2_000_000, how, job, *note, "--session", "s1", me="os/lead" if how == "withdraw" else "os/dev")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        return job
-
     def test_steps_give_their_note(self):
         """D01 T02 §26: what a lane said when it closed a job, from messages/ and from the archive."""
         t0 = 1_800_000_000_000_000
-        notes = {"refuse": 'one file per "deliverable" \\ größer 日本', "done": "a" * self.MOST + "ß", "withdraw": "not needed"}
-        jobs = {how: self.closed_with(t0 + at * 10_000_000, how, note) for at, (how, note) in enumerate(notes.items())}
-        plain = self.closed_with(t0 + 40_000_000, "done")
+        notes = NOTES
+        jobs = {how: closed_with(self, t0 + at * 10_000_000, how, note) for at, (how, note) in enumerate(notes.items())}
+        plain = closed_with(self, t0 + 40_000_000, "done")
         r = run_at(self.store, t0 + 50_000_000, "ask", "os/dev", "Open", me="os/lead", body=b"b")
         opened = r.stdout.decode().strip()
         for at, words in enumerate((("take", opened), ("landed", opened, "abcdef1"), ("release", opened))):
@@ -15334,12 +15352,12 @@ class OperatorLog(Base):
     def test_step_without_its_note(self):
         """D01 T02 §26: a step whose note is gone or too long is damaged to every reader, and the feed gives it once it is whole."""
         t0 = 1_800_000_000_000_000
-        live, other = self.closed_with(t0, "done", "a note"), self.closed_with(t0 + 10_000_000, "done", "whole")
+        live, other = closed_with(self, t0, "done", "a note"), closed_with(self, t0 + 10_000_000, "done", "whole")
         now, damage = t0 + 20_000_000, "a step of this job is damaged"
 
         def calls(at, link, readers):
             good, when = link.read_bytes(), link.stat().st_mtime_ns
-            for bad in (good.replace(b"note: a note\n", b""), good.replace(b"a note", b"a" * 1001)):
+            for bad in (good.replace(b"note: a note\n", b""), good.replace(b"a note", b"a" * 1001), good[:-1]):  # the last one lost a byte
                 self.assertNotEqual(bad, good)
                 link.write_bytes(bad), os.utime(link, ns=(when, when))  # the feed reads what is newer than its cursor
                 try:
@@ -15808,29 +15826,29 @@ class Feed(Base):
         }
 
     def test_step_gives_its_note(self):
-        """D01 T02 §26: one call from a cursor says why a job was closed, and leaves no trace of having been asked."""
+        """D01 T02 §26: one call from a cursor says why each job was closed, and leaves no trace of having been asked."""
         t0 = 1_800_000_000_000_000
-        note = "a" * 998 + "ß"
-        r = run_at(self.store, t0, "ask", "os/dev", "Job", me="os/lead", body=b"b")
-        job = r.stdout.decode().strip()
-        self.assertEqual(run_at(self.store, t0 + 1_000_000, "take", job, "--session", "s1", me="os/dev").returncode, 0)
-        self.assertEqual(run_at(self.store, t0 + 3_000_000, "refuse", job, note, "--session", "s1", me="os/dev").returncode, 0)
-        step = lambda link, what, at, said: (f"step:{job}:{link}", {"id": job, "link": link, "what": what, "lane": "os/dev", "session": "s1",
-                                                                  "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at // 1_000_000)), "note": said})
-        first, last = step(0, "taken", t0 + 1_000_000, ""), step(1, "refused", t0 + 3_000_000, note)
+        jobs = {how: closed_with(self, t0 + at, how, note) for at, (how, note) in enumerate(NOTES.items())}
+
+        def step(how, link, what, second):
+            return f"step:{jobs[how]}:{link}", {"id": jobs[how], "link": link, "what": what, "lane": "os/lead" if how == "withdraw" else "os/dev", "session": "s1",
+                                                "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t0 // 1_000_000 + second)), "note": "" if what == "taken" else NOTES[how]}
+
+        closing = [step("refuse", 0, "refused", 2), step("done", 1, "done", 2), step("withdraw", 0, "refused", 2)]
+        in_order = lambda found: sorted(found, key=lambda one: one[0])
 
         def steps(out):
-            return [(c["identity"], c["payload"]) for c in json.loads(out)["changes"] if c["kind"] == "step"]
+            return in_order((c["identity"], c["payload"]) for c in json.loads(out)["changes"] if c["kind"] == "step")
 
-        before = self.store_snapshot()
-        r = self.feed_at(t0 + 4_000_000, "--since", str(t0 + 2_000_000), "--json")
-        self.assertEqual((r.returncode, steps(r.stdout)), (0, [last]), r.stderr)
+        since, before = ("--since", str(t0 + 1_500_000), "--json"), self.store_snapshot()
+        r = self.feed_at(t0 + 4_000_000, *since)
+        self.assertEqual((r.returncode, steps(r.stdout)), (0, in_order(closing)), r.stderr)
         r = self.feed_at(t0 + 4_000_000, "--since", "0", "--json")
-        self.assertEqual((r.returncode, steps(r.stdout)), (0, [first, last]), r.stderr)
+        self.assertEqual((r.returncode, steps(r.stdout)), (0, in_order([*closing, step("done", 0, "taken", 1)])), r.stderr)
         self.assertEqual(self.store_snapshot(), before)
 
         later = t0 + 31 * 86400 * 1_000_000
-        feed = subprocess.Popen([str(RACER), "--now", str(later), "--pause-cli", "after-feed-list", str(self.store), "feed", "--since", str(t0 + 2_000_000), "--json", "--store", str(self.store)],
+        feed = subprocess.Popen([str(RACER), "--now", str(later), "--pause-cli", "after-feed-list", str(self.store), "feed", *since, "--store", str(self.store)],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.neutral)
         try:
             until = time.monotonic() + 30
@@ -15839,18 +15857,30 @@ class Feed(Base):
                 self.assertLess(time.monotonic(), until)
                 time.sleep(0.01)
             self.assertEqual(run_at(self.store, later, "archive", me=None).returncode, 0)
-            self.assertFalse((self.store / "messages" / f"{job}.link.0001").exists())
+            self.assertEqual(list((self.store / "messages").glob("*.link.*")), [])
             put(self.store / "resume.after-feed-list", "go")
             out, err = feed.communicate(timeout=30)
-            self.assertEqual((feed.returncode, steps(out)), (0, [last]), err)
+            self.assertEqual((feed.returncode, steps(out)), (0, in_order(closing)), err)
         finally:
             if feed.poll() is None:
                 feed.kill()
                 feed.communicate(timeout=10)
             for name in ("paused.after-feed-list", "resume.after-feed-list"):
                 (self.store / name).unlink(missing_ok=True)
-        r = self.feed_at(later + 1_000_000, "--since", str(t0 + 2_000_000), "--json")
-        self.assertEqual((r.returncode, steps(r.stdout)), (0, [last]), r.stderr)
+        r = self.feed_at(later + 1_000_000, *since)
+        self.assertEqual((r.returncode, steps(r.stdout)), (0, in_order(closing)), r.stderr)
+
+    def test_a_step_without_its_note_seeds_nothing(self):
+        """D01 T02 §26: the history made for a store of an older helio takes no step that its readers refuse."""
+        t0 = 1_800_000_000_000_000
+        cut, whole = closed_with(self, t0, "done", "gone"), closed_with(self, t0 + 10_000_000, "done", "kept")
+        for record in [*(self.store / "feed").glob("*.end.*"), self.store / "feed" / ".seeded2"]:
+            record.unlink()
+        link = self.store / "messages" / f"{cut}.link.0001"
+        link.write_bytes(link.read_bytes().replace(b"note: gone\n", b""))
+        self.assertEqual(run_at(self.store, t0 + 20_000_000, "tell", "os/dev", "Next", me="os/lead", body=b"b").returncode, 0)
+        self.assertTrue((self.store / "feed" / ".seeded2").exists())
+        self.assertEqual([p.name for p in (self.store / "feed").glob("*.end.0001")], [f"{whole}.end.0001"])
 
     def test_since_refuses_a_bad_cursor(self):
         t0 = 1_800_500_000_000_000
