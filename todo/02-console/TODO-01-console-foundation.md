@@ -44,7 +44,7 @@ title: "TODO-01 -- Console foundation"
 | 3 | §3 | Console build and tests in CI | §2 | [ ] |
 | 4 | §4 | Theme dictionaries generated from the tokens | §2 | [x] |
 | 5 | §5 | Settings file with atomic write and read-back | §2 | [x] |
-| 6 | §6 | Theme service for Light, Dark and System | §4, §5 | [ ] |
+| 6 | §6 | Theme service for Light, Dark and System | §4, §5 | [x] |
 | 7 | §7 | Helio runner with limits and exit mapping | §2 | [ ] |
 | 8 | §8 | Readers of real helio JSON | §7, D01 T02 §4, D01 T02 §5, D01 T02 §6 | [ ] |
 | 9 | §9 | Fixture data source with a fixed clock | §8 | [ ] |
@@ -268,9 +268,12 @@ The theme is applied to the whole window at once, and System follows the Windows
 - [x] Save an unsaved choice again when it is chosen again. Done when: `ThemeTests.An_unsaved_choice_can_be_chosen_again` finds the task of the second `Apply` done, the same dictionary object as before, `Changed` raised once, when `Unsaved` goes, and null from a third `Apply`. Cheaper substitute: a change of another setting.
 - [x] Wait for the last save in `App.OnExit` and keep its note in `App.Left`. Done when: `ThemeTests.The_end_waits_for_the_last_save` chooses Dark while another console holds the file for 300 ms more, runs the real `OnExit`, and finds the save ended when that returns, `Left` null and Dark in a fresh store; with the file held on, `Left` has the state `Busy`; and `LiveSettingsTests.A_save_that_does_not_end_is_told` finds the note `Failed` with the time waited for a disk that does not answer. Cheaper substitute: a test that waits by itself.
 - [x] Draw what a key says that was found again. Done when: `ThemeTests.A_key_that_comes_back_is_drawn_within_three_seconds` deletes the key and makes it again with the other mode, three times, 100 ms after the console has drawn light for the missing one, and finds the element drawn within 3 s each time. Cheaper substitute: the event alone.
-- [ ] Commit: `console: Light, Dark and System themes`
+- [x] Commit: `console: Light, Dark and System themes`
 
 **Test checkpoint:** `bosun run -- python3 tools/console_build.py --test` exits 0 with `ThemeTests` and `LiveSettingsTests`, and `System_follows_app_mode` fails when the change event is not subscribed.
+
+> **Verified:** 2026-12-24 | §6 | 860def05e395559723ecccb293ad6cfb2cb8d0ed
+> **Review:** `docs/reviews/d02-t01-s6.json`
 
 ## 7. Helio runner with limits and exit mapping
 
