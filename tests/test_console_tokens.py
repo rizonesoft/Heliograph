@@ -61,7 +61,7 @@ class ConsoleTokens(unittest.TestCase):
         def paint(into, name, value):
             if value.startswith("rgba"):
                 *rgb, alpha = re.findall(r"[\d.]+", value)
-                value = "#" + "".join(f"{n:02X}" for n in (int(float(alpha) * 255 + 0.5), *map(int, rgb)))
+                value = "#" + "".join(f"{n:02X}" for n in (int(Decimal(alpha) * 255 + Decimal("0.5")), *map(int, rgb)))
             else:
                 value = "#FF" + value[1:].upper()
             into[f"Color.{name}"] = into[f"Brush.{name}"] = value
@@ -126,6 +126,13 @@ class ConsoleTokens(unittest.TestCase):
         text = json.dumps(self.tokens, default=float)
         self.put(text.replace('"space": [2, ', '"space": [2.0, ').replace('"badge": 22', '"badge": 2.2e1'))
         self.assertEqual(console_tokens.differences(self.root), [])
+        for alpha, said in (("0.7", b"#B3"), ("0.1", b"#1A"), ("0.69999999999999999999", b"#B2"), ("1.0", b"#FF")):  # 0.7 and 0.1 are half ways
+            with self.subTest(alpha=alpha):
+                self.put(text.replace("rgba(182,245,255,0.14)", f"rgba(182,245,255,{alpha})"))
+                console_tokens.write(self.root)
+                self.assertIn(b'"Color.nav-border">' + said + b"B6F5FF<", self.files()[FILES[0]])
+        self.put(text)
+        console_tokens.write(self.root)
         self.put(text.replace('"badge": 22', '"badge": 22.0000004'))
         self.assertEqual(console_tokens.differences(self.root), [f"{FILES[0]}: Size.badge is not what the tokens say"])
         console_tokens.write(self.root)
@@ -170,6 +177,8 @@ class ConsoleTokens(unittest.TestCase):
                 ("a new part of a style", change(["type", "body", "style"], "italic"), "type.body.style"),
                 ("a colour of another form", change(["color", "light", "scrim"], "navy"), "color.light.scrim"),
                 ("a channel out of range", change(["color", "shared", "nav-border"], "rgba(256,0,0,0.5)"), "color.shared.nav-border"),
+                ("an alpha just out of range", change(["color", "shared", "nav-border"], "rgba(1,0,0,1.0000000000000001)"), "color.shared.nav-border"),
+                ("an alpha without end", change(["color", "shared", "nav-border"], "rgba(1,0,0,0." + "3" * 21 + ")"), "color.shared.nav-border"),
                 ("an alpha out of range", change(["color", "shared", "nav-border"], "rgba(1,0,0,1.5)"), "color.shared.nav-border"),
                 ("a text for a number", change(["size", "badge"], "22"), "size.badge"),
                 ("a yes for a number", change(["size", "badge"], True), "size.badge"),

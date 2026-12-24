@@ -68,10 +68,10 @@ def number(path: str, value, least: float = 0, most: float = 10_000) -> str:
 def colour(path: str, value) -> str:
     if isinstance(value, str) and re.fullmatch(r"#[0-9A-Fa-f]{6}", value):
         return "#FF" + value[1:].upper()
-    if isinstance(value, str) and (m := re.fullmatch(r"rgba\((\d{1,3}),(\d{1,3}),(\d{1,3}),([01](?:\.\d+)?)\)", value)):
-        red, green, blue, alpha = *map(int, m.groups()[:3]), float(m[4])
-        if max(red, green, blue) <= 255 and alpha <= 1:
-            return f"#{int(alpha * 255 + 0.5):02X}{red:02X}{green:02X}{blue:02X}"
+    if isinstance(value, str) and (m := re.fullmatch(r"rgba\(([0-9]{1,3}),([0-9]{1,3}),([0-9]{1,3}),([01](?:\.[0-9]+)?)\)", value)):
+        red, green, blue, alpha = *map(int, m.groups()[:3]), Decimal(number(path, Decimal(m[4]), 0, 1))
+        if max(red, green, blue) <= 255:
+            return f"#{int(alpha * 255 + Decimal('0.5')):02X}{red:02X}{green:02X}{blue:02X}"
     raise Refused(f"{path} is no colour (#RRGGBB or rgba(r,g,b,a)): {value!r}")
 
 
