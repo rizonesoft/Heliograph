@@ -14503,15 +14503,23 @@ exec {shlex.quote(str(PROGRAM))} "$@"
                        "Codex and Antigravity": (4,), "Due times, overlap warnings": (5,), "Daily summary": (23,),
                        "Archive by month, expiry": (2, 12), "Silent takers, messages for one session": (5, 6),
                        "Projects kept apart in log and show": (7,), "Mark for landed work": (8,), "Fixed marks around shown messages": (9,),
-                       "JSON, taking the next job as a queue": (10, 11, 21, 22)}
+                       "JSON, taking the next job as a queue": (10, 11, 21, 22), "Console feeds and setup": tuple(range(1, 13))}
+    OF_THE_CONSOLE = {"Console feeds and setup"}  # its sections are those of TODO-02, and the row leads to the console's design
 
     def test_the_readme_status_does_not_plan_what_is_shipped(self):
-        plan = (ROOT / "todo/01-heliograph/TODO-01-heliograph.md").read_text(encoding="utf-8")
-        shipped = {int(n): done == "x" for n, done in re.findall(r"^\| \d+ \| \u00a7(\d+) \|[^|]*\|[^|]*\| \[(.)\] \|$", plan, re.M)}
+        def sections(name):
+            plan = (ROOT / "todo/01-heliograph" / name).read_text(encoding="utf-8")
+            return {int(n): done == "x" for n, done in re.findall(r"^\| \d+ \| \u00a7(\d+) \|[^|]*\|[^|]*\| \[(.)\] \|$", plan, re.M)}
+
+        core, console = sections("TODO-01-heliograph.md"), sections("TODO-02-console-feeds.md")
         status = re.search(r"\| Area \| Status \| What you get \|\n\| --- \| :---: \| --- \|\n((?:\|.*\n)+)", self.readme()).group(1)
         rows = [[c.strip() for c in row.strip("|").split("|")] for row in status.splitlines()]
         self.assertEqual([r[0] for r in rows], list(self.STATUS_SECTIONS))  # a new row needs its sections named here
-        for area, mark, _ in rows:
+        for area, mark, what in rows:
+            shipped = console if area in self.OF_THE_CONSOLE else core
+            if area in self.OF_THE_CONSOLE:
+                self.assertEqual(re.findall(r"\]\(([^)]*)\)", what), ["docs/specs/2026-11-30-heliograph-console-design.md"])
+                self.assertTrue((ROOT / "docs/specs/2026-11-30-heliograph-console-design.md").is_file())
             done = all(shipped[n] for n in self.STATUS_SECTIONS[area])
             self.assertEqual(mark, "\u2705" if done else "\U0001F4CB", area)
         self.send(to="os/all", subject="Json")
@@ -14674,6 +14682,47 @@ exec {shlex.quote(str(PROGRAM))} "$@"
                 if "removed" not in line:  # the file the design says is gone
                     self.assertTrue((ROOT / path).exists(), path)
         self.assertRegex(design, r"`summary/<date>\.md` in the store \(a generated file\)")
+
+    def test_the_design_names_what_the_console_reads(self):
+        """D01 T02 \u00a713: every name of the note is in a real reply, and its word on writing is what each command does."""
+        note = [line for line in self.design().splitlines() if line.startswith("**Console feeds, added 2026-12-24:**")]
+        self.assertEqual(len(note), 1)
+        said = {command: word == "writes" for command, word in re.findall(r"`(helio [^`]*)` \((reads only|writes)\)", note[0])}
+        folder = self.store.parent / (self.store.name + "_console")  # beside the store, so that no helio.conf is found from it
+        self.addCleanup(shutil.rmtree, folder, True)
+        old = folder / "old"
+        for made in (old, folder / "new"):
+            made.mkdir(parents=True)
+        put(old / "helio.conf", "project: os\nlane: apps\n")
+        self.send(to="os/apps")
+        self.assertEqual(self.helio("hello", "claude", "--session", "s1", me="os/apps").returncode, 0)
+        calls = {"helio lanes": ["lanes"], "helio log --all": ["log", "--all"], "helio feed": ["feed"], "helio setup --check <folder>": ["setup", "--check", str(old)],
+                 "helio setup <folder> --project <project> --lane <lane>": ["setup", str(folder / "new"), "--project", "os", "--lane", "apps"],
+                 "helio setup --upgrade <folder>": ["setup", "--upgrade", str(old)]}
+        self.assertEqual(sorted(said), sorted(calls))
+
+        def files():
+            return {str(p): p.read_bytes() for root in (self.store, folder) for p in root.rglob("*") if p.is_file()}
+
+        replies = {}
+        for command, words in calls.items():
+            before = files()
+            r = self.helio(*words, "--json", me=None, cwd=folder)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            replies[command], after = json.loads(r.stdout), files()
+            changed = {p for p in before.keys() | after.keys() if before.get(p) != after.get(p)}
+            self.assertEqual((command, bool(changed)), (command, said[command]), changed)
+            self.assertTrue(all(p.startswith(str(folder)) for p in changed), changed)
+        job = replies["helio log --all"]["messages"][0]
+        session = next(s for lane in replies["helio lanes"]["lanes"] for s in lane["sessions"] if s["session"] == "s1")
+        for name, there in {"hosts": session["hosts"], "seen_by": "seen_by" in job, "unread_targets": job["unread_targets"], "steps": job["steps"],
+                            "host:": any(re.search(rb"^host: ", p.read_bytes(), re.M) for p in (self.store / "sessions").iterdir()),
+                            "wiring: <n>": re.search(rb"^wiring: \d+$", (old / "helio.conf").read_bytes(), re.M)}.items():
+            self.assertTrue(there, name)
+            self.assertIn(f"`{name}`", note[0])
+        for words in (["lanes"], ["feed"]):
+            self.assertEqual(self.helio(*words, "--json", me="os/apps", cwd=folder).returncode, 2)
+        self.assertNotIn("seen_by", json.loads(self.helio("log", "--all", "--json", me="os/apps", cwd=folder).stdout)["messages"][0])
 
     def test_no_dashes_in_the_docs(self):
         for text in (self.readme(), self.design()):
