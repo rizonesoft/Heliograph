@@ -198,8 +198,9 @@ public sealed class HelioReaderTests
         Assert.All(Broken(name, (one, field) => one[field] = null), broken =>
         {
             var reason = Refusal(name, broken.Reply);
-            if (MayBeNull.Contains(broken.Field) && (reason is null || broken.Field == "session")) { return; }  // a job's session may be null, a step's not
-            Assert.StartsWith($"the reply of helio {name} cannot be read: {broken.Place}.{broken.Field}: ", reason, StringComparison.Ordinal);
+            // Of the sessions only that of a job, which stands in the message itself.
+            if (MayBeNull.Contains(broken.Field) && (broken.Field != "session" || broken.Place.LastIndexOf('.') == 1)) { Assert.Null(reason); }
+            else { Assert.StartsWith($"the reply of helio {name} cannot be read: {broken.Place}.{broken.Field}: ", reason, StringComparison.Ordinal); }
         });
         Assert.All(Broken(name, (one, field) => one[field] = field != "seen" && (one[field] is null || one[field]!.GetValueKind() == JsonValueKind.String) ? 5 : "SECRET"), broken =>
         {
@@ -208,7 +209,7 @@ public sealed class HelioReaderTests
             Assert.Contains($"{broken.Place}.{broken.Field}: ", reason, StringComparison.Ordinal);
             Assert.DoesNotContain("SECRET", reason, StringComparison.Ordinal);
         });
-        Assert.All(Broken(name, (one, field) => one[field + "_new"] = 1), broken => Assert.Null(Refusal(name, broken.Reply)));
+        Assert.All(Broken(name, (one, field) => one[field + "_new"] = new JsonArray(null, 1)), broken => Assert.Null(Refusal(name, broken.Reply)));
         Assert.All(["", " ", "{", "[]", "null", "5", Reply(name)[..^2], Reply(name) + "{}"], reply => Assert.StartsWith($"the reply of helio {name} cannot be read: ", Refusal(name, reply), StringComparison.Ordinal));
     }
 
@@ -220,8 +221,17 @@ public sealed class HelioReaderTests
     [InlineData("log", "\"state\":\"taken\"", "\"state\":\"kept\"", "$.messages[5].state: ")]
     [InlineData("log", "\"what\":\"released\"", "\"what\":\"dropped\"", "$.messages[4].steps[2].what: ")]
     [InlineData("feed", "\"kind\":\"overlap\"", "\"kind\":\"collision\"", "].kind: this console knows no such change")]
-    [InlineData("lanes", "\"hosts\":[\"windows\"]", "\"hosts\":[null]", "$.lanes[0].sessions[0].hosts[0]: null is no value here")]
-    [InlineData("lanes", "\"unread\":1", "\"unread\":1,\"unread\":1", "unread")]
+    [InlineData("lanes", "\"hosts\":[\"windows\"]", "\"hosts\":[null]", "$.lanes[0].sessions[0]: null is no value in 'hosts'")]
+    [InlineData("lanes", "{\"lanes\":[", "{\"lanes\":[null,", "$: null is no value in 'lanes'")]
+    [InlineData("log", "{\"messages\":[", "{\"messages\":[null,", "$.messages[0]: null is no value here")]
+    [InlineData("log", "\"steps\":[", "\"steps\":[null,", "$.messages[1]: null is no value in 'steps'")]
+    [InlineData("log", "\"landed\":[", "\"landed\":[null,", "$.messages[1]: null is no value in 'landed'")]
+    [InlineData("log", "\"seen_by\":[", "\"seen_by\":[null", "$.messages[0]: null is no value in 'seen_by'")]
+    [InlineData("log", "\"unread_targets\":[", "\"unread_targets\":[null,", "$.messages[0]: null is no value in 'unread_targets'")]
+    [InlineData("feed", "\"lanes\":[", "\"lanes\":[null,", ".payload: null is no value in 'lanes'")]
+    [InlineData("feed", "{\"changes\":[", "{\"changes\":[null,", "$.changes[0]: null is no value here")]
+    [InlineData("lanes", "\"sessions\":[", "\"sessions\":[null,", "$.lanes[0]: null is no value in 'sessions'")]
+    [InlineData("lanes", "\"unread\":1", "\"unread\":1,\"unread\":1", "$.lanes[1].unread: ")]
     [InlineData("lanes", "\"unread\":1", "\"unread\":1.5", "$.lanes[1].unread: ")]
     public void A_word_nobody_knows_is_refused(string name, string there, string instead, string place)
     {

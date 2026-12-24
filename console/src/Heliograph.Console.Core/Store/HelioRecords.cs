@@ -27,7 +27,7 @@ public sealed record HelioVersion
 public sealed record LaneInfo
 {
     public required string Lane { get; init; }
-    public required IReadOnlyList<SessionInfo> Sessions { get; init; }
+    public required IReadOnlyList<SessionInfo> Sessions { get; init => field = value.Whole("sessions"); }
     public required int Unread { get; init; }
     public required int Now { get; init; }
     public required int Open { get; init; }
@@ -40,7 +40,7 @@ public sealed record SessionInfo
     /// <summary>Empty for a caller that gave no name.</summary>
     public required string Session { get; init; }
     public required string Agent { get; init; }
-    public required IReadOnlyList<string> Hosts { get; init; }
+    public required IReadOnlyList<string> Hosts { get; init => field = value.Whole("hosts"); }
     public required string Repository { get; init; }
     public required bool Live { get; init; }
 
@@ -79,8 +79,8 @@ public sealed record MessageInfo : PostInfo
     public required bool Silent { get; init; }
     public required bool Stale { get; init; }
     public required string? SilentTarget { get; init; }
-    public required IReadOnlyList<ReaderTarget> SeenBy { get; init; }
-    public required IReadOnlyList<ReaderTarget> UnreadTargets { get; init; }
+    public required IReadOnlyList<ReaderTarget> SeenBy { get; init => field = value.Whole("seen_by"); }
+    public required IReadOnlyList<ReaderTarget> UnreadTargets { get; init => field = value.Whole("unread_targets"); }
 
     /// <summary>Null for a message that asks for no work.</summary>
     [JsonIgnore]
@@ -97,8 +97,8 @@ public sealed record JobInfo
 
     /// <summary>The session that took it.</summary>
     public required string? Session { get; init; }
-    public required IReadOnlyList<string> Landed { get; init; }
-    public required IReadOnlyList<JobStep> Steps { get; init; }
+    public required IReadOnlyList<string> Landed { get; init => field = value.Whole("landed"); }
+    public required IReadOnlyList<JobStep> Steps { get; init => field = value.Whole("steps"); }
     public required bool Damaged { get; init; }
 }
 
@@ -179,7 +179,7 @@ public sealed record Working : ChangeDetail
 
 public sealed record Overlap : ChangeDetail
 {
-    public required IReadOnlyList<string> Lanes { get; init; }
+    public required IReadOnlyList<string> Lanes { get; init => field = value.Whole("lanes"); }
     public required string Paths { get; init; }
     public required DateTimeOffset Time { get; init; }
 }
@@ -211,4 +211,11 @@ internal sealed class TimeOrNone : JsonConverter<DateTimeOffset?>
     {
         if (value is { } time) { writer.WriteStringValue(time); } else { writer.WriteStringValue(""); }
     }
+}
+
+internal static class Lists
+{
+    /// <summary>The same list, unless it holds a null: the kind of a property says nothing about what stands in its list.</summary>
+    public static IReadOnlyList<T> Whole<T>(this IReadOnlyList<T> list, string field) where T : class =>
+        list is not null && list.Contains(null) ? throw new JsonException($"null is no value in '{field}'") : list!;
 }

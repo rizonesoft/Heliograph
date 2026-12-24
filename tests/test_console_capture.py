@@ -93,13 +93,14 @@ class ConsoleCapture(unittest.TestCase):
         gone = {f"a {kind} message": messages(lambda one, kind=kind: one["kind"] == kind) for kind in ("request", "handoff", "headsup", "finding", "answer")}
         gone |= {f"a {urgency} message": messages(lambda one, urgency=urgency: one["urgency"] == urgency) for urgency in ("now", "next", "whenever")}
         gone |= {f"a job {state}": messages(lambda one, state=state: one.get("state") == state and not one["withdrawn"]) for state in ("open", "taken", "done", "refused")}
-        gone |= {f"a change {kind}": changes(lambda one, kind=kind: one["kind"] == kind) for kind in ("post", "step", "landed", "seen", "silent", "working", "overlap")}
+        gone |= {f"a change {kind}": changes(lambda one, kind=kind: one["kind"] == kind) for kind in ("post", "step", "seen", "silent", "working", "overlap")}
         gone |= {f"{name} ended well": {**self.reads, name: {**self.reads[name], "exit": 3}} for name in self.reads}
         gone |= {
             "a version": without("version", lambda one: one.update(version="")),
             "a job withdrawn": messages(lambda one: one.get("withdrawn")),
             "a job released": messages(lambda one: "released" in steps(one)),
             "a landed commit": messages(lambda one: "landed" in steps(one)),
+            "a landed change": changes(lambda one: one["kind"] == "landed"),
             "an overdue job": messages(lambda one: one["overdue"]),
             "a silent taker": messages(lambda one: one["silent"]),
             "a silent addressee": changes(lambda one: one["kind"] == "silent" and one["payload"]["target"]),
@@ -118,6 +119,11 @@ class ConsoleCapture(unittest.TestCase):
                 code, said, file = self.capture(without(name, lambda one: one.update(error="late")), "reads")
                 self.assertEqual((1, "before"), (code, file))
                 self.assertIn(f"{name} ended well", said)
+        others = {"a landed change": without("feed", lambda feed: [one["payload"].update(commit="0" * 40) for one in feed["changes"] if one["kind"] == "landed"]),
+                  "a landed commit": each(lambda one: one.get("landed") and one.update(landed="missing"))}
+        for name, kept in others.items():
+            with self.subTest(other=name):
+                self.assertIn(name, self.capture(kept, "reads")[1])
         for kept in ({}, {**self.reads, "log": {**self.reads["log"], "reply": "{"}}, {**self.reads, "log": {**self.reads["log"], "reply": "[]"}}):
             self.assertEqual((1, "before"), self.capture(kept, "reads")[::2])
 

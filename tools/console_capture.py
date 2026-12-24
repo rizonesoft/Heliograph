@@ -141,6 +141,9 @@ class Side:
         return json.loads(ran["reply"]).get("id", "")
 
 
+COMMIT = "0123456789abcdef0123456789abcdef01234567"
+
+
 def reads(store: Store) -> dict[str, dict]:
     store.run("init")
     api, web = Side(store, "api"), Side(store, "web")
@@ -153,7 +156,7 @@ def reads(store: Store) -> dict[str, dict]:
     released, taken = (api.run("s1", "hand", "demo/web", subject, "--about", "src/web", body="It is yours.\n") for subject in ("The page", "The style"))
     for job in (done, released, taken):
         web.run("w1", "take", job)
-    web.run("w1", "landed", done, "0123456789abcdef0123456789abcdef01234567")
+    web.run("w1", "landed", done, COMMIT)
     web.run("w1", "done", done, "it is there")
     web.run("w2", "refuse", refused, "it holds data")
     api.run("s1", "withdraw", withdrawn)
@@ -182,12 +185,13 @@ def cases(kept: dict[str, dict]) -> dict[str, bool]:
     found |= {f"a {kind} message": any(one["kind"] == kind for one in messages) for kind in ("request", "handoff", "headsup", "finding", "answer")}
     found |= {f"a {urgency} message": any(one["urgency"] == urgency for one in messages) for urgency in ("now", "next", "whenever")}
     found |= {f"a job {state}": any(one["state"] == state and not one["withdrawn"] for one in jobs) for state in ("open", "taken", "done", "refused")}
-    found |= {f"a change {kind}": any(one["kind"] == kind for one in changes) for kind in ("post", "step", "landed", "seen", "silent", "working", "overlap")}
+    found |= {f"a change {kind}": any(one["kind"] == kind for one in changes) for kind in ("post", "step", "seen", "silent", "working", "overlap")}
     return found | {
         "a version": bool(said["version"]["version"]),
         "a job withdrawn": any(one["withdrawn"] for one in jobs),
         "a job released": ["sent", "taken", "released"] in steps,
-        "a landed commit": ["sent", "taken", "landed", "done"] in steps and any(one["landed"] for one in jobs),
+        "a landed commit": any(one["landed"] == [COMMIT] and [step["commit"] for step in one["steps"]] == ["", "", COMMIT, ""] for one in jobs),
+        "a landed change": [one["payload"]["commit"] for one in changes if one["kind"] == "landed"] == [COMMIT],
         "an overdue job": any(one["overdue"] for one in jobs),
         "a silent taker": any(one["silent"] for one in jobs) and any(one["kind"] == "silent" and not one["payload"]["target"] for one in changes),
         "a silent addressee": any(one["kind"] == "silent" and one["payload"]["target"] for one in changes),

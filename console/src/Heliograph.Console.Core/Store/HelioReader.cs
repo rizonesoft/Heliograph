@@ -75,8 +75,7 @@ public static class HelioReader
     {
         try
         {
-            using var document = JsonDocument.Parse(reply, new JsonDocumentOptions { AllowDuplicateProperties = false });
-            NoNullInLists(document.RootElement, "$");
+            using var document = JsonDocument.Parse(reply);
             return new(from(document.RootElement), null);
         }
         catch (NewerException newer) { return new(null, newer.Message); }
@@ -96,30 +95,12 @@ public static class HelioReader
         return end < 0 ? message : message[..end];
     }
 
-    /// <summary>The kinds of the records say nothing about null in a list, and helio writes none.</summary>
-    private static void NoNullInLists(JsonElement element, string place)
-    {
-        if (element.ValueKind == JsonValueKind.Object)
-        {
-            foreach (var one in element.EnumerateObject()) { if (one.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Array) { NoNullInLists(one.Value, $"{place}.{one.Name}"); } }
-        }
-        else if (element.ValueKind == JsonValueKind.Array)
-        {
-            var at = 0;
-            foreach (var one in element.EnumerateArray())
-            {
-                if (one.ValueKind == JsonValueKind.Null) { throw new JsonException($"{place}[{at}]: null is no value here"); }
-                NoNullInLists(one, $"{place}[{at++}]");
-            }
-        }
-    }
-
     private sealed class NewerException(string message) : Exception(message);
 }
 
 internal sealed record LanesReply
 {
-    public required IReadOnlyList<LaneInfo> Lanes { get; init; }
+    public required IReadOnlyList<LaneInfo> Lanes { get; init => field = value.Whole("lanes"); }
 }
 
 internal sealed record LogReply
@@ -141,7 +122,7 @@ internal sealed record ChangeReply
     public required JsonElement Payload { get; init; }
 }
 
-[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.SnakeCaseLower, RespectNullableAnnotations = true, GenerationMode = JsonSourceGenerationMode.Metadata)]
+[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.SnakeCaseLower, RespectNullableAnnotations = true, AllowDuplicateProperties = false, GenerationMode = JsonSourceGenerationMode.Metadata)]
 [JsonSerializable(typeof(HelioVersion))]
 [JsonSerializable(typeof(LanesReply))]
 [JsonSerializable(typeof(LogReply))]
