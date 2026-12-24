@@ -1,0 +1,377 @@
+using System.Collections.Concurrent;
+using System.IO;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using System.Text.Json;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Threading;
+using Heliograph.Console.Core.Settings;
+using Heliograph.Console.Themes;
+using Microsoft.Win32;
+using Xunit;
+
+namespace Heliograph.Console.Parity;
+
+#pragma warning disable WPF0001 // ThemeMode is marked as one that can still change
+
+public sealed class ThemeTests : IDisposable
+{
+    private readonly string _folder = Directory.CreateTempSubdirectory("helio console theme ").FullName;
+    private readonly FixedMode _windows = new();
+
+    private string File_ => Path.Combine(_folder, "console.json");
+
+    /// <summary>
+    /// The real App without its start. WPF asks for OnStartup when an Application is made, not when it is run, and that of
+    /// App opens the owner's console: their settings, their Windows and a window on their screen.
+    /// </summary>
+    private sealed class Quiet : App
+    {
+        protected override void OnStartup(StartupEventArgs e) { }
+    }
+
+    /// <summary>The one application that a process can have, empty again for each test.</summary>
+    private static App Bare()
+    {
+        var application = Application.Current as App ?? new Quiet { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+        application.ThemeMode = ThemeMode.None;
+        application.Resources.MergedDictionaries.Clear();
+        return application;
+    }
+
+    public void Dispose()
+    {
+        Sta.Run(() => Bare());
+        Directory.Delete(_folder, recursive: true);
+    }
+
+    private sealed class FixedMode : IAppModeSource
+    {
+        public bool IsDark { get; private set; }
+
+        public event Action? Changed;
+
+        public bool IsFollowed => Changed is not null;
+
+        public void Set(bool dark)
+        {
+            IsDark = dark;
+            Changed?.Invoke();
+        }
+    }
+
+    /// <summary>The console as it starts, with a window that is never shown.</summary>
+    private App Begun()
+    {
+        var application = Bare();
+        application.Begin(File_, _windows, () => new Window()).Close();
+        return application;
+    }
+
+    /// <summary>The end of a run: nothing follows any more and the last save is over.</summary>
+    private static void Ended(App application)
+    {
+        application.Theme!.Dispose();
+        Assert.True(application.Settings!.Settle(TimeSpan.FromSeconds(10)));
+    }
+
+    /// <summary>Runs on the thread of WPF after all that was asked for there before.</summary>
+    private static void Later(Action body) => Application.Current.Dispatcher.Invoke(body, DispatcherPriority.ContextIdle, TestContext.Current.CancellationToken);
+
+    private static Color Token(string theme, string name)
+    {
+        var design = Environment.GetEnvironmentVariable("HELIO_CONSOLE_DESIGN")!;
+        using var tokens = JsonDocument.Parse(File.ReadAllText(Path.Combine(design, "tokens.json")));
+        return (Color)ColorConverter.ConvertFromString(tokens.RootElement.GetProperty("color").GetProperty(theme).GetProperty(name).GetString()!);
+    }
+
+    private static Color Drawn(FrameworkElement element) => ((SolidColorBrush)element.GetValue(Panel.BackgroundProperty)).Color;
+
+    private static Color Background(App application) => ((SolidColorBrush)application.FindResource("Brush.bg")).Color;
+
+    [Fact]
+    public void Apply_swaps_dictionary() => Sta.Run(() =>
+    {
+        var application = Bare();
+        var foreign = new ResourceDictionary { ["Foreign"] = "kept" };
+        application.Resources.MergedDictionaries.Add(foreign);
+        application.Begin(File_, _windows, () => new Window()).Close();
+        var theme = application.Theme!;
+        var changes = 0;
+        theme.Changed += () => changes++;
+        Assert.Equal((ThemeChoice.System, ThemeChoice.Light, ThemeMode.Light), (theme.Choice, theme.Effective, application.ThemeMode));
+        var panel = new Grid();
+        panel.SetResourceReference(Panel.BackgroundProperty, "Brush.bg");
+        var window = new Window { Content = panel };  // never shown; WPF tells a new resource only to what stands in a window
+        Assert.Equal(Token("light", "bg"), Drawn(panel));
+
+        for (var at = 1; at <= 10; at++)
+        {
+            var (choice, name, mode) = at % 2 == 1 ? (ThemeChoice.Dark, "dark", ThemeMode.Dark) : (ThemeChoice.Light, "light", ThemeMode.Light);
+            Assert.NotNull(theme.Apply(choice));
+            Assert.Equal((choice, choice, mode, at), (theme.Choice, theme.Effective, application.ThemeMode, changes));
+            Assert.Equal((Token(name, "bg"), Token(name, "bg")), (Drawn(panel), Background(application)));
+            Assert.Null(theme.Apply(choice));
+            Assert.Equal(at, changes);
+        }
+        theme.Apply(ThemeChoice.System);  // another choice that comes to the same
+        Assert.Equal((11, ThemeChoice.Light), (changes, theme.Effective));
+        var all = application.Resources.MergedDictionaries;
+        Assert.Equal((1, 1), (all.Count(one => one.Contains("Brush.bg")), all.Count(one => one.Contains("Size.badge"))));
+        Assert.Equal((1, "kept"), (all.Count(one => one == foreign), application.FindResource("Foreign")));
+        window.Close();
+        Ended(application);
+    });
+
+    [Fact]
+    public void System_follows_app_mode()
+    {
+        ThemeService? theme = null;
+        Grid? panel = null;
+        Window? window = null;
+        var (changes, thread) = (0, 0);
+        Sta.Run(() =>
+        {
+            theme = Begun().Theme!;
+            theme.Changed += () => (changes, thread) = (changes + 1, Environment.CurrentManagedThreadId);
+            panel = new Grid();
+            panel.SetResourceReference(Panel.BackgroundProperty, "Brush.bg");
+            window = new Window { Content = panel };  // never shown
+        });
+        var wpf = window!.Dispatcher;
+        void Finds(ThemeChoice effective, int after) => wpf.Invoke(() =>
+        {
+            Assert.Equal((effective, after), (theme!.Effective, changes));
+            Assert.Equal(Token(effective.ToString().ToLowerInvariant(), "bg"), Drawn(panel!));
+            Assert.True(after == 0 || thread == Environment.CurrentManagedThreadId);
+        }, DispatcherPriority.ContextIdle);  // after all that was asked for before
+        Finds(ThemeChoice.Light, 0);
+        _windows.Set(dark: true);  // on the thread of the test, which is not the one of WPF
+        Finds(ThemeChoice.Dark, 1);
+        _windows.Set(dark: true);
+        Finds(ThemeChoice.Dark, 1);
+        Sta.Run(() => theme!.Apply(ThemeChoice.Light));
+        Finds(ThemeChoice.Light, 2);
+        _windows.Set(dark: false);
+        _windows.Set(dark: true);
+        Finds(ThemeChoice.Light, 2);
+        Sta.Run(() => theme!.Apply(ThemeChoice.System));
+        Finds(ThemeChoice.Dark, 3);
+        Sta.Run(() =>
+        {
+            window.Close();
+            Ended((App)Application.Current);
+        });
+        Assert.False(_windows.IsFollowed);
+    }
+
+    [Theory]
+    [InlineData(ThemeChoice.Light, false)]
+    [InlineData(ThemeChoice.Dark, true)]
+    [InlineData(ThemeChoice.System, true)]
+    public void A_choice_outlives_what_Windows_told_before(ThemeChoice choice, bool dark)
+    {
+        App? application = null;
+        Sta.Run(() =>
+        {
+            application = Begun();
+            application.Theme!.Apply(choice == ThemeChoice.Dark ? ThemeChoice.Light : ThemeChoice.Dark);
+            _windows.Set(choice != ThemeChoice.Dark);  // what it told stands in the queue of this thread behind the choice
+            application.Theme.Apply(choice);
+        });
+        Later(() =>
+        {
+            Assert.Equal((choice, dark ? ThemeChoice.Dark : ThemeChoice.Light), (application!.Theme!.Choice, application.Theme.Effective));
+            Assert.Equal(Token(dark ? "dark" : "light", "bg"), Background(application));
+            Ended(application);
+        });
+    }
+
+    [Fact]
+    public void Choice_is_kept()
+    {
+        Sta.Run(() =>
+        {
+            var first = Begun();
+            Assert.Equal(ThemeChoice.System, first.Theme!.Choice);
+            _windows.Set(dark: true);
+        });
+        Later(() =>
+        {
+            Assert.Equal(ThemeChoice.Dark, ((App)Application.Current).Theme!.Effective);
+            Ended((App)Application.Current);
+        });
+        Assert.False(File.Exists(File_), "a change of Windows is no choice of the owner");
+
+        foreach (var (choice, dark) in new[] { (ThemeChoice.Light, true), (ThemeChoice.Dark, false), (ThemeChoice.System, false), (ThemeChoice.System, true) })
+        {
+            _windows.Set(!dark);
+            Sta.Run(() =>
+            {
+                var run = Begun();
+                run.Theme!.Apply(choice);
+                Ended(run);
+            });
+            _windows.Set(dark);
+            Sta.Run(() =>
+            {
+                var next = Begun();
+                var drawn = choice == ThemeChoice.Dark || (choice == ThemeChoice.System && dark) ? ThemeChoice.Dark : ThemeChoice.Light;
+                Assert.Equal((choice, drawn, SettingsState.Fine), (next.Theme!.Choice, next.Theme.Effective, next.Note!.State));
+                Assert.Equal(Token(drawn.ToString().ToLowerInvariant(), "bg"), Background(next));
+                Ended(next);
+            });
+        }
+        File.WriteAllText(File_, "{");
+        Sta.Run(() =>
+        {
+            var damaged = Begun();
+            Assert.Equal((ThemeChoice.System, SettingsState.Damaged), (damaged.Theme!.Choice, damaged.Note!.State));
+            Ended(damaged);
+        });
+    }
+
+    [Fact]
+    public void The_window_comes_after_the_theme()
+    {
+        File.WriteAllText(File_, """{"schema_version":1,"theme":"dark"}""");
+        Sta.Run(() => Bare());
+        Later(() =>  // the start that WPF asked for is over by now, so an address that App.xaml sets opens nothing here
+        {
+            typeof(App).GetMethod("InitializeComponent")?.Invoke(Application.Current, null);  // as Main does, when App.xaml has anything to load
+            Assert.Null(Application.Current.StartupUri);  // WPF would make that window without a word to the theme
+            var application = Bare();
+            Color? found = null;
+            var window = application.Begin(File_, _windows, () =>
+            {
+                found = Background(application);
+                return new Window();
+            });
+            Assert.Equal((Token("dark", "bg"), window), (found, application.MainWindow));
+            window.Close();
+            Ended(application);
+        });
+    }
+
+    [Fact]
+    public void A_theme_that_could_not_be_read_at_the_start_is_drawn_later()
+    {
+        File.WriteAllText(File_, """{"schema_version":1,"theme":"dark"}""");
+        App? application = null;
+        using (new FileStream(File_ + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None)) { Sta.Run(() => application = Begun()); }
+        Later(() =>
+        {
+            Assert.Equal((ThemeChoice.Light, SettingsState.Busy), (application!.Theme!.Effective, application.Note!.State));
+            application.Settings!.Change(old => old with { SelectedLane = "a/b" });
+            Assert.True(application.Settings.Settle(TimeSpan.FromSeconds(10)));
+        });
+        Later(() =>
+        {
+            Assert.Equal((ThemeChoice.Dark, ThemeChoice.Dark), (application!.Theme!.Choice, application.Theme.Effective));
+            Ended(application);
+        });
+    }
+
+    /// <summary>A key for one test, never the one of the owner's own theme.</summary>
+    private static void WithKey(Action<string> body)
+    {
+        var name = $@"Software\Heliograph Console Test {Guid.NewGuid():N}";
+        try { body(name); }
+        finally { Registry.CurrentUser.DeleteSubKeyTree(name, throwOnMissingSubKey: false); }
+    }
+
+    private static void Sees(BlockingCollection<bool> seen, bool dark, int seconds)
+    {
+        Assert.True(seen.TryTake(out var found, TimeSpan.FromSeconds(seconds)), $"no event within {seconds} s");
+        Assert.Equal(dark, found);
+    }
+
+    [Fact]
+    public void The_registry_is_read() => WithKey(name =>
+    {
+        bool Dark()
+        {
+            using var mode = new WindowsAppMode(name);
+            return mode.IsDark;
+        }
+        Assert.False(Dark());
+        using var key = Registry.CurrentUser.CreateSubKey(name);
+        Assert.False(Dark());
+        foreach (var (value, dark) in new (object, bool)[] { (0, true), (1, false), (2, false), ("0", false), (0, true) })
+        {
+            key.SetValue("AppsUseLightTheme", value);
+            Assert.Equal(dark, Dark());
+        }
+    });
+
+    [Fact]
+    public void The_registry_is_followed() => WithKey(name =>
+    {
+        using var key = Registry.CurrentUser.CreateSubKey(name);
+        using var seen = new BlockingCollection<bool>();
+        var mode = new WindowsAppMode(name);
+        mode.Changed += () => seen.Add(mode.IsDark);
+        for (var at = 0; at < 3; at++)
+        {
+            key.SetValue("AppsUseLightTheme", 0);
+            Sees(seen, dark: true, seconds: 1);
+            if (at == 0) { key.SetValue("AppsUseLightTheme", 1); }
+            else if (at == 1) { key.SetValue("AppsUseLightTheme", "0"); }
+            else { key.DeleteValue("AppsUseLightTheme"); }
+            Sees(seen, dark: false, seconds: 1);
+        }
+        key.SetValue("AppsUseLightTheme", 1);
+        key.SetValue("Another", 1);
+        Assert.False(seen.TryTake(out _, 300, TestContext.Current.CancellationToken));
+        mode.Dispose();
+        mode.Dispose();
+        key.SetValue("AppsUseLightTheme", 0);
+        Assert.False(seen.TryTake(out _, 300, TestContext.Current.CancellationToken));
+    });
+
+    [Fact]
+    public void The_registry_is_found_again() => WithKey(name =>
+    {
+        using var seen = new BlockingCollection<bool>();
+        void Make(object value)
+        {
+            using var key = Registry.CurrentUser.CreateSubKey(name);
+            key.SetValue("AppsUseLightTheme", value);
+        }
+        using (var mode = new WindowsAppMode(name))
+        {
+            mode.Changed += () => seen.Add(mode.IsDark);
+            for (var at = 0; at < 2; at++)
+            {
+                Make(0);
+                Sees(seen, dark: true, seconds: 5);
+                Registry.CurrentUser.DeleteSubKeyTree(name);
+                Sees(seen, dark: false, seconds: 5);
+            }
+        }
+        Make(0);
+        var refused = new RegistryAccessRule(WindowsIdentity.GetCurrent().User!, RegistryRights.QueryValues | RegistryRights.Notify, AccessControlType.Deny);
+        void Rule(Action<RegistrySecurity> change)
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(name, RegistryKeyPermissionCheck.ReadWriteSubTree, RegistryRights.ReadPermissions | RegistryRights.ChangePermissions)!;
+            var rules = key.GetAccessControl(AccessControlSections.Access);
+            change(rules);
+            key.SetAccessControl(rules);
+        }
+        Rule(rules => rules.AddAccessRule(refused));
+        try
+        {
+            using var mode = new WindowsAppMode(name);
+            mode.Changed += () => seen.Add(mode.IsDark);
+            Assert.False(mode.IsDark);
+            Assert.False(seen.TryTake(out _, 300, TestContext.Current.CancellationToken));
+            Rule(rules => rules.RemoveAccessRuleSpecific(refused));
+            Sees(seen, dark: true, seconds: 5);
+            Make(1);
+            Sees(seen, dark: false, seconds: 1);
+        }
+        finally { Rule(rules => rules.RemoveAccessRuleSpecific(refused)); }
+    });
+}

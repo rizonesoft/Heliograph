@@ -1,3 +1,46 @@
+using System;
+using System.Windows;
+using Heliograph.Console.Core.Settings;
+using Heliograph.Console.Shell;
+using Heliograph.Console.Themes;
+
 namespace Heliograph.Console;
 
-public partial class App : System.Windows.Application;
+public partial class App : Application
+{
+    private WindowsAppMode? _windows;
+    private ThemeService? _theme;
+
+    /// <summary>The settings that every part of the console changes.</summary>
+    internal LiveSettings? Settings { get; private set; }
+
+    internal ThemeService? Theme => _theme;
+
+    /// <summary>What came of reading the settings file.</summary>
+    internal SettingsNote? Note { get; private set; }
+
+    /// <summary>Reads the settings, draws the kept theme and only then makes the window, so it is never seen in another one.</summary>
+    internal Window Begin(string settings, IAppModeSource windows, Func<Window> window)
+    {
+        var store = new SettingsStore(settings);
+        var loaded = store.Load();
+        (Settings, Note) = (new LiveSettings(store, loaded), loaded.Note);
+        _theme = new ThemeService(this, windows, Settings);
+        return MainWindow = window();
+    }
+
+    protected override void OnStartup(StartupEventArgs e)
+    {
+        base.OnStartup(e);
+        _windows = new WindowsAppMode();
+        Begin(SettingsStore.Default, _windows, () => new MainWindow()).Show();
+    }
+
+    protected override void OnExit(ExitEventArgs e)
+    {
+        _theme?.Dispose();
+        _windows?.Dispose();
+        Settings?.Settle(TimeSpan.FromSeconds(5));  // the last choice is on its way to the file
+        base.OnExit(e);
+    }
+}

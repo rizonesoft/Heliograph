@@ -9,5 +9,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Heliograph.Console.Core\Heliograph.Console.Core.csproj" />
+    <InternalsVisibleTo Include="Heliograph.Console.Parity" />
   </ItemGroup>
 </Project>
