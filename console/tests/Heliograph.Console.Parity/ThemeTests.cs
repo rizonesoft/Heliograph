@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.IO;
 using System.Security.AccessControl;
 using System.Security.Principal;
@@ -172,6 +173,41 @@ public sealed class ThemeTests : IDisposable
         });
         Assert.False(_windows.IsFollowed);
     }
+
+    [Fact]
+    public void A_change_of_Windows_is_drawn_within_a_second() => WithKey(name =>
+    {
+        using var key = Registry.CurrentUser.CreateSubKey(name);
+        key.SetValue("AppsUseLightTheme", 1);
+        using var windows = new WindowsAppMode(name);
+        Window? window = null;
+        Grid? panel = null;
+        Sta.Run(() =>
+        {
+            var application = Bare();
+            application.Begin(File_, windows, () => window = new Window { Content = panel = new Grid() });  // never shown
+            panel!.SetResourceReference(Panel.BackgroundProperty, "Brush.bg");
+        });
+        for (var at = 0; at < 6; at++)
+        {
+            var (value, wanted) = at % 2 == 0 ? (0, Token("dark", "bg")) : (1, Token("light", "bg"));
+            var took = Stopwatch.StartNew();
+            key.SetValue("AppsUseLightTheme", value);
+            Color found = default;
+            while (found != wanted && took.Elapsed < TimeSpan.FromSeconds(1))
+            {
+                Sta.Run(() => found = Drawn(panel!));
+                Thread.Sleep(1);
+            }
+            Assert.True(found == wanted, "the element is not drawn in the new theme a second after the change");
+            TestContext.Current.TestOutputHelper?.WriteLine($"{took.ElapsedMilliseconds} ms");
+        }
+        Sta.Run(() =>
+        {
+            window!.Close();
+            Ended((App)Application.Current);
+        });
+    });
 
     [Theory]
     [InlineData(ThemeChoice.Light, false)]

@@ -116,7 +116,7 @@ Sections: 13 | Checklist items: 128
 
 ### Phase 6: Console foundation
 
-Sections: 15 | Checklist items: 97
+Sections: 15 | Checklist items: 99
 
 | Status | Reference   | Deliverable                                              | Needs          | Items |
 | ------ | ----------- | -------------------------------------------------------- | -------------- | ----- |
@@ -132,7 +132,7 @@ Sections: 15 | Checklist items: 97
 | [ ]    | D02 T01 §9  | Fixture data source with a fixed clock                   | dotnet-windows | 4     |
 | [ ]    | D02 T01 §10 | Store refresh loop and freshness                         | dotnet-windows | 6     |
 | [ ]    | D02 T01 §11 | Window shell and navigation frame                        | dotnet-windows | 8     |
-| [ ]    | D02 T01 §12 | Theme switch in the title strip                          | dotnet-windows | 4     |
+| [ ]    | D02 T01 §12 | Theme switch in the title strip                          | dotnet-windows | 6     |
 | [ ]    | D02 T01 §13 | Off-screen parity harness                                | dotnet-windows | 9     |
 | [ ]    | D02 T01 §14 | Console install and Start menu shortcut                  | dotnet-windows | 5     |
 
@@ -184,4 +184,4 @@ Sections: 1 | Checklist items: 3
 
 Progress: 68/113 verified sections, 6 ready to run now.
 
-Checklist: 489/688 items completed (includes Commit items).
+Checklist: 489/690 items completed (includes Commit items).
