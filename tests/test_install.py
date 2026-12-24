@@ -45,6 +45,22 @@ def load_installer():
     return mod
 
 
+# What a session or its user set for their own helio (HELIO_AS, HELIO_SESSION, HELIO_STORE, HELIO_CACHE) would answer for
+# the programs these tests install. The switches of the installer itself stay as they were given.
+_OF_A_SESSION = ("HELIO_AS", "HELIO_SESSION", "HELIO_STORE", "HELIO_CACHE")
+_ENVIRONMENT = mock.patch.dict(os.environ)
+
+
+def setUpModule() -> None:
+    _ENVIRONMENT.start()
+    for name in _OF_A_SESSION:
+        os.environ.pop(name, None)
+
+
+def tearDownModule() -> None:
+    _ENVIRONMENT.stop()
+
+
 def find_built_binaries() -> tuple[Path, Path]:
     build_dir = Path(os.environ.get("IMPOSSIBLE_BUILD") or (REPO / "build" / "linux"))
     helio = build_dir / "linux" / "helio"
