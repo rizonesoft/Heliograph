@@ -75,6 +75,7 @@ The folders the console scans, shown as chips with host, path and counts, each r
 - [ ] Write `WatchedFoldersViewModel` in `console/src/Heliograph.Console/Implementations/` with chip keys made as the source does (path lower-cased, runs of other characters to `-`). Done when: `FoldersTests.Keys_match_reference` gets `impossible`, `d-github` and `clients` from the fixture. Cheaper substitute: index keys, which change on removal.
 - [ ] Build `Implementations/FolderChips.xaml` with AutomationIds `folders`, `folders.chip.<key>`, `folders.remove.<key>`, `folders.watch`. Done when: the boxes match `impl-light.json`. Cheaper substitute: a ListBox with default items.
 - [ ] Save on remove through `SettingsStore` and read back. Done when: `FoldersTests.Remove_saves_and_reads_back` passes. Cheaper substitute: saving on exit only.
+- [ ] Call `SettingsStore.Start` (D02 T01 §5) when the console starts, with the home of the default WSL distribution as §2 reads it. Done when: `FoldersTests.First_start_watches_impossible` starts with a fake distribution whose home is `/home/u`, finds the one chip, and finds it again at a second start without WSL. Cheaper substitute: an empty page at the first start.
 - [ ] Commit: `console: watched folders`
 
 **Test checkpoint:** `python3 tools/console_build.py --test --filter FoldersTests` exits 0, and `Remove_saves_and_reads_back` fails when the save is skipped.
