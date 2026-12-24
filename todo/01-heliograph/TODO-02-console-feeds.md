@@ -20,6 +20,7 @@ title: "TODO-02 -- Console feeds and setup in the engine"
 - `engine/helio.c` (commands, `json_message`, `may_see`, `show`), `engine/place.c` (`helio.conf`, sessions), `engine/store.c` (posts, steps, seen marks), `engine/json.c`, `src/plat_linux.c` and `src/plat_windows.c` (the only system calls), `tests/test_helio.py` (every proof, `DocsMatchProgram` among them).
 - `docs/reviews/02-console/console-plan-authoring.md`: the review whose findings shaped §4 to §6 and §10 to §12.
 - -> XREF: D02 T01 §8 -- the console reads `version`, `lanes`, the operator log and `feed` JSON written here.
+- -> XREF: D02 T01 §10 -- the refresh loop reads `lanes` every 2 s with a limit of 10 s, which §25 makes possible from Windows.
 - -> XREF: D02 T02 §11 -- Mark seen uses `unread_targets` and reads the marks back.
 - -> XREF: D02 T03 §3 -- the scanner runs `helio setup --check` on each folder.
 - -> XREF: D02 T03 §9 -- the upgrade dialog runs `helio setup --upgrade`.
@@ -65,6 +66,7 @@ title: "TODO-02 -- Console feeds and setup in the engine"
 | 22 | §22 | Open job of an ended session: lane fallback and withdraw | -- | [x] |
 | 23 | §23 | Impossible SDK of 2026-12-23 and the generated README parts | §24 | [ ] |
 | 24 | §24 | Windows files through the SDK, without `windows.h` | -- | [ ] |
+| 25 | §25 | Lane counts and the operator log from Windows in seconds | -- | [ ] |
 
 ## 1. Program and wiring version command
 
@@ -936,6 +938,42 @@ All 19 are in that library already, at tier 0. What the public `include/impossib
 - [x] Commit: `plat: Windows files through Impossible SDK, without windows.h`
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` and `python3 ../SDK/tools/prove.py .` exit 0 with the new pin in WSL, the Build on GitHub passes on its Windows runner, and the build fails to link when one direct call to Windows is put back.
+
+## 25. Lane counts and the operator log from Windows in seconds
+
+Found 2026-12-24 while preparing the console's runner (D02 T01 §7). The console runs the Windows `helio.exe` on the store in WSL, reads `helio lanes` every 2 s and gives a call 10 s. Measured on the live store (9,520 files in `messages/`, 3,405 of them posts, 1,115 in `sessions/`) with the machine busy (load about 18): `helio.exe lanes --json` took 196 s, and three calls before it gave nothing within 40 s; the same call of the WSL program took 4 to 5 s and gave the same 131,658 bytes. In the same minutes `helio.exe inbox`, which reads through the local copy of §20, took 14.2 s the first time and 0.85 s the second; `feed --since` took 2.9 s and `show` 0.4 s. So only the commands that read the whole store and do not use the copy are out of the console's reach: `lanes`, and the operator form `log --all --json` that the console reads at its start and every 60 s.
+
+**Why they read the store itself today.** §20 left them out on purpose: they say what is live now, and a lane whose last message was just archived must vanish at once. The copy alone cannot tell that a message is gone when that happens during the read. A second listing of `messages/` can: it opens no file and took 40 ms in §20.
+
+**Design.** `lanes_command` and the operator form of `log` open the store with `store_open_cached`, so posts, steps and seen marks come from the copy when the listing shows the same name, time and length. After the last message is read and before anything is printed, both list `messages/` again, and a message whose `.post` is no longer in the listing is left out, as if it had been archived before the read. A message or step that is new in the second listing is not added: it belongs to the next read, as today. `live_post` and the landed marks keep reading the store. A second listing that fails is the failure that an unreadable folder is today, never an old answer.
+
+**Sessions.** `place_each_session` opens each of the 1,115 files of `sessions/` too. Those files are rewritten in place of the old one, so the rule of §20 (a file never changes under its name) does not hold for them, and they are not put in the copy. The build measures them first: only those `lanes` needs are opened, chosen from the names and times of the listing where the engine's own rules allow that, and what remains is stated with its time.
+
+**What does not change.** The answers, their order, the exit codes and standard error; the WSL program and stores on a local disk; `check`, `archive`, `summary` and every command that writes, which read the store itself; the bounds, the place and the removal of the copy (§20).
+
+**Phase:** 6
+**Needs:** windows-host
+**Surface:** no
+**Threat model:** Platforms: Windows 11 native `helio.exe` on a store under `\\wsl.localhost` or another UNC path, and both systems with `HELIO_CACHE` set (the tests); WSL and stores on a local disk keep their present reads. Concurrent writers: sessions of both systems that post, take, finish, mark and archive while `lanes` or the log reads, the daily archive among them, and several readers that save the copy at once. Hostile or special filesystem objects: those of §20 (a copy that is cut short, edited, held, oversized or of another store), a held store file and a `messages/` folder that cannot be listed the second time. Outside the model: those of §20. Input origin: message text from other agents, kept as bytes and never started.
+
+**Build order:**
+
+1. Read through the copy and look again at the end. Done when: `lanes` and the operator log give the bytes that `HELIO_CACHE=off` gives, and a message archived during the read is in neither.
+2. Open no more session files than the answer needs. Done when: the number of files opened is asserted by a test and stated in the run file.
+3. Measure on the live store. Done when: the second `helio.exe lanes --json` from Windows ends in under 2 s and the second operator log in under 5 s, below the 10 s the console gives a call.
+
+- [ ] Open the store in `lanes_command` of `engine/helio.c` with `store_open_cached`. Done when: `ShareCache.test_hits_per_command` finds with `racer --log-reads` that `lanes` over a full copy opens no `.post` but those `live_post` looks at and no `.link` or `.seen` file, and that it opened each of them with `off`. Cheaper substitute: equal output alone, which a copy nobody uses passes.
+- [ ] Do the same for `log --all --json` without a lane, and for no other form of `log`. Done when: the same test finds the operator form served by the copy, and `log`, `log --all` with a lane and `log --since` reading the store as before. Cheaper substitute: every form of `log`, which §20 decided against.
+- [ ] List `messages/` a second time before the answer, through one function in `engine/store.c` that both commands use. Done when: `ShareCache.test_lanes_archived_meanwhile` archives the last message of a lane while `lanes` waits at the `racer` pause `lanes-read`, over a full copy, and neither the lane nor a count of it is in the answer; the same for the operator log. Cheaper substitute: `live_post` for each message, which opens 3,405 files.
+- [ ] Fail as today when the second listing fails. Done when: `ShareCache.test_second_listing_fails` makes that listing fail through `racer` and finds exit 3 with the reason that an unreadable folder gives, and no counts. Cheaper substitute: answering with what the first listing showed.
+- [ ] Prove the same answers. Done when: `ShareCache.test_same_answers` runs `lanes --json`, `lanes` and the operator log over its store with an empty copy, a full copy and `off`, and finds output, exit code and standard error equal, a damaged message and a held job included. Cheaper substitute: a healthy store alone.
+- [ ] Prove that changes are seen. Done when: `ShareCache.test_changes_seen` takes, releases, finishes, marks, posts and archives between two calls of `lanes` over a full copy and finds each in the next counts. Cheaper substitute: one new message.
+- [ ] Open only the session files that the answer of `lanes` needs, in `place_each_session` of `engine/place.c` or its caller. Done when: a test counts the opened files of `sessions/` in a store with live, ended and old sessions, finds the answer equal to that of a read of all of them, and fails when all are opened. Cheaper substitute: keeping sessions in the copy, whose files change under one name.
+- [ ] Say in `README.md`, the design `docs/specs/2026-11-23-heliograph-design.md` and the comment at `store_open_cached` in `engine/helio.c` which commands use the copy now. Done when: `DocsMatchProgram.test_cache_contract` finds `lanes` and the operator log named in both documents. Cheaper substitute: none.
+- [ ] Measure both commands from Windows on the live store, with an empty and a full copy, and write the commands, times, file counts and the load to the run file of the phase. Done when: the limits of build step 3 hold in three calls after each other. Cheaper substitute: a store on a local disk.
+- [ ] Commit: `store: lane counts and the operator log read from the local copy on Windows`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` and `python3 ../SDK/tools/prove.py .` exit 0, `ShareCache` fails when the second listing is left out, and the second `helio.exe lanes --json` from Windows on the live store ends in under 2 s.
 
 ## Verification
 

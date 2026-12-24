@@ -19,6 +19,7 @@ title: "TODO-01 -- Console foundation"
 - `docs/specs/2026-11-30-heliograph-console-design.md`: "Parts", "Console data flow", "Build, test and install".
 - `tools/install.py` (the Windows install `--windows`), `.github/workflows/build.yml`, `scripts/design-lint.py`.
 - -> XREF: D01 T02 §1 -- `helio version --json` is read by the readers here.
+- -> XREF: D01 T02 §25 -- `lanes` and the operator log answer from Windows within the limits of the refresh loop (§10).
 - -> XREF: D02 T02 §15 -- the messages parity tests use the harness built here.
 - -> XREF: D02 T03 §16 -- the implementations parity tests use the harness built here.
 
@@ -47,7 +48,7 @@ title: "TODO-01 -- Console foundation"
 | 7 | §7 | Helio runner with limits and exit mapping | §2 | [ ] |
 | 8 | §8 | Readers of real helio JSON | §7, D01 T02 §4, D01 T02 §5, D01 T02 §6 | [ ] |
 | 9 | §9 | Fixture data source with a fixed clock | §8 | [ ] |
-| 10 | §10 | Store refresh loop and freshness | §8 | [ ] |
+| 10 | §10 | Store refresh loop and freshness | §8, D01 T02 §25 | [ ] |
 | 11 | §11 | Window shell and navigation frame | §6, §9, §10 | [ ] |
 | 12 | §12 | Theme switch in the title strip | §11 | [ ] |
 | 13 | §13 | Off-screen parity harness | §9, §11 | [ ] |
