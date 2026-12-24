@@ -131,7 +131,7 @@ Sections: 17 | Checklist items: 135
 | [x]    | D02 T01 §6  | Theme service for Light, Dark and System                 | dotnet-windows | 9     |
 | [x]    | D02 T01 §7  | Helio runner with limits and exit mapping                | dotnet-windows | 10    |
 | [x]    | D02 T01 §8  | Readers of real helio JSON                               | dotnet-windows | 9     |
-| [ ]    | D02 T01 §9  | Fixture data source with a fixed clock                   | dotnet-windows | 7     |
+| [x]    | D02 T01 §9  | Fixture data source with a fixed clock                   | dotnet-windows | 7     |
 | [ ]    | D02 T01 §10 | Store refresh loop and freshness                         | dotnet-windows | 9     |
 | [ ]    | D02 T01 §11 | Window shell and navigation frame                        | dotnet-windows | 8     |
 | [ ]    | D02 T01 §12 | Theme switch in the title strip                          | dotnet-windows | 6     |
@@ -184,6 +184,6 @@ Sections: 1 | Checklist items: 3
 | ------ | ----------- | ------------------------------------- | -------- | ----- |
 | [ ]    | D02 T01 §15 | Operator check of drag, snap and tray | operator | 3     |
 
-Progress: 71/115 verified sections, 6 ready to run now.
+Progress: 72/115 verified sections, 5 ready to run now.
 
-Checklist: 542/728 items completed (includes Commit items).
+Checklist: 543/728 items completed (includes Commit items).

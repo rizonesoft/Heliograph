@@ -47,7 +47,7 @@ title: "TODO-01 -- Console foundation"
 | 6 | §6 | Theme service for Light, Dark and System | §4, §5 | [x] |
 | 7 | §7 | Helio runner with limits and exit mapping | §2 | [x] |
 | 8 | §8 | Readers of real helio JSON | §7, D01 T02 §4, D01 T02 §5, D01 T02 §6 | [x] |
-| 9 | §9 | Fixture data source with a fixed clock | §8 | [ ] |
+| 9 | §9 | Fixture data source with a fixed clock | §8 | [x] |
 | 10 | §10 | Store refresh loop and freshness | §8, D01 T02 §25, D01 T02 §26 | [ ] |
 | 11 | §11 | Window shell and navigation frame | §6, §9, §10 | [ ] |
 | 12 | §12 | Theme switch in the title strip | §11 | [ ] |
@@ -393,9 +393,12 @@ The parity tests must draw exactly the design's data; a fixture source reads `de
 - [x] Map the chains to steps and the `working`, `overlap`, `silent` and `held` lines of the log to changes and the held event. Done when: `FixtureTests.Every_log_line_has_its_record` finds each of the 18 lines in a message, a step, a change or the held event, at its second, and `FixtureTests.Chains_match_design` reads the lane, session, kind and second of each step of the four steps of `5d3b18` with the commit, the two of the silent job, the two of the refused one, and the silence of `c8f0a2` at 12:52:00 with its lane and session. A message without a chain has the second of its `send` line, and the silent job, which has no such line, that of its chain. Cheaper substitute: the text of the log lines alone.
 - [x] Answer `Changes(since)` of the fixture as helio does. Done when: `FixtureTests.Changes_are_newer_than_the_cursor` gets the silence, the overlap and the paths in this order from 0, the last two after the time of the first, the last one a microsecond before it, and none after it; `next` is the time of the newest one less 120 seconds, also where that is before `since`, and `since` itself where nothing is given. Cheaper substitute: all of them each time, which draws a beam for ever.
 - [x] Start with the fixture on `--demo` alone in `App.OnStartup`, with `Sample data` in the title of the window until §11 has its own strip. Done when: `FixtureTests.Demo_is_labelled` starts the console with a program folder that has no helio, finds the fixture as the source, its clock as the console's, `Sample data` in the title and no runner, also with `--demo` twice or beside another argument, and with no argument or another one alone the live source, the clock of the system, the plain title and a runner. Cheaper substitute: a hidden switch.
-- [ ] Commit: `console: fixture source with the design's data and clock`
+- [x] Commit: `console: fixture source with the design's data and clock`
 
 **Test checkpoint:** `python3 tools/console_build.py --test` exits 0 with nothing skipped, and `Counts_match_design` fails when seen marks are not applied.
+
+> **Verified:** 2026-12-25 | §9 | 52d378759c0964260aa5926e5b6fc79a2703f3ae
+> **Review:** `docs/reviews/d02-t01-s9.json`
 
 ## 10. Store refresh loop and freshness
 
