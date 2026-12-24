@@ -123,7 +123,7 @@ Sections: 14 | Checklist items: 86
 | [x]    | D02 T01 §1  | Console solution built from WSL               | dotnet-windows | 9     |
 | [x]    | D02 T01 §2  | Console tests run from WSL                    | dotnet-windows | 8     |
 | [ ]    | D02 T01 §3  | Console build and tests in CI                 | dotnet-windows | 5     |
-| [ ]    | D02 T01 §4  | Theme dictionaries generated from the tokens  | dotnet-windows | 6     |
+| [x]    | D02 T01 §4  | Theme dictionaries generated from the tokens  | dotnet-windows | 6     |
 | [ ]    | D02 T01 §5  | Settings file with atomic write and read-back | dotnet-windows | 5     |
 | [ ]    | D02 T01 §6  | Theme service for Light, Dark and System      | dotnet-windows | 4     |
 | [ ]    | D02 T01 §7  | Helio runner with limits and exit mapping     | dotnet-windows | 8     |
@@ -181,6 +181,6 @@ Sections: 1 | Checklist items: 3
 | ------ | ----------- | ------------------------------------- | -------- | ----- |
 | [ ]    | D02 T01 §15 | Operator check of drag, snap and tray | operator | 3     |
 
-Progress: 66/112 verified sections, 6 ready to run now.
+Progress: 67/112 verified sections, 5 ready to run now.
 
-Checklist: 479/677 items completed (includes Commit items).
+Checklist: 480/677 items completed (includes Commit items).

@@ -41,7 +41,7 @@ title: "TODO-01 -- Console foundation"
 | 1 | §1 | Console solution built from WSL | -- | [x] |
 | 2 | §2 | Console tests run from WSL | §1 | [x] |
 | 3 | §3 | Console build and tests in CI | §2 | [ ] |
-| 4 | §4 | Theme dictionaries generated from the tokens | §2 | [ ] |
+| 4 | §4 | Theme dictionaries generated from the tokens | §2 | [x] |
 | 5 | §5 | Settings file with atomic write and read-back | §2 | [ ] |
 | 6 | §6 | Theme service for Light, Dark and System | §4, §5 | [ ] |
 | 7 | §7 | Helio runner with limits and exit mapping | §2 | [ ] |
@@ -183,9 +183,12 @@ Every colour, font, size, space, radius and motion value that the console draws 
 - [x] Write through a temporary file and `os.replace`. Done when: `ConsoleTokens.test_atomic_write` breaks, one after the other, the making of the folder, the temporary file, the write, the close and the replacement of the second file, and each time finds the three files whole, no temporary file and exit 3 with the file named, and after it a run that repairs all three; a tokens file and, with `--check`, a generated file that may not be read are exit 3 too. Cheaper substitute: direct writes.
 - [x] Add `--check`, which writes nothing, and call it in `tools/console_build.py` before anything starts. Done when: `ConsoleTokens.test_the_check` changes one token in a copy, edits one generated brush in another, takes one file away in a third and adds a line to one in a fourth, and gets exit 1 with the key or the file named each time; `ConsoleTokens.test_the_build_asks` gets exit 2 from the build of such a copy, with the same words and no run folder; `ConsoleBuild.test_the_copy_is_checked` changes a token between the first check and the copying, and gets exit 2 with the token named and no build started; the small checkouts of `tests/test_console_build.py` get the tokens and the generated files, and that whole module still passes. Cheaper substitute: a check that only a person runs.
 - [x] Load the dictionaries in WPF. Done when: `Parity.TokenTests` loads Shared with Light and Shared with Dark on an STA thread, takes every key of both out, and compares its type and value with `design/tokens.json` as C# reads it: colours, brushes, opacity, fonts, spaces, radii, sizes, motion with its value below zero, letter spacing and case; each style is put on a `TextBlock` and read back from there; a key that no token stands for fails it. Cheaper substitute: XAML that was never parsed.
-- [ ] Commit: `console: theme dictionaries generated from design tokens`
+- [x] Commit: `console: theme dictionaries generated from design tokens`
 
 **Test checkpoint:** `python3 -m unittest tests.test_console_tokens` passes, `python3 tools/console_tokens.py --check` exits 0, and `bosun run -- python3 tools/console_build.py --test` and `bosun run -- python3 -m unittest tests.test_console_build` pass; the check exits 1 after editing one generated brush by hand.
+
+> **Verified:** 2026-12-24 | §4 | 50ac4b13795d5d090c2289ba98b94d476302a4d8
+> **Review:** `docs/reviews/d02-t01-s4.json`
 
 ## 5. Settings file with atomic write and read-back
 
