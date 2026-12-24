@@ -24,7 +24,7 @@ const PANE = {
 } as const
 
 type Answer = { exitCode: number; stdout?: string; stderr?: string; missing?: true; cut?: boolean }
-type Wait = Answer | 'blocks'
+type Wait = (Answer & { after?: Promise<void> }) | 'blocks' // after: when the wait ends
 type World = {
   runs: { argv: string[]; stdin?: string }[]
   waits: string[][]
@@ -69,6 +69,7 @@ function world(on: On, { env = {}, hookEnv = {}, hookEnvFails, waits = [], run, 
     w.sessions.add(e.env?.CLAUDE_CODE_SESSION_ID)
     w.waits.push([...e.argv])
     const answer = waits.shift() ?? 'blocks'
+    if (answer !== 'blocks') await answer.after
     if (answer !== 'blocks' && answer.missing) return { deny: 'spawn helio ENOENT' }
     if (answer === 'blocks') {
       try {
@@ -356,13 +357,32 @@ test('a queued prompt that follows a turn at once keeps the window: nothing is s
   expect(calls(w, 'given').map(r => r.argv[2])).toContain(`${NOTE}@0`)
 })
 
-test('a prompt that a turn overtook goes into that turn, not behind it', async ($, on) => {
+test('nor is it sent when the wait ends just after the turn, before the queued one begins', async ($, on) => {
+  const clock = mock.clock(on)
+  let arrive = () => {}
+  const after = new Promise<void>(done => (arrive = done))
+  const w = world(on, { waits: [{ ...found(message(NOTE)), after }, found(message(NOTE))] })
+  await $.turn.start(TURN_BEGIN)
+  await $.session.start(START)
+  await clock.settle()
+  await $.turn.complete(TURN)
+  await clock.advance(20)
+  arrive()
+  await clock.advance(40)
+  await $.turn.start(TURN_BEGIN)
+  await $.prompt.attachment(attachment(hookText(NOTE)))
+  await clock.advance(7_200_000)
+  expect(w.prompts).toEqual([])
+  expect(calls(w, 'given').map(r => r.argv[2])).toContain(`${NOTE}@0`)
+})
+
+test('the prompt is submitted without waiting for a turn', async ($, on) => {
   const clock = mock.clock(on)
   const waited: unknown[] = []
   world(on, { waits: [found(message(NOTE))], submit: e => void waited.push(e.wait) })
   await $.session.start(START)
   await clock.settle()
-  expect(waited).toEqual([false])
+  expect(waited).toEqual([false]) // as the engine sees it, whose own default here is the same: this holds the choice, no more
 })
 
 test('work handled within a long turn leaves the status line before the turn ends', async ($, on) => {
