@@ -22,7 +22,7 @@ Sessions pass messages and jobs through the store, and the only way to see them 
 ## Parts
 
 ```
-engine/            helio: new version, lanes, log --since, setup commands, wiring templates
+engine/            helio: new version, lanes, log --all, feed --since, setup commands, wiring templates
 console/
   Heliograph.Console.sln
   src/Heliograph.Console.Core/     net11.0: models, helio runner, parsers, refresh, settings, scanner
