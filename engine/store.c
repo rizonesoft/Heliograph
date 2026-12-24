@@ -111,7 +111,8 @@ static void sift(char **a, size_t i, size_t n) {
 
 static bool gather_file(void *user, const char *name, uint64_t mtime_us, uint64_t size) {
     store *s = user;
-    if (!being_written(name)) cache_listed(s->cache, name, mtime_us, size);
+    /* The record of a key is read by the sender who gives the key again, and by none who reads from the copy. */
+    if (!being_written(name) && !starts(name, "key.")) cache_listed(s->cache, name, mtime_us, size);
     return gather(user, name);
 }
 

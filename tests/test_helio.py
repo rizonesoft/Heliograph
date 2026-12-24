@@ -22617,14 +22617,16 @@ class ShareCache(unittest.TestCase):
                 self.assertTrue(silent(self.call(*words, me=None)))
                 self.assertFalse(silent(self.paused(words, (stage, alive))))
 
-    def test_what_is_being_written_is_not_fetched(self):
+    def test_what_no_answer_needs_is_not_fetched(self):
         self.seed()
         self.announce()
+        self.good("tell", "web/site", "Said once", "--key", "once", me="web/main")
+        self.assertTrue([p for p in (self.store / "messages").iterdir() if p.name.startswith("key.")])
         put(self.store / "messages/1800000000000000-aaaaaa.post.1.part", "half")
         put(self.store / "sessions/os+x+aa.1.part", "half")
         read, _ = self.reads("lanes", me=None)
         self.assertTrue(read and self.session_reads)
-        self.assertEqual([n for n in (*read, *self.session_reads) if n.endswith(".part")], [])
+        self.assertEqual([n for n in (*read, *self.session_reads) if n.endswith(".part") or n.startswith("key.")], [])
 
     def test_a_session_file_over_its_limit_is_refused_from_a_copy_too(self):
         self.announce()
@@ -23060,12 +23062,18 @@ class ShareCache(unittest.TestCase):
         for i in range(200 if ON_WINDOWS else 50):  # Windows reads four at a time
             put_post(self.store, f"{1800000000000000 + i}-aaaaaa", f"Note {i}")
             put(self.store / f"sessions/os+many+{f's-{i}'.encode().hex()}", f"time: {1800000000000000 + i}\nagent: claude\nrepository: r\nsession: s-{i}\nend: yes\n")
-        off = self.call("lanes", "--json", cache="off", me=None)
+        for words in (("lanes", "--json"), ("log", "--all", "--json")):
+            with self.subTest(words=words):
+                shutil.rmtree(self.folder, ignore_errors=True)
+                self.first_read_in_ended_calls(words)
+
+    def first_read_in_ended_calls(self, words):
+        off = self.call(*words, cache="off", me=None)
         self.assertEqual(off.returncode, 0, off.stderr)
         sizes, done = [], None
         while done is None:
             self.assertLess(len(sizes), 12, sizes)
-            proc = subprocess.Popen(self.command("lanes", "--json", racer=("--read-delay", "150"), me=None), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            proc = subprocess.Popen(self.command(*words, racer=("--read-delay", "150"), me=None), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, cwd=self.root, env={**self.env, "HELIO_CACHE": str(self.folder)})
             try:
                 out, err = proc.communicate(timeout=6)  # room for more than one save, as the 10 s have

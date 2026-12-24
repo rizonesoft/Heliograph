@@ -100,6 +100,7 @@ The search field filters lanes and the list by lane, subject, body, id and path 
 
 - [ ] Build `Shell/SearchBox.xaml` (`nav.search`) with the placeholder and glyph from the source. Done when: its box and colours match `messages-light.json`. Cheaper substitute: an unstyled TextBox.
 - [ ] Apply the query in `LaneListViewModel` and the list view model of §7 through one `SearchFilter` in Core. Done when: `SearchTests.Matches_lane_subject_body_id_and_about` passes. Cheaper substitute: subject only.
+- [ ] Match the note of each step too (`note` in `steps`, D01 T02 §26), so that why a job was refused or closed is found by typing a word of it. Done when: `SearchTests.Matches_the_note_of_a_step` types a word that stands only in the note of a refusal and finds that job alone. Cheaper substitute: the subject and body alone, which hold no reason.
 - [ ] Handle Escape and the empty result text. Done when: `SearchTests.Escape_clears_and_empty_shows_nothing_here` passes. Cheaper substitute: none.
 - [ ] Commit: `console: search everything`
 

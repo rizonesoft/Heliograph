@@ -68,6 +68,7 @@ title: "TODO-02 -- Console feeds and setup in the engine"
 | 24 | §24 | Windows files through the SDK, without `windows.h` | -- | [ ] |
 | 25 | §25 | Lane counts and the operator log from Windows in seconds | -- | [ ] |
 | 26 | §26 | A step's note and the store's path for the console | -- | [ ] |
+| 27 | §27 | The first answer from Windows within one call | §25 | [ ] |
 
 ## 1. Program and wiring version command
 
@@ -1028,6 +1029,32 @@ Found 2026-12-24 while planning the console's sample data (D02 T01 §9). `helio 
 - [ ] Commit: `log: each step gives its note, and lanes its store`
 
 **Test checkpoint:** `bosun run -- python3 ../SDK/tools/app_build.py .` and `bosun run -- python3 ../SDK/tools/prove.py .` exit 0, the proof's report counts the Windows test of the store's path as run, and `OperatorLog.test_steps_give_their_note` fails when the archived step is read without its note.
+
+## 27. The first answer from Windows within one call
+
+Found 2026-12-24 by the completion review of §25. With no copies on the PC, the first `lanes` or operator log from Windows opens each file of `messages/` and `sessions/` over the share, which takes 8 to 13 calls of 10 s on this machine's store (about 11,000 files, 4.5 MB) while the PC is busy. Every later call ends in under 1 s. The files are small and never change, and one file of their whole size is read over the share in well under a second, so what costs is the opening.
+
+**How it is kept.** `helio archive`, which runs each day in WSL, writes one pack: the names, sizes and bytes of the files of `messages/` that the copy of §25 would hold, in the format of that copy, under a temporary name and then its own. A Windows `helio` without a copy takes the pack as its first copy, checks each entry against its listing as it checks its own copy, and opens over the share only what is newer. The pack is a help and never the truth: without it, or with a damaged one, the first read is that of §25. `sessions/` is not packed, since its files come and go by the minute.
+
+**Phase:** 6
+**Needs:** windows-host
+**Surface:** no
+**Threat model:** Platforms: WSL writes the pack, Windows native `helio` reads it. Concurrent writers: two archives at once, an archive that is ended while it writes, messages posted and archived while a pack is written or read. Hostile or special filesystem objects: a link or a folder in the pack's place, refused as in `messages/`; a pack that is cut, edited, of another store or over the limits of the copy. Input origin: message text of other lanes, copied byte for byte and read by the same parsers.
+
+**Build order:**
+
+1. Write the pack. Done when: `helio archive` in WSL leaves one whole pack and no temporary file.
+2. Read it. Done when: a Windows `lanes` with no copy opens over the share the pack, `sessions/` and the files newer than the pack.
+3. Prove it. Done when: the first call on the live store ends within 10 s.
+
+- [ ] Write the pack at the end of `helio archive` through `cache_save` of `engine/cache.c`, atomically, on the host that owns the disk alone. Done when: `SharePack.test_archive_writes_one_pack` finds each file of the copy in it byte for byte, no `key.*`, no temporary file after an end at each stage, and one whole pack after two archives at once. Cheaper substitute: a pack written by every command, which slows each of them.
+- [ ] Take the pack as the first copy in `cache_open` when the PC has none. Done when: `SharePack.test_first_read_opens_what_is_newer` finds with `racer --log-reads` the pack and the newer files opened and no other, for `lanes`, the operator log and `inbox`, with the answer of `off`. Cheaper substitute: equal output alone, which an unused pack passes.
+- [ ] Refuse a pack that is not whole or not of this store, without a word and with the answer of today. Done when: `SharePack.test_a_bad_pack_is_no_pack` cuts it, edits it, gives it another store's name, puts a link and a folder in its place and holds it, and finds the answer of `off` each time. Cheaper substitute: one damaged file.
+- [ ] Let `helio check`, `helio feed` and the archive's own sweep pass the pack over, and say what it is in `README.md` and the design. Done when: `SharePack.test_nobody_takes_it_for_a_message` and `DocsMatchProgram` pass. Cheaper substitute: none.
+- [ ] Measure the first call of both commands from Windows on the live store, three times each with no copies, with the load of the PC. Done when: each ends within 10 s and the numbers stand in the run file. Cheaper substitute: a store on a local disk.
+- [ ] Commit: `archive: a pack of the messages, so that the first read from Windows ends in one call`
+
+**Test checkpoint:** `bosun run -- python3 ../SDK/tools/app_build.py .` and `bosun run -- python3 ../SDK/tools/prove.py .` exit 0, and `SharePack.test_first_read_opens_what_is_newer` fails when the pack is not read.
 
 ## Verification
 

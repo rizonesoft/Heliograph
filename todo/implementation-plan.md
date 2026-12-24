@@ -116,12 +116,13 @@ Sections: 13 | Checklist items: 128
 
 ### Phase 6: Console foundation
 
-Sections: 16 | Checklist items: 129
+Sections: 17 | Checklist items: 135
 
 | Status | Reference   | Deliverable                                              | Needs          | Items |
 | ------ | ----------- | -------------------------------------------------------- | -------------- | ----- |
 | [ ]    | D01 T02 §25 | Lane counts and the operator log from Windows in seconds | windows-host   | 16    |
 | [ ]    | D01 T02 §26 | A step's note and the store's path for the console       | windows-host   | 7     |
+| [ ]    | D01 T02 §27 | The first answer from Windows within one call            | windows-host   | 6     |
 | [x]    | D02 T01 §1  | Console solution built from WSL                          | dotnet-windows | 9     |
 | [x]    | D02 T01 §2  | Console tests run from WSL                               | dotnet-windows | 8     |
 | [ ]    | D02 T01 §3  | Console build and tests in CI                            | dotnet-windows | 5     |
@@ -139,12 +140,12 @@ Sections: 16 | Checklist items: 129
 
 ### Phase 7: Console pages
 
-Sections: 31 | Checklist items: 130
+Sections: 31 | Checklist items: 131
 
 | Status | Reference   | Deliverable                           | Needs          | Items |
 | ------ | ----------- | ------------------------------------- | -------------- | ----- |
 | [ ]    | D02 T02 §1  | Lanes in the navigation with badges   | dotnet-windows | 8     |
-| [ ]    | D02 T02 §2  | Search everything                     | dotnet-windows | 4     |
+| [ ]    | D02 T02 §2  | Search everything                     | dotnet-windows | 5     |
 | [ ]    | D02 T02 §3  | Signal map layout and routes          | dotnet-windows | 6     |
 | [ ]    | D02 T02 §4  | Signal map beams                      | dotnet-windows | 4     |
 | [ ]    | D02 T02 §5  | Signal map at scale                   | dotnet-windows | 4     |
@@ -183,6 +184,6 @@ Sections: 1 | Checklist items: 3
 | ------ | ----------- | ------------------------------------- | -------- | ----- |
 | [ ]    | D02 T01 §15 | Operator check of drag, snap and tray | operator | 3     |
 
-Progress: 69/114 verified sections, 6 ready to run now.
+Progress: 69/115 verified sections, 6 ready to run now.
 
-Checklist: 540/721 items completed (includes Commit items).
+Checklist: 540/728 items completed (includes Commit items).
