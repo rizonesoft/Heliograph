@@ -19426,7 +19426,7 @@ class Setup(Base):
                 status="old",
                 points=unv_points,
                 upgrade=[{"file": "helio.conf", "plus": 1, "minus": 0}],
-                diff="--- helio.conf\n+++ helio.conf\n project: os\n lane: apps\n+wiring: 2\n",
+                diff="--- helio.conf\n+++ helio.conf\n project: os\n lane: apps\n\\ No newline at end of file\n+wiring: 2\n",
             ),
         )
 

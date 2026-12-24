@@ -96,13 +96,13 @@ Sections: 11 | Checklist items: 59
 
 ### Phase 5: Setup writes in the engine
 
-Sections: 13 | Checklist items: 127
+Sections: 13 | Checklist items: 128
 
 | Status | Reference   | Deliverable                                                 | Needs               | Items |
 | ------ | ----------- | ----------------------------------------------------------- | ------------------- | ----- |
 | [x]    | D01 T02 §10 | Contained, conflict-safe wiring writes                      | none                | 3     |
 | [x]    | D01 T02 §11 | Setup that adds missing wiring                              | none                | 7     |
-| [ ]    | D01 T02 §12 | Setup upgrade of old wiring                                 | none                | 14    |
+| [ ]    | D01 T02 §12 | Setup upgrade of old wiring                                 | none                | 15    |
 | [ ]    | D01 T02 §13 | Feeds and setup docs reconciled                             | none                | 3     |
 | [x]    | D01 T02 §16 | Blocking inbox wait and session delivery ack                | none                | 12    |
 | [x]    | D01 T02 §17 | Claude Code mod: wake on new work and message pane          | none                | 14    |
@@ -183,4 +183,4 @@ Sections: 1 | Checklist items: 3
 
 Progress: 62/112 verified sections, 3 ready to run now.
 
-Checklist: 439/667 items completed (includes Commit items).
+Checklist: 439/668 items completed (includes Commit items).
