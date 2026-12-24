@@ -69,6 +69,7 @@ title: "TODO-02 -- Console feeds and setup in the engine"
 | 25 | §25 | Lane counts and the operator log from Windows in seconds | -- | [ ] |
 | 26 | §26 | A step's note and the store's path for the console | -- | [ ] |
 | 27 | §27 | The first answer from Windows within one call | §25 | [ ] |
+| 28 | §28 | A word found in the log by one command | §26 | [ ] |
 
 ## 1. Program and wiring version command
 
@@ -1055,6 +1056,31 @@ Found 2026-12-24 by the completion review of §25. With no copies on the PC, the
 - [ ] Commit: `archive: a pack of the messages, so that the first read from Windows ends in one call`
 
 **Test checkpoint:** `bosun run -- python3 ../SDK/tools/app_build.py .` and `bosun run -- python3 ../SDK/tools/prove.py .` exit 0, and `SharePack.test_first_read_opens_what_is_newer` fails when the pack is not read.
+
+## 28. A word found in the log by one command
+
+Found 2026-12-24 by the completion review of §26. Why a job was refused or closed stands in the note of its step, and `helio log --all --json` gives every note, but whoever looks for one on the command line has to filter the whole reply with another program. Git finds a commit by a word with `git log --grep`.
+
+**What is added.** `helio log --match <text>`, with every form of `log`: only the messages whose id, lanes, subject, body, `about` or a step's note hold the text, without regard to the case of ASCII letters, in the order and shape that the same call has without it. The text is a plain text and no pattern. A message that is damaged is always shown, since nobody can say that it does not match, and the exit code stays that of `log`.
+
+**Phase:** 6
+**Needs:** windows-host
+**Surface:** no
+**Threat model:** Platforms: Linux/WSL and Windows native `helio`. Input origin: the text comes from the caller's command line, as long as one argument may be, and is compared as bytes with texts of other lanes. Concurrent writers: those `log` meets today. Hostile or special filesystem objects: those `log` meets today; no file is opened or written that it does not open.
+
+**Build order:**
+
+1. Filter the rows. Done when: `log --all --json --match` gives the matching messages alone, live and archived.
+2. Refuse what cannot be meant. Done when: an empty text and a second `--match` are refused with exit 2.
+3. Document it. Done when: `README.md` and `helio help` have it.
+
+- [ ] Filter in the one place of `engine/helio.c` where `log` takes a message into its rows, after its steps are read. Done when: `OperatorLog.test_match` finds one job by a word that only the note of its refusal holds, one by a word of its body and one by its id, live and after `helio archive`, each byte for byte as in the whole log; none for a word nobody wrote, with exit 0 and an empty list; and marks nothing seen. Cheaper substitute: the subject alone.
+- [ ] Keep a damaged message in the answer. Done when: `OperatorLog.test_match_keeps_damage` finds the damaged row and exit 3 beside the matches. Cheaper substitute: leaving it out, which hides the damage.
+- [ ] Refuse an empty text, a missing one and a second `--match`, and take one that begins with `--` as it stands. Done when: `OperatorLog.test_match_refusals` finds exit 2 and the reason for each, and a match for the last. Cheaper substitute: none.
+- [ ] Say it in `README.md` and `helio help`. Done when: `DocsMatchProgram` passes and finds the option in both. Cheaper substitute: none.
+- [ ] Commit: `log: --match finds a word, also in the note of a step`
+
+**Test checkpoint:** `bosun run -- python3 ../SDK/tools/app_build.py .` and `bosun run -- python3 ../SDK/tools/prove.py .` exit 0, and `OperatorLog.test_match` fails when notes are left out of the match.
 
 ## Verification
 
