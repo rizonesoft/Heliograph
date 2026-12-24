@@ -153,24 +153,34 @@ The console is built and tested on every push, on the Windows runner the C progr
 
 ## 4. Theme dictionaries generated from the tokens
 
-Every colour and font the console draws comes from `design/tokens.json`; the XAML dictionaries are generated so they cannot drift.
+> **Started:** 2026-12-24T11:54Z
+
+Every colour, font, size, space, radius and motion value that the console draws with comes from `design/tokens.json`; the XAML dictionaries are generated so they cannot drift.
 
 **Phase:** 6
 **Needs:** dotnet-windows
 **Surface:** no
+**Threat model:** Platforms: any with Python 3.12 for the generator; the proof in WPF runs through §2. Input origin: `design/tokens.json` of this checkout, which can be wrong but is not hostile; what the generator does not know is refused by name and never left out in silence. Concurrent writers: two generators write the same bytes, each through a temporary file of its own and `os.replace`; an interrupted one leaves whole files, of which some may be old, and `--check` says so. Hostile or special filesystem objects: outside, as in §1 for the sources.
+
+**Corrected 2026-12-24 (tokens read whole):** the plan spoke of colours, type, sizes, spaces, radii and fonts. The file also holds motion values, a colour that differs by theme inside `shared` (`nav`), groups of colours (`nav-avatar`, `map-kind`), an opacity (`kind-chip-alpha`), and letter spacing, upper case and line height in the type styles. So each has a stated place:
+
+- **Where:** `Tokens.Shared.xaml` holds what is the same in both themes. `Tokens.Light.xaml` and `Tokens.Dark.xaml` hold the same keys as each other, which are the colours of `color.light` and `color.dark` and each `shared` colour that has two values. A key in one theme only, or in shared and a theme, is refused.
+- **Keys:** `Color.<name>` and `Brush.<name>` for a colour (`rgba(r,g,b,a)` as `#AARRGGBB`, the alpha rounded to the nearest of 255), `Color.<group>.<name>` for a group, `Opacity.<name>`, `Font.<name>`, `Text.<name>` for a style of `TextBlock` with family, size, weight and, where the token has one, a line height in pixels, `Space.<n>`, `Radius.<name>` (`CornerRadius`), `Size.<name>` and `Motion.<name>` (`sys:Double`). WPF has no property for letter spacing or case, so they are `Text.<name>.LetterSpacing` (pixels) and `Text.<name>.Case` for the control that draws them.
+- **Not generated:** `schema_version`, `about` and `motion.reduced_motion`, which are words for people. Every other group, or a value of another form, ends the generator with exit 2 and the token's path, and writes nothing.
 
 **Build order:**
 
-1. Generate. Done when: `python3 tools/console_tokens.py` writes `console/src/Heliograph.Console/Themes/Generated/Tokens.Light.xaml`, `Tokens.Dark.xaml` and `Tokens.Shared.xaml` from `design/tokens.json`.
-2. Guard. Done when: `python3 tools/console_tokens.py --check` exits 1 when a generated file differs from the tokens, and the build runs it.
+1. Generate. Done when: `python3 tools/console_tokens.py` writes the three files in `console/src/Heliograph.Console/Themes/Generated/` from `design/tokens.json`.
+2. Guard. Done when: `python3 tools/console_tokens.py --check` exits 1 and names each token whose generated value differs, and `tools/console_build.py` refuses to build then.
 
-- [ ] Write `tools/console_tokens.py` turning each colour into a `Color` and a `SolidColorBrush` keyed `Color.<name>` and `Brush.<name>` (rgba to `#AARRGGBB`), each type style into a `Style` keyed `Text.<name>`, sizes, spaces and radii into `sys:Double` and `CornerRadius` resources, and fonts into `FontFamily` resources. Done when: the three files are written with a generated-file notice and every token appears once. Cheaper substitute: hand-written XAML.
-- [ ] Write through a temporary file and `os.replace`. Done when: an interrupted run leaves the old files whole (`ConsoleTokens.test_atomic_write` in `tests/test_console_tokens.py`). Cheaper substitute: direct writes.
-- [ ] Add `--check` and call it from `tools/console_build.py` before the build. Done when: changing one token value without regenerating fails the build with the token named. Cheaper substitute: none.
-- [ ] Prove every colour of `design/tokens.json` reaches XAML in `ConsoleTokens.test_every_colour_is_generated`. Done when: the test fails when one colour is dropped from the generator.
+- [ ] Write `tools/console_tokens.py` as stated above, with a notice in each file that it is generated and by what. Done when: `ConsoleTokens.test_every_token_is_generated` in `tests/test_console_tokens.py` walks `design/tokens.json` itself, finds each value under its key exactly once with the expected text, and finds no key beside them; it fails when one colour, one size or one line height is dropped from the generator. Cheaper substitute: hand-written XAML.
+- [ ] Refuse what is not known. Done when: `ConsoleTokens.test_what_is_refused` gets exit 2, the token's path and unchanged files for a new group, a colour of another form, an rgba value out of range, a text where a number belongs, a key in one theme only, a key both in shared and in a theme, a style that names no font of the file, a missing file and one that is no JSON. Cheaper substitute: leaving it out of the XAML.
+- [ ] Write through a temporary file and `os.replace`. Done when: `ConsoleTokens.test_atomic_write` breaks the write of the second file and finds each of the three whole, no temporary file, and exit 3 with the file named. Cheaper substitute: direct writes.
+- [ ] Add `--check`, which writes nothing, and call it in `tools/console_build.py` before anything starts. Done when: `ConsoleTokens.test_the_check` changes one token in a copy, edits one generated brush in another, takes one file away in a third and adds a line to one in a fourth, and gets exit 1 with the key or the file named each time; `ConsoleTokens.test_the_build_asks` gets exit 2 from the build of such a copy, with the same words and no run folder. Cheaper substitute: a check that only a person runs.
+- [ ] Load the dictionaries in WPF. Done when: `Parity.TokenTests` loads Shared with Light and Shared with Dark on an STA thread, and compares every colour, size, radius, family, weight and line height with `design/tokens.json` as C# reads it. Cheaper substitute: XAML that was never parsed.
 - [ ] Commit: `console: theme dictionaries generated from design tokens`
 
-**Test checkpoint:** `python3 -m unittest tests.test_console_tokens` passes and `python3 tools/console_tokens.py --check` exits 0; the check exits 1 after editing one generated brush by hand.
+**Test checkpoint:** `python3 -m unittest tests.test_console_tokens` passes, `python3 tools/console_tokens.py --check` exits 0, and `bosun run -- python3 tools/console_build.py --test` passes with `TokenTests`; the check exits 1 after editing one generated brush by hand.
 
 ## 5. Settings file with atomic write and read-back
 
