@@ -53,7 +53,7 @@ title: "TODO-02 -- Console feeds and setup in the engine"
 | 10 | §10 | Contained, conflict-safe wiring writes | §9 | [x] |
 | 11 | §11 | Setup that adds missing wiring | §10 | [x] |
 | 12 | §12 | Setup upgrade of old wiring | §11 | [x] |
-| 13 | §13 | Feeds and setup docs reconciled | §4, §6, §12 | [ ] |
+| 13 | §13 | Feeds and setup docs reconciled | §4, §6, §12 | [x] |
 | 14 | §14 | Unbounded zero-padded wiring token | §2 | [x] |
 | 15 | §15 | Inbox and hook: open requests first | -- | [x] |
 | 16 | §16 | Blocking inbox wait and session delivery ack | §15 | [x] |
@@ -447,9 +447,12 @@ Each command was documented in its own section; this one reads the whole set aga
 
 - [x] Add the row `Console feeds and setup` to the table under "What works today?" in `README.md`, linking `docs/specs/2026-11-30-heliograph-console-design.md`, and say in `DocsMatchProgram.STATUS_SECTIONS` of `tests/test_helio.py` which sections of `todo/01-heliograph/TODO-02-console-feeds.md` it stands on (§1 to §12), read from the order table of that file. Done when: `DocsMatchProgram.test_the_readme_status_does_not_plan_what_is_shipped` passes, and fails without the row, with the mark `📋` in place of `✅`, with one of those sections open, and with the link of the row removed or led to another file. Cheaper substitute: a row that the test does not know.
 - [x] Add one paragraph that opens `**Console feeds, added 2026-12-24:**` to "Commands" in `docs/specs/2026-11-23-heliograph-design.md`: `wiring: <n>` in `helio.conf`, `host:` in a session record and `hosts` in the reply, `steps`, `seen_by` and `unread_targets` of the operator's log, `helio lanes`, `helio feed`, and the three forms of setup (`helio setup --check <folder>`, `helio setup <folder>` with its project and lane, `helio setup --upgrade <folder>`), each with what it is for, and each of the five commands followed by `(reads only)` or `(writes)`; it says too that `lanes`, `feed` and the operator's log are called without a lane, from a folder with no `helio.conf`, that the first two refuse one, and that the log with a lane is that lane's own. Done when: `DocsMatchProgram.test_the_design_names_what_the_console_reads` finds that paragraph with each of these names, runs each of the five commands and compares the files of the store and of the folder before and after it with what the paragraph says, has `lanes` and `feed` refused with exit 2 under `--as` and the log under `--as` without `seen_by`, finds each field in a real reply of the program (`helio lanes --json`, `helio log --all --json`) and each line in a real `helio.conf` and session record, and fails when a name is taken out of the paragraph or one `(reads only)` and one `(writes)` change places. Cheaper substitute: a list of names that nothing compares with the program.
-- [ ] Commit: `docs: console feeds and setup reconciled`
+- [x] Commit: `docs: console feeds and setup reconciled`
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0 with `DocsMatchProgram` passing, and failing when the `helio feed` row of the README, the row `Console feeds and setup` or the paragraph is removed.
+
+> **Verified:** 2026-12-24 | §13 | e7852a5429fb8f47555bb69a13b46aa1bc4a8404
+> **Review:** `docs/reviews/d01-t02-s13.json`
 
 ## 14. Unbounded zero-padded wiring token
 
