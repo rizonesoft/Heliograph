@@ -1,0 +1,96 @@
+# The Windows side of tools/console_build.py, which copies it into the run's folder and starts it there.
+# It runs `dotnet` in a job object, so no process of a build outlives the build: the job is ended when the build ends, when
+# the time is up, when the tool's end of standard input closes, and by Windows itself when this script is killed.
+# It says one line for each step on standard output and removes the run's folder when the tool has taken what it needs.
+param(
+    [Parameter(Mandatory)][string]$Run,
+    [Parameter(Mandatory)][string]$Dotnet,
+    [int]$LimitSeconds = 900,
+    [int]$EndSeconds = 30,
+    [int]$HoldSeconds = 0  # for a test: how long the first process waits before it is let go
+)
+$ErrorActionPreference = 'Stop'
+
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+
+public sealed class Job
+{
+    [DllImport("kernel32", SetLastError = true)] static extern IntPtr CreateJobObjectW(IntPtr security, IntPtr name);
+    [DllImport("kernel32", SetLastError = true)] static extern bool SetInformationJobObject(IntPtr job, int what, byte[] data, int size);
+    [DllImport("kernel32", SetLastError = true)] static extern bool QueryInformationJobObject(IntPtr job, int what, byte[] data, int size, IntPtr used);
+    [DllImport("kernel32", SetLastError = true)] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    [DllImport("kernel32", SetLastError = true)] static extern bool TerminateJobObject(IntPtr job, uint code);
+
+    readonly IntPtr job;
+
+    static void Check(bool done) { if (!done) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()); }
+
+    public Job()
+    {
+        job = CreateJobObjectW(IntPtr.Zero, IntPtr.Zero);
+        Check(job != IntPtr.Zero);
+        var limits = new byte[144]; // JOBOBJECT_EXTENDED_LIMIT_INFORMATION of a 64-bit process; LimitFlags is at 16
+        BitConverter.GetBytes(0x2000).CopyTo(limits, 16); // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        Check(SetInformationJobObject(job, 9, limits, limits.Length));
+    }
+
+    public void Add(IntPtr process) { Check(AssignProcessToJobObject(job, process)); }
+
+    public void End() { Check(TerminateJobObject(job, 1)); }
+
+    public int Count()
+    {
+        var counts = new byte[48]; // JOBOBJECT_BASIC_ACCOUNTING_INFORMATION; ActiveProcesses is at 40
+        Check(QueryInformationJobObject(job, 1, counts, counts.Length, IntPtr.Zero));
+        return BitConverter.ToInt32(counts, 40);
+    }
+}
+'@
+
+$job = New-Object Job
+$clock = [Diagnostics.Stopwatch]::StartNew()
+$closed = [Console]::OpenStandardInput().ReadAsync((New-Object byte[] 1), 0, 1)  # it ends when the tool closes its end or dies
+
+function Say([string]$line) { [Console]::Out.WriteLine($line); [Console]::Out.Flush() }
+
+# Runs dotnet with these arguments in console\ and gives its exit code, or `limit` or `stopped`.
+function Invoke-Dotnet([string]$arguments, [string]$log) {
+    $start = New-Object Diagnostics.ProcessStartInfo
+    $start.FileName = Join-Path $env:SystemRoot 'System32\cmd.exe'
+    # cmd waits for a line and only then starts dotnet; the end of the input, when this script dies first, is a failure of set
+    $start.Arguments = "/d /s /c `"set /p go= && `"$Dotnet`" $arguments > `"..\$log`" 2>&1`""
+    $start.WorkingDirectory = Join-Path $Run 'console'
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardInput = $true
+    $process = [Diagnostics.Process]::Start($start)
+    if ($HoldSeconds) { Say "waiting $($process.Id)"; Start-Sleep $HoldSeconds }
+    $job.Add($process.Handle)
+    $process.StandardInput.WriteLine('go')
+    $process.StandardInput.Close()
+    while (-not $process.WaitForExit(200)) {
+        if ($closed.IsCompleted) { return 'stopped' }
+        if ($clock.Elapsed.TotalSeconds -ge $LimitSeconds) { return 'limit' }
+    }
+    return $process.ExitCode
+}
+
+$step = 'sdk'
+$code = Invoke-Dotnet '--version' 'sdk.log'
+if ("$code" -eq '0') {
+    $step = 'build'
+    $code = Invoke-Dotnet 'build Heliograph.Console.sln -c Release -m:2 --disable-build-servers -p:RestoreLockedMode=true' 'build.log'
+}
+$job.End()
+$ending = [Diagnostics.Stopwatch]::StartNew()
+while ($ending.Elapsed.TotalSeconds -lt $EndSeconds -and $job.Count() -gt 0) { Start-Sleep -Milliseconds 50 }
+if ($ending.Elapsed.TotalSeconds -ge $EndSeconds) { $step = 'alive' }
+Say "$step $code"
+
+[void]$closed.Wait()  # the tool copies what it needs, then closes its end
+for ($try = 1; $try -le 10; $try++) {
+    try { Remove-Item -LiteralPath $Run -Recurse -Force; exit 0 } catch { $why = $_.Exception.Message; Start-Sleep -Milliseconds 300 }
+}
+Say "left $why"
