@@ -4147,8 +4147,53 @@ s_result archive_write_seen(store *s, const char *id, const char *seen_event, bo
     return S_DAMAGED;
 }
 
+struct archive_month_names {
+    struct archive_month_names *next;
+    char month[8];
+    str_list names;
+    bool known;
+};
+
+static bool push_name(void *user, const char *name) { return list_push(user, name, len(name)); }
+
+bool archive_may_hold(store *s, const char *id, const char *event) {
+    char month[8];
+    if (!s->fixed || !valid_id(id) || !archive_month(id, month)) return true;
+    struct archive_month_names *m = s->months;
+    while (m && !same(m->month, month)) m = m->next;
+    if (!m) {
+        if (!(m = p_alloc(sizeof *m))) return true;
+        memcpy(m->month, month, sizeof month);
+        m->next = s->months, s->months = m;
+        s_result dirs = check_arch_dirs(s->folder, month);
+        m->known = dirs == S_NOTHING || (dirs == S_OK && arch_list(s->folder, month, push_name, &m->names, NULL) == P_OK && !m->names.failed);
+        sort_list(&m->names);
+    }
+    if (!m->known) return true;
+    text name = {0};
+    add(&name, id), add(&name, "."), add(&name, event);
+    size_t low = 0, high = name.failed ? 0 : m->names.count;
+    while (low < high) {
+        size_t mid = low + (high - low) / 2;
+        if (compare(m->names.items[mid], name.data) < 0) low = mid + 1;
+        else high = mid;
+    }
+    bool may = name.failed || (low < m->names.count && same(m->names.items[low], name.data));
+    text_free(&name);
+    return may;
+}
+
+void archive_months_free(store *s) {
+    while (s->months) {
+        struct archive_month_names *m = s->months;
+        s->months = m->next;
+        list_free(&m->names), p_free(m);
+    }
+}
+
 s_result archive_was_seen(store *s, const char *id, const char *seen_event, bool *seen_out) {
     *seen_out = false;
+    if (!archive_may_hold(s, id, seen_event)) return S_OK;
     char month[8];
     if (!valid_id(id) || !archive_month(id, month)) return S_OK;
     s_result dirs = check_arch_dirs(s->folder, month);
@@ -4190,6 +4235,7 @@ static bool collect_arch_lane_mark(void *user, const char *name) {
 
 s_result archive_lane_any_seen(store *s, const char *id, const char *lane, bool *seen_out) {
     *seen_out = false;
+    if (!archive_may_hold(s, id, "post")) return S_OK;
     char month[8];
     if (!valid_id(id) || !archive_month(id, month)) return S_OK;
     s_result dirs = check_arch_dirs(s->folder, month);

@@ -26,6 +26,10 @@ typedef struct store {
     bool read_snapshot;
     bool no_archive;
     struct cache *cache; /* of messages/, or NULL: see cache.h */
+    struct session_files *sessions; /* one listing of sessions/ for the whole read, or NULL: each reader looks itself */
+    struct archive_month_names *months; /* of a fixed read: see archive_may_hold */
+    bool fixed; /* all is read from the listing made at the start: store_open_fixed */
+    bool moved; /* a file that listing names is gone */
 } store;
 
 /* Who acts. A lane may have several sessions after each other; when both the
@@ -57,6 +61,19 @@ bool session_ok(const char *session); /* empty, or 1..64 bytes unchanged by clea
 s_result store_open(store *s, const char *folder);
 /* The same with the cache of cache.h, for a command that looks through the whole store for what is new or open. */
 s_result store_open_cached(store *s, const char *folder);
+/* The same for a command that says what is live now and reads nearly every file: one listing of messages/ and one of
+   sessions/ hold for the whole read, and nothing asks the store whether a post is still there. store_look_again says that
+   at the end. Without a cache this is store_open. */
+s_result store_open_fixed(store *s, const char *folder);
+/* Copies every file of messages/ that has no copy yet, several at a time: the first of a fixed read. */
+void store_fetch(store *s);
+/* S_OK: every post of the listing is still there. S_REFUSED: something was archived meanwhile, so what was read is of no
+   use. S_DAMAGED: messages/ cannot be listed. S_OK at once for a store that was not opened fixed. */
+s_result store_look_again(store *s);
+/* The names in sessions/, and one of its files: from the fixed listing and the cache, or from the store. A file that the
+   listing names and that is gone is P_MISSING, and the next call of store_each_session_file lists the folder again. */
+p_result store_each_session_file(const store *s, bool (*each)(void *user, const char *name), void *user);
+p_result store_read_session_file(const store *s, const char *name, size_t most, char **data, size_t *length);
 void store_close(store *s);
 s_result store_message(store *s, const char *id, message *out);
 s_result store_message_live(store *s, const char *id, message *out);

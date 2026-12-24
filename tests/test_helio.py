@@ -14631,7 +14631,13 @@ exec {shlex.quote(str(PROGRAM))} "$@"
                               "same name, time and length" if where == "design" else "same time and length", "`messages/`"):
                     self.assertIn(words, text)
                 self.assertIn("mapped", text)
+                for words in ("`sessions/`", "`helio log --all --json`" if where == "README" else "`log --all --json`", "`helio lanes`" if where == "README" else "`lanes`",
+                              "a sign of life", "A file that another program holds" if where == "README" else "A held file", "first read that is ended"):
+                    self.assertIn(words, text)
+                self.assertNotIn("`log` and `lanes` say what is live now", text)
         told = run(self.store, "help", me=None).stdout.decode()
+        for words in ("inbox, hook and wait keep a copy", "lanes and the operator's log --all --json also one of its sessions", "a file that another program\nholds is answered from its copy", "one that is ended goes on in the next call"):
+            self.assertIn(words, told)
         for words in ("HELIO_CACHE=off", "HELIO_CACHE=<folder>", "the folder cache beside helio.exe", "network path", "may outlast --timeout", "--remove"):
             self.assertIn(words, told)
 
@@ -14817,6 +14823,18 @@ class Lanes(Base):
         r = subprocess.run([str(folder / "helio.exe"), "lanes", "--json"], stdin=subprocess.DEVNULL, capture_output=True, cwd=folder, env=env, timeout=60)
         said = json.loads(r.stdout)
         self.assertEqual((r.returncode, said["store"], [one["lane"] for one in said["lanes"]]), (0, named, ["os/apps"]), r.stderr)
+
+    def test_each_project_has_its_own_silent_threshold(self):
+        """The lanes of a project share one threshold, which is read once; the next project does not get it."""
+        t0 = 1_800_000_000_000_000
+        for lane in ("aa/one", "aa/two", "bb/one", "cc/one", "cc/two"):
+            self.assertEqual(run_at(self.store, t0, "hello", "claude", "--session", "s1", me=lane).returncode, 0)
+        (self.store / "silent").mkdir(exist_ok=True)
+        for project in ("aa", "cc"):
+            put(self.store / "silent" / project, "30\n")
+        by_lane, _ = self.lanes_json(t0 + 60 * 60_000_000)
+        self.assertEqual({lane: [s["live"] for s in row["sessions"]] for lane, row in by_lane.items()},
+                         {"aa/one": [False], "aa/two": [False], "bb/one": [True], "cc/one": [False], "cc/two": [False]})
 
     def test_operator_refusal_empty_and_read_only(self):
         t0 = 1_760_000_000_000_000
@@ -16013,7 +16031,7 @@ class Feed(Base):
                 "urgency": "next", "re": "", "due": None, "subject": "Brand new", "body": "new",
             },
         })
-        opened = [line.strip() for line in read_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        opened = [line.strip() for line in read_log.read_text(encoding="utf-8").splitlines() if line.strip() and not line.startswith("-\t")]
         paths = [line.split("\t", 1)[-1] for line in opened]
         msg_reads = [p for p in paths if p.endswith(".post") or ".link." in p or ".landed." in p or ".seen." in p]
         work_reads = [p for p in paths if "/working/" in p or "\\working\\" in p]
@@ -18722,7 +18740,7 @@ class Wiring(unittest.TestCase):
         self.assertTrue(cdata["ref_limit_hit"])
         self.assertFalse(cdata["refs_complete"])
         self.assertEqual(cdata["references"], [])
-        logged_lines = [ln for ln in read_log.read_text(encoding="utf-8").splitlines() if "\t" in ln]
+        logged_lines = [ln for ln in read_log.read_text(encoding="utf-8").splitlines() if "\t" in ln and not ln.startswith("-\t")]
         doc_reads = [Path(ln.split("\t", 1)[1].replace("\\", "/")).name for ln in logged_lines]
         self.assertEqual(len(doc_reads), 200, doc_reads[:10])
         self.assertEqual(doc_reads, [f"f{i:03d}.md" for i in range(200)])
@@ -22129,6 +22147,7 @@ class ShareCache(unittest.TestCase):
     NAMED = ("HELIO_AS", "HELIO_STORE", "HELIO_DEFAULT_STORE", "HELIO_DEFAULT_STORE_HEX", "HELIO_SESSION", "HELIO_CACHE",
              "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID")
     SESSION = "11111111-2222-3333-4444-555555555555"
+    OPERATOR = (("lanes",), ("lanes", "--json"), ("log", "--all", "--json"))  # D01 T02 §25: with no lane, outside a checkout
     READERS = (("inbox",), ("inbox", "--json"), ("log",), ("log", "--json"), ("log", "--all"), ("log", "--all", "--json"),
                ("hook", "claude"), ("wait", "--timeout", "1"), ("wait", "--timeout", "1", "--json"))
 
@@ -22158,16 +22177,20 @@ class ShareCache(unittest.TestCase):
                               env={**self.env, "HELIO_CACHE": str(cache or self.folder)})
 
     def reads(self, *arguments, cache=None, racer=(), me="os/userland"):
-        """The names of the files in messages/ one call read, and the call."""
+        """The names of the files in messages/ one call read, and the call. self.session_reads has those of sessions/, and
+        self.listed how often each folder was listed."""
         self.log.unlink(missing_ok=True)
         done = self.call(*arguments, cache=cache, racer=("--log-reads", str(self.log), *racer), me=me)
-        lines = self.log.read_text(encoding="utf-8").splitlines() if self.log.exists() else []
-        paths = [line.split("\t", 1)[1].replace("\\", "/") for line in lines]
+        self.assertTrue(self.log.exists(), "a log that was not written tells nothing")
+        lines = [line.split("\t", 1) for line in self.log.read_text(encoding="utf-8").splitlines()]
+        paths = [path.replace("\\", "/") for size, path in lines if size != "-"]
+        self.listed = collections.Counter(path.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1] for size, path in lines if size == "-")
         self.cache_reads = [p for p in paths if p.endswith(".cache")]
+        self.session_reads = [p.rsplit("/", 1)[1] for p in paths if "/sessions/" in p]
         return [p.rsplit("/", 1)[1] for p in paths if "/messages/" in p], done
 
-    def file(self):
-        at = self.probe("path", self.store)
+    def file(self, part=""):
+        at = self.probe("path", self.store, *([part] if part else []))
         self.assertEqual(at.returncode, 0, at.stderr)
         return Path(at.stdout.decode("utf-8").strip())
 
@@ -22185,6 +22208,67 @@ class ShareCache(unittest.TestCase):
         self.good("show", self.good("tell", "os/userland", "Seen", me="os/main"))
         self.good("find", "os/userland", "Found", me="os/main")
         return jobs
+
+    def announce(self):
+        """Sessions of every kind: in two repositories, outside of one, without a name, and as an older helio wrote it."""
+        for repository in ("r1", "r2"):
+            work = self.root / repository
+            work.mkdir()
+            put(work / "helio.conf", f"project: os\nlane: userland\nrepository: {repository}\n")
+            said = subprocess.run([str(PROGRAM), "hello", "claude", "--session", f"s-{repository}", "--store", str(self.store)], capture_output=True,
+                                  cwd=work, timeout=60, env={**self.env, "HELIO_CACHE": "off"})
+            self.assertEqual(said.returncode, 0, said.stderr)
+        for lane, more in (("os/userland", ("--session", "s-none")), ("os/main", ()), ("web/site", ("--session", "s-web"))):
+            self.assertEqual(self.call("hello", "claude", *more, cache="off", me=lane).returncode, 0)
+        now = int(time.time() * 1_000_000)
+        put(self.store / f"sessions/web+old+{'s-old'.encode().hex()}", f"time: {now}\nagent: codex\nrepository: r9\nsession: s-old\nend: yes\n")
+
+    def paused(self, words, *steps, racer=()):
+        """An operator's call that stops at each stage named, in order, for what is to happen there, and goes on. A stage
+        may come again after another one."""
+        stages = ",".join(dict.fromkeys(stage for stage, _ in steps))
+        proc = subprocess.Popen(self.command(*words, racer=(*racer, "--pause-cli", stages, str(self.root)), me=None), stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.root, env={**self.env, "HELIO_CACHE": str(self.folder)})
+        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        before = None
+        for stage, act in steps:
+            self.reached(stage, proc)
+            if before:
+                self.clear(before)
+            act()
+            put(self.root / f"resume.{stage}", "go")
+            before = stage
+        out, err = proc.communicate(timeout=120)
+        self.clear(before)
+        return subprocess.CompletedProcess(words, proc.returncode, out, err)
+
+    def reached(self, stage, proc):
+        limit = time.monotonic() + 60
+        while not (self.root / f"paused.{stage}").exists():
+            self.assertIsNone(proc.poll(), f"it ended before {stage}")
+            self.assertLess(time.monotonic(), limit, stage)
+            time.sleep(0.02)
+
+    def clear(self, stage):
+        for name in (f"paused.{stage}", f"resume.{stage}"):
+            (self.root / name).unlink(missing_ok=True)
+
+    def finished_job(self, subject="Passing", asker="gone/a", doer="gone/b"):
+        """A closed job between two lanes that have no session, so it alone names them."""
+        job = self.good("ask", doer, subject, me=asker)
+        self.good("take", job, me=doer)
+        self.good("done", job, me=doer)
+        for p in (self.store / "sessions").glob("gone+*"):
+            p.unlink()
+        return job
+
+    LATER = str(int(time.time() + 60 * 86400) * 1_000_000)
+
+    def archive(self, *gone):
+        done = self.call("archive", cache="off", racer=("--now", self.LATER))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        for job in gone:
+            self.assertFalse((self.store / f"messages/{job}.post").exists())
 
     def steady(self, said, *arguments):
         """The output without the times a call takes from the clock."""
@@ -22219,7 +22303,8 @@ class ShareCache(unittest.TestCase):
         unset = subprocess.run([str(RACER), "--cache-probe", "path", str(self.store)], capture_output=True, env=self.env, cwd=self.root)
         self.assertEqual(unset.returncode, 1, "a store on a local disk has no cache")
         self.seed()
-        inside = [self.store, self.store / "messages", self.store / "messages" / "new", self.store / "messages" / ".." / "feed", self.root / "x" / ".." / "store"]
+        self.announce()
+        inside = [self.store, self.store / "messages", self.store / "sessions", self.store / "sessions" / "new", self.store / "messages" / "new", self.store / "messages" / ".." / "feed", self.root / "x" / ".." / "store"]
         (self.root / "x").mkdir()
         link = self.root / "link"
         if ON_WINDOWS:
@@ -22243,12 +22328,16 @@ class ShareCache(unittest.TestCase):
                                                 env={**self.env, "HELIO_CACHE": str(chosen)}).returncode, 1)
                 if str(chosen):
                     self.assertEqual(self.call("inbox", cache=chosen).returncode, 0)
+                    self.assertEqual(self.call("lanes", cache=chosen, me=None).returncode, 0)
         self.assertEqual(sorted(p.name for p in (self.store / "messages").iterdir()), before)
+        self.assertEqual([p for p in self.store.rglob("*") if p.name.endswith((".cache", ".part")) or p.name == "new"], [])
         self.assertEqual(self.call("check", cache="off").returncode, 0)
         self.assertFalse((self.root / "cache").exists())
         self.assertEqual(list(outside.iterdir()), [])
         self.assertEqual(self.call("inbox").returncode, 0)
         self.assertEqual([p.parent for p in (self.root / "cache").iterdir()], [self.folder])
+        self.assertEqual(self.call("lanes", me=None).returncode, 0)
+        self.assertEqual({p.name for p in self.folder.iterdir()}, {self.file().name, self.file("/sessions").name})
 
     def test_second_read(self):
         jobs = self.seed()
@@ -22293,6 +22382,48 @@ class ShareCache(unittest.TestCase):
         self.assertEqual(self.call("inbox").returncode, 0)
         self.assertTrue(list((self.store / "summary").glob("*")), "the day's summary is written from the cache too")
         self.assertEqual(self.call("summary", me=None).returncode, 0)
+        self.announce()
+        job = self.good("ask", "os/userland", "Its step is damaged", me="os/main")
+        self.good("take", job)
+        for state in ("healthy", "a damaged message", "a damaged step"):
+            if state == "a damaged message":
+                next(p for p in (self.store / "messages").glob("*.post") if b"Elsewhere" in p.read_bytes()).write_bytes(b"not a message")
+            elif state == "a damaged step":
+                next((self.store / "messages").glob(f"{job}.link.*")).write_bytes(b"not a step")
+            for words in self.OPERATOR:
+                with self.subTest(state=state, words=words):
+                    shutil.rmtree(self.folder, ignore_errors=True)
+                    first = self.same_as_off(*words, me=None)
+                    self.assertEqual(first.returncode, 0 if state == "healthy" else 3, first.stderr)
+                    self.assertTrue(self.file().exists())
+                    self.same_as_off(*words, me=None)
+
+    def test_an_archived_message_that_is_here_again(self):
+        """A retry that was ended can put the post of an archived job back: the archive tells its state and its marks."""
+        self.seed()
+        job = self.good("ask", "gone/b", "Back again", me="gone/a")
+        self.good("show", job, me="gone/b")
+        self.good("take", job, me="gone/b")
+        self.good("done", job, me="gone/b")
+        self.archive(job)
+        month = next((self.store / "archive").iterdir())
+        shutil.copy2(month / f"{job}.post", self.store / "messages")
+        for words in self.OPERATOR:
+            with self.subTest(words=words):
+                self.assertEqual(self.same_as_off(*words, me=None).returncode, 0)
+                said = self.same_as_off(*words, me=None)
+        self.assertEqual(self.counts(self.call("lanes", "--json", me=None))["gone/b"], [0] * 5)
+        self.assertEqual([m["state"] for m in json.loads(said.stdout)["messages"] if m["id"] == job], ["done"])
+
+    def test_a_file_that_is_gone_makes_the_read_again(self):
+        jobs = self.seed()
+        for words in self.OPERATOR:
+            with self.subTest(words=words):
+                shutil.rmtree(self.folder, ignore_errors=True)
+                gone = ("--missing", f"{jobs['done']}.link.0001")
+                _, said = self.reads(*words, me=None, racer=gone)
+                self.assertEqual(self.listed["messages"], 3, "two reads of one listing, then the store itself")
+                self.assertEqual(self.steady(said), self.steady(self.call(*words, cache="off", me=None, racer=gone)))
 
     def test_hits_per_command(self):
         jobs = self.seed()
@@ -22307,17 +22438,34 @@ class ShareCache(unittest.TestCase):
                 self.call(*reader)
                 full, _ = self.reads(*reader)
                 self.assertLessEqual({n for n in full if ".landed." not in n and (self.store / "messages" / n).exists()}, live, "only live_post asks the store")
+                self.assertTrue(reader[0] == "wait" or [n for n in full if ".landed." in n], "whether a mark is still there is asked of the store")
+        self.announce()
+        for words in self.OPERATOR:
+            with self.subTest(words=words):
+                written = {p: p.stat().st_mtime_ns for p in self.store.rglob("*")}
+                bare, _ = self.reads(*words, cache="off", me=None)
+                for kind in (".post", ".link.", ".seen."):
+                    self.assertTrue([n for n in bare if kind in n], kind)
+                shutil.rmtree(self.folder, ignore_errors=True)
+                cold, _ = self.reads(*words, me=None)
+                self.assertEqual({n: cold.count(n) for n in cold if (self.store / "messages" / n).exists()}, {n: 1 for n in every if (self.store / "messages" / n).exists()})
+                full, said = self.reads(*words, me=None)
+                self.assertEqual([n for n in full if (self.store / "messages" / n).exists()], [], "not even a landed mark")
+                self.assertEqual([n for n in self.session_reads if (self.store / "sessions" / n).exists()], [])
+                self.assertEqual({p: p.stat().st_mtime_ns for p in self.store.rglob("*")}, written)
+                if words[0] == "log":
+                    self.assertIn("silent_target", json.loads(said.stdout)["messages"][0], "the operator's form")
         self.assertTrue(any(".seen." in n for n in every) and any(".landed." in n for n in every), "every kind of file was read without the cache")
-        kept = self.file()
-        mark = kept.read_bytes(), kept.stat().st_mtime_ns
+        kept, of_sessions = self.file(), self.file("/sessions")
+        mark, sessions_mark = ((p.read_bytes(), p.stat().st_mtime_ns) for p in (kept, of_sessions))
         mine = self.good("ask", "os/userland", "For refusing", me="os/main")
         self.good("take", mine)
         others = (("check",), ("show", jobs["open"]), ("working", "src/a.c"), ("given", jobs["open"]), ("hello", "claude"), ("ask", "os/main", "More"),
                   ("tell", "os/main", "Hi"), ("answer", jobs["open"], "Re"), ("take", jobs["open"]), ("release", jobs["open"]), ("take", jobs["open"]),
-                  ("done", jobs["open"]), ("landed", jobs["done"], "1234567"), ("refuse", mine, "no"), ("log",), ("log", "--all"), ("log", "--all", "--json"), ("lanes",), ("summary",), ("feed",), ("archive",))
+                  ("done", jobs["open"]), ("landed", jobs["done"], "1234567"), ("refuse", mine, "no"), ("log",), ("log", "--json"), ("log", "--all"), ("log", "--all", "--json"), ("summary",), ("feed",), ("archive",))
         for there in (True, False):
             if not there:
-                kept.unlink()
+                kept.unlink(), of_sessions.unlink()
                 self.good("release", jobs["taken"])
                 jobs = dict.fromkeys(jobs, jobs["taken"])
                 again = self.good("ask", "os/userland", "For refusing again", me="os/main")
@@ -22327,14 +22475,18 @@ class ShareCache(unittest.TestCase):
                 with self.subTest(words=words, there=there):
                     if words[0] == "working":
                         put(self.root / "helio.conf", "project: os\nlane: userland\nrepository: r\n")
-                    _, done = self.reads(*words, me=None if words[0] in ("lanes", "summary", "feed") else "os/userland")
+                    _, done = self.reads(*words, me=None if words[0] in ("summary", "feed") else "os/userland")
                     (self.root / "helio.conf").unlink(missing_ok=True)
                     self.assertIn(done.returncode, (0, 1) if words[0] == "archive" else (0,), done.stderr)  # 1: nothing to archive
                     self.assertEqual(self.cache_reads, [])
                     if there:
                         self.assertEqual((kept.read_bytes(), kept.stat().st_mtime_ns), mark)
+                        self.assertEqual((of_sessions.read_bytes(), of_sessions.stat().st_mtime_ns), sessions_mark)
                     else:
-                        self.assertFalse(kept.exists())
+                        self.assertFalse(kept.exists() or of_sessions.exists())
+        put(self.root / "helio.conf", "project: os\nlane: userland\nrepository: r\n")
+        _, done = self.reads("log", "--all", "--json", me=None)
+        self.assertEqual((done.returncode, self.cache_reads, kept.exists()), (0, [], False), "in a checkout it is that lane's log")
 
     def test_changes_seen(self):
         jobs = self.seed()
@@ -22346,15 +22498,208 @@ class ShareCache(unittest.TestCase):
                 self.good(*words, me=me)
                 self.same_as_off("log", "--json")
                 self.same_as_off("inbox", "--json")
+                self.operator_sees_all()
         new = self.good("tell", "os/userland", "Brand new", me="os/main")
         self.assertIn(b"Brand new", self.same_as_off("inbox").stdout)
+        self.operator_sees_all(b"Brand new")
+        self.good("hello", "codex", "--session", "s-new", me="os/late")
+        self.operator_sees_all()
+        self.assertIn(b"s-new", self.call("lanes", "--json", me=None).stdout)
         self.good("show", new)
+        self.operator_sees_all()
         self.same_as_off("inbox", "--json")
-        later = str(int(time.time() + 60 * 86400) * 1_000_000)
-        self.assertEqual(self.call("archive", cache="off", racer=("--now", later)).returncode, 0)
-        self.assertFalse((self.store / f"messages/{job}.post").exists())
+        self.archive(job)
+        self.operator_sees_all()
         self.same_as_off("log", "--all", "--json")
         self.same_as_off("inbox", "--json")
+
+    def operator_sees_all(self, text=b""):
+        """The operator's commands over full copies, then after an inbox, which leaves the copy of sessions/ alone."""
+        for again in (False, True):
+            for words in self.OPERATOR:
+                said = self.same_as_off(*words, me=None)
+            self.assertIn(text, said.stdout)
+            if not again:
+                kept = self.file("/sessions")
+                whole = kept.read_bytes()
+                self.same_as_off("inbox")
+                self.assertEqual(kept.read_bytes(), whole)
+
+    def counts(self, said):
+        """What lanes tells of messages, for each lane."""
+        return {row["lane"]: [row[k] for k in ("unread", "now", "open", "silent", "overdue")] for row in json.loads(said.stdout)["lanes"]}
+
+    def test_archived_while_read(self):
+        self.seed()
+        self.announce()
+        for words, first in ((("lanes", "--json"), "lanes-read"), (("log", "--all", "--json"), "log-read")):
+            for at in (first, "look-again"):
+                with self.subTest(words=words, at=at):
+                    job = self.finished_job()
+                    before = self.call(*words, me=None)
+                    self.assertIn(job.encode() if words[0] == "log" else b"gone/b", before.stdout)
+                    nothing = (lambda: None)
+                    steps = [(stage, (lambda: self.archive(job)) if stage == at else nothing) for stage in (first, "look-again")]
+                    said = self.paused(words, *steps, (first, nothing), ("look-again", nothing))
+                    self.assertEqual(self.steady(said), self.steady(self.call(*words, cache="off", me=None)))
+                    if words[0] == "lanes":
+                        self.assertNotIn(b"gone/", said.stdout)
+                    else:
+                        self.assertEqual([m["archived"] for m in json.loads(said.stdout)["messages"] if m["id"] == job], [True])
+
+    def test_what_comes_after_the_listing_is_for_the_next_read(self):
+        self.seed()
+        self.announce()
+        job = self.good("ask", "os/userland", "For the step", me="os/main")
+        note = self.good("tell", "web/site", "For the mark", me="web/main")
+        for words, stage in ((("lanes", "--json"), "lanes-read"), (("log", "--all", "--json"), "log-read")):
+            with self.subTest(words=words):
+                before = self.call(*words, me=None)
+
+                def much():
+                    self.good("tell", "new/lane", "Late post", me="new/other")
+                    self.good("take", job)
+                    self.good("show", note, me="web/site")
+                    self.good("hello", "claude", "--session", "s-late", me="os/late")
+                said = self.paused(words, (stage, much))
+                self.assertEqual(said.returncode, 0, said.stderr)
+                after = self.same_as_off(*words, me=None)
+                if words[0] == "lanes":
+                    was, now, then = self.counts(before), self.counts(said), self.counts(after)
+                    self.assertEqual({k: v for k, v in now.items() if any(v)}, {k: v for k, v in was.items() if any(v)})
+                    self.assertIn(b"s-late", said.stdout)
+                    self.assertEqual(then["new/lane"][0], 1)
+                    self.assertEqual(then["web/site"][0], was["web/site"][0] - 1)
+                else:
+                    was, now, then = ({m["id"]: m for m in json.loads(x.stdout)["messages"]} for x in (before, said, after))
+                    self.assertEqual(now, was)
+                    self.assertEqual((now[job]["state"], then[job]["state"]), ("open", "taken"))
+                    self.assertEqual(len(then), len(was) + 1)
+                self.good("release", job)
+                note = self.good("tell", "web/site", "For the mark again", me="web/main")
+
+    def test_half_archived(self):
+        self.seed()
+        for words, first in ((("lanes", "--json"), "lanes-read"), (("log", "--all", "--json"), "log-read")):
+            for at in ("before-remove-post", "after-remove-post"):
+                with self.subTest(words=words, at=at):
+                    job = self.finished_job()
+                    shutil.rmtree(self.folder, ignore_errors=True)
+                    mover = []
+
+                    def begin():
+                        mover.append(subprocess.Popen(self.command("archive", racer=("--now", self.LATER, "--pause-cli", at, str(self.root)), me="os/main"),
+                                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.root,
+                                                      env={**self.env, "HELIO_CACHE": "off"}))
+                        self.addCleanup(lambda: mover[0].poll() is None and mover[0].kill())
+                        self.reached(at, mover[0])
+                        self.assertEqual((self.store / f"messages/{job}.post").exists(), at == "before-remove-post")
+                        self.assertTrue((self.store / f"messages/{job}.link.0001").exists())
+
+                    def end():
+                        put(self.root / f"resume.{at}", "go")
+                        out, err = mover[0].communicate(timeout=120)
+                        self.assertEqual(mover[0].returncode, 0, (out, err))
+                        self.clear(at)
+                    said = self.paused(words, (first, begin), ("look-again", end), (first, lambda: None), ("look-again", lambda: None))
+                    self.assertNotIn(b"missing", said.stdout + said.stderr)
+                    self.assertEqual(self.steady(said), self.steady(self.call(*words, cache="off", me=None)))
+                    if words[0] == "log":
+                        self.assertEqual([m["archived"] for m in json.loads(said.stdout)["messages"] if m["id"] == job], [True])
+                    else:
+                        self.assertNotIn(b"gone/", said.stdout)
+            with self.subTest(words=words, at="twice"):
+                self.call(*words, me=None)
+                jobs = [self.finished_job("One"), None]
+
+                jobs[1] = self.good("ask", "gone/d", "Two", me="gone/c")
+
+                def close_two():
+                    self.good("take", jobs[1], me="gone/d")
+                    self.good("done", jobs[1], me="gone/d")
+                    for p in (self.store / "sessions").glob("gone+*"):
+                        p.unlink()
+                    self.archive(jobs[1])
+                said = self.paused(words, (first, lambda: self.archive(jobs[0])), ("look-again", lambda: None),
+                                   (first, close_two), ("look-again", lambda: None), (first, lambda: None))
+                self.assertEqual(self.steady(said), self.steady(self.call(*words, cache="off", me=None)))
+                self.assertEqual(said.returncode, 0, said.stderr)
+
+    def test_second_listing_fails(self):
+        self.seed()
+        self.announce()
+        for words in self.OPERATOR:
+            with self.subTest(words=words):
+                want = self.steady(self.call(*words, cache="off", me=None, racer=("--fail-list", "messages", "1")))
+                self.assertEqual(want[0], 3)
+                for start in ("empty", "full"):
+                    shutil.rmtree(self.folder, ignore_errors=True)
+                    if start == "full":
+                        self.assertEqual(self.call(*words, me=None).returncode, 0)
+                    said = self.call(*words, me=None, racer=("--fail-list", "messages", "2"))
+                    self.assertEqual(self.steady(said), want, start)
+                    self.assertNotIn(b"os/userland", said.stdout)
+
+    def test_sessions_once(self):
+        self.seed()
+        self.announce()
+        self.reads("lanes", "--json", cache="off", me=None)
+        self.assertGreater(self.listed["sessions"], 1)
+        self.assertTrue(self.session_reads)
+        self.same_as_off("lanes", "--json", me=None)
+        _, said = self.reads("lanes", "--json", me=None)
+        self.assertEqual(self.session_reads, [])
+        self.assertEqual((self.listed["sessions"], self.listed["messages"]), (1, 2))
+        self.assertEqual(self.steady(said), self.steady(self.call("lanes", "--json", cache="off", me=None)))
+        names = {s["session"] for row in json.loads(said.stdout)["lanes"] for s in row["sessions"]}
+        self.assertLessEqual({"s-r1", "s-r2", "s-none", "s-web", "s-old"}, names)
+
+    def test_a_session_that_moves_on(self):
+        old = int(time.time() * 1_000_000) - 1_000_000_000
+        self.seed()
+
+        def alive(when):
+            said = self.call("hello", "claude", "--session", "s-moving", cache="off", me="os/moving", racer=("--now", str(when)))
+            self.assertEqual(said.returncode, 0, said.stderr)
+
+        def shown(said):
+            self.assertEqual(said.returncode, 0, said.stderr)
+            return [s["last"] for row in json.loads(said.stdout)["lanes"] for s in row["sessions"] if s["session"] == "s-moving"]
+
+        def stamp(when):
+            return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(when // 1_000_000))
+        alive(old)
+        for start in ("empty", "full"):
+            with self.subTest(start=start):
+                shutil.rmtree(self.folder, ignore_errors=True)
+                if start == "full":
+                    self.assertEqual(shown(self.call("lanes", "--json", me=None)), [stamp(old)])
+                log = self.root / "moving.log"
+                log.unlink(missing_ok=True)
+                said = self.paused(("lanes", "--json"), ("sessions-listed", lambda: alive(old + 60_000_000)), racer=("--log-reads", str(log)))
+                listings = [line for line in log.read_text(encoding="utf-8").splitlines() if line.startswith("-\t") and "sessions" in line[-10:]]
+                self.assertEqual((shown(said), len(listings)), (([stamp(old + 60_000_000)], 2) if start == "empty" else ([stamp(old)], 1)))
+                self.assertEqual(shown(self.same_as_off("lanes", "--json", me=None)), [stamp(old + 60_000_000)])
+                old += 120_000_000
+                alive(old)
+        newest = next(p for p in (self.store / "sessions").glob("os+moving+*"))
+        shutil.rmtree(self.folder, ignore_errors=True)
+        moving = ("--missing", newest.name)
+        off = self.call("lanes", "--json", cache="off", me=None, racer=moving)
+        said = self.call("lanes", "--json", me=None, racer=moving)
+        self.assertEqual((off.returncode, self.steady(said)), (3, self.steady(off)))
+        self.assertNotIn(b"s-moving", said.stdout)
+        next_one = newest.with_name(newest.name.split("~")[0] + "~999")
+        for state in ("empty", "damaged", "a folder"):
+            with self.subTest(newest=state):
+                if state == "a folder":
+                    next_one.mkdir()
+                else:
+                    next_one.write_bytes(b"" if state == "empty" else b"time: x\n")
+                shutil.rmtree(self.folder, ignore_errors=True)
+                self.assertEqual(self.same_as_off("lanes", "--json", me=None).returncode, 0 if state == "empty" else 3)
+                self.same_as_off("lanes", "--json", me=None)
+                next_one.rmdir() if state == "a folder" else next_one.unlink()
 
     def test_a_job_archived_meanwhile_is_never_shown_as_open(self):
         for taken_before in (False, True):
@@ -22388,34 +22733,48 @@ class ShareCache(unittest.TestCase):
 
     def test_failures(self):
         self.seed()
-        self.call("inbox")
-        kept = self.file()
+        self.announce()
+        for part, folder, words, me in (("/sessions", "sessions", ("lanes",), None), ("", "messages", ("inbox",), "os/userland")):
+            with self.subTest(part=folder):
+                self.failures(part, folder, words, me)
+
+    def failures(self, part, folder, words, me):
+        self.call(*words, me=me)
+        kept = self.file(part)
+        other = self.file("" if part else "/sessions")
+        if part:
+            others = other.read_bytes()
         whole = kept.read_bytes()
+        self.assertIn(f"store {self.store}{part}\n".encode(), whole)
         bad = {"empty": b"", "one byte changed": whole[:len(whole) // 2] + bytes([whole[len(whole) // 2] ^ 1]) + whole[len(whole) // 2 + 1:],
                "another format": whole.replace(b"helio cache 1", b"helio cache 9", 1), "noise": bytes(range(256)) * 40}
         bad.update({f"cut at {at}": whole[:at] for at in (5, 14, 78, 79, 90, len(whole) // 2, len(whole) - 1)})
-        body = whole[79:].replace(str(self.store).encode(), str(self.store).encode()[:-1] + b"X", 1).replace(b"Note ", b"Fake ")
+        body = whole[79:].replace(str(self.store).encode(), str(self.store).encode()[:-1] + b"X", 1).replace(b"Note ", b"Fake ").replace(b"agent: claude", b"agent: forged")
         bad["another store"] = whole[:14] + hashlib.sha256(body).hexdigest().encode() + b"\n" + body
-        victim = next((self.store / "messages").glob("*.post"))
+        self.assertNotEqual(body, whole[79:])
+        bad["the other part"] = other.read_bytes()
+        victim = next((self.store / folder).glob("os+*" if part else "*.post"))
         for state in ("healthy", "damaged"):
             if state == "damaged":
                 victim.write_bytes(b"not a message")
             for name, data in bad.items():
                 with self.subTest(state=state, name=name):
                     kept.write_bytes(data)
-                    self.same_as_off("inbox", "--json")
-                    self.same_as_off("inbox")
-                    self.assertEqual(self.file().read_bytes()[:14], b"helio cache 1\n", "it is written anew")
+                    self.same_as_off(*words, "--json", me=me)
+                    self.same_as_off(*words, me=me)
+                    self.assertEqual(kept.read_bytes()[:14], b"helio cache 1\n", "it is written anew")
+                    if part:
+                        self.assertEqual(other.read_bytes(), others, "the other copy is as it was")
             for option in (("--cache-limits", "10", "200000"), ("--cache-limits", "67108864", "0"), ("--fail-cache-alloc",), ("--fail-cache-write",)):
                 for start in (b"", whole):
                     with self.subTest(state=state, option=option, start=len(start)):
                         kept.write_bytes(start)
-                        self.same_as_off("inbox", "--json", racer=option)
-                        self.same_as_off("inbox", racer=option)
+                        self.same_as_off(*words, "--json", racer=option, me=me)
+                        self.same_as_off(*words, racer=option, me=me)
             for name in ("a file", "a link"):
                 with self.subTest(state=state, folder=name):
                     shutil.rmtree(self.folder)
-                    elsewhere = self.root / f"elsewhere {state}"
+                    elsewhere = self.root / f"elsewhere {folder} {state}"
                     if name == "a file":
                         self.folder.write_bytes(b"x")
                     else:
@@ -22424,7 +22783,7 @@ class ShareCache(unittest.TestCase):
                             subprocess.run(["cmd", "/c", "mklink", "/J", str(self.folder), str(elsewhere)], check=True, capture_output=True)
                         else:
                             self.folder.symlink_to(elsewhere, target_is_directory=True)
-                    self.same_as_off("inbox", "--json")
+                    self.same_as_off(*words, "--json", me=me)
                     if name == "a file":
                         self.folder.unlink()
                     else:
@@ -22434,9 +22793,10 @@ class ShareCache(unittest.TestCase):
             if not ON_WINDOWS and os.geteuid() != 0:
                 with self.subTest(state=state, folder="read-only"):
                     self.folder.chmod(0o500)
-                    self.same_as_off("inbox", "--json")
+                    self.same_as_off(*words, "--json", me=me)
                     self.folder.chmod(0o700)
-            self.call("inbox")
+            self.call(*words, me=me)
+            others = other.read_bytes() if part else b""
 
     def test_eight_at_once_leave_one_whole_file(self):
         self.seed()
@@ -22447,6 +22807,15 @@ class ShareCache(unittest.TestCase):
         self.assertEqual([p.name for p in self.folder.iterdir()], [self.file().name])
         again, _ = self.reads("inbox")
         self.assertFalse([n for n in again if ".link." in n and (self.store / "messages" / n).exists()], again)
+        self.announce()
+        shutil.rmtree(self.folder)
+        off = self.steady(self.call("lanes", "--json", cache="off", me=None))
+        with ThreadPoolExecutor(8) as pool:
+            said = list(pool.map(lambda _: self.steady(self.call("lanes", "--json", me=None)), range(24)))
+        self.assertEqual(said, [off] * 24)
+        self.assertEqual({p.name for p in self.folder.iterdir()}, {self.file().name, self.file("/sessions").name})
+        again, _ = self.reads("lanes", me=None)
+        self.assertEqual((again, self.session_reads), ([], []))
 
     def hold(self, path, share=0):
         """Opens a file the way a program does that lets nobody else in, and gives the closing call."""
@@ -22480,6 +22849,17 @@ class ShareCache(unittest.TestCase):
                 threading.Timer(1.0, job).start()
                 self.assertEqual(self.call("inbox").returncode, 0, "the store's own hold keeps its two seconds")
                 free()
+        self.announce()
+        self.call("lanes", me=None)
+        bare = min(self.timed("lanes", cache="off", me=None)[0] for _ in range(3))
+        for share in (0, 1 | 2):
+            with self.subTest(sessions=share):
+                free = self.hold(self.file("/sessions"), share)
+                self.good("hello", "claude", "--session", f"s-{share}", me="os/main")
+                took, said = self.timed("lanes", "--json", me=None)
+                self.assertEqual(self.steady(said), self.steady(self.call("lanes", "--json", cache="off", me=None)))
+                self.assertLess(took, bare + 1, "a held cache is not waited for")
+                free()
 
     def timed(self, *arguments, **more):
         start = time.monotonic()
@@ -22507,6 +22887,25 @@ class ShareCache(unittest.TestCase):
         self.assertEqual({m["id"] for m in off["messages"]}, {note})
         self.assertEqual((set(shown), shown[job]["state"]), ({note, job}, None), "the copy names the job, whose state nobody can tell")
 
+    @unittest.skipUnless(ON_WINDOWS, "a file held without sharing: Windows only")
+    def test_held_source_of_the_operator(self):
+        job = self.good("ask", "os/userland", "Held job", me="os/main")
+        note = self.good("tell", "os/userland", "Held note", me="os/main")
+        self.announce()
+        session = next((self.store / "sessions").glob("web+site+*"))
+        for held in (f"messages/{job}.post", f"messages/{note}.post", f"sessions/{session.name}"):
+            for words in self.OPERATOR:
+                with self.subTest(held=held, words=words):
+                    shutil.rmtree(self.folder, ignore_errors=True)
+                    whole = self.steady(self.call(*words, me=None))
+                    free = self.hold(self.store / held)
+                    self.assertEqual(self.steady(self.call(*words, me=None)), whole, "the copies have its bytes")
+                    shutil.rmtree(self.folder)
+                    said = self.same_as_off(*words, me=None)
+                    if held.startswith("messages") or words[0] == "lanes":
+                        self.assertEqual(said.returncode, 3, said)
+                    free()
+
     def test_bounds(self):
         for i in range(12):
             self.good("tell", "os/userland", f"Note {i}", me="os/main")
@@ -22522,6 +22921,21 @@ class ShareCache(unittest.TestCase):
                     parts.append(sorted(set(posts) - set(again)))
                 self.assertEqual(parts, [parts[0]] * 3)
                 self.assertTrue(0 < len(parts[0]) < len(posts), parts[0])
+        self.announce()
+        for i in range(8):
+            self.good("hello", "claude", "--session", f"s-{i}", me="os/many")
+        names = {p.name for p in (self.store / "sessions").iterdir()}
+        for limits in (("--cache-limits", "67108864", "5"), ("--cache-limits", "1500", "200000")):
+            with self.subTest(sessions=limits):
+                shutil.rmtree(self.folder, ignore_errors=True)
+                self.same_as_off("lanes", racer=limits, me=None)
+                parts = []
+                for _ in range(3):
+                    _, said = self.reads("lanes", racer=limits, me=None)
+                    self.assertEqual(self.steady(said), self.steady(self.call("lanes", cache="off", me=None)))
+                    parts.append(sorted(names - set(self.session_reads)))
+                self.assertEqual(parts, [parts[0]] * 3)
+                self.assertTrue(0 < len(parts[0]) < len(names), parts[0])
 
     def test_archived(self):
         job = self.good("ask", "os/userland", "Secret subject", me="os/main")
@@ -22577,6 +22991,29 @@ class ShareCache(unittest.TestCase):
         self.assertEqual(said.returncode, 0, said.stderr)
         self.assertFalse(held & {n.encode() for n in again})
         self.assertTrue(again)
+
+    def test_a_first_read_in_calls_that_are_ended(self):
+        """A call of the console is given 10 s: each goes on where the one before it was ended, over both folders."""
+        for i in range(200 if ON_WINDOWS else 50):  # Windows reads four at a time
+            put_post(self.store, f"{1800000000000000 + i}-aaaaaa", f"Note {i}")
+            put(self.store / f"sessions/os+many+{f's-{i}'.encode().hex()}", f"time: {1800000000000000 + i}\nagent: claude\nrepository: r\nsession: s-{i}\nend: yes\n")
+        off = self.call("lanes", "--json", cache="off", me=None)
+        self.assertEqual(off.returncode, 0, off.stderr)
+        sizes, done = [], None
+        while done is None:
+            self.assertLess(len(sizes), 12, sizes)
+            proc = subprocess.Popen(self.command("lanes", "--json", racer=("--read-delay", "150"), me=None), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, cwd=self.root, env={**self.env, "HELIO_CACHE": str(self.folder)})
+            try:
+                out, err = proc.communicate(timeout=6)  # room for more than one save, as the 10 s have
+                done = subprocess.CompletedProcess((), proc.returncode, out, err)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+            sizes.append(sum(p.stat().st_size for p in self.folder.glob("*.cache")) if self.folder.exists() else 0)
+        self.assertEqual(self.steady(done), self.steady(off))
+        self.assertGreater(len(sizes), 2, "the read is longer than one call")
+        self.assertEqual(sizes[:-1], sorted(set(sizes[:-1])), "each call adds to what the last one read")
 
 
 if __name__ == "__main__":

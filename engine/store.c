@@ -112,8 +112,93 @@ static bool gather_file(void *user, const char *name, uint64_t mtime_us, uint64_
 }
 
 s_result store_open_cached(store *s, const char *folder) {
-    *s = (store){.folder = folder, .cache = cache_open(folder)};
+    *s = (store){.folder = folder, .cache = cache_open(folder, "")};
     return open_store(s);
+}
+
+struct session_files {
+    struct cache *cache;
+    char **names;
+    size_t count, capacity;
+    bool listed, failed;
+};
+
+s_result store_open_fixed(store *s, const char *folder) {
+    s_result opened = store_open_cached(s, folder);
+    if (opened != S_OK || !s->cache) return opened;
+    if (!(s->sessions = p_alloc(sizeof *s->sessions))) return say(s, S_DAMAGED, "out of memory");
+    s->sessions->cache = cache_open(folder, "/sessions");
+    s->fixed = s->read_snapshot = true;
+    return S_OK;
+}
+
+static void fetch(const store *s, struct cache *c, const char *part) {
+    text folder = {0};
+    add(&folder, s->folder), add(&folder, part);
+    if (!folder.failed) cache_fill(c, folder.data);
+    text_free(&folder);
+}
+
+void store_fetch(store *s) {
+    if (s->fixed) fetch(s, s->cache, "/messages");
+}
+
+static void forget_sessions(struct session_files *f) {
+    for (size_t i = 0; i < f->count; i++) p_free(f->names[i]);
+    p_free(f->names);
+    f->names = NULL, f->count = f->capacity = 0, f->listed = f->failed = false;
+}
+
+static bool gather_session(void *user, const char *name, uint64_t mtime_us, uint64_t size) {
+    struct session_files *f = user;
+    if (f->count == f->capacity) {
+        size_t capacity = f->capacity ? f->capacity * 2 : 256;
+        char **names = p_alloc(capacity * sizeof *names);
+        if (!names) return f->failed = true, false;
+        if (f->count) memcpy(names, f->names, f->count * sizeof *names);
+        p_free(f->names);
+        f->names = names, f->capacity = capacity;
+    }
+    if (!(f->names[f->count] = copy(name, len(name)))) return f->failed = true, false;
+    f->count++;
+    cache_listed(f->cache, name, mtime_us, size);
+    return true;
+}
+
+p_result store_each_session_file(const store *s, bool (*each)(void *user, const char *name), void *user) {
+    struct session_files *f = s->sessions;
+    if (!f || !f->listed) {
+        text folder = {0};
+        add(&folder, s->folder), add(&folder, "/sessions");
+        p_result r = P_FAILED;
+        if (!folder.failed && !f) r = p_list(folder.data, each, user);
+        else if (!folder.failed) {
+            forget_sessions(f), cache_listing_begin(f->cache);
+            r = p_list_files(folder.data, gather_session, f);
+            if (r == P_OK && f->failed) r = P_FAILED;
+        }
+        text_free(&folder);
+        if (!f || r != P_OK) return r;
+        cache_listing_done(f->cache);
+        f->listed = true;
+        if (s->pause) s->pause(s->pause_user, "sessions-listed");
+        fetch(s, f->cache, "/sessions");
+    }
+    for (size_t i = 0; i < f->count; i++)
+        if (!each(user, f->names[i])) break;
+    return P_OK;
+}
+
+p_result store_read_session_file(const store *s, const char *name, size_t most, char **data, size_t *length) {
+    struct session_files *f = s->sessions;
+    if (f && cache_get(f->cache, name, data, length)) return P_OK;
+    text at = {0};
+    add(&at, s->folder), add(&at, "/sessions/"), add(&at, name);
+    p_result r = at.failed ? P_FAILED : p_read(at.data, most, data, length);
+    text_free(&at);
+    if (f && r == P_OK && *length) cache_put(f->cache, name, *data, *length);
+    if (f && r == P_MISSING) f->listed = false; /* the session has moved on to its next file */
+    return r;
 }
 
 s_result store_open(store *s, const char *folder) {
@@ -145,6 +230,8 @@ void store_close(store *s) {
     p_free(s->names);
     s->names = NULL, s->count = s->capacity = 0;
     cache_close(s->cache), s->cache = NULL;
+    archive_months_free(s);
+    if (s->sessions) forget_sessions(s->sessions), cache_close(s->sessions->cache), p_free(s->sessions), s->sessions = NULL;
 }
 
 void message_free(message *m) {
@@ -230,19 +317,20 @@ s_result store_parse_post(char *data, size_t length, const char *id, message *ou
     return S_OK;
 }
 
-/* A file of messages/, from the cache when that has it. Never a landed mark: that it is gone is how a reader learns
-   that the job was archived meanwhile, and there are few. */
+/* A file of messages/, from the cache when that has it. A landed mark only in a fixed read: elsewhere, that it is gone is
+   how a reader learns that the job was archived meanwhile, and there are few. */
 static p_result read_file(store *s, const char *id, const char *event, char **data, size_t *length) {
     text at = {0};
     path(s, &at, id, event);
     p_result result = P_FAILED;
     if (!at.failed) {
         const char *name = at.data + at.length - len(id) - 1 - len(event);
-        struct cache *kept = starts(event, "landed.") ? NULL : s->cache;
+        struct cache *kept = starts(event, "landed.") && !s->fixed ? NULL : s->cache;
         if (cache_get(kept, name, data, length)) result = P_OK;
         else if ((result = p_read(at.data, MOST_FILE, data, length)) == P_OK && *length) cache_put(kept, name, *data, *length); /* an empty one is being written */
     }
     text_free(&at);
+    if (s->fixed && result == P_MISSING) s->moved = true;
     return result;
 }
 
@@ -505,8 +593,28 @@ static s_result event_of(store *s, const char *id, const char *event, char **dat
     return event_of_len(s, id, event, data, NULL);
 }
 
-/* Asks the store itself, never the cache: a copy cannot tell that the message was archived meanwhile. */
+s_result store_look_again(store *s) {
+    if (!s->fixed) return S_OK;
+    if (s->pause) s->pause(s->pause_user, "look-again");
+    if (s->moved) return say(s, S_REFUSED, "it was archived");
+    store now;
+    s_result result = store_open(&now, s->folder);
+    if (result != S_OK) s->why = now.why;
+    for (size_t i = 0; i < s->count && result == S_OK; i++) {
+        size_t n = len(s->names[i]);
+        if (n <= 5 || !same(s->names[i] + n - 5, ".post")) continue;
+        s->names[i][n - 5] = 0;
+        if (!snapshot_has_event(&now, s->names[i], "post")) result = say(s, S_REFUSED, "it was archived");
+        s->names[i][n - 5] = '.';
+    }
+    store_close(&now);
+    return result;
+}
+
+/* Asks the store itself, never the cache: a copy cannot tell that the message was archived meanwhile. In a fixed read
+   store_look_again tells that of every message at once. */
 static s_result live_post(store *s, const char *id) {
+    if (s->fixed) return S_OK;
     char *data = NULL;
     struct cache *kept = s->cache;
     s->cache = NULL;
@@ -654,7 +762,7 @@ s_result store_job(store *s, const message *m, job *out) {
             s_result live = live_post(s, m->id);
             if (live != S_OK) return live;
             if (gap(s, m->id, out->links)) return say(s, S_DAMAGED, "a step of this job is missing");
-            if (out->links == 0) {
+            if (out->links == 0 && archive_may_hold(s, m->id, "post")) {
                 /* A killed keyed retry can leave a live .post with 0 live steps alongside a completed archived job:
                    surface the true archived terminal state rather than reporting a closed job as open. */
                 s_result ar = archive_has_terminal_job(s->folder, m->id, NULL);
@@ -2321,7 +2429,7 @@ s_result store_seen_marks(store *s, const char *id, text *marks) {
     text_free(&pfx), text_free(&bare);
     if (res == S_OK) {
         const char *why = NULL;
-        s_result ar = archive_each_seen_mark(s->folder, id, collect_seen_mark_cb, &v, &why);
+        s_result ar = archive_may_hold(s, id, "post") ? archive_each_seen_mark(s->folder, id, collect_seen_mark_cb, &v, &why) : S_OK;
         if (ar != S_OK) res = say(s, ar, why ? why : "a seen mark is damaged");
     }
     if (res == S_OK && !v.failed) {

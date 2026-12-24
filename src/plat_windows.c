@@ -204,35 +204,59 @@ static p_result read_handle_ex(im_file *h, p_wait *wait, size_t most, bool head_
 size_t plat_read_calls = 0;
 const char *plat_read_log_path = NULL;
 unsigned plat_read_delay_ms = 0; /* each read takes this much longer, as over a slow share */
-static void log_read_name_win(const char *path, size_t bytes) {
-    plat_read_calls++;
-    if (plat_read_delay_ms) im_thread_sleep_ms(plat_read_delay_ms);
+static void log_line_win(const char *first, const char *path, const char *last) {
     if (!plat_read_log_path) return;
     im_file *h = NULL;
     if (im_file_open(plat_read_log_path, IM_ACCESS_APPEND, SHARE_NAME, IM_OPEN_ALWAYS, 0, &h) == IM_OK) {
-        char nb[32];
-        size_t pos = 0;
-        if (bytes == 0) nb[pos++] = '0';
-        else {
-            char rev[32];
-            size_t rl = 0;
-            size_t v = bytes;
-            while (v) { rev[rl++] = (char)('0' + (v % 10)); v /= 10; }
-            while (rl) nb[pos++] = rev[--rl];
-        }
-        nb[pos++] = '\t';
         size_t wrote = 0;
-        im_file_write(h, nb, pos, &wrote);
-        im_file_write(h, path, im_length(path), &wrote);
-        im_file_write(h, "\n", 1, &wrote);
+        im_text line = {0};
+        im_add(&line, first), im_add(&line, "\t"), im_add(&line, path), im_add(&line, last), im_add(&line, "\n");
+        if (!line.failed) im_file_write(h, line.data, line.length, &wrote);
+        im_text_free(&line);
         im_file_close(h);
     }
+}
+static void count_read_win(const char *path, size_t bytes) {
+    plat_read_calls++;
+    char first[32];
+    size_t at = sizeof first;
+    first[--at] = 0;
+    do first[--at] = (char)('0' + bytes % 10);
+    while (bytes /= 10);
+    log_line_win(first + at, path, "");
+}
+static void log_read_name_win(const char *path, size_t bytes) {
+    if (plat_read_delay_ms) im_thread_sleep_ms(plat_read_delay_ms);
+    count_read_win(path, bytes);
+}
+const char *plat_fail_list_of = NULL; /* the listing number plat_fail_list_nth of the folder whose path ends so fails */
+size_t plat_fail_list_nth = 0;
+/* Counts one listing, writes "-", a tab and the folder with "/" behind it into the read log, and says whether it fails. */
+static bool listing_fails_win(const char *path) {
+    static size_t of_folder;
+    log_line_win("-", path, "/");
+    size_t n = im_length(path), end = plat_fail_list_of ? im_length(plat_fail_list_of) : 0;
+    bool same = end && n >= end;
+    for (size_t i = 0; same && i < end; i++) same = path[n - end + i] == plat_fail_list_of[i];
+    if (same && ++of_folder == plat_fail_list_nth) return true;
+    return ++plat_list_calls == plat_fail_list_after;
+}
+const char *plat_missing_file = NULL; /* a file whose path ends so is gone when it is opened: a session that has just moved on */
+static bool gone_now(const char *path) {
+    size_t n = im_length(path), end = plat_missing_file ? im_length(plat_missing_file) : 0;
+    if (!end || n < end) return false;
+    for (size_t i = 0; i < end; i++)
+        if (path[n - end + i] != plat_missing_file[i]) return false;
+    return true;
 }
 #endif
 
 static p_result read_path_win(const char *path, size_t most, bool head_only, char **data, size_t *length) {
     im_file *file = NULL;
     im_result error;
+#ifdef HELIO_TEST_HOOKS
+    if (gone_now(path)) return log_read_name_win(path, 0), P_MISSING;
+#endif
     p_wait wait = {.once = call_held()};
     do error = noted(im_file_open(path, IM_ACCESS_READ, SHARE_ALL, IM_OPEN_EXISTING, 0, &file));
     while (error != IM_OK && passing_win(&wait, error));
@@ -250,6 +274,63 @@ static p_result read_path_win(const char *path, size_t most, bool head_only, cha
     log_read_name_win(path, r == P_OK ? *length : 0);
 #endif
     return r;
+}
+
+enum { READERS = 4 }; /* over \\wsl.localhost four take a third of the time of one, and more take as long as four */
+typedef struct {
+    const char *folder;
+    const char *const *names;
+    size_t count, most, next;
+    void (*each)(void *user, size_t index, const char *data, size_t length);
+    void *user;
+    im_mutex lock; /* of next, and of a call of each */
+} read_many;
+
+static void read_some(IM_CONTEXT void *context) {
+    read_many *m = context;
+    char *data = im_alloc(m->most + 1);
+    while (data) {
+        im_mutex_lock(&m->lock);
+        size_t i = m->next < m->count ? m->next++ : m->count;
+        im_mutex_unlock(&m->lock);
+        if (i == m->count) break;
+        im_text path = {0};
+        im_add(&path, m->folder), im_add(&path, "/"), im_add(&path, m->names[i]);
+        im_file *file = NULL;
+        bool good = !path.failed;
+#ifdef HELIO_TEST_HOOKS
+        good = good && !gone_now(path.data);
+#endif
+        good = good && im_file_open(path.data, IM_ACCESS_READ, SHARE_ALL, IM_OPEN_EXISTING, 0, &file) == IM_OK;
+        size_t length = 0;
+        for (size_t got = 1; good && got; length += got) good = length <= m->most && im_file_read(file, data + length, m->most + 1 - length, &got) == IM_OK;
+        good = good && length <= m->most;
+        if (file) im_file_close(file);
+        if (good) data[length] = 0;
+#ifdef HELIO_TEST_HOOKS
+        if (plat_read_delay_ms) im_thread_sleep_ms(plat_read_delay_ms);
+#endif
+        im_mutex_lock(&m->lock);
+#ifdef HELIO_TEST_HOOKS
+        if (!path.failed) count_read_win(path.data, good ? length : 0);
+#endif
+        if (good) m->each(m->user, i, data, length);
+        im_mutex_unlock(&m->lock);
+        im_text_free(&path);
+    }
+    im_free(data);
+}
+
+void p_read_many(const char *folder, const char *const *names, size_t count, size_t most, void (*each)(void *user, size_t index, const char *data, size_t length), void *user) {
+    if (!count) return;
+    read_many m = {.folder = folder, .names = names, .count = count, .most = most, .each = each, .user = user, .lock = IM_MUTEX_INIT};
+    im_thread *others[READERS - 1] = {0};
+    for (int i = 0; i < READERS - 1 && (size_t)i + 1 < count; i++)
+        if (im_thread_start(&others[i], read_some, &m) != IM_STATUS_OK) break; /* fewer readers do the same */
+    read_some(&m);
+    for (int i = 0; i < READERS - 1; i++)
+        while (others[i] && im_thread_join(&others[i]) != IM_STATUS_OK) im_thread_sleep_ms(1); /* they use m */
+    im_mutex_destroy(&m.lock);
 }
 
 p_result p_read(const char *path, size_t most, char **data, size_t *length) { return read_path_win(path, most, false, data, length); }
@@ -631,8 +712,7 @@ p_result p_list_files(const char *path, bool (*each)(void *user, const char *nam
         return P_FAILED;
     }
 #ifdef HELIO_TEST_HOOKS
-    plat_list_calls++;
-    if (plat_fail_list_after && plat_list_calls == plat_fail_list_after) {
+    if (listing_fails_win(path)) {
         im_listing_close(listing);
         return P_FAILED;
     }

@@ -3148,6 +3148,7 @@ class TestWindowsLauncherGone(unittest.TestCase):
     def test_the_copies_of_messages_go_with_the_install(self) -> None:
         """D01 T02 §20: what helio.exe keeps in its cache folder is deleted, and nothing else is."""
         name = "helio-" + "0a" * 16 + ".cache"
+        sessions = "helio-" + "0b" * 16 + ".cache"  # D01 T02 §25: that of sessions/
         folder = self.win_to / "cache"
 
         def lay(*names: str) -> None:
@@ -3166,14 +3167,14 @@ class TestWindowsLauncherGone(unittest.TestCase):
         foreign = ("other.cache", "other.part", "helio-notes.cache", name + ".x.part")
         for stopped in (False, True):
             with self.subTest(stopped=stopped):
-                lay(name, name + ".12.part")
+                lay(name, name + ".12.part", sessions, sessions + ".12.part")
                 if stopped:
                     with self.assertRaises(SimulatedCrash):
                         remove(on_boundary=stop)
                 self.assertTrue(remove())
                 self.assertFalse(self.win_to.exists())
 
-                lay(name, *foreign)
+                lay(name, sessions, *foreign)
                 if stopped:
                     with self.assertRaises(SimulatedCrash):
                         remove(on_boundary=stop)

@@ -96,26 +96,51 @@ static bool passing_linux(int attempt, int err) {
 size_t plat_read_calls = 0;
 const char *plat_read_log_path = NULL;
 unsigned plat_read_delay_ms = 0; /* each read takes this much longer, as over a slow share */
-static void log_read_name(const char *path, size_t bytes) {
-    plat_read_calls++;
-    if (plat_read_delay_ms) p_sleep(plat_read_delay_ms);
+static void log_line(const char *first, const char *path, const char *last) {
     if (!plat_read_log_path) return;
     int fd = open(plat_read_log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
     if (fd >= 0) {
-        char nb[32];
-        int nl = snprintf(nb, sizeof nb, "%zu\t", bytes);
-        if (nl > 0) { ssize_t w0 = write(fd, nb, (size_t)nl); (void)w0; }
-        size_t n = strlen(path);
-        ssize_t w1 = write(fd, path, n);
-        ssize_t w2 = write(fd, "\n", 1);
-        (void)w1, (void)w2;
+        dprintf(fd, "%s\t%s%s\n", first, path, last);
         close(fd);
     }
+}
+static void log_read_name(const char *path, size_t bytes) {
+    plat_read_calls++;
+    if (plat_read_delay_ms) p_sleep(plat_read_delay_ms);
+    char first[32];
+    snprintf(first, sizeof first, "%zu", bytes);
+    log_line(first, path, "");
+}
+const char *plat_fail_list_of = NULL; /* the listing number plat_fail_list_nth of the folder whose path ends so fails */
+size_t plat_fail_list_nth = 0;
+/* Counts one listing, writes "-", a tab and the folder with "/" behind it into the read log, and says whether it fails. */
+static bool listing_fails(int fd) {
+    static size_t of_folder;
+    char at[64], path[4096];
+    snprintf(at, sizeof at, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(at, path, sizeof path - 1);
+    if (n < 0) n = 0;
+    path[n] = 0;
+    log_line("-", path, "/");
+    size_t end = plat_fail_list_of ? strlen(plat_fail_list_of) : 0;
+    if (end && (size_t)n >= end && !strcmp(path + n - end, plat_fail_list_of) && ++of_folder == plat_fail_list_nth) return true;
+    return ++plat_list_calls == plat_fail_list_after;
+}
+const char *plat_missing_file = NULL; /* a file whose path ends so is gone when it is opened: a session that has just moved on */
+static bool gone_now(const char *path) {
+    size_t n = strlen(path), end = plat_missing_file ? strlen(plat_missing_file) : 0;
+    if (!end || n < end) return false;
+    for (size_t i = 0; i < end; i++)
+        if (path[n - end + i] != plat_missing_file[i]) return false;
+    return true;
 }
 #endif
 
 static p_result read_at_ex(int dir, const char *path, size_t most, bool head_only, char **data, size_t *length) {
     struct stat info;
+#ifdef HELIO_TEST_HOOKS
+    if (gone_now(path)) return log_read_name(path, 0), P_MISSING;
+#endif
     for (int attempt = 0;; attempt++) {
         int file = openat(dir, path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK); /* never a pipe, a link or a device */
         if (file < 0) {
@@ -140,6 +165,16 @@ static p_result read_at_ex(int dir, const char *path, size_t most, bool head_onl
 static p_result read_at(int dir, const char *path, size_t most, char **data, size_t *length) { return read_at_ex(dir, path, most, false, data, length); }
 
 p_result p_read(const char *path, size_t most, char **data, size_t *length) { return read_at_ex(AT_FDCWD, path, most, false, data, length); }
+
+void p_read_many(const char *folder, const char *const *names, size_t count, size_t most, void (*each)(void *user, size_t index, const char *data, size_t length), void *user) {
+    for (size_t i = 0; i < count; i++) {
+        char path[4096], *data = NULL;
+        size_t length = 0;
+        int n = snprintf(path, sizeof path, "%s/%s", folder, names[i]);
+        if (n > 0 && (size_t)n < sizeof path && p_read(path, most, &data, &length) == P_OK) each(user, i, data, length);
+        p_free(data);
+    }
+}
 
 p_result p_read_head(const char *path, size_t most, char **data, size_t *length) { return read_at_ex(AT_FDCWD, path, most, true, data, length); }
 
@@ -417,8 +452,7 @@ static p_result list_at(int dir, const char *path, bool (*each)(void *user, cons
         return why();
     }
 #ifdef HELIO_TEST_HOOKS
-    plat_list_calls++;
-    if (plat_fail_list_after && plat_list_calls == plat_fail_list_after) {
+    if (listing_fails(fd)) {
         closedir(folder);
         return P_FAILED;
     }
@@ -450,8 +484,7 @@ static p_result list_files_at(int dir, const char *path, bool (*each)(void *user
         return why();
     }
 #ifdef HELIO_TEST_HOOKS
-    plat_list_calls++;
-    if (plat_fail_list_after && plat_list_calls == plat_fail_list_after) {
+    if (listing_fails(fd)) {
         closedir(folder);
         return P_FAILED;
     }

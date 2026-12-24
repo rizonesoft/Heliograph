@@ -89,6 +89,10 @@ void p_test_note_hold(void);
 /* Current working directory as newly allocated UTF-8 string, or P_FAILED. */
 p_result p_cwd(char **path_out);
 p_result p_list(const char *path, bool (*each)(void *user, const char *name), void *user);
+/* Reads these files of one folder in any order, several at a time on Windows, where each waits for the share, and gives
+   each one that could be read to `each`, one call at a time. One that is gone, held or too large is passed over without
+   a wait: who needs it reads it with p_read and learns why. */
+void p_read_many(const char *folder, const char *const *names, size_t count, size_t most, void (*each)(void *user, size_t index, const char *data, size_t length), void *user);
 p_result p_list_times(const char *path, bool (*each)(void *user, const char *name, uint64_t mtime_us), void *user);
 /* With the length too, from the listing itself: on Windows no file is opened for it. */
 p_result p_list_files(const char *path, bool (*each)(void *user, const char *name, uint64_t mtime_us, uint64_t size), void *user);

@@ -171,7 +171,7 @@ def files_read(folder, *words):
     log = Path(folder) / "reads.log"
     log.unlink(missing_ok=True)
     done = call(RACER, "--count-reads", "--log-reads", log, *words)
-    names = [line.split("\t")[1] for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
+    names = [line.split("\t")[1] for line in log.read_text(encoding="utf-8").splitlines() if not line.startswith("-\t")] if log.exists() else []
     counted = re.search(r"^racer: (\d+) reads$", done.err, re.M)
     if not counted or int(counted[1]) != len(names):
         raise AssertionError(f"the read log has {len(names)} lines: {done.err}")

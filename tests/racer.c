@@ -61,6 +61,9 @@ extern bool helio_fail_hook_out;
 extern unsigned helio_wait_look_ms, helio_wait_read_ms;
 extern size_t plat_read_calls;
 extern const char *plat_read_log_path;
+extern const char *plat_fail_list_of;
+extern const char *plat_missing_file;
+extern size_t plat_fail_list_nth;
 extern unsigned plat_read_delay_ms;
 extern bool plat_die_in_put;
 #endif
@@ -385,21 +388,21 @@ static void on_look(void *user, const char *stage) {
 
 /* The rest of a call: more options of this program, or the helio call. */
 static int rest(int count, char **args) {
-    static const char *const more[] = {"--log-reads", "--now", "--pause-cli", "--read-delay", "--cache-limits", "--fail-cache-alloc", "--fail-cache-write", "--die-in-put", "--count-reads", "--plant"};
+    static const char *const more[] = {"--log-reads", "--now", "--pause-cli", "--read-delay", "--cache-limits", "--fail-cache-alloc", "--fail-cache-write", "--die-in-put", "--fail-list", "--missing", "--count-reads", "--plant"};
     for (size_t i = 0; count >= 2 && i < sizeof more / sizeof *more; i++)
         if (same(args[1], more[i])) return racer(count, args);
     return helio(count, args);
 }
 
 /* --cache-probe remote <path>: whether a path is a network path, as the exit code (1: it is).
-   --cache-probe path <store>: prints the file the store's cache is in; exit 1 when it has none.
+   --cache-probe path <store> [<part>]: prints the file the cache of that part of the store is in; exit 1 when it has none.
    --cache-probe put|get <store> <name> <time> <text>: one file put and saved, or got and compared (exit 0: the same
    bytes, 1: not answered, 2: other bytes). */
 static int cache_probe(int count, char **args) {
     if (count == 4 && same(args[2], "remote")) return p_remote(args[3]);
-    if (count == 4 && same(args[2], "path")) {
+    if ((count == 4 || count == 5) && same(args[2], "path")) {
         text at = {0};
-        bool has = cache_path(args[3], &at);
+        bool has = cache_path(args[3], count == 5 ? args[4] : "", &at);
         if (has) add(&at, "\n"), p_print(at.data);
         text_free(&at);
         return !has;
@@ -407,7 +410,7 @@ static int cache_probe(int count, char **args) {
     if (count != 7) return 99;
     uint64_t when = parse_size(args[5]);
     size_t n = len(args[6]), got = 0;
-    cache *c = cache_open(args[3]);
+    cache *c = cache_open(args[3], "");
     cache_listed(c, args[4], when, n);
     cache_listing_done(c);
     int code = 1;
@@ -425,6 +428,10 @@ int racer(int count, char **args) {
     if (count >= 3 && same(args[1], "--cache-probe")) return cache_probe(count, args);
     if (count >= 4 && same(args[1], "--read-delay")) return plat_read_delay_ms = (unsigned)parse_size(args[2]), rest(count - 2, args + 2);
     if (count >= 5 && same(args[1], "--cache-limits")) return cache_most_bytes = parse_size(args[2]), cache_most_files = parse_size(args[3]), rest(count - 3, args + 3);
+    /* --fail-list <folder> <n>: the n-th listing of the folder whose path ends so fails, as a folder that cannot be read. */
+    if (count >= 5 && same(args[1], "--fail-list")) return plat_fail_list_of = args[2], plat_fail_list_nth = parse_size(args[3]), rest(count - 3, args + 3);
+    /* --missing <name>: every file whose path ends so is gone when it is opened, though its folder lists it. */
+    if (count >= 4 && same(args[1], "--missing")) return plat_missing_file = args[2], rest(count - 2, args + 2);
     if (count >= 3 && same(args[1], "--fail-cache-alloc")) return cache_fail_alloc = true, rest(count - 1, args + 1);
     if (count >= 3 && same(args[1], "--die-in-put")) return plat_die_in_put = true, rest(count - 1, args + 1);
     if (count >= 3 && same(args[1], "--fail-cache-write")) return cache_fail_write = true, rest(count - 1, args + 1);

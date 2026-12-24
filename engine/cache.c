@@ -26,7 +26,7 @@ typedef struct {
 } entry;
 
 struct cache {
-    const char *store;
+    char *store;  /* its folder and the part: what the file says it is of */
     char *path;   /* of the cache file */
     char *loaded; /* that file, which entries point into */
     entry *entries;
@@ -130,7 +130,7 @@ static bool chosen_folder(const char *store_folder, char *chosen) {
     return good;
 }
 
-static bool where(const char *store_folder, text *out) {
+static bool where(const char *store_folder, const char *part, text *out) {
     for (const char *p = store_folder; *p; p++)
         if ((unsigned char)*p < ' ') return false; /* its path is a line of the file */
     char *folder = NULL;
@@ -139,13 +139,15 @@ static bool where(const char *store_folder, text *out) {
     if (set == P_OK) good = full_path(folder) && chosen_folder(store_folder, folder);
     else if (set == P_MISSING && p_remote(store_folder)) good = p_beside_program("cache", &folder) == P_OK && !p_remote(folder) /* as slow, and perhaps in the store */ && p_folder(folder) == P_OK;
     if (good) {
-        text digest = {0};
-        add_sha256_hex(&digest, store_folder, len(store_folder));
+        text digest = {0}, of = {0};
+        add(&of, store_folder), add(&of, part);
+        if (of.failed) digest.failed = true;
+        else add_sha256_hex(&digest, of.data, of.length);
         add(out, folder), add(out, "/helio-");
         if (digest.failed) out->failed = true;
         else add_bytes(out, digest.data, 32);
         add(out, ".cache");
-        text_free(&digest);
+        text_free(&digest), text_free(&of);
     }
     p_free(folder);
     return good && !out->failed;
@@ -205,20 +207,27 @@ static void forget(cache *c) {
     c->count = c->capacity = c->slot_count = c->bytes = c->files = 0;
 }
 
-cache *cache_open(const char *store_folder) {
+cache *cache_open(const char *store_folder, const char *part) {
     p_quiet(true);
-    text at = {0};
-    cache *c = where(store_folder, &at) ? room(sizeof *c) : NULL;
+    text at = {0}, of = {0};
+    add(&of, store_folder), add(&of, part);
+    cache *c = !of.failed && where(store_folder, part, &at) ? room(sizeof *c) : NULL;
     if (c) {
-        c->store = store_folder, c->path = at.data, at = (text){0}, c->saved_at = p_ms();
+        c->store = of.data, of = (text){0}, c->path = at.data, at = (text){0}, c->saved_at = p_ms();
         size_t length = 0;
         p_result r = p_read(c->path, cache_most_bytes + 65536, &c->loaded, &length);
         if (r == P_HELD) c->no_save = true; /* another program holds it */
         if (r == P_OK && !take_apart(c, length)) forget(c);
     }
-    text_free(&at);
+    text_free(&at), text_free(&of);
     p_quiet(false);
     return c;
+}
+
+void cache_listing_begin(cache *c) {
+    if (!c) return;
+    for (size_t i = 0; i < c->count; i++) c->entries[i].listed = false;
+    c->bytes = c->files = 0, c->complete = false;
 }
 
 void cache_listed(cache *c, const char *name, uint64_t mtime_us, uint64_t size) {
@@ -335,15 +344,41 @@ void cache_put(cache *c, const char *name, const char *data, size_t length) {
     p_quiet(false);
 }
 
+typedef struct {
+    cache *c;
+    const char **names;
+} filling;
+
+static void fill_one(void *user, size_t index, const char *data, size_t length) {
+    const filling *f = user;
+    if (length) cache_put(f->c, f->names[index], data, length); /* an empty one is being written */
+}
+
+void cache_fill(cache *c, const char *folder) {
+    if (!c || c->broken || !c->count) return;
+    filling f = {c, room(c->count * sizeof *f.names)};
+    if (!f.names) return;
+    size_t count = 0, bytes = c->bytes;
+    for (size_t i = 0; i < c->count; i++) {
+        const entry *e = &c->entries[i];
+        if (!e->listed || e->data) continue;
+        size_t more = cost(e->name, e->size);
+        if (c->files + count >= cache_most_files || bytes > cache_most_bytes || more > cache_most_bytes - bytes) continue;
+        f.names[count++] = e->name, bytes += more;
+    }
+    p_read_many(folder, f.names, count, MOST_FILE, fill_one, &f);
+    p_free(f.names);
+}
+
 void cache_close(cache *c) {
     if (!c) return;
     p_quiet(true);
     save(c);
     forget(c);
-    p_free(c->path), p_free(c);
+    p_free(c->path), p_free(c->store), p_free(c);
     p_quiet(false);
 }
 
 #ifdef HELIO_TEST_HOOKS
-bool cache_path(const char *store_folder, text *out) { return where(store_folder, out); }
+bool cache_path(const char *store_folder, const char *part, text *out) { return where(store_folder, part, out); }
 #endif

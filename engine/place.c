@@ -362,9 +362,13 @@ static void legacy_session_base(text *out, const char *lane, const char *session
     add(out, "+"), add_hex(out, session);
 }
 
+static void session_seq_name(text *out, const char *base, uint64_t seq) {
+    add(out, base);
+    if (seq) add(out, "~"), add_number(out, seq, 0);
+}
+
 static void session_seq_path(const store *s, text *out, const char *base, uint64_t seq) {
-    add(out, s->folder), add(out, "/sessions/"), add(out, base);
-    if (seq > 0) add(out, "~"), add_number(out, seq, 0);
+    add(out, s->folder), add(out, "/sessions/"), session_seq_name(out, base, seq);
 }
 
 static void copy_slice(char *to, size_t room, const char *from, size_t n) {
@@ -494,11 +498,14 @@ static void format_session(text *out, uint64_t when, uint64_t order, const char 
     add(out, "end: yes\n");
 }
 
-static p_result read_session_file(const char *path, session_info *out, bool *parsed, bool *empty_file) {
+static p_result read_session_file(const store *s, const char *base, uint64_t seq, session_info *out, bool *parsed, bool *empty_file) {
     char *data = NULL;
     size_t length = 0;
     if (empty_file) *empty_file = false;
-    p_result r = p_read(path, MOST_SESSION_FILE, &data, &length);
+    text name = {0};
+    session_seq_name(&name, base, seq);
+    p_result r = name.failed ? P_FAILED : store_read_session_file(s, name.data, MOST_SESSION_FILE, &data, &length);
+    text_free(&name);
     if (r == P_OK) {
         if (empty_file && length == 0) *empty_file = true;
         *parsed = place_parse_session(data, length, out);
@@ -585,10 +592,8 @@ static bool collect_base_seqs_cb(void *user, const char *name) {
     size_t blen = 0;
     char lane[72];
     uint64_t seq = 0;
-    if (!parse_session_filename(name, &blen, lane, sizeof lane, &seq, NULL)) return true;
-    if (blen != sl->base_len) return true;
-    for (size_t i = 0; i < blen; i++)
-        if (name[i] != sl->base[i]) return true;
+    if (!starts(name, sl->base)) return true; /* most names: the whole folder is looked through for one key */
+    if (!parse_session_filename(name, &blen, lane, sizeof lane, &seq, NULL) || blen != sl->base_len) return true;
     if (sl->count == sl->cap) {
         size_t next = sl->cap ? sl->cap * 2 : 8;
         uint64_t *grown = p_alloc(next * sizeof *grown);
@@ -613,15 +618,8 @@ static p_result read_best_generation(const store *s, const char *base, bool *any
     *any_found = false, *max_seq = 0, *valid_found = false, *valid_seq = 0;
     if (only_empty) *only_empty = false;
     *out = (session_info){0};
-    text folder = {0};
-    add(&folder, s->folder), add(&folder, "/sessions");
-    if (folder.failed) {
-        text_free(&folder);
-        return P_FAILED;
-    }
     seq_list sl = {base, len(base), NULL, 0, 0, false};
-    p_result lr = p_list(folder.data, collect_base_seqs_cb, &sl);
-    text_free(&folder);
+    p_result lr = store_each_session_file(s, collect_base_seqs_cb, &sl);
     if (lr == P_MISSING) {
         p_free(sl.seqs);
         return P_OK;
@@ -645,16 +643,8 @@ static p_result read_best_generation(const store *s, const char *base, bool *any
     if (verifying && s->pause) s->pause(s->pause_user, "hello-verify-read");
     bool saw_empty = false;
     for (size_t i = 0; i < sl.count; i++) {
-        text path = {0};
-        session_seq_path(s, &path, base, sl.seqs[i]);
-        if (path.failed) {
-            text_free(&path);
-            p_free(sl.seqs);
-            return P_FAILED;
-        }
         bool parsed = false, is_empty = false;
-        p_result rr = read_session_file(path.data, out, &parsed, &is_empty);
-        text_free(&path);
+        p_result rr = read_session_file(s, base, sl.seqs[i], out, &parsed, &is_empty);
         if (rr == P_MISSING) {
             /* A listed generation disappeared (swept by a newer publication): force a fresh scan
                instead of falling back to a stale predecessor. */
@@ -917,10 +907,10 @@ static bool collect_repo_keys_cb(void *user, const char *name) {
     char lane[72];
     uint64_t seq = 0;
     bool is_named_repo = false;
-    if (!parse_session_filename(name, &blen, lane, sizeof lane, &seq, &is_named_repo) || !is_named_repo) return true;
-    if (blen <= bl->prefix_len) return true;
     for (size_t i = 0; i < bl->prefix_len; i++)
         if (name[i] != bl->prefix[i]) return true;
+    if (!parse_session_filename(name, &blen, lane, sizeof lane, &seq, &is_named_repo) || !is_named_repo) return true;
+    if (blen <= bl->prefix_len) return true;
     for (size_t i = 0; i < bl->count; i++)
         if (len(bl->bases[i]) == blen) {
             bool eq = true;
@@ -1011,16 +1001,14 @@ s_result place_session(store *s, const char *lane, const char *session, session_
     if (orr == S_DAMAGED) return S_DAMAGED;
     if (orr == S_OK) merge_record(&m, &oi);
 
-    text prefix = {0}, folder = {0};
+    text prefix = {0};
     session_base(&prefix, lane, ss, "x");
-    add(&folder, s->folder), add(&folder, "/sessions");
-    if (prefix.failed || folder.failed || !prefix.length) {
-        text_free(&prefix), text_free(&folder);
+    if (prefix.failed || !prefix.length) {
+        text_free(&prefix);
         return s->why = "out of memory", S_DAMAGED;
     }
     base_list bl = {prefix.data, prefix.length - 1, NULL, 0, 0, false};
-    p_result lr = p_list(folder.data, collect_repo_keys_cb, &bl);
-    text_free(&folder);
+    p_result lr = store_each_session_file(s, collect_repo_keys_cb, &bl);
     s_result result = S_OK;
     if ((lr != P_OK && lr != P_MISSING) || bl.failed) result = (s->why = "the sessions folder cannot be read", S_DAMAGED);
     for (size_t i = 0; i < bl.count && result != S_DAMAGED; i++) {
@@ -1164,15 +1152,8 @@ static bool collect_latest_cb(void *user, const char *name) {
 /* Gives every key once, each as the heartbeat it holds. Keys never hand a heartbeat to each other,
    so consumers take the newest across the keys they care about. */
 static p_result each_session_filtered(store *s, const char *only_lane, const char *target_repo, bool (*each)(void *user, const session_info *info), void *user) {
-    text folder = {0};
-    add(&folder, s->folder), add(&folder, "/sessions");
-    if (folder.failed) {
-        text_free(&folder);
-        return P_FAILED;
-    }
     latest_map map = {.only_lane = only_lane};
-    p_result r = p_list(folder.data, collect_latest_cb, &map);
-    text_free(&folder);
+    p_result r = store_each_session_file(s, collect_latest_cb, &map);
     if (r != P_OK || map.failed) {
         for (size_t i = 0; i < map.count; i++) p_free(map.items[i].base);
         p_free(map.items);
@@ -1183,16 +1164,8 @@ static p_result each_session_filtered(store *s, const char *only_lane, const cha
     for (size_t i = 0; i < map.count && keep; i++) {
         session_info info = {0};
         bool ok = false, gone = false, rescan = false;
-        text fast = {0};
-        session_seq_path(s, &fast, map.items[i].base, map.items[i].seq);
-        if (fast.failed) {
-            text_free(&fast);
-            had_error = true;
-            continue;
-        }
         bool parsed = false, is_empty = false;
-        p_result rr = read_session_file(fast.data, &info, &parsed, &is_empty);
-        text_free(&fast);
+        p_result rr = read_session_file(s, map.items[i].base, map.items[i].seq, &info, &parsed, &is_empty);
         if (rr == P_OK && parsed) {
             copy_str(info.lane, sizeof info.lane, map.items[i].lane);
             ok = true;
