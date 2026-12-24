@@ -116,7 +116,7 @@ Sections: 13 | Checklist items: 128
 
 ### Phase 6: Console foundation
 
-Sections: 15 | Checklist items: 99
+Sections: 15 | Checklist items: 103
 
 | Status | Reference   | Deliverable                                              | Needs          | Items |
 | ------ | ----------- | -------------------------------------------------------- | -------------- | ----- |
@@ -126,7 +126,7 @@ Sections: 15 | Checklist items: 99
 | [ ]    | D02 T01 §3  | Console build and tests in CI                            | dotnet-windows | 5     |
 | [x]    | D02 T01 §4  | Theme dictionaries generated from the tokens             | dotnet-windows | 6     |
 | [x]    | D02 T01 §5  | Settings file with atomic write and read-back            | dotnet-windows | 5     |
-| [ ]    | D02 T01 §6  | Theme service for Light, Dark and System                 | dotnet-windows | 5     |
+| [ ]    | D02 T01 §6  | Theme service for Light, Dark and System                 | dotnet-windows | 9     |
 | [ ]    | D02 T01 §7  | Helio runner with limits and exit mapping                | dotnet-windows | 8     |
 | [ ]    | D02 T01 §8  | Readers of real helio JSON                               | dotnet-windows | 5     |
 | [ ]    | D02 T01 §9  | Fixture data source with a fixed clock                   | dotnet-windows | 4     |
@@ -184,4 +184,4 @@ Sections: 1 | Checklist items: 3
 
 Progress: 68/113 verified sections, 6 ready to run now.
 
-Checklist: 489/690 items completed (includes Commit items).
+Checklist: 489/694 items completed (includes Commit items).
