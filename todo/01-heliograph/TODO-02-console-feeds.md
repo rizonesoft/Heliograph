@@ -978,7 +978,11 @@ Found 2026-12-24 while preparing the console's runner (D02 T01 §7). The console
 
 ## 26. A step's note and the store's path for the console
 
+> **Started:** 2026-12-24T18:08Z
+
 Found 2026-12-24 while planning the console's sample data (D02 T01 §9). `helio done`, `refuse` and `withdraw` take a note, and `add_link` of `engine/store.c` writes it in the step's file. No `--json` reply gives it: `steps` of `log --all` has `n`, `what`, `lane`, `session`, `time` and `commit`, and the feed's `step` has no note either. The console's design shows it in the reader (`Refused: one file per deliverable`), so the owner would see that a job was refused and not why. Nor does any reply name the store that helio opened, which only helio knows (D02 T01 §7): the console has to watch that folder and to read a store in WSL less often (D02 T01 §10).
+
+**How it is kept.** The two replays of a chain, the live one in `store_job_steps` and `archive_each_step` of `engine/archive.c`, read a step through `store_apply_step_info`; the feed reads it in `handle_link`. Both take the note there, from the same file they read today. A job can have 1,000 steps and a note 1,000 bytes, so the notes of a job stand behind each other in one text and a step holds its place in it. Every step on the live store (2,103 on 2026-12-24) has a note line, also those of the first `helio`, so a step without one was changed by hand and is damaged to every reader, `check` and `inbox` included.
 
 **What is added.** `"note"` in each entry of `steps` and in the payload of a `step` change: the note as it was written, empty for a step without one and for `sent` and `landed`. `"store"` beside `"lanes"` in `helio lanes --json`: the path as helio opened it, on Windows with the `\\wsl.localhost` form where that is the store. Nothing is taken away, and a reader that does not know the field passes it over.
 
@@ -993,9 +997,9 @@ Found 2026-12-24 while planning the console's sample data (D02 T01 §9). `helio 
 2. Name the store. Done when: `lanes --json` gives the path that helio opened.
 3. Document both. Done when: `README.md` has them.
 
-- [ ] Give `job_step` in `engine/store.c` the note of its link and print it in `emit_step_json`, from `messages/` and from the archive. Done when: `OperatorLog.test_steps_give_their_note` refuses, finishes and withdraws jobs with notes that hold quotes, a backslash and letters beyond ASCII, reads each note in `steps` before and after `helio archive`, and an empty one for `sent`, `taken`, `landed` and a job closed without a note. Cheaper substitute: the note of the last step alone.
+- [ ] Give the steps in `engine/store.c` and `engine/archive.c` the note of their link and print it in `emit_step_json`, from `messages/` and from the archive. Done when: `OperatorLog.test_steps_give_their_note` refuses, finishes and withdraws jobs with notes that hold quotes, a backslash and letters beyond ASCII, reads each note in `steps` before and after `helio archive`, and an empty one for `sent`, `taken`, `landed` and a job closed without a note. Cheaper substitute: the note of the last step alone.
 - [ ] Print it in the `step` change of `engine/feed.c`. Done when: `Feed.test_step_gives_its_note` finds the same notes there, live and archived. Cheaper substitute: a second call per job, which marks it seen.
-- [ ] Refuse a step whose note line is missing as each reader refuses a damaged step today. Done when: the test cuts that line and finds the reply damaged with exit 3 and the other jobs whole. Cheaper substitute: an empty note, which hides the damage.
+- [ ] Refuse a step whose note line is missing as each reader refuses a damaged step today. Done when: the test cuts that line and finds `log --all`, `feed`, `check` and `lanes` damaged with exit 3, the other jobs whole in the log, and the same for a note longer than `MOST_NOTE`. Cheaper substitute: an empty note, which hides the damage.
 - [ ] Print `store` in the reply of `lanes_command` in `engine/helio.c`, also for a store without a lane. Done when: `Lanes.test_names_its_store` finds the path given with `--store`, with `HELIO_STORE` and in `helio.store` beside the program, with a space, a backslash and a letter beyond ASCII in it, and on Windows for a store in WSL. Cheaper substitute: the console reading `helio.store` itself, which can differ from what helio opened.
 - [ ] Say in `README.md` beside `steps`, `feed` and `lanes` that they give the note and the store. Done when: `DocsMatchProgram` passes and finds each field at its command. Cheaper substitute: none.
 - [ ] Commit: `log: each step gives its note, and lanes its store`
