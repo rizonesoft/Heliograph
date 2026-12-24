@@ -19449,7 +19449,7 @@ class Setup(Base):
                 status="old",
                 points=v1_points,
                 upgrade=[{"file": "helio.conf", "plus": 2, "minus": 2}],
-                diff="--- helio.conf\n+++ helio.conf\n project: os\n-wiring: 1\n+wiring: 2\n lane: apps\n-wiring: 1\n+wiring: 2\n",
+                diff="--- helio.conf\n+++ helio.conf\n project: os\n-wiring: 1\n+wiring: 2\n lane: apps\n-wiring: 1\n\\ No newline at end of file\n+wiring: 2\n\\ No newline at end of file\n",
             ),
         )
 
@@ -20501,12 +20501,31 @@ class Setup(Base):
         self.assertEqual(self._upgrade(folder), {"written": [], "left": [], "diff": "", "references_complete": True, "references_partial_reason": None})
         self.assertEqual(self._inv(folder), done)
 
-        # helio.conf alone: nothing is added beside it, and the folder reads partial.
+        # helio.conf alone: it is upgraded, nothing is added beside it, and the folder reads partial.
         alone = self.store / "upgrade_alone"
         self._put(alone / "helio.conf", "project: os\nlane: apps\n")
-        self.assertEqual(self._upgrade(alone)["left"], [])
-        self.assertEqual(self._status(alone)["status"], "partial")
+        j = self._upgrade(alone)
+        self.assertEqual((j["written"], j["left"]), ([{"file": "helio.conf", "how": "upgraded", "plus": 1, "minus": 0}], []))
+        self.assertEqual((alone / "helio.conf").read_bytes(), b"project: os\nlane: apps\nwiring: 2\n")
+        said = self._status(alone)
+        self.assertEqual((said["status"], [p["state"] for p in said["points"]]), ("partial", ["current", "missing", "missing", "missing"]))
         self.assertEqual([p.name for p in alone.iterdir()], ["helio.conf"])
+
+    @staticmethod
+    def _side_of_diff(diff, sign, end):
+        """The file before (sign -) or after (sign +) a change, made from its diff alone and the line end of the file."""
+        out, ours = b"", False
+        for line in diff.splitlines()[2:]:
+            if line == "\\ No newline at end of file":
+                if ours:
+                    out = out[:-len(end)]
+                continue
+            ours = line[0] in (" ", sign)
+            if ours:
+                if out and not out.endswith(end):  # an added line follows one that had no end
+                    out += end
+                out += line[1:].encode() + end
+        return out
 
     def test_upgrade_keeps_every_other_byte(self):
         cases = {
@@ -20524,9 +20543,8 @@ class Setup(Base):
                 (folder / "helio.conf").write_bytes(old)
                 j = self._upgrade(folder)
                 self.assertEqual((folder / "helio.conf").read_bytes(), new)
-                lines = j["diff"].splitlines()[2:]
-                self.assertEqual([x[1:] for x in lines if x[0] in " -"], old.decode().splitlines())  # the way back
-                self.assertEqual([x[1:] for x in lines if x[0] in " +"], new.decode().splitlines())
+                end = b"\r\n" if b"\r\n" in old else b"\n"
+                self.assertEqual((self._side_of_diff(j["diff"], "-", end), self._side_of_diff(j["diff"], "+", end)), (old, new))
                 self.assertEqual(self._upgrade(folder)["written"], [])
                 self.assertEqual((folder / "helio.conf").read_bytes(), new)
 
@@ -20652,16 +20670,16 @@ class Setup(Base):
                 self.assertEqual(self._inv(folder), after)
 
     @contextlib.contextmanager
-    def _paused_upgrade(self, folder):
-        """An upgrade that stands just before its last look. The call given lets it go on and returns its exit code and JSON."""
+    def _paused_upgrade(self, folder, look=1):
+        """An upgrade that stands just before that look at the file. The call given lets it go on and returns its exit code
+        and JSON. A second look comes only after a move that was refused."""
         paused, resume = self.store / "paused.before-publish", self.store / "resume.before-publish"
         group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if ON_WINDOWS else {"start_new_session": True}
-        p = subprocess.Popen([str(RACER), "--setup-cli", "--pause", "before-publish", str(self.store), "1", "--", "helio", "setup", "--upgrade", str(folder), "--json"],
+        p = subprocess.Popen([str(RACER), "--setup-cli", "--pause", "before-publish", str(self.store), str(look), "--", "helio", "setup", "--upgrade", str(folder), "--json"],
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **group)
 
-        def go(meanwhile=lambda: None):
+        def go():
             put(resume, "go")
-            meanwhile()
             out, err = p.communicate(timeout=30)
             self.assertTrue(out, err)
             return p.returncode, json.loads(out.decode())
@@ -20709,15 +20727,12 @@ class Setup(Base):
     @unittest.skipUnless(ON_WINDOWS, "a file open elsewhere refuses a rename on Windows alone")
     def test_an_edit_during_a_held_move_is_kept(self):
         folder = self._old("upgrade_held_move", "project: os\nlane: apps\n")
-        with self._paused_upgrade(folder) as go:
-            editor = self._open_in_editor(folder / "helio.conf", 1)
-            write = editor.__enter__()
-
-            def meanwhile():
-                time.sleep(0.5)  # the tries go on for 2 s; an edit that comes before the first one is refused as well
+        with contextlib.ExitStack() as editor:
+            write = editor.enter_context(self._open_in_editor(folder / "helio.conf", 1))
+            with self._paused_upgrade(folder, look=2) as go:  # the first look found the old file, and the move was refused
                 write(b"project: os\nlane: mine\n")
-                editor.__exit__(None, None, None)
-            code, j = go(meanwhile)
+                editor.close()
+                code, j = go()
         self.assertEqual((folder / "helio.conf").read_bytes(), b"project: os\nlane: mine\n")
         self.assertEqual((code, j["written"]), (2, []))
         self.assertIn("helio.conf changed while setup was running", j["error"])
@@ -20761,14 +20776,17 @@ class Setup(Base):
             self._put(folder / name, "Run `helio inbox` first.\n")
         found = sorted(r["file"] for r in self._status(folder)["references"])
         self.assertTrue(set(names) <= set(found), found)
-        before = self._inv(folder)
+        before, conf = self._inv(folder), (folder / "helio.conf").read_bytes()
         j = self._upgrade(folder)
+        self.assertEqual(j["written"], [{"file": "helio.conf", "how": "upgraded", "plus": 1, "minus": 0}])
+        self.assertEqual((folder / "helio.conf").read_bytes(), conf + b"wiring: 2\n")
         points = [{"file": ".claude/settings.json", "why": "edited SessionStart and UserPromptSubmit hooks"}, {"file": "AGENTS.md", "why": "edited rule"}]
         self.assertEqual(j["left"][:2], points)
         self.assertEqual(sorted(x["file"] for x in j["left"][2:]), found)
         self.assertEqual({x["why"] for x in j["left"][2:]}, {"mentions helio; look at it yourself"})
         self.assertEqual({k: v for k, v in self._inv(folder).items() if k != "helio.conf"}, {k: v for k, v in before.items() if k != "helio.conf"})
-        self.assertEqual(self._status(folder)["status"], "edited")
+        said = self._status(folder)
+        self.assertEqual((said["status"], [p["state"] for p in said["points"]]), ("edited", ["current", "edited", "edited", "edited"]))
 
         self._put(folder / ".claude/settings.json", "{broken")
         self.assertIn("not JSON", self._upgrade(folder)["left"][0]["why"])
@@ -20780,6 +20798,33 @@ class Setup(Base):
                 self.assertEqual((j["written"], j["left"][0]["file"], len(j["left"])), ([], "helio.conf", 1))
                 self.assertIn(why, j["left"][0]["why"])
                 self.assertEqual(self._inv(edited), tree)
+
+    def test_upgrade_through_a_wsl_share(self):
+        if not ON_WINDOWS:
+            self.skipTest("WSL share: Windows")
+        if os.environ.get("GITHUB_ACTIONS"):
+            self.skipTest("WSL share: no WSL distro on GitHub Actions runner")
+        names = [x.strip() for x in run_group(["wsl.exe", "-l", "-q"], timeout=15).stdout.decode("utf-16le", errors="ignore").splitlines() if x.strip()]
+        self.assertTrue(names)
+        base = Path(f"\\\\wsl.localhost\\{names[0]}\\tmp\\helio_upgrade_unc_{os.getpid()}_{time.time_ns()}")
+        base.mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, base, ignore_errors=True)
+        folder, old = base / "repo", b"project: os\nlane: apps\n"
+        self._write_current(folder)
+        self._put(folder / "helio.conf", old.decode())
+        with self._paused_upgrade(folder) as go:
+            self._put(folder / "helio.conf", "project: os\nlane: mine\n")
+            code, j = go()
+        self.assertEqual((code, j["written"]), (2, []))
+        self.assertIn("helio.conf changed while setup was running", j["error"])
+        self.assertEqual((folder / "helio.conf").read_bytes(), b"project: os\nlane: mine\n")
+        self._put(folder / "helio.conf", old.decode())
+        others = {k: v for k, v in self._inv(folder).items() if k != "helio.conf"}
+        self.assertEqual(len(self._upgrade(folder)["written"]), 1)
+        self.assertEqual((folder / "helio.conf").read_bytes(), old + b"wiring: 2\n")
+        self.assertEqual({k: v for k, v in self._inv(folder).items() if k != "helio.conf"}, others)
+        self.assertEqual(self._status(folder)["status"], "current")
+        self.assertEqual(self._upgrade(folder)["written"], [])
 
     def test_upgrade_text(self):
         folder = self._old("upgrade_text", "project: os\nlane: apps\n")

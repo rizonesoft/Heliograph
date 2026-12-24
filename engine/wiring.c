@@ -1372,12 +1372,14 @@ static bool line_is_wiring_key(const char *line, size_t n) {
 }
 
 /* The upgraded helio.conf, its diff and its counts, all from one reading of the same bytes: --check shows what --upgrade
-   writes. A wiring line is replaced where it stands, a missing one goes last, and every other byte stays. */
+   writes. A wiring line is replaced where it stands, a missing one goes last, and every other byte stays. A last line that
+   has no line end is marked in the diff as diff itself marks it, so that the old file can be made again from it. */
 static bool build_conf_upgrade(const char *data, size_t length, bool unversioned, wiring_report *out) {
     const wiring_template *cur = wiring_template_for((unsigned)HELIO_WIRING);
     if (!cur || !cur->conf_wiring_line) return true;
     text diff = {0}, made = {0};
     add(&diff, "--- helio.conf\n+++ helio.conf\n");
+    static const char NO_END[] = "\\ No newline at end of file\n";
     const char *line_end = "\n";
     bool ended = true;
     size_t pos = 0;
@@ -1393,9 +1395,12 @@ static bool build_conf_upgrade(const char *data, size_t length, bool unversioned
         if (!unversioned && line_is_wiring_key(data + start, ln)) {
             add(&diff, "-");
             add_bytes(&diff, data + start, ln);
-            add(&diff, "\n+");
+            add(&diff, "\n");
+            if (!ended) add(&diff, NO_END);
+            add(&diff, "+");
             add(&diff, cur->conf_wiring_line);
             add(&diff, "\n");
+            if (!ended) add(&diff, NO_END);
             add(&made, cur->conf_wiring_line);
             add_bytes(&made, data + end, pos - end);
             minus++;
@@ -1404,6 +1409,7 @@ static bool build_conf_upgrade(const char *data, size_t length, bool unversioned
             add(&diff, " ");
             add_bytes(&diff, data + start, ln);
             add(&diff, "\n");
+            if (!ended) add(&diff, NO_END);
             add_bytes(&made, data + start, pos - start);
         }
     }

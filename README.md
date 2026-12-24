@@ -279,7 +279,7 @@ path: ui/ userland
 
 An optional `wiring: <n>` line in `helio.conf` accepts a whole number from 1 to 2 and records the wiring version; an absent stamp means unversioned wiring 1. Both hosts need the `wiring:` reader installed before `helio setup` writes the stamp, because older programs refuse an unknown key.
 
-`helio setup --upgrade <folder>` writes that line and changes nothing else: what you edited yourself, and every other file that mentions `helio`, is listed under `left` and stays. It prints the diff that it wrote. To go back, take out the `+` line and put back the `-` lines.
+`helio setup --upgrade <folder>` writes that line and changes nothing else: what you edited yourself, and every other file that mentions `helio`, is listed under `left` and stays. It prints the diff that it wrote. To go back, take out the `+` lines and put back the `-` lines; where `\ No newline at end of file` stands below a line of the old file, take that line's end off again.
 
 ## Repository layout
 
