@@ -45,8 +45,8 @@ title: "TODO-01 -- Console foundation"
 | 4 | §4 | Theme dictionaries generated from the tokens | §2 | [x] |
 | 5 | §5 | Settings file with atomic write and read-back | §2 | [x] |
 | 6 | §6 | Theme service for Light, Dark and System | §4, §5 | [x] |
-| 7 | §7 | Helio runner with limits and exit mapping | §2 | [ ] |
-| 8 | §8 | Readers of real helio JSON | §7, D01 T02 §4, D01 T02 §5, D01 T02 §6 | [ ] |
+| 7 | §7 | Helio runner with limits and exit mapping | §2 | [x] |
+| 8 | §8 | Readers of real helio JSON | §7, D01 T02 §4, D01 T02 §5, D01 T02 §6 | [x] |
 | 9 | §9 | Fixture data source with a fixed clock | §8 | [ ] |
 | 10 | §10 | Store refresh loop and freshness | §8, D01 T02 §25, D01 T02 §26 | [ ] |
 | 11 | §11 | Window shell and navigation frame | §6, §9, §10 | [ ] |
@@ -310,9 +310,12 @@ Every read and action goes through `helio`, so one runner owns finding it, calli
 - [x] Report helio not found as `Missing` with the paths looked at, and one that does not start as `Failed`. Done when: `HelioRunnerTests.Missing_names_paths` finds `%LOCALAPPDATA%\Heliograph\helio.exe` as the default whatever stands in `PATH`, and with one runner `Missing` with the path, then `Ok` after a program is put there, `Missing` for one deleted at the moment of the start, and `Failed` for a file that is no program; and `HelioRunnerTests.A_cut_store_file_reaches_no_store` copies the real helio beside a `helio.store` without its line end, whose path is a real store, and finds `Failed` with the reason of helio. Cheaper substitute: an exception dialog.
 - [x] Keep the last 200 calls (arguments without bodies, exit, time taken, reason) in a ring for diagnosis, written to `console.log` beside the settings file (`%LOCALAPPDATA%\Heliograph\console.log`) at most 1 MiB, rotated once. Done when: `HelioRunnerTests.Calls_are_logged_and_bounded` makes calls with a body that end well, refused, missing and out of time, and finds one line for each with its words, state, exit, time and reason and no word of the body, a line break in a subject written as `\n`, and the last 200 of 250 in their order; `HelioRunnerTests.Two_consoles_write_one_log` has two processes write 3,000 lines each with a low limit, and finds every line whole, those of each process in their order, two files at most and neither over the limit; and `HelioRunnerTests.A_log_that_cannot_be_written_changes_nothing` holds the file, and puts a folder in its place, and finds the result of a call unchanged, the line in the ring, the write over within a second, and lines again after the release. Cheaper substitute: unbounded logging.
 - [x] Write each `SettingsNote` that is not `fine` (§5) in the same log, with its state, path and reason, from the start, from `LiveSettings.Stored` and from `App.Left` at the end (§6). Done when: `HelioRunnerTests.Settings_notes_are_logged` finds one line for a damaged file, one for a save that failed, exactly one for a damaged file that was held at the start and read by a save that works, and none for a save that worked; and `ThemeTests.A_lost_setting_stands_in_the_log` starts the real `App` with a damaged file, ends it with the file held, and finds the lines of the start, the save and the end in the log beside the settings, and the tests of §6 hold with the new event. Cheaper substitute: a setting that is lost without a trace.
-- [ ] Commit: `console: one bounded runner for every helio call`
+- [x] Commit: `console: one bounded runner for every helio call`
 
 **Test checkpoint:** `bosun run -- python3 tools/console_build.py --test` exits 0 with `HelioRunnerTests`, and `Timeout_kills_tree` fails when `entireProcessTree` is false.
+
+> **Verified:** 2026-12-25 | §7 | 965e8dccfaa7981d7d756edd60e98b52e3458d9a
+> **Review:** `docs/reviews/d02-t01-s7.json`
 
 ## 8. Readers of real helio JSON
 
@@ -349,9 +352,12 @@ The console's models are read from what helio really prints, proven against outp
 - [x] Refuse a reply that is not what the reader knows, with the place in it. Done when: `HelioReaderTests.What_is_missing_is_named` takes each required field out of each captured reply in turn and finds it in the reason with the place of its record, and `HelioReaderTests.What_is_wrong_is_refused` covers null, another kind of value, a field twice, a null in a list, an unknown kind, state, urgency and change, an empty reply, a cut one and one that is a list; the same fault in two records names the right one; no reason holds the text of a message; a field nobody knows changes nothing. Cheaper substitute: defaults such as 0 unread for what is missing.
 - [x] Say of a newer helio `helio <v> is newer than this console` in the reason and refuse a version that is no version. Done when: `HelioReaderTests.Newer_helio_is_reported` passes for a newer first, second and third number, `0.0.10` against `0.0.9` among them, with exactly that reason, an older one is read, `1.2`, `1.2.x` and an empty one are refused, and `tests/test_console_capture.py` finds the known version equal to that of `app.json`. Cheaper substitute: none.
 - [x] Read a store that the real `helio.exe` made in the test. Done when: `HelioReaderTests.Reads_the_real_helio` sends a job through `HelioRunner`, with quotes, a backslash, lines and letters beyond ASCII in its subject and text, and finds its id, subject, text, sender and addressee in the log and in the change of that identity, and one open job at the addressee's lane, so a change of helio's replies fails here and not in the owner's window. Cheaper substitute: the captured files alone, which grow old.
-- [ ] Commit: `console: models read from real helio output`
+- [x] Commit: `console: models read from real helio output`
 
 **Test checkpoint:** `python3 -m unittest tests.test_console_capture` and `python3 tools/console_build.py --test --filter HelioReaderTests` exit 0 with nothing skipped, and `Reads_captured_log` fails when `seen_by` is read from the wrong key.
+
+> **Verified:** 2026-12-25 | §8 | 0673800a528a09363672594875f8f1c643aecbf4
+> **Review:** `docs/reviews/d02-t01-s8.json`
 
 ## 9. Fixture data source with a fixed clock
 
