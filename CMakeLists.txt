@@ -25,8 +25,10 @@ target_compile_definitions(racer PRIVATE HELIO_TEST_HOOKS ${VERSION_DEFINITIONS}
 target_compile_definitions(jsonread_check PRIVATE ${VERSION_DEFINITIONS})
 
 # helio with faults planted in the file calls of the SDK, for WindowsStorage in tests/test_helio.py. It never ships:
-# ImpossibleFileTest marks it, and the SDK refuses a program of app.json that carries the mark.
+# ImpossibleFileTest marks it, and the SDK refuses a build folder that holds a marked program, so it has a folder of its
+# own beside that one.
 add_executable(storage_faults tests/storage_faults.c src/plat_windows.c ${CORE})
+set_target_properties(storage_faults PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}-tests")
 target_compile_definitions(storage_faults PRIVATE ${VERSION_DEFINITIONS})
 target_compile_options(storage_faults PRIVATE -std=c23 -ffunction-sections -fdata-sections -nostdlib -fno-builtin)
 target_link_options(storage_faults PRIVATE -nostdlib -Wl,--gc-sections -Wl,-u,impossible_start -Wl,-e,impossible_start -Wl,--subsystem,console)

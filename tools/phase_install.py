@@ -1509,20 +1509,22 @@ def run_phase_install(
     pre_win_mtime = build_win_bin.stat().st_mtime_ns
 
     with tempfile.TemporaryDirectory(prefix="helio-phase-snap-") as snap_tmp:
-        snap_root = Path(snap_tmp)
-        (snap_root / "linux").mkdir()
+        snap_root = Path(snap_tmp) / "linux"
+        (snap_root / "linux").mkdir(parents=True)
         snap_wsl = snap_root / "linux" / "helio"
         snap_win = snap_root / "helio.exe"
         shutil.copy2(build_wsl_bin, snap_wsl)
         shutil.copy2(build_win_bin, snap_win)
         os.chmod(snap_wsl, 0o555)
         os.chmod(snap_win, 0o555)
-        # Also copy companion test binaries (`racer.exe`, `linux/racer`, `jsonread_check.exe`, `linux/jsonread_check`, `storage_faults.exe`)
+        # Also copy companion test binaries (`racer.exe`, `linux/racer`, `jsonread_check.exe`, `linux/jsonread_check`, and
+        # `storage_faults.exe` in the folder beside the build, where CMakeLists.txt puts it)
         # if present so Windows test discovery executes cleanly against the isolated snapshot dir.
-        for rel_extra in (Path("racer.exe"), Path("linux") / "racer", Path("jsonread_check.exe"), Path("linux") / "jsonread_check", Path("storage_faults.exe")):
+        for rel_extra in (Path("racer.exe"), Path("linux") / "racer", Path("jsonread_check.exe"), Path("linux") / "jsonread_check", Path("..") / "linux-tests" / "storage_faults.exe"):
             src_extra = repo / "build" / "linux" / rel_extra
             if src_extra.is_file():
                 dst_extra = snap_root / rel_extra
+                dst_extra.parent.mkdir(exist_ok=True)
                 shutil.copy2(src_extra, dst_extra)
                 os.chmod(dst_extra, 0o555)
         if install_mod.sha256_file(snap_wsl) != pre_wsl_sha or install_mod.sha256_file(snap_win) != pre_win_sha:

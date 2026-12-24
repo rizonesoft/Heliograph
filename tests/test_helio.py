@@ -9119,10 +9119,19 @@ class NoWindowsHeader(unittest.TestCase):
         self.assertEqual([str(p.relative_to(root)) for p in sources if header.search(p.read_text(encoding="utf-8"))], [])
 
 
+class NothingMarkedShips(unittest.TestCase):
+    """The program with the planted faults is built beside the folder that ships and never in it (D01 T02 §24)."""
+    def test_the_build_folder_holds_no_program_with_test_hooks(self):
+        programs = [p for p in BUILD.rglob("*.exe") if "CMakeFiles" not in p.parts]
+        self.assertIn(BUILD / "helio.exe", programs)
+        self.assertEqual([str(p.relative_to(BUILD)) for p in programs if b".imtest" in p.read_bytes()[:4096]], [])
+        self.assertIn(b".imtest", WindowsStorage.FAULTS.read_bytes()[:4096])
+
+
 @unittest.skipUnless(ON_WINDOWS, "the file calls of Impossible SDK: Windows")
 class WindowsStorage(Base):
     """Every write, flush and rename of one message fails once, in the SDK's own calls below src/plat_windows.c."""
-    FAULTS = BUILD / "storage_faults.exe"
+    FAULTS = BUILD.with_name(BUILD.name + "-tests") / "storage_faults.exe"
     # What a failure at each call of "ask" leaves, in the order of its calls: the session's record, the message, what is
     # flushed once it is there, and the records beside it. "none": exit 3 and no message; "stands": exit 3 and the whole
     # message; "sent": exit 0 with the failure said; "sent unsaid": the flushes of a folder after the last record.
