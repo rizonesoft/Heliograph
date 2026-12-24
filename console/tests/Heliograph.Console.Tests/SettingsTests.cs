@@ -76,6 +76,18 @@ public sealed class SettingsTests : IDisposable
         Assert.Equal(["console.json"], Files());
     }
 
+    /// <summary>A file on the disk of which a test can spoil or break a step.</summary>
+    private sealed class Spied(string path, Func<byte[], byte[]>? written = null, Action? flushed = null) : FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None)
+    {
+        public override void Write(byte[] array, int offset, int count) => base.Write(written?.Invoke(array[offset..(offset + count)]) ?? array, offset, count);
+
+        public override void Flush(bool flushToDisk)
+        {
+            base.Flush(flushToDisk);
+            if (flushToDisk) { flushed?.Invoke(); }
+        }
+    }
+
     [Fact]
     public void Save_reads_back()
     {
@@ -86,17 +98,8 @@ public sealed class SettingsTests : IDisposable
         Same(new ConsoleSettings(), new SettingsStore(File_).Load().Settings);
 
         var old = File.ReadAllBytes(File_);
-        var spoils = FileSteps.Real with
-        {
-            Write = (path, content) =>
-            {
-                byte[] other = [.. content];
-                other[5] ^= 1;
-                FileSteps.Real.Write(path, other);
-            },
-        };
-        var saved = Store(spoils).Save(Full);
-        Assert.Equal((false, SettingsState.Failed), (saved.Done, saved.Note.State));
+        var spoiled = Store(FileSteps.Real with { Create = path => new Spied(path, content => { content[5] ^= 1; return content; }) }).Save(Full);
+        Assert.Equal((false, SettingsState.Failed), (spoiled.Done, spoiled.Note.State));
         Assert.Equal(old, File.ReadAllBytes(File_));
         Assert.Equal(["console.json"], Files());
         FileStream? held = null;
@@ -114,35 +117,75 @@ public sealed class SettingsTests : IDisposable
             Assert.NotEmpty(late.Note.Reason!);
         }
         held!.Dispose();
-        var large = Store().Save(Full with { SelectedLane = new string('x', 1 << 20) });
-        Assert.Equal((false, SettingsState.Failed), (large.Done, large.Note.State));
         Same(Full, new SettingsStore(File_).Load().Settings);
+    }
+
+    /// <summary>What the next load would call damaged, or read as something else, is not saved.</summary>
+    [Fact]
+    public void What_cannot_be_loaded_is_not_saved()
+    {
+        var store = Store();
+        Assert.True(store.Save(Full).Done);
+        var old = File.ReadAllBytes(File_);
+        ConsoleSettings[] wrong =
+        [
+            Full with { WindowPlacement = new(0, 0, 0, 800, false) },
+            Full with { WindowPlacement = new(double.NaN, 0, 10, 10, false) },
+            Full with { WindowPlacement = new(0, double.NegativeInfinity, 10, 10, false) },
+            Full with { WatchedFolders = [new(FolderHost.Windows, null, "x")] },
+            Full with { WatchedFolders = [new(FolderHost.Wsl, null, "/home/u")] },
+            Full with { Theme = (ThemeChoice)7 },
+            Full with { SelectedLane = "\ud800" },
+            Full with { SelectedLane = new string('x', 1 << 20) },
+        ];
+        foreach (var settings in wrong)
+        {
+            var saved = store.Save(settings);
+            Assert.Equal((false, SettingsState.Failed), (saved.Done, saved.Note.State));
+            Assert.NotEmpty(saved.Note.Reason!);
+            Assert.Equal(old, File.ReadAllBytes(File_));
+        }
+        Assert.True(store.Save(Full).Done);
     }
 
     [Fact]
     public void Interrupted_save_keeps_old_file()
     {
-        Assert.True(Store().Save(Full).Done);
-        var old = File.ReadAllBytes(File_);
         var full = new IOException("There is not enough space on the disk.");
-        FileSteps[] broken =
+        var (broken, flushed) = (false, 0);
+        void Break() { if (broken) { throw full; } }
+        FileSteps[] all =
         [
-            FileSteps.Real with { Write = (_, _) => throw full },  // the file cannot be made
-            FileSteps.Real with { Write = (path, content) => { FileSteps.Real.Write(path, content[..10]); throw full; } },
-            FileSteps.Real with { Write = (path, content) => { FileSteps.Real.Write(path, content); throw full; } },  // the flush
-            FileSteps.Real with { Read = path => path == File_ ? FileSteps.Real.Read(path) : throw full },
-            FileSteps.Real with { Move = (_, _) => throw new UnauthorizedAccessException("There is not enough space on the disk.") },
+            FileSteps.Real with { Create = path => { Break(); return FileSteps.Real.Create(path); } },
+            FileSteps.Real with { Create = path => new Spied(path, content => { Break(); return content; }) },
+            FileSteps.Real with { Create = path => new Spied(path, flushed: () => { flushed++; Break(); }) },
+            FileSteps.Real with { Read = path => { if (path != File_) { Break(); } return FileSteps.Real.Read(path); } },
+            FileSteps.Real with { Move = (from, to) => { Break(); FileSteps.Real.Move(from, to); } },
         ];
-        foreach (var steps in broken)
+        foreach (var steps in all)
         {
-            var saved = Store(steps).Save(new ConsoleSettings());
+            broken = false;
+            var store = Store(steps);
+            Assert.True(store.Save(Full).Done);
+            var old = File.ReadAllBytes(File_);
+            broken = true;
+            var saved = store.Save(new ConsoleSettings());
             Assert.Equal((false, new SettingsNote(SettingsState.Failed, File_, full.Message)), (saved.Done, saved.Note));
             Assert.Equal(old, File.ReadAllBytes(File_));
             Assert.Equal(["console.json"], Files());
+            broken = false;
+            Assert.True(store.Save(new ConsoleSettings()).Done);  // the same store, once there is space again
+            Same(new ConsoleSettings(), new SettingsStore(File_).Load().Settings);
         }
-        File.WriteAllText(File_ + ".0123.tmp", "of a console that was ended in the middle");
-        string[] others = ["console.log", "console.json.bak", "helio.store", "other.json.0123.tmp"];
-        foreach (var other in others) { File.WriteAllText(Path.Combine(Path.GetDirectoryName(File_)!, other), other); }
+        Assert.Equal(3, flushed);  // each save goes to the disk, not only to Windows
+    }
+
+    [Fact]
+    public void Only_our_left_files_go()
+    {
+        Assert.True(Store().Save(Full).Done);
+        string[] others = ["console.log", "console.json.bak", "console.json.backup.tmp", "console.json.0123.tmp", "helio.store", $"other.json.{Guid.NewGuid():N}.tmp"];
+        foreach (var name in others.Append($"console.json.{Guid.NewGuid():N}.tmp")) { File.WriteAllText(Path.Combine(Path.GetDirectoryName(File_)!, name), name); }
         Assert.True(Store().Save(new ConsoleSettings()).Done);
         Assert.Equal(others.Append("console.json").Order(StringComparer.Ordinal), Files());
     }
@@ -150,16 +193,22 @@ public sealed class SettingsTests : IDisposable
     [Fact]
     public async Task Two_at_once()
     {
-        var both = await Task.WhenAll(new[] { "one", "two" }.Select(lane => Task.Run(() =>
+        ConsoleSettings Of(string lane, int at) => Full with { SelectedLane = $"{lane}/{at}", WatchNewFolders = lane == "one", WatchedFolders = [new(FolderHost.Wsl, lane, $"/home/{lane}/{at}")], WindowPlacement = new(at, at, 100 + at, 100, lane == "one") };
+        using var together = new Barrier(2);
+        var both = await Task.WhenAll(new[] { "one", "two" }.Select(lane => Task.Factory.StartNew(() =>
         {
             var store = Store();
-            return Enumerable.Range(0, 50).Select(at => store.Save(Full with { SelectedLane = $"{lane}/{at}" })).ToList();
-        })));
+            return Enumerable.Range(0, 50).Select(at =>
+            {
+                together.SignalAndWait(TimeSpan.FromSeconds(30));  // each pair of saves begins at the same moment
+                return store.Save(Of(lane, at));
+            }).ToList();
+        }, TaskCreationOptions.LongRunning)));
         Assert.All(both.SelectMany(one => one), saved => Assert.True(saved.Done, saved.Note.ToString()));
         Assert.Equal(["console.json"], Files());
         var last = new SettingsStore(File_).Load();
         Assert.Equal(SettingsState.Fine, last.Note.State);
-        Assert.Contains(last.Settings.SelectedLane, new[] { "one/49", "two/49" });
+        Same(Of(last.Settings.SelectedLane!.Split('/')[0], 49), last.Settings);
     }
 
     [Fact]
@@ -193,6 +242,10 @@ public sealed class SettingsTests : IDisposable
         { "version 0", """{"schema_version": 0}""" },
         { "a key twice", """{"schema_version": 1, "theme": "dark", "theme": "light"}""" },
         { "a theme nobody knows", """{"schema_version": 1, "theme": "sepia"}""" },
+        { "nothing for a theme", """{"schema_version": 1, "theme": null}""" },
+        { "nothing for a flag", """{"schema_version": 1, "watch_new_folders": null}""" },
+        { "a version with a fraction", """{"schema_version": 1.5}""" },
+        { "a server without a share", """{"schema_version": 1, "watched_folders": [{"host": "windows", "path": "\\\\server"}]}""" },
         { "a number for a theme", """{"schema_version": 1, "theme": 1}""" },
         { "no list of folders", """{"schema_version": 1, "watched_folders": {}}""" },
         { "a folder without a path", """{"schema_version": 1, "watched_folders": [{"host": "windows"}]}""" },
@@ -288,13 +341,13 @@ public sealed class SettingsTests : IDisposable
         const string Later = """{"a":[1,2.50,"ü",null,true]}""";
         Put("\uFEFF" + $$$"""
             {"later": {{{Later}}}, "schema_version": 1, "theme": "light",
-             "watched_folders": [{"host": "windows", "path": "D:\\gone", "later": 1}, {"host": "windows", "path": "D:\\kept", "later": {{{Later}}}}],
+             "watched_folders": [{"host": "windows", "path": "D:\\twice", "of": "the first"}, {"host": "windows", "path": "D:\\twice", "of": "the second"}, {"host": "windows", "path": "D:\\gone", "later": 1}, {"host": "windows", "path": "D:\\kept", "later": {{{Later}}}}],
              "window_placement": {"left": 1, "top": 2, "width": 3, "height": 4, "maximized": false, "later": {{{Later}}}}}
             """);  // with the mark that Notepad can write
         var store = new SettingsStore(File_);
         var loaded = store.Load();
         Assert.Equal((SettingsState.Fine, ThemeChoice.Light), (loaded.Note.State, loaded.Settings.Theme));
-        var changed = loaded.Settings with { Theme = ThemeChoice.Dark, WatchedFolders = [new(FolderHost.Windows, null, @"D:\new"), loaded.Settings.WatchedFolders![1]], WindowPlacement = new(5, 6, 7, 8, true) };
+        var changed = loaded.Settings with { Theme = ThemeChoice.Dark, WatchedFolders = [new(FolderHost.Windows, null, @"D:\new"), loaded.Settings.WatchedFolders![3], .. loaded.Settings.WatchedFolders.Take(2)], WindowPlacement = new(5, 6, 7, 8, true) };
         Assert.True(store.Save(changed).Done);
         Same(changed, new SettingsStore(File_).Load().Settings);
         var root = JsonNode.Parse(File.ReadAllText(File_))!;
@@ -303,6 +356,18 @@ public sealed class SettingsTests : IDisposable
             Assert.Equal(Later, place["later"]!.ToJsonString(new() { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }));
         }
         Assert.Null(root["watched_folders"]![0]!["later"]);
+        Assert.Equal(["the first", "the second"], root["watched_folders"]!.AsArray().Skip(2).Select(one => one!["of"]!.GetValue<string>()));
+    }
+
+    [Fact]
+    public void Many_folders_are_saved_in_time()
+    {
+        var many = Full with { WatchedFolders = [.. Enumerable.Range(0, 9000).Select(at => new WatchedFolder(FolderHost.Windows, null, $@"D:\{at}"))] };
+        var store = Store();
+        Assert.True(store.Save(many).Done);
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        Assert.True(store.Save(many with { Theme = ThemeChoice.Light }).Done);
+        Assert.InRange(clock.Elapsed.TotalSeconds, 0, 1.5);  // another console waits 2 s for its turn
     }
 
     [Fact]
@@ -310,6 +375,8 @@ public sealed class SettingsTests : IDisposable
     {
         var before = Store();
         Assert.True(before.Save(Full).Done);
+        Put("""{"schema_version": 99999999999999999999}""");
+        Assert.Equal(SettingsState.Newer, new SettingsStore(File_).Load().Note.State);
         var newer = Put("""{"schema_version": 2, "theme": ["of a later form"]}""");
         var after = new SettingsStore(File_);
         var loaded = after.Start(() => new("Ubuntu", "/home/u"));

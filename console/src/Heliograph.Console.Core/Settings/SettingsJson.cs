@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 
 namespace Heliograph.Console.Core.Settings;
 
@@ -9,9 +10,9 @@ namespace Heliograph.Console.Core.Settings;
 internal sealed class DamagedException(string reason) : Exception(reason);
 
 /// <summary>Settings as the text of <c>console.json</c> and back.</summary>
-internal static class SettingsJson
+internal static partial class SettingsJson
 {
-    public const int Version = 1;
+    public const string Version = "1";
 
     /// <summary>The most bytes of a file; a console writes some hundreds.</summary>
     public const int Most = 1 << 20;
@@ -36,36 +37,64 @@ internal static class SettingsJson
         }
     }
 
-    public static int VersionOf(JsonObject root) =>
-        root["schema_version"] is JsonValue value && value.TryGetValue(out int version) && version >= 1 ? version : throw new DamagedException("schema_version is no whole number from 1");
+    /// <summary>The version as it is written, since a newer one can be a number of any size.</summary>
+    public static string VersionOf(JsonObject root) =>
+        root["schema_version"] is { } value && value.ToJsonString() is var version && WholeNumber().IsMatch(version) ? version : throw new DamagedException("schema_version is no whole number from 1");
 
     public static ConsoleSettings Read(JsonObject root)
     {
         var none = new ConsoleSettings();
         return new ConsoleSettings
         {
-            Theme = root["theme"] is { } theme ? Name<ThemeChoice>(theme, "theme") : none.Theme,
+            Theme = root.TryGetPropertyValue("theme", out var theme) ? Name<ThemeChoice>(theme, "theme") : none.Theme,
             WatchedFolders = root["watched_folders"] switch
             {
                 null => null,
                 JsonArray folders => [.. folders.Select(Folder)],
                 _ => throw new DamagedException("watched_folders is no list"),
             },
-            WatchNewFolders = root["watch_new_folders"] is { } watch ? Yes(watch, "watch_new_folders") : none.WatchNewFolders,
+            WatchNewFolders = root.TryGetPropertyValue("watch_new_folders", out var watch) ? Yes(watch, "watch_new_folders") : none.WatchNewFolders,
             SelectedLane = root["selected_lane"] is { } lane ? Text(lane, "selected_lane") : null,
             WindowPlacement = root["window_placement"] is { } placement ? Placement(placement) : null,
         };
     }
 
-    /// <summary>Puts the settings into the object of the file, which keeps the keys that this version does not know.</summary>
+    /// <summary>
+    /// Puts the settings into the object of the file, which keeps the keys that this version does not know. What comes out
+    /// is read again here, so nothing is ever saved that the next load would call damaged or would read as something else.
+    /// </summary>
     public static byte[] Write(ConsoleSettings settings, JsonObject root)
     {
-        root["schema_version"] = Version;
+        byte[] content;
+        try
+        {
+            Put(settings, root);
+            content = new UTF8Encoding(false).GetBytes(root.ToJsonString(Written) + "\n");
+        }
+        catch (Exception error) when (error is ArgumentException or InvalidOperationException)
+        {
+            throw new DamagedException(error.Message);
+        }
+        if (content.Length > Most) { throw new DamagedException($"they are larger than {Most} bytes"); }
+        var file = Parse(content);
+        var again = Read(file);
+        if (VersionOf(file) != Version || again with { WatchedFolders = null } != settings with { WatchedFolders = null } || !(again.WatchedFolders ?? []).SequenceEqual(settings.WatchedFolders ?? []))
+        {
+            throw new DamagedException("they would be read as something else");
+        }
+        return content;
+    }
+
+    private static void Put(ConsoleSettings settings, JsonObject root)
+    {
+        root["schema_version"] = JsonNode.Parse(Version);
         root["theme"] = settings.Theme.ToString().ToLowerInvariant();
-        var before = (root["watched_folders"] as JsonArray ?? []).Select((node, at) => (Folder: Folder(node, at), Node: node!)).ToList();
+        // One folder can stand there twice, each with keys of its own, so each entry is used once.
+        var before = (root["watched_folders"] as JsonArray ?? []).Select((node, at) => (Folder: Folder(node, at), Node: node!))
+            .GroupBy(one => one.Folder, one => one.Node).ToDictionary(one => one.Key, one => new Queue<JsonNode>(one));
         root["watched_folders"] = settings.WatchedFolders is null ? null : new JsonArray([.. settings.WatchedFolders.Select(one =>
         {
-            var folder = before.FirstOrDefault(old => old.Folder == one).Node?.DeepClone() as JsonObject ?? [];
+            var folder = before.TryGetValue(one, out var old) && old.TryDequeue(out var node) ? node.DeepClone().AsObject() : [];
             folder["host"] = one.Host.ToString().ToLowerInvariant();
             folder["distribution"] = one.Distribution;
             folder["path"] = one.Path;
@@ -84,7 +113,6 @@ internal static class SettingsJson
             placement["maximized"] = at.Maximized;
         }
         else { root["window_placement"] = null; }
-        return new UTF8Encoding(false).GetBytes(root.ToJsonString(Written) + "\n");
     }
 
     private static WatchedFolder Folder(JsonNode? node, int at)
@@ -94,11 +122,17 @@ internal static class SettingsJson
         var host = Name<FolderHost>(folder["host"], $"{name}.host");
         var path = Text(folder["path"], $"{name}.path");
         var distribution = folder["distribution"] is { } one ? Text(one, $"{name}.distribution") : null;
-        var absolute = host == FolderHost.Wsl ? path.StartsWith('/') : path.StartsWith(@"\\", StringComparison.Ordinal) || (path.Length > 2 && char.IsAsciiLetter(path[0]) && path[1] == ':' && path[2] is '\\' or '/');
+        var absolute = host == FolderHost.Wsl ? path.StartsWith('/') : DriveOrShare().IsMatch(path);
         if (!absolute) { throw new DamagedException($"{name}.path is not absolute"); }
         if (host == FolderHost.Wsl != !string.IsNullOrEmpty(distribution)) { throw new DamagedException($"{name}.distribution does not go with its host"); }
         return new WatchedFolder(host, distribution, path);
     }
+
+    [GeneratedRegex(@"^[1-9][0-9]*\z")]
+    private static partial Regex WholeNumber();
+
+    [GeneratedRegex(@"^([A-Za-z]:[\\/]|\\\\[^\\/]+\\[^\\/]+)")]
+    private static partial Regex DriveOrShare();
 
     private static WindowPlacement Placement(JsonNode node)
     {

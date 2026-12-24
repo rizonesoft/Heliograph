@@ -34,15 +34,10 @@ public sealed record Loaded(ConsoleSettings Settings, SettingsNote Note);
 public sealed record Saved(bool Done, SettingsNote Note);
 
 /// <summary>The steps on the disk, so that a test can break one of them.</summary>
-internal sealed record FileSteps(Action<string, byte[]> Write, Func<string, byte[]> Read, Action<string, string> Move)
+internal sealed record FileSteps(Func<string, FileStream> Create, Func<string, byte[]> Read, Action<string, string> Move)
 {
     public static readonly FileSteps Real = new(
-        (path, content) =>
-        {
-            using var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-            file.Write(content);
-            file.Flush(flushToDisk: true);
-        },
+        path => new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None),
         path =>
         {
             using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
@@ -105,7 +100,7 @@ public sealed class SettingsStore
         var note = Held(() =>
         {
             var (_, root, found) = Look();  // it can have changed since the load
-            return root is null ? (false, found) : Write(SettingsJson.Write(settings, root)) is { } failed ? (false, failed) : (true, found);
+            return root is null ? (false, found) : Write(settings, root) is { } failed ? (false, failed) : (true, found);
         }, out bool done);
         return new Saved(done, note);
     }
@@ -117,7 +112,7 @@ public sealed class SettingsStore
         {
             var root = SettingsJson.Parse(_steps.Read(_path));
             var version = SettingsJson.VersionOf(root);
-            return version > SettingsJson.Version
+            return version != SettingsJson.Version
                 ? (null, null, Note(SettingsState.Newer, $"schema_version is {version}, and this console knows {SettingsJson.Version}"))
                 : (SettingsJson.Read(root), root, Fine);
         }
@@ -143,14 +138,20 @@ public sealed class SettingsStore
         }
     }
 
-    private SettingsNote? Write(byte[] content)
+    private SettingsNote? Write(ConsoleSettings settings, JsonObject root)
     {
-        if (content.Length > SettingsJson.Most) { return Note(SettingsState.Failed, $"the settings are larger than {SettingsJson.Most} bytes"); }
+        byte[] content;
+        try { content = SettingsJson.Write(settings, root); }
+        catch (DamagedException error) { return Note(SettingsState.Failed, $"the settings cannot be saved: {error.Message}"); }
         var (temporary, moved) = ($"{_path}.{Guid.NewGuid():N}.tmp", false);
         try
         {
-            foreach (var left in Directory.EnumerateFiles(Path.GetDirectoryName(_path)!, Path.GetFileName(_path) + ".*.tmp")) { File.Delete(left); }
-            _steps.Write(temporary, content);
+            foreach (var left in Directory.EnumerateFiles(Path.GetDirectoryName(_path)!, Path.GetFileName(_path) + ".*.tmp").Where(IsOurs)) { File.Delete(left); }
+            using (var file = _steps.Create(temporary))
+            {
+                file.Write(content, 0, content.Length);
+                file.Flush(flushToDisk: true);
+            }
             if (!_steps.Read(temporary).AsSpan().SequenceEqual(content)) { return Note(SettingsState.Failed, "the new file does not hold what was written"); }
             _steps.Move(temporary, _path);
             moved = true;
@@ -166,6 +167,9 @@ public sealed class SettingsStore
             catch (Exception error) when (OfTheDisk(error)) { }  // the next save removes it
         }
     }
+
+    /// <summary>Whether this is a temporary file that a store made: <c>console.json.</c>, 32 digits of a GUID, <c>.tmp</c>.</summary>
+    private bool IsOurs(string file) => Path.GetFileName(file)[(Path.GetFileName(_path).Length + 1)..^4] is { Length: 32 } name && Guid.TryParseExact(name, "N", out _);
 
     /// <summary>Does the work while no other console does any.</summary>
     private SettingsNote Held<T>(Func<(T, SettingsNote)> work, out T? result)
