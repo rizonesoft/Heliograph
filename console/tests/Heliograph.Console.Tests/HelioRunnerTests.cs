@@ -235,6 +235,8 @@ public sealed class HelioRunnerTests : IDisposable
         stop.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call);
         await Ends(processes);
+        Assert.Matches("""Z helio Cancelled exit none \d+ ms "hang" ".*" "--json"$""", Assert.Single(_log.Last));
+        Assert.Equal(_log.Last, Lines(LogFile));
         var started = 0;
         var runner = new HelioRunner(Fake, _log) { Start = start => { started++; return Process.Start(start); } };
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => runner.Run(new("version"), stop.Token));
@@ -386,6 +388,25 @@ public sealed class HelioRunnerTests : IDisposable
 
         for (var at = 0; at < 250; at++) { _log.Call([$"{at}"], new(HelioState.Ok, "", null, 0), TimeSpan.Zero); }
         Assert.Equal(Enumerable.Range(50, 200).Select(at => $"\"{at}\""), _log.Last.Select(line => line.Split(' ')[^1]));
+    }
+
+    [Fact]
+    public async Task What_was_pasted_does_not_fill_the_log()
+    {
+        const int limit = 30_000;
+        var log = new HelioLog(LogFile, limit);
+        var refused = await new HelioRunner(Fake, log, TimeSpan.FromSeconds(30)).Run(new("tell", "p/a") { Text = new string('a', 40_000) }, Stop);  // more than Windows starts a program with
+        Assert.Equal(HelioState.Failed, refused.State);
+        Assert.StartsWith($"{Fake.Program} did not start: ", refused.Reason, StringComparison.Ordinal);
+        log.Call([.. Enumerable.Repeat(new string('\u00e9', 100_000), 3)], new(HelioState.Refused, "", new string('\u00e9', 100_000), 2), TimeSpan.Zero);
+        log.Settings("start", new(SettingsState.Damaged, new string('\u00e9', 100_000), "why"));
+        var files = Directory.GetFiles(_folder, "console.log*").Order().ToList();
+        Assert.All(files, file => Assert.InRange(new FileInfo(file).Length, 1, limit));
+        var lines = files.OrderDescending().SelectMany(Lines).ToList();
+        Assert.Equal(3, lines.Count);
+        Assert.Matches("""Z helio Failed exit none \d+ ms "tell" "p/a" "--json" "--" "a{3900,4000} because ".* did not start: """, lines[0]);
+        Assert.Matches("""Z helio Refused exit 2 0 ms "(\\u00E9)+.* because "(\\u00E9){1000}"$""", lines[1]);
+        Assert.Matches("""Z settings at the start Damaged "(\\u00E9){4000}" because "why"$""", lines[2]);
     }
 
     [Fact]

@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
+using System.Reflection;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text.Json;
@@ -29,9 +30,17 @@ public sealed class ThemeTests : IDisposable
     /// The real App without its start. WPF asks for OnStartup when an Application is made, not when it is run, and that of
     /// App opens the owner's console: their settings, their Windows and a window on their screen.
     /// </summary>
-    private sealed class Quiet : App
+    internal sealed class Quiet : App
     {
         protected override void OnStartup(StartupEventArgs e) { }
+
+        /// <summary>The start that a person makes with these words after the name of the program. WPF reads them from the process.</summary>
+        public void Start(string[] words)
+        {
+            var asked = (StartupEventArgs)Activator.CreateInstance(typeof(StartupEventArgs), nonPublic: true)!;
+            typeof(StartupEventArgs).GetField("_args", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(asked, words);
+            base.OnStartup(asked);
+        }
 
         /// <summary>What WPF calls when the console ends. The process has one Application, so a test cannot end it.</summary>
         public void Leave() => OnExit(null!);

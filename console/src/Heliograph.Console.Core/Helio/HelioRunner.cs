@@ -34,9 +34,17 @@ public sealed class HelioRunner(HelioInstall install, HelioLog log, TimeSpan? li
     public Task<HelioResult> Run(HelioCall call, CancellationToken stop = default) => Task.Run(async () =>
     {
         var (took, arguments) = (Stopwatch.StartNew(), call.Arguments());
-        var result = await Run(arguments, call.Body, stop).ConfigureAwait(false);
-        log.Call(arguments, result, took.Elapsed);
-        return result;
+        try
+        {
+            var result = await Run(arguments, call.Body, stop).ConfigureAwait(false);
+            log.Call(arguments, result, took.Elapsed);
+            return result;
+        }
+        catch (OperationCanceledException)
+        {
+            log.Cancelled(arguments, took.Elapsed);
+            throw;
+        }
     }, stop);
 
     private async Task<HelioResult> Run(List<string> arguments, string? body, CancellationToken stop)

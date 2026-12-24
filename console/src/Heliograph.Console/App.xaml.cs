@@ -15,6 +15,12 @@ public partial class App : Application
     private WindowsAppMode? _windows;
     private ThemeService? _theme;
 
+    /// <summary>The settings file of this start. A test gives its own.</summary>
+    internal string Place { get; set; } = SettingsStore.Default;
+
+    /// <summary>Puts the window on the screen. A test never does.</summary>
+    internal Action<Window> Show { get; set; } = window => window.Show();
+
     /// <summary>The settings that every part of the console changes.</summary>
     internal LiveSettings? Settings { get; private set; }
 
@@ -68,7 +74,7 @@ public partial class App : Application
     {
         base.OnStartup(e);
         _windows = new WindowsAppMode();
-        Begin(SettingsStore.Default, _windows, () => new MainWindow(), e.Args).Show();
+        Show(Begin(Place, _windows, () => new MainWindow(), e.Args));
     }
 
     protected override void OnExit(ExitEventArgs e)

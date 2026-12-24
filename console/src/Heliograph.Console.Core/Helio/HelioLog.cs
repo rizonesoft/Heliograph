@@ -14,7 +14,7 @@ namespace Heliograph.Console.Core.Helio;
 public sealed class HelioLog(string path, int most = 1 << 20)
 {
     private const int Kept = 200;
-    private const int MostOfReason = 1000;
+    private const int MostOfReason = 1000, MostOfWords = 4000;  // so that no line is near the limit of the file, whatever a person pasted
     private static readonly TimeSpan Patience = TimeSpan.FromMilliseconds(50);
 
     private readonly Lock _ring = new(), _file = new();
@@ -25,8 +25,15 @@ public sealed class HelioLog(string path, int most = 1 << 20)
 
     public void Call(IEnumerable<string> arguments, HelioResult result, TimeSpan took)
     {
-        var exit = result.Exit?.ToString(CultureInfo.InvariantCulture) ?? "none";
-        var line = Line(string.Create(CultureInfo.InvariantCulture, $"helio {result.State} exit {exit} {took.TotalMilliseconds:F0} ms {string.Join(' ', arguments.Select(Quoted))}"), result.Reason);
+        Call($"{result.State} exit {result.Exit?.ToString(CultureInfo.InvariantCulture) ?? "none"}", arguments, took, result.Reason);
+    }
+
+    /// <summary>A call that the console gave up. What helio had done by then is not known.</summary>
+    public void Cancelled(IEnumerable<string> arguments, TimeSpan took) => Call("Cancelled exit none", arguments, took, null);
+
+    private void Call(string ending, IEnumerable<string> arguments, TimeSpan took, string? reason)
+    {
+        var line = Line(string.Create(CultureInfo.InvariantCulture, $"helio {ending} {took.TotalMilliseconds:F0} ms {Cut(string.Join(' ', arguments.Select(Quoted)))}"), reason);
         lock (_ring)
         {
             _last.Enqueue(line);
@@ -43,10 +50,12 @@ public sealed class HelioLog(string path, int most = 1 << 20)
     }
 
     private static string Line(string what, string? reason) =>
-        $"{DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture)} {what}{(reason is null ? "" : $" because {Quoted(reason.Length > MostOfReason ? reason[..MostOfReason] : reason)}")}";
+        $"{DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture)} {what}{(reason is null ? "" : $" because {Quoted(Cut(reason, MostOfReason))}")}";
+
+    private static string Cut(string text, int most = MostOfWords) => text.Length > most ? text[..most] : text;
 
     // As JSON, so that a line stays one line whatever a subject or a path holds.
-    private static string Quoted(string word) => JsonSerializer.Serialize(word);
+    private static string Quoted(string word) => JsonSerializer.Serialize(Cut(word));
 
     private void Write(string line)
     {

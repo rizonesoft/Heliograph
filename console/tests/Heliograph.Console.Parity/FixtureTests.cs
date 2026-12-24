@@ -21,8 +21,13 @@ public sealed class FixtureTests
         var folder = Directory.CreateTempSubdirectory("helio console demo ").FullName;
         try
         {
-            var application = ThemeTests.Bare();
-            var window = application.Begin(Path.Combine(folder, "console.json"), new ThemeTests.FixedMode(), () => new MainWindow(), arguments);  // never shown
+            Assert.False(File.Exists(Path.Combine(AppContext.BaseDirectory, "helio.exe")));
+            var application = (ThemeTests.Quiet)ThemeTests.Bare();
+            var shown = new List<Window>();
+            (application.Place, application.Show) = (Path.Combine(folder, "console.json"), shown.Add);
+            application.Start(arguments);
+            var window = Assert.Single(shown);
+            Assert.Same(application.MainWindow, window);
             Assert.Equal(demo ? "Heliograph (Sample data)" : "Heliograph", window.Title);
             Assert.Equal(demo, application.Runner is null);
             if (demo)
@@ -36,8 +41,8 @@ public sealed class FixtureTests
                 Assert.Same(TimeProvider.System, application.Clock);
             }
             window.Close();
-            application.Theme!.Dispose();
-            Assert.Null(application.Settings!.Settle());
+            application.Leave();
+            Assert.Null(application.Left);
         }
         finally
         {

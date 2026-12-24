@@ -283,7 +283,7 @@ public sealed class HelioReaderTests
             var message = Assert.Single(Good(HelioReader.Log(await Say(new("log", "--all")))));
             Assert.Equal((id, subject, body, "demo/api", "demo/web", JobState.Open), (message.Id, message.Subject, message.Body, message.From, message.To, message.Job?.State));
             var post = Assert.IsType<Posted>(Assert.Single(Good(HelioReader.Feed(await Say(new("feed")))).Changes, one => one.Identity == $"post:{id}").Detail).Post;
-            Assert.Equal((id, subject, body), (post.Id, post.Subject, post.Body));
+            Assert.Equal((id, subject, body, "demo/api", "demo/web"), (post.Id, post.Subject, post.Body, post.From, post.To));
             var lanes = Good(HelioReader.Lanes(await Say(new("lanes"))));
             Assert.Equal((1, 1), Assert.Single(lanes, one => one.Lane == "demo/web") is var web ? (web.Open, web.Unread) : default);
             Assert.Equal(["s1"], lanes.Single(one => one.Lane == "demo/api").Sessions.Select(one => one.Session));
