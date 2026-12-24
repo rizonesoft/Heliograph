@@ -178,7 +178,7 @@ class ConsoleBuild(Case):
         self.assertIn(icon[offset:offset + size], exe)
         library = (program / "Heliograph.Console.dll").read_bytes()
         self.assertIn("shell/mainwindow.baml".encode("utf-16-le"), library)  # the window's page
-        self.assertIn("Shell/MainWindow.xaml".encode("utf-16-le"), library)  # App.xaml, which has no page while it holds no resources, opens it
+        self.assertNotIn("Shell/MainWindow.xaml".encode("utf-16-le"), library)  # App.xaml opens no window: App.OnStartup does, after the theme
         needs = {f["name"]: f["version"] for f in json.loads((program / "Heliograph.Console.runtimeconfig.json").read_text())["runtimeOptions"]["frameworks"]}
         self.assertTrue(needs["Microsoft.WindowsDesktop.App"].startswith("11.0"), needs)
 
