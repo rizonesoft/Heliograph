@@ -14518,7 +14518,7 @@ exec {shlex.quote(str(PROGRAM))} "$@"
         for area, mark, what in rows:
             shipped = console if area in self.OF_THE_CONSOLE else core
             if area in self.OF_THE_CONSOLE:
-                self.assertEqual(re.findall(r"\]\(([^)]*)\)", what), ["docs/specs/2026-11-30-heliograph-console-design.md"])
+                self.assertEqual(re.findall(r"(?<!!)\[[^][]+\]\(([^)]*)\)", what), ["docs/specs/2026-11-30-heliograph-console-design.md"])
                 self.assertTrue((ROOT / "docs/specs/2026-11-30-heliograph-console-design.md").is_file())
             done = all(shipped[n] for n in self.STATUS_SECTIONS[area])
             self.assertEqual(mark, "\u2705" if done else "\U0001F4CB", area)
@@ -14687,7 +14687,9 @@ exec {shlex.quote(str(PROGRAM))} "$@"
         """D01 T02 \u00a713: every name of the note is in a real reply, and its word on writing is what each command does."""
         note = [line for line in self.design().splitlines() if line.startswith("**Console feeds, added 2026-12-24:**")]
         self.assertEqual(len(note), 1)
-        said = {command: word == "writes" for command, word in re.findall(r"`(helio [^`]*)` \((reads only|writes)\)", note[0])}
+        marks = re.findall(r"`(helio [^`]*)` \((reads only|writes)(?:, (refuses|takes) a lane)?\)", note[0])
+        said = {command: word == "writes" for command, word, _ in marks}
+        lane = {command: word for command, _, word in marks if word}
         folder = self.store.parent / (self.store.name + "_console")  # beside the store, so that no helio.conf is found from it
         self.addCleanup(shutil.rmtree, folder, True)
         old = folder / "old"
@@ -14720,9 +14722,11 @@ exec {shlex.quote(str(PROGRAM))} "$@"
                             "wiring: <n>": re.search(rb"^wiring: \d+$", (old / "helio.conf").read_bytes(), re.M)}.items():
             self.assertTrue(there, name)
             self.assertIn(f"`{name}`", note[0])
-        for words in (["lanes"], ["feed"]):
-            self.assertEqual(self.helio(*words, "--json", me="os/apps", cwd=folder).returncode, 2)
-        self.assertNotIn("seen_by", json.loads(self.helio("log", "--all", "--json", me="os/apps", cwd=folder).stdout)["messages"][0])
+        with_lane = {c: self.helio(*calls[c], "--json", me="os/apps", cwd=folder) for c in ("helio lanes", "helio log --all", "helio feed")}
+        self.assertEqual(lane, {c: {0: "takes", 2: "refuses"}[r.returncode] for c, r in with_lane.items()})
+        own = json.loads(with_lane["helio log --all"].stdout)["messages"][0]
+        self.assertEqual([name for name in ("seen_by", "unread_targets", "steps") if name in own], [])
+        self.assertIn("leaves these out when it is given a lane", note[0])
 
     def test_no_dashes_in_the_docs(self):
         for text in (self.readme(), self.design()):
