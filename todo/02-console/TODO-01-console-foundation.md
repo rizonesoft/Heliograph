@@ -42,7 +42,7 @@ title: "TODO-01 -- Console foundation"
 | 2 | §2 | Console tests run from WSL | §1 | [x] |
 | 3 | §3 | Console build and tests in CI | §2 | [ ] |
 | 4 | §4 | Theme dictionaries generated from the tokens | §2 | [x] |
-| 5 | §5 | Settings file with atomic write and read-back | §2 | [ ] |
+| 5 | §5 | Settings file with atomic write and read-back | §2 | [x] |
 | 6 | §6 | Theme service for Light, Dark and System | §4, §5 | [ ] |
 | 7 | §7 | Helio runner with limits and exit mapping | §2 | [ ] |
 | 8 | §8 | Readers of real helio JSON | §7, D01 T02 §4, D01 T02 §5, D01 T02 §6 | [ ] |
@@ -223,9 +223,12 @@ The console's own state (theme, watched folders, watch flag, selected lane, wind
 - [x] Save under the lock: a uniquely named temporary file beside it (`console.json.<guid>.tmp`), flushed to the disk, read back and compared, then `File.Move(tmp, path, overwrite: true)`, which both creates the file on first save and replaces it after, then read once more. Done when: from an empty settings folder `SettingsTests.First_save_creates` and `SettingsTests.Save_reads_back` (every value of the model; a writer that spoils one byte is `failed` with the old file whole; a file that is changed or held after the move is `unproven`) pass; `SettingsTests.Interrupted_save_keeps_old_file` breaks the making of the temporary file, the write, the flush, the read-back and the move, and each time finds the old file whole, no temporary file, the note `failed`, and a save after it that works; a temporary file that a crash left goes at the next save, and other files in the folder stay; `SettingsTests.Two_at_once` saves 50 times from each of two stores on two threads and finds one whole file of one of them, no temporary file, and no save failed; `SettingsTests.A_held_lock_is_busy` gets `busy` after 2 s and before 4 s, and after a busy load finds a save refused until a load has worked; `SettingsTests.No_folder_no_settings` finds `unreadable` where the folder cannot be made. Cheaper substitute: `File.Replace`, which fails when the file does not exist yet, or `File.WriteAllText` on the real file.
 - [x] Load a damaged file as defaults after moving it to `console.json.damaged`, with the note `damaged`. Done when: `SettingsTests.Damaged_file_is_kept_aside` passes for an empty file, cut JSON, a list, no version, a version that is a text, a theme nobody knows, a folder without a path, a WSL folder without a distribution, a placement with a text for its width, and bytes that are no UTF-8, a relative path, a bad folder among good ones, a width without end, and a file of 1 MiB and one byte, each found again byte for byte in the file beside it, and a save after it works; a second damaged file replaces the first. `SettingsTests.A_damaged_file_that_cannot_be_put_aside_stays` holds `console.json.damaged` open and finds the bytes in place, the reason returned, the save refused, and all of it right after the hold ends; `SettingsTests.Another_console_is_not_moved_away` lets a second store load and save between the reading and the moving of the first, and finds the settings of the second whole. Cheaper substitute: throwing on start, which locks the owner out.
 - [x] Keep what is not ours: unknown keys of version 1, a newer file and one that cannot be read. Done when: `SettingsTests.Unknown_keys_are_kept` finds them with their values and types after another setting was saved, at the top, in a folder and in the placement, `SettingsTests.Newer_file_is_not_overwritten` finds the bytes unchanged after a load and a save, also when the newer file came after the load, and `SettingsTests.Unreadable_file_is_left_alone` finds a held file unchanged, in its place, and the save refused. Cheaper substitute: writing over a newer console's settings.
-- [ ] Commit: `console: settings with atomic save and read-back`
+- [x] Commit: `console: settings with atomic save and read-back`
 
 **Test checkpoint:** `bosun run -- python3 tools/console_build.py --test --filter SettingsTests` exits 0, and `Save_reads_back` fails when the read-back is removed and the writer corrupts the file.
+
+> **Verified:** 2026-12-24 | §5 | 11e65cd65c81be1cb7ce22faf5a4f969cd87cb77
+> **Review:** `docs/reviews/d02-t01-s5.json`
 
 ## 6. Theme service for Light, Dark and System
 

@@ -1,0 +1,98 @@
+{
+  "ref": "D02 T01 \u00a75",
+  "title": "Settings file with atomic write and read-back",
+  "implementation_sha": "11e65cd65c81be1cb7ce22faf5a4f969cd87cb77",
+  "date": "2026-12-24",
+  "reviews": [
+    {
+      "round": 1,
+      "report": "docs/reviews/02-console/D02-T01-s5.md",
+      "verdict": "fixed",
+      "writer_model": "claude-opus-5-6"
+    }
+  ],
+  "checks": [
+    "bosun run -- python3 tools/console_build.py --test --filter SettingsTests -> 42 passed, 0 failed, 0 skipped, exit 0",
+    "bosun run -- python3 tools/console_build.py --test -> 52 passed, 0 failed, 0 skipped, exit 0",
+    "bosun run -- python3 -m unittest tests.test_console_build -> 28 tests in two parts, OK"
+  ],
+  "completion": {
+    "report": "docs/reviews/02-console/D02-T01-s5.md",
+    "verdict": "completed",
+    "candidate": "bceca1e62d70e99439f436328971b8571fb3e068",
+    "reviewer": "astra",
+    "model": "gpt-6.3-astra",
+    "filed": [],
+    "writer_model": "claude-opus-5-6"
+  },
+  "rounds_spent": 1,
+  "round_cap": 33,
+  "plan": {
+    "report": "docs/reviews/02-console/D02-T01-s5.md",
+    "candidate": "2352623e2f6ef2953ddb057d0a655b3cb9ece0b6",
+    "reviewer": "astra",
+    "model": "gpt-6.3-astra",
+    "effort": "medium",
+    "lenses": [
+      "plan"
+    ],
+    "writer_model": "claude-opus-5-6"
+  },
+  "schedule_sha": "2352623e2f6ef2953ddb057d0a655b3cb9ece0b6",
+  "schedule": {
+    "policy": "three-pass",
+    "pass_cap": 33,
+    "blocking": [
+      "P1",
+      "P2"
+    ],
+    "finding_classes": true,
+    "recurrence_cap": 3,
+    "replan_cap": 2,
+    "threat_model": true,
+    "plan": {
+      "effort": "medium",
+      "lenses": [
+        "plan"
+      ]
+    },
+    "rounds": [
+      {
+        "effort": "medium",
+        "lenses": [
+          "adversarial",
+          "integration",
+          "source-defect",
+          "consistency",
+          "quality",
+          "optimization",
+          "design"
+        ]
+      }
+    ],
+    "completion": {
+      "effort": "low",
+      "lenses": [
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "reconciliation": {
+      "effort": "low",
+      "lenses": [
+        "adversarial",
+        "integration",
+        "plan-delivery",
+        "record"
+      ]
+    },
+    "lenses": {
+      "thread-safety": "Which state is reached from two threads (UI, worker, callback, timer) without one lock or atomic owning it, and which lock order, wait, cancellation or teardown can deadlock or run after its owner is gone?",
+      "memory-safety": "Which pointer, reference, view, handle or iterator can outlive what it refers to, and which size, index or cast is trusted unchecked?"
+    }
+  },
+  "passes_spent": 3,
+  "pass_cap": 33,
+  "writer_model": "claude-opus-5-6",
+  "reconciliations": []
+}
