@@ -407,6 +407,8 @@ CLAIM_KEYS = ("session", "tmux_session", "pid", "agent", "started")
 # A missing server socket (`error connecting to ... (No such file or directory)`) means no server, so no session; a
 # socket that cannot be reached for another reason (permission) stays unknown.
 TMUX_ABSENT = ("can't find session", "no server running", "session not found", "(no such file or directory)")
+# What a client hears whose server went away under it, before it answered.
+TMUX_EXITED = "server exited"
 
 
 class LaunchError(RuntimeError):
@@ -495,10 +497,21 @@ def tmux_command(*args: str) -> list[str]:
     return ["tmux", "-L", TMUX_SOCKET, *args]
 
 
+def ask_tmux(*args: str) -> subprocess.CompletedProcess:
+    """Run one tmux command on the runs' own server. A server ends with its last session, and a client that reaches it
+    in that moment hears `server exited unexpectedly`: no answer, so the command is run again, a few times, and the
+    next one hears that no server runs, or the new server. One that never answers keeps those words, an unknown."""
+    for wait in (0.05, 0.1, 0.2, 0.4, None):
+        done = subprocess.run(tmux_command(*args), capture_output=True, text=True, timeout=30,
+                              creationflags=windowless())
+        if wait is None or done.returncode <= 0 or TMUX_EXITED not in (done.stderr or "").lower():
+            return done
+        time.sleep(wait)
+
+
 def _has_session(name: str) -> bool | None:
     try:
-        done = subprocess.run(tmux_command("has-session", "-t", f"={name}"), capture_output=True, text=True,
-                              timeout=30, creationflags=windowless())
+        done = ask_tmux("has-session", "-t", f"={name}")
     except (OSError, subprocess.SubprocessError):
         return None
     if done.returncode == 0:

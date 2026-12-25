@@ -755,13 +755,13 @@ $brand = if ($Check) { $Icon } else { (Resolve-Path -LiteralPath $Icon).Provider
 # the Windows command line between PowerShell and wsl.exe strips them.
 function Get-StartCommand([string]$agent) {
   "python3 scripts/unattended-run.py start --agent $agent; python3 scripts/unattended-run.py attach || " +
-    "{ echo 'The run did not start: the reason is above. Press Enter to close.'; read -r _; }"
+    "{ echo 'The run did not start: the reason is above. Press Enter to close. It closes by itself in 10 minutes.'; read -r -t 600 _ || true; }"
 }
 $watchCommand = "python3 scripts/unattended-run.py attach || " +
-  "{ echo 'There is no run to watch: the reason is above. Press Enter to close.'; read -r _; }"
+  "{ echo 'There is no run to watch: the reason is above. Press Enter to close. It closes by itself in 10 minutes.'; read -r -t 600 _ || true; }"
 $stopCommand = "read -r -p 'Stop the unattended run? Type y and press Enter: ' answer; " +
   'case $answer in y) python3 scripts/unattended-run.py stop;; *) echo ''Not stopped.'';; esac; ' +
-  "echo 'Press Enter to close.'; read -r _"
+  "echo 'Press Enter to close. It closes by itself in 10 minutes.'; read -r -t 600 _ || true"
 function New-Planned([string]$kind, [string]$label, [string]$command, [string]$what) {
   $badge = Join-Path $IconDir "campaign-$kind-$key.ico"
   [pscustomobject]@{ Agent = $kind; Label = $label; Badge = $badge; BadgeTemp = "$badge.$PID.tmp.ico"
@@ -781,8 +781,8 @@ function Get-LinkArguments($p) {
   $words = @('-d', $Distro, '--cd', $linux, '--exec', 'bash', '-lc', $p.Command)
   $code = "& $(PSQuote $Wsl) $(($words | ForEach-Object { PSQuote $_ }) -join ' '); if (`$LASTEXITCODE -ne 0) { " +
     "Write-Host ('WSL could not $($p.What) (exit ' + `$LASTEXITCODE + '): the reason is above. ' + " +
-    "'Press Enter to close.'); " +
-    "[void][Console]::ReadLine() }"
+    "'Press Enter to close. It closes by itself in 10 minutes.'); " +
+    "[void][Threading.Tasks.Task]::Run([Func[string]][Console]::In.ReadLine).Wait(600000); exit 0 }"
   "-NoLogo -NoProfile -Command $(Quote $code)"
 }
 

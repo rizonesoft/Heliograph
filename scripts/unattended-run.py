@@ -187,8 +187,7 @@ lib = _load("unattended_lib", HERE / "lib" / "unattended.py")
 
 def tmux(*args: str, check: bool = False) -> subprocess.CompletedProcess:
     try:
-        done = subprocess.run(lib.tmux_command(*args), capture_output=True, text=True, timeout=30,
-                              creationflags=lib.windowless())
+        done = lib.ask_tmux(*args)
     except (OSError, subprocess.SubprocessError) as exc:
         if check:
             raise RunError(f"tmux {args[0]} could not run: {exc}") from None
@@ -343,7 +342,12 @@ def run_preflight(root: Path, resume_session: str | None, profile: dict, out) ->
                             creationflags=lib.windowless())
     deadline = time.monotonic() + limit
     spoken = locale.getpreferredencoding(False)  # the preflight's own output encoding
-    pending, overran = b"", False
+    pending, overran, spoke = b"", False, []
+
+    def say(line: str) -> None:
+        spoke.append(line)
+        print(line, file=out, flush=True)
+
     try:
         with proc.stdout as pipe:
             while True:
@@ -360,9 +364,9 @@ def run_preflight(root: Path, resume_session: str | None, profile: dict, out) ->
                     break
                 *lines, pending = (pending + chunk).split(b"\n")
                 for line in lines:
-                    print(line.decode(spoken, "replace").rstrip(), file=out, flush=True)
+                    say(line.decode(spoken, "replace").rstrip())
             if pending:
-                print(pending.decode(spoken, "replace").rstrip(), file=out, flush=True)
+                say(pending.decode(spoken, "replace").rstrip())
         if not overran:
             try:
                 proc.wait(timeout=max(0, deadline - time.monotonic()))
@@ -379,9 +383,12 @@ def run_preflight(root: Path, resume_session: str | None, profile: dict, out) ->
     if hung:  # it arrived as the preflight ended: the operator who closed the window starts nothing
         raise SystemExit(129)
     if overran:
-        print(f"FAIL preflight: ran past {limit}s; it and its checks were ended", file=out, flush=True)
-        return 1
-    return proc.returncode
+        say(f"FAIL preflight: ran past {limit}s; it and its checks were ended")
+    code = 1 if overran else proc.returncode
+    if code:
+        keep_start_failure(root, "; ".join([line for line in spoke if line.startswith("FAIL")] or spoke[-1:]
+                                           or ["the preflight failed without a word"]))
+    return code
 
 
 def _end_preflight(proc: subprocess.Popen, tag: str) -> None:
@@ -924,11 +931,14 @@ PULL_SECONDS = 180
 
 
 def catch_up(root: Path, out) -> bool:
-    """A start another machine sent works on what was pushed there: bring this checkout up to it, and say whether that
-    moved it. Only this project's own checkout, on the profile's branch, with no run marked in it; anything else is
-    left for the preflight to refuse. Under the launch lock, so the tree never moves under another start."""
+    """Every start works on what was pushed: bring this checkout up to it, and say whether that moved it. Only this
+    project's own checkout, on the profile's branch, with no run marked in it; anything else is left for the preflight
+    to refuse. Under the launch lock, so the tree never moves under another start.
+
+    A start of this machine's own (`_catch_up_here`) also leaves alone a tree with unsaved work, and a server that does
+    not answer never stops it."""
     if not os.environ.get(REMOTE):
-        return False
+        return False if os.environ.get(KITS_CHECKED) else _catch_up_here(root, out)
     branch = lib.load_profile(root)["branch"]
 
     def git(*args: str) -> str:
@@ -952,6 +962,51 @@ def catch_up(root: Path, out) -> bool:
     if moved:
         print("start: this checkout was brought up to what was pushed", file=out, flush=True)
     return moved
+
+
+def _catch_up_here(root: Path, out) -> bool:
+    """2026-12-24: one commit of a scheduled check stood on GitHub, and a start from the desktop said so only after 16
+    minutes of kit tests. So it is brought in before them, and where it cannot be, the start is refused at once."""
+    def git(*args: str) -> str | None:
+        try:
+            done = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, timeout=PULL_SECONDS,
+                                  stdin=subprocess.DEVNULL, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+                                  creationflags=lib.windowless())
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return done.stdout.strip() if done.returncode == 0 else None
+
+    def ours() -> str | None:
+        """The commit this checkout stands at, or None when it may not be moved."""
+        if (root / MARKER).exists() or git("rev-parse", "--show-toplevel") != str(root) \
+                or git("rev-parse", "--abbrev-ref", "HEAD") != lib.load_profile(root)["branch"] \
+                or not git("rev-parse", "--abbrev-ref", "@{u}") \
+                or git("status", "--porcelain", "--untracked-files=all") != "":
+            return None
+        return git("rev-parse", "HEAD")
+
+    with lib.launch_lock(root):
+        before = ours()
+        if before is None:
+            return False
+        if git("fetch", "--quiet") is None:
+            print("start: GitHub did not answer, so this start works on what is here", file=out, flush=True)
+            return False
+        behind, ahead = git("rev-list", "--count", "HEAD..@{u}"), git("rev-list", "--count", "@{u}..HEAD")
+        if behind in (None, "0"):
+            return False
+        if ahead != "0":
+            raise RunError(f"{behind} commit(s) stand on {git('rev-parse', '--abbrev-ref', '@{u}')} and {ahead} only "
+                           "here: bring them together first (git pull --rebase); nothing was started")
+        pushed = git("rev-parse", "@{u}")
+        if ours() != before:  # the lock holds other starts back, not somebody who works here during the fetch
+            raise RunError("this checkout was changed while GitHub was read; nothing was started")
+        # Without the flag git overwrites, unsaid, a file it ignores here and a pushed commit now holds.
+        if git("merge", "--ff-only", "--no-overwrite-ignore", "--quiet", pushed or "@{u}") is None:
+            raise RunError(f"{behind} pushed commit(s) could not be brought in (git merge --ff-only "
+                           "--no-overwrite-ignore @{u} says why); nothing was started")
+    print(f"start: {behind} pushed commit(s) brought in", file=out, flush=True)
+    return True
 
 
 def update_kits(root: Path, out) -> bool:
@@ -2848,20 +2903,46 @@ RUNNER_LABEL = {"claude": "Claude", "codex": "Codex", "agy": "Gemini"}
 DESKTOP_MARK = "X-Conclave-Project"
 
 
+# A window whose run failed waits for Enter so that the reason can be read, and closes by itself after 10 minutes, so
+# that nobody finds a desk full of dead windows. The wait ends well either way: Windows Terminal keeps the tab of a
+# command that failed. A refused start's reason stays in START_FAILED.
+CLOSES = "Press Enter to close. It closes by itself in 10 minutes."
+WAIT = "read -r -t 600 _ || true"
+START_FAILED = "build/unattended-start-failed.txt"
+
+
+def keep_start_failure(root: Path, why: str) -> None:
+    """The reason a start was refused, where it can be read after its window closed. A folder that cannot be written
+    (a drive gone, a full disk) leaves the printed reason alone."""
+    try:
+        (root / START_FAILED).parent.mkdir(exist_ok=True)
+        lib.write_atomic(root / START_FAILED, f"{time.strftime('%Y-%m-%d %H:%M:%S')} {why}\n")
+    except OSError:
+        pass
+
+
+def forget_start_failure(root: Path) -> None:
+    """A new start: the reason of an older refusal goes. One that cannot be removed never holds the start up."""
+    try:
+        (root / START_FAILED).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def start_command(agent: str) -> str:
     """The shell command every launcher of the run runs in the project (the Linux entry here, the Windows shortcut
     through wsl.exe): start the run on `agent`, then attach to it with keyboard and mouse (a run already going is
     just attached, its start refused); when there is no run to attach to, say so and wait for Enter."""
     return (f"python3 scripts/unattended-run.py start --agent {agent}; "
             "python3 scripts/unattended-run.py attach || "
-            "{ echo 'The run did not start: the reason is above. Press Enter to close.'; read -r _; }")
+            f"{{ echo 'The run did not start: the reason is above. {CLOSES}'; {WAIT}; }}")
 
 
 def watch_command() -> str:
     """The shell command the Windows "Watch run" shortcut runs in the project: attach with keyboard and mouse (detach
     with Ctrl-b d, and the window closes); when there is no run to watch, say so and wait for Enter."""
     return ("python3 scripts/unattended-run.py attach || "
-            "{ echo 'There is no run to watch: the reason is above. Press Enter to close.'; read -r _; }")
+            f"{{ echo 'There is no run to watch: the reason is above. {CLOSES}'; {WAIT}; }}")
 
 
 def stop_command() -> str:
@@ -2870,7 +2951,7 @@ def stop_command() -> str:
     # No double quote: the Windows command line between PowerShell and wsl.exe strips them.
     return ("read -r -p 'Stop the unattended run? Type y and press Enter: ' answer; "
             "case $answer in y) python3 scripts/unattended-run.py stop;; *) echo 'Not stopped.';; esac; "
-            "echo 'Press Enter to close.'; read -r _")
+            f"echo '{CLOSES}'; {WAIT}")
 
 
 def desktop_entry(root: Path, profile: dict, agent: str) -> str:
@@ -2984,8 +3065,10 @@ def send(root: Path, host: str, folder: str, command: str, argv: list[str]) -> i
     code = subprocess.run(["ssh", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
                            *terminal, host, f"bash -lc {shlex.quote(script)}"], creationflags=lib.windowless()).returncode
     if code == 255:  # ssh's own failure, never the launcher's
-        print(f"unattended-run: {host} could not be reached, or the connection to it was lost; a run there goes on "
-              "without it", file=sys.stderr)
+        why = f"{host} could not be reached, or the connection to it was lost; a run there goes on without it"
+        print(f"unattended-run: {why}", file=sys.stderr)
+        if command == "start":
+            keep_start_failure(root, why)
     elif command == "status":
         print(f"host: {host} ({folder})\nshortcuts: {shortcut_state(root)}", flush=True)
     return code
@@ -3026,6 +3109,8 @@ def main(argv: list[str] | None = None) -> int:
         print("unattended-run: the run lives in tmux, on Linux and in WSL: run this in WSL", file=sys.stderr)
         return 1
     root = Path(args.root).resolve()
+    if args.command == "start":
+        forget_start_failure(root)
     try:
         if args.command in ("start", "status", "attach", "stop") and (away := run_host(root)):
             words = sys.argv[1:] if argv is None else list(argv)
@@ -3047,12 +3132,11 @@ def main(argv: list[str] | None = None) -> int:
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
         sys.stdout, sys.stderr = Unfailing(sys.stdout), Unfailing(sys.stderr)
         return stop(root)
-    except UsageError as exc:
+    except (UsageError, RunError, lib.ProfileError, lib.LaunchError) as exc:
         print(f"unattended-run: {exc}", file=sys.stderr)
-        return 2
-    except (RunError, lib.ProfileError, lib.LaunchError) as exc:
-        print(f"unattended-run: {exc}", file=sys.stderr)
-        return 1
+        if args.command == "start":
+            keep_start_failure(root, str(exc))
+        return 2 if isinstance(exc, UsageError) else 1
 
 
 if __name__ == "__main__":

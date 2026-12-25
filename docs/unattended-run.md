@@ -103,7 +103,7 @@ The heartbeat runs in its own tmux session beside the run. Every `tick_seconds` 
 - `the run's guard was not ended`: the run is stopped but its guard is not; run `stop` again.
 - `records it once the disk takes it`: `stop` could not write the end (a full or failing disk); the heartbeat stays and writes it when it can. Free the disk; nothing else is needed.
 - `Nothing has shipped for`: the stall notice. Read the run file, `git log` and the gate logs, then attach or stop the run.
-- `The run did not start: the reason is above. Press Enter to close.`: a shortcut's start failed; the reason is the lines above it.
+- `The run did not start: the reason is above. Press Enter to close. It closes by itself in 10 minutes.`: a shortcut's start failed; the reason is the lines above it, and stays in `build/unattended-start-failed.txt` until the next start.
 - `WSL could not`: then `start the run`, `watch the run` or `stop the run`, by shortcut. WSL itself failed before the run's command (the project's drive is gone, or the distro); fix WSL and try the shortcut again.
 - `stale:`, on `status`'s `shortcuts:` line: the Windows links it names were written before a kit update changed their commands, so a window may not take your keys. Run `pwsh scripts/unattended-shortcut.ps1 -Refresh` on Windows.
 - `none recorded`, on the same line: no Windows link of this project's has been written by this kit (or `-Remove` took them).

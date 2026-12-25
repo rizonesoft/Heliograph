@@ -370,11 +370,11 @@
     },
     "docs/unattended-prompt.md": {
       "kit": "unattended",
-      "sha256": "c26bba11e2b5e3acfb79ce36cd2ac93d3801fdcf1b4a0afe5062b53968fc32f1"
+      "sha256": "a52b522db6516e449dbfaf6c6ebdab2741140674e4615c86086f10e82d3fb316"
     },
     "docs/unattended-run.md": {
       "kit": "unattended",
-      "sha256": "720202106e25928483cdd6b38d7b724948c72915e9c4f90d7fd0d5058310eb24"
+      "sha256": "64722983a6259184cb2c81ba50ac01114fc2aa05a18047e2322b0230d6095e8b"
     },
     "scripts/campaign-icon.py": {
       "kit": "launchers",
@@ -422,7 +422,7 @@
     },
     "scripts/lib/unattended.py": {
       "kit": "unattended",
-      "sha256": "a24c5300ced093541cef2a545cae9ab1c9829f1fe5d54a3dbb83db90cae5f171"
+      "sha256": "9a75b3c9eaa12dd35dac5bb047f39824252383fd04d33848dea4bdb77c161f9f"
     },
     "scripts/merge_prs.py": {
       "kit": "todo",
@@ -506,7 +506,7 @@
     },
     "scripts/tests/test_run.py": {
       "kit": "unattended",
-      "sha256": "e44c87f74966d28f219851c37e190b6bf5c81d98acdccef372e39601662547aa"
+      "sha256": "b235a6b58091b6ba07cfe168a507091382842430131192b355f4f12c51f7c730"
     },
     "scripts/tests/test_run_kit_tests.py": {
       "kit": "todo",
@@ -522,7 +522,7 @@
     },
     "scripts/tests/test_unattended.py": {
       "kit": "unattended",
-      "sha256": "24b7c345488e7b5b7bbebc765e49d4cadae3749b753bb1cf8823c451f15b3ee4"
+      "sha256": "50c9fb33c3dd7191eed977e7e3c6ccb9d0d0cd809e1ed5183256baf0a8865a44"
     },
     "scripts/tests/test_writer_model.py": {
       "kit": "unattended",
@@ -542,11 +542,11 @@
     },
     "scripts/unattended-run.py": {
       "kit": "unattended",
-      "sha256": "197ac54896b7d5f393dec74466ea2185a7842d612e95fef31bf8396e2fe36043"
+      "sha256": "1759e2bf3ebf7313c385d9f231de8f5bf0e7cde777314a5241244600e78c0226"
     },
     "scripts/unattended-shortcut.ps1": {
       "kit": "unattended",
-      "sha256": "35c88e17f6d693e95071c1fb46915023a7feadf969561a2a5519631ec6859cb2"
+      "sha256": "47c855af06940e79911ea91d3b5647379f6f4d59bb864f134686f6498d821a53"
     },
     "scripts/verify-agent-tiers.mjs": {
       "kit": "base",
@@ -621,7 +621,7 @@
         "codex"
       ],
       "host": null,
-      "sdk_commit": "efcd76091c2bf1e1407573a91f3015bfd5ed6e95"
+      "sdk_commit": "14fa6c369325c6855d958faabcd482d717238f98"
     }
   },
   "schema_version": 1

@@ -3431,8 +3431,55 @@ class ControlCommandTest(unittest.TestCase):
         self.assertEqual(self.called(), [["start", "--agent", "claude"], ["attach"]])
         self.assertIn("The run did not start: the reason is above. Press Enter to close.", done.stdout)
         self.assertEqual(done.returncode, 0)
-        waited = self.bash(self.run.start_command("claude"), "", exit_code=1)
-        self.assertNotEqual(waited.returncode, 0, "the window closed without the Enter it asked for")
+
+    def test_the_window_of_a_failed_run_closes_by_itself(self):
+        # Derick, 2026-12-25: windows of failed runs stayed on the desktop until somebody pressed Enter in each.
+        for command in (self.run.start_command("claude"), self.run.watch_command(), self.run.stop_command()):
+            with self.subTest(command=command):
+                self.assertIn("read -r -t 600 _", command)
+                shell = subprocess.Popen(["bash", "-lc", command.replace("-t 600", "-t 1")], cwd=self.project,
+                                         stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                         creationflags=windowless(),
+                                         env={**os.environ, "STUB_REPORT": str(self.report), "STUB_EXIT": "1"})
+                self.addCleanup(shell.stdin.close)
+                self.addCleanup(lambda s=shell: s.poll() is None and s.kill())
+                if command == self.run.stop_command():
+                    shell.stdin.write(b"n\n")
+                    shell.stdin.flush()
+                # Nobody types and the terminal stays open: it ends, and well, or Windows Terminal keeps the tab.
+                self.assertEqual(shell.wait(timeout=30), 0)
+
+    def test_a_refused_start_leaves_its_reason_in_a_file_until_the_next_start(self):
+        kept = self.project / self.run.START_FAILED
+        with unittest.mock.patch.object(self.run, "run_host", return_value=None), \
+                unittest.mock.patch.object(self.run, "start", side_effect=self.run.RunError("no room")), \
+                unittest.mock.patch.object(sys, "stderr", __import__("io").StringIO()):
+            self.assertEqual(self.run.main(["--root", str(self.project), "start"]), 1)
+        self.assertRegex(kept.read_text(encoding="utf-8"), r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d no room\n$")
+        with unittest.mock.patch.object(self.run, "run_host", return_value=None), \
+                unittest.mock.patch.object(self.run, "start", return_value=0):
+            self.assertEqual(self.run.main(["--root", str(self.project), "start"]), 0)
+        self.assertFalse(kept.exists(), "a run that starts leaves the reason of an older refusal behind")
+
+    def test_a_reason_file_that_cannot_be_removed_does_not_stop_a_start(self):
+        (self.project / self.run.START_FAILED).mkdir(parents=True)
+        with unittest.mock.patch.object(self.run, "run_host", return_value=None), \
+                unittest.mock.patch.object(self.run, "start", return_value=0) as start:
+            self.assertEqual(self.run.main(["--root", str(self.project), "start"]), 0)
+        start.assert_called_once()
+
+    @unittest.skipUnless(os.name == "posix", "the run lives on Linux and in WSL")
+    def test_a_refused_preflight_leaves_its_fail_lines_in_the_file(self):
+        script = self.project / "refuses.py"
+        script.write_text("print('PASS git'); print('FAIL room: 2 GB free'); print('FAIL agent: too old'); raise SystemExit(1)")
+        real = subprocess.Popen  # window-exempt: a mock wrapper; the script under test passes its own flags
+        with unittest.mock.patch.object(self.run.subprocess, "Popen",
+                                        lambda args, **kw: real([sys.executable, str(script)], **kw)), \
+                unittest.mock.patch.object(self.run, "effective_conclave_have", return_value=""):
+            code = self.run.run_preflight(self.project, None, {"agent": "claude", "preflight": []}, __import__("io").StringIO())
+        self.assertEqual(code, 1)
+        self.assertIn(" FAIL room: 2 GB free; FAIL agent: too old\n",
+                      (self.project / self.run.START_FAILED).read_text(encoding="utf-8"))
 
     def test_watch_attaches_with_keyboard_and_mouse(self):
         done = self.bash(self.run.watch_command(), "")
@@ -3527,7 +3574,7 @@ class RunHostTest(unittest.TestCase):
         code, err, calls = self.sent("start", env={"CONCLAVE_AUTOMATION": "nightly"})
         self.assertEqual((code, calls), (2, []))
         self.assertIn("scheduled task nightly", err)
-        (self.root / "build").mkdir()
+        (self.root / "build").mkdir(exist_ok=True)  # the refusal above left its reason there
         (self.root / self.run_module.MARKER).write_text("{}", encoding="utf-8")
         code, err, calls = self.sent("start")
         self.assertEqual((code, calls), (2, []))
@@ -3561,8 +3608,6 @@ class RunHostTest(unittest.TestCase):
                 return run.catch_up(here.resolve(), io.StringIO())
 
         push()
-        self.assertFalse(caught_up({"CONCLAVE_UNATTENDED_REMOTE": ""}))  # a start of this machine's own
-        self.assertNotEqual(head(here), head(other))
         self.assertTrue(caught_up({"CONCLAVE_UNATTENDED_REMOTE": "1"}))
         self.assertEqual(head(here), head(other))
         self.assertFalse(caught_up({"CONCLAVE_UNATTENDED_REMOTE": "1"}))
@@ -3573,6 +3618,75 @@ class RunHostTest(unittest.TestCase):
         git(here, "checkout", "-q", "-b", "side")
         self.assertFalse(caught_up({"CONCLAVE_UNATTENDED_REMOTE": "1"}))
         self.assertNotEqual(head(here), head(other))
+
+    def test_a_start_of_this_machine_brings_in_what_was_pushed_before_the_kits(self):
+        """2026-12-24: Wallpapers tested its kits for 16 minutes, and only then said that it was one commit behind."""
+        run, base = self.run_module, Path(self.root.parent)
+        origin, here, other = base / "origin", base / "here", base / "other"
+        git(base, "init", "-q", "--bare", "-b", "main", str(origin))
+        for clone in (here, other):
+            git(base, "clone", "-q", str(origin), str(clone))
+            git(clone, "config", "user.name", "t")
+            git(clone, "config", "user.email", "t@example.com")
+            git(clone, "checkout", "-q", "-B", "main")
+            if clone == here:
+                (here / ".gitignore").write_text("build/\n", encoding="utf-8")  # as in every project: the launch lock is there
+                git(here, "add", ".gitignore")
+                git(here, "commit", "-q", "-m", "one")
+                git(here, "push", "-q", "-u", "origin", "main")
+        git(other, "pull", "-q", "origin", "main")
+        out = io.StringIO()
+
+        def push():
+            git(other, "commit", "-q", "--allow-empty", "-m", "more")
+            git(other, "push", "-q", "origin", "main")
+
+        def level():
+            return git(here, "rev-parse", "HEAD").stdout == git(other, "rev-parse", "HEAD").stdout
+
+        def caught_up(**env):
+            with unittest.mock.patch.dict(os.environ, {"CONCLAVE_UNATTENDED_REMOTE": "", run.KITS_CHECKED: "", **env}), \
+                    unittest.mock.patch.object(run.lib, "load_profile", return_value={"branch": "main"}):
+                return run.catch_up(here.resolve(), out)
+
+        self.assertFalse(caught_up())
+        push()
+        self.assertFalse(caught_up(**{run.KITS_CHECKED: "1"}))  # the kits were just tested on this tree
+        (here / "unsaved.txt").write_text("x", encoding="utf-8")
+        git(here, "config", "status.showUntrackedFiles", "no")
+        self.assertFalse(caught_up())  # somebody's work is never moved: the preflight names it
+        (here / "unsaved.txt").unlink()
+        (here / run.MARKER).parent.mkdir(exist_ok=True)
+        self.assertFalse(level())
+        self.assertTrue(caught_up())
+        self.assertTrue(level())
+        (here / "build" / "own.txt").write_text("mine", encoding="utf-8")  # ignored here, and now pushed by another
+        (other / "build").mkdir()
+        (other / "build" / "own.txt").write_text("theirs", encoding="utf-8")
+        git(other, "add", "-f", "build/own.txt")
+        push()
+        with self.assertRaisesRegex(run.RunError, "could not be brought in"):
+            caught_up()
+        self.assertEqual((here / "build" / "own.txt").read_text(encoding="utf-8"), "mine")
+        (here / "build" / "own.txt").unlink()
+        real = subprocess.run  # window-exempt: a mock wrapper; the script under test passes its own flags
+
+        def edited(args, *rest, **kept):
+            if "fetch" in args:
+                (here / "draft.txt").write_text("begun during the fetch", encoding="utf-8")
+            return real(args, *rest, **kept)
+
+        with unittest.mock.patch.object(run.subprocess, "run", side_effect=edited), \
+                self.assertRaisesRegex(run.RunError, "changed while GitHub was read"):
+            caught_up()
+        (here / "draft.txt").unlink()
+        self.assertFalse(level())
+        git(here, "commit", "-q", "--allow-empty", "-m", "mine")
+        with self.assertRaisesRegex(run.RunError, "1 commit.s. stand on origin/main and 1 only here"):
+            caught_up()
+        shutil.move(origin, base / "gone")
+        self.assertFalse(caught_up())
+        self.assertIn("GitHub did not answer", out.getvalue())
 
     def test_a_start_names_the_work_here_that_the_run_there_will_not_have(self):
         run, origin = self.run_module, self.root.parent / "origin"
@@ -3609,6 +3723,9 @@ class RunHostTest(unittest.TestCase):
         code, err, _ = self.sent("attach", code=255)
         self.assertEqual(code, 255)
         self.assertIn("me@server could not be reached", err)
+        self.assertEqual(self.sent("start", code=255)[0], 255)
+        kept = (self.root / self.run_module.START_FAILED).read_text(encoding="utf-8")
+        self.assertIn("me@server could not be reached", kept, "a start's window can say why")
 
 
 class DescribeTest(unittest.TestCase):
@@ -4355,6 +4472,14 @@ class StopCheckoutScope(unittest.TestCase):
                     run._launch(root_a, "demo-run", ["echo", "ok"], "sid-boot")
                 self.assertEqual(sessions_boot["demo-run"]["env"][run.ROOT_ENV], expected_b,
                                  "startup rollback must not kill replacement server's session $0")
+
+    def test_a_session_whose_server_exits_under_the_question_is_absent(self):
+        run = load_run_module()
+        replies = [subprocess.CompletedProcess(["tmux"], 1, "", said)
+                   for said in ("server exited unexpectedly\n", "no server running on /tmp/tmux-1000/default\n")]
+        with unittest.mock.patch.object(run.lib.time, "sleep"), \
+                unittest.mock.patch.object(run.lib.subprocess, "run", side_effect=replies):
+            self.assertEqual(run._inspect_session("demo-run"), ("absent", None, None))
 
     @unittest.skipUnless(shutil.which("tmux") is not None and sys.platform != "win32", "live tmux test requires POSIX tmux")
     def test_a_session_that_ends_while_it_is_inspected_is_absent(self):
