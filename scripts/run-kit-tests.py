@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -37,6 +38,8 @@ def cases(suite):
 def worker(path, selection, report):
     if os.name == "nt":
         windows_job()
+    # A project's test may import its own `scripts.x`: the project of the tests, which need not be this file's.
+    sys.path.append(str((path if path.is_dir() else path.parent).resolve().parents[1]))
     if selection == "total":
         data = unittest.TestLoader().discover(str(path)).countTestCases()
     else:
@@ -108,8 +111,13 @@ def run(args, folder):
                 serial += 1
                 report = folder / str(serial)
                 log = report.with_suffix(".log")
+                # Its own temporary folder, removed with it: tests that left theirs in /tmp filled a disk with 122 GB
+                # by 2026-12-24 (Impossible OS).
+                own = report.with_suffix(".d")
+                own.mkdir()
+                env = {**os.environ, "TMPDIR": str(own), "TEMP": str(own), "TMP": str(own)}
                 with log.open("wb") as output:
-                    proc = subprocess.Popen([sys.executable, "-u", __file__, "--worker", path, selection, report],
+                    proc = subprocess.Popen([sys.executable, "-u", __file__, "--worker", path, selection, report], env=env,
                                             stdout=output, stderr=subprocess.STDOUT, start_new_session=os.name != "nt",
                                             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0)
                 active[proc] = (path, selection, report, log, time.monotonic() + args.timeout)
@@ -119,6 +127,7 @@ def run(args, folder):
                     continue
                 stop(proc)
                 del active[proc]
+                shutil.rmtree(report.with_suffix(".d"), ignore_errors=True)
                 problem = None
                 if running or proc.returncode or not report.exists():
                     problem = "timeout" if running else f"worker crash (exit {proc.returncode})"
@@ -167,12 +176,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("files", nargs="*", type=Path)
     parser.add_argument("--jobs", type=int, default=min(8, 2 * (os.cpu_count() or 1)))
-    parser.add_argument("--timeout", type=float, default=300, help="seconds per process")
+    parser.add_argument("--timeout", type=float, default=900, help="seconds per process: a healthy file took 351 on a busy PC")
     args = parser.parse_args()
     if args.jobs < 1 or not 0 < args.timeout < float("inf"):
         parser.error("jobs and timeout must be positive and finite")
     start = time.monotonic()
-    with tempfile.TemporaryDirectory() as folder:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
         tests, failures, errors, skipped = run(args, Path(folder))
     print(f"{tests} tests run, {failures} failures, {errors} errors, {skipped} skipped, "
           f"{time.monotonic() - start:.2f} seconds")

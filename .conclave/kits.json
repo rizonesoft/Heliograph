@@ -50,7 +50,7 @@
     },
     ".agents/skills/process-plan/SKILL.md": {
       "kit": "todo",
-      "sha256": "0bf48ad6cf820b819efa088d6e8d80331f34bfe22f94f29b216a82d65ddabc09"
+      "sha256": "661c6b6e213e8097d43401e178c30adbec886c9f4ee2695178adeefc8b560128"
     },
     ".agents/skills/process-todo-file/SKILL.md": {
       "kit": "todo",
@@ -66,7 +66,7 @@
     },
     ".agents/skills/review-todo-section/SKILL.md": {
       "kit": "todo",
-      "sha256": "e0903ebf5494ad964c7e80e220dde14be89263dcd151726623f276f0bcf82e2d"
+      "sha256": "8ddd4b3aecf0a24a93576c5d27cd8ddd6e739ad2a8c4f1c5a74520f979bba721"
     },
     ".agents/skills/unattended-run/SKILL.md": {
       "kit": "unattended",
@@ -142,7 +142,7 @@
     },
     ".claude/skills/process-plan/SKILL.md": {
       "kit": "todo",
-      "sha256": "084f7abe4f28e3ca8452e7cfe1402e00a7a18ae53efdb2e4b3c8f4f569d05e09"
+      "sha256": "24da9abd023fa298a80683f58ea18f8683e482f67901932fb3184371570a2e6a"
     },
     ".claude/skills/process-todo-file/SKILL.md": {
       "kit": "todo",
@@ -158,7 +158,7 @@
     },
     ".claude/skills/review-todo-section/SKILL.md": {
       "kit": "todo",
-      "sha256": "f31bb48358271ccf348e4d9ad5816aa4547e90badc14e4623c3e181d5620b308"
+      "sha256": "b14fe19f209b4a12462c46bdf0bd5cccf5a1c10005662c70ab1c8c776df49e5b"
     },
     ".claude/skills/unattended-run/SKILL.md": {
       "kit": "unattended",
@@ -242,7 +242,7 @@
     },
     ".codex/skills/process-plan/SKILL.md": {
       "kit": "todo",
-      "sha256": "1aa701eba1f97225bc567c82abc3c0c52b896923e26fea23e64d9e32919d669a"
+      "sha256": "a75ec61179947f355bd26381731a24e6319c2ed5cbba60667208293c31acbaf4"
     },
     ".codex/skills/process-plan/agents/openai.yaml": {
       "kit": "todo",
@@ -274,7 +274,7 @@
     },
     ".codex/skills/review-todo-section/SKILL.md": {
       "kit": "todo",
-      "sha256": "da0f24003cc0fa62ec6e5f18caa3f3a8998613303ca75ad7ff2181172dba618d"
+      "sha256": "6e28e7438dfc190543882fd4e01f3a5f7c8d69c8ad04a261e9564ff4b0d5a7dc"
     },
     ".codex/skills/review-todo-section/agents/openai.yaml": {
       "kit": "todo",
@@ -418,7 +418,7 @@
     },
     "scripts/lib/todo_graph.py": {
       "kit": "todo",
-      "sha256": "5a01de004e3c2be1e4b2f7ea9f7a2519132f2d2e082e31ee5b8ee2f01f3786f9"
+      "sha256": "b24a2611b4a022f4c9407d3c320ef76c84c1e1c8da98ee8143e8cf2c9c5dfd95"
     },
     "scripts/lib/unattended.py": {
       "kit": "unattended",
@@ -438,7 +438,7 @@
     },
     "scripts/review-dispatch.py": {
       "kit": "reviewer",
-      "sha256": "ed1466fb347632a53ae98b3ebf79a60d420068c0fea7b3f4de83831a1aa1356c"
+      "sha256": "b12b25b2348407d5464c03d77f90cda30477ba3392488b2119c6bf4b34a1385e"
     },
     "scripts/review-prompt.py": {
       "kit": "reviewer",
@@ -454,7 +454,7 @@
     },
     "scripts/run-kit-tests.py": {
       "kit": "todo",
-      "sha256": "03b3939d8d7bec15dc9a9ffbb652b7af17ce2d337b129ef6831e731040fd6026"
+      "sha256": "c4f4a9addea1efce5c6e23b53b35d750058402db8978c1923f109e71aaa8a268"
     },
     "scripts/tests/test_agy_stall.py": {
       "kit": "unattended",
@@ -490,7 +490,7 @@
     },
     "scripts/tests/test_review_dispatch.py": {
       "kit": "reviewer",
-      "sha256": "f5fb24949ac7662dd4e89406d1b896b59b4ec40086b990fed08ff17241e40086"
+      "sha256": "7685b974593b6da4df5490067443579e159e5ef99b7df4cb54f85fce6e6264b2"
     },
     "scripts/tests/test_review_ledger.py": {
       "kit": "reviewer",
@@ -510,7 +510,7 @@
     },
     "scripts/tests/test_run_kit_tests.py": {
       "kit": "todo",
-      "sha256": "1d2cff7da0c943e56fd552f2df4679121d81a45db113bf080518ff0fcebe5653"
+      "sha256": "00da76b093732453936066fc383b9b824a4f5453b9db77741d3e908a28e63f7e"
     },
     "scripts/tests/test_shortcut.py": {
       "kit": "unattended",
@@ -518,7 +518,7 @@
     },
     "scripts/tests/test_three_pass.py": {
       "kit": "reviewer",
-      "sha256": "181c48dc0c94829cf518127c3c94ad2bcf7c2b63ec43de7a9c770105245cc661"
+      "sha256": "2b507311df60a37b43ddac39f40803d6e1ba053b779134c193e55ce31e6c4ebb"
     },
     "scripts/tests/test_unattended.py": {
       "kit": "unattended",
@@ -603,7 +603,7 @@
         "codex"
       ],
       "host": null,
-      "sdk_commit": "14fa6c369325c6855d958faabcd482d717238f98"
+      "sdk_commit": "daed20be3163aecb34157c23e3ea14e7ae2ef0b5"
     },
     "todo": {
       "agents": [
@@ -612,7 +612,7 @@
         "codex"
       ],
       "host": null,
-      "sdk_commit": "efcd76091c2bf1e1407573a91f3015bfd5ed6e95"
+      "sdk_commit": "daed20be3163aecb34157c23e3ea14e7ae2ef0b5"
     },
     "unattended": {
       "agents": [

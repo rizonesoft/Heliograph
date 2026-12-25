@@ -43,11 +43,10 @@ python scripts/todo-graph.py plan --check
 python scripts/todo-graph.py query ready --have auto
 python scripts/todo-graph.py query blocked
 python scripts/todo-graph.py query stats
-python -m unittest discover -s scripts/tests
 python -m unittest discover -s tests/scripts
 ```
 
-The two test runs are the kits' own tests, which kits install under `scripts/tests`, and the project's own script tests under `tests/scripts`; run both, skip only a folder the repository does not have, and add any further suite the project's `AGENTS.md` names. A project's tests are never dropped for the kits' or the other way round.
+`tests/scripts` holds the project's own script tests: run them here. `scripts/tests` holds the kits' own tests. In a public repository they run on GitHub (`.github/workflows/kit-tests.yml`) and never here, where they would hold a build slot: `gh run list --workflow kit-tests.yml --branch main --status success --limit 1 --json headSha` names the last commit they passed on, and they are proven when `git diff --quiet <that commit> HEAD -- scripts .github/workflows/kit-tests.yml` finds no difference. Otherwise push first, start them with `gh workflow run kit-tests.yml --ref main`, go on with the audit, and repeat the check before the first section ships; a red run is fixed first and a cancelled one started again. In a private repository, or one without that workflow, run `python scripts/run-kit-tests.py` here. Prove both folders, skip only one the repository does not have, and add any further suite the project's `AGENTS.md` names. A project's tests are never dropped for the kits' or the other way round.
 
 Read `todo/README.md` (the format every TODO edit keeps) before the first edit, then fix every validator refusal before talking about shipping. If `plan --check` is stale, run `plan --sync` and re-check. The deep phase repair belongs to `process-phase` step 1; this audit is the commands above plus five recorded lines in the first phase's run file (`docs/phase-runs/<date>-phase-<N>.md`), not as the turn's last words:
 

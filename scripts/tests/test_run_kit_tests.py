@@ -44,10 +44,41 @@ class RunnerTest(unittest.TestCase):
                        "5 tests run, 1 failures, 2 errors, 1 skipped"):
             self.assertIn(detail, output)
 
+    def test_a_project_test_imports_its_own_scripts(self):
+        # FindCasino, 2026-12-24: "from scripts import x" worked with unittest at the root, and not here.
+        home = self.root / "project" / "scripts"
+        (home / "tests").mkdir(parents=True)
+        shutil.copyfile(self.script, home / self.script.name)
+        (home / "tool_of_mine.py").write_text("ANSWER = 42", encoding="utf-8")
+        (home / "tests" / "test_mine.py").write_text(textwrap.dedent("""
+            import unittest
+            from scripts.tool_of_mine import ANSWER
+            class Cases(unittest.TestCase):
+                def test_it(self): self.assertEqual(ANSWER, 42)
+        """), encoding="utf-8")
+        self.script = home / self.script.name
+        self.assertIn("1 tests run, 0 failures, 0 errors", self.check(0))
+
     def test_empty_and_crash(self):
         self.check(1)
         self.module("os._exit(0)")
         self.assertIn("crash", self.check(1))
+
+    def test_what_a_test_leaves_in_its_temporary_folder_goes_with_the_run(self):
+        # 2026-12-24: folders that tests left in /tmp had filled a disk with 122 GB.
+        self.module("""
+            import pathlib, tempfile
+            class Cases(unittest.TestCase):
+                def test_leaves(self):
+                    made = tempfile.mkdtemp()
+                    child = subprocess.run([sys.executable, "-c", "import tempfile; print(tempfile.mkdtemp())"],
+                                           capture_output=True, text=True, check=True).stdout.strip()
+                    pathlib.Path("made.txt").write_text(made + chr(10) + child)
+        """)
+        self.check(0)
+        made = (self.root / "made.txt").read_text().splitlines()
+        self.assertEqual(len(made), 2)
+        self.assertEqual([path for path in made if os.path.exists(path)], [])
 
     def test_mismatch(self):
         self.module("""

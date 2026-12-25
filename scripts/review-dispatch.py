@@ -72,6 +72,7 @@ a review outside a section, take the files from `--paths`. The summary of a retu
 import argparse
 import unicodedata
 import atexit
+import contextlib
 import ctypes
 from datetime import datetime, timezone
 import hashlib
@@ -214,6 +215,19 @@ def _agy_uses_prompt_file(executable, prompt):
     return shim or len(prompt.encode()) > ARGV_PROMPT_LIMIT or len(prompt) > ARGV_PROMPT_LIMIT
 
 
+def agy_model_and_effort(model, effort):
+    """(model, effort) as Antigravity takes them. A name such as `gemini-4-neon-high` fixes its own effort, and agy
+    refuses another beside it. The stronger of the two counts: a name above the asked effort stands alone, and one below
+    it loses its ending."""
+    levels = review_pin.EFFORTS["agy"]
+    base, _, named = model.rpartition("-")
+    if effort is None or review_pin.is_agy_orchestrator(model):
+        return model, None
+    if named not in levels or named == effort:
+        return model, effort
+    return (model, None) if levels.index(named) > levels.index(effort) else (base, effort)
+
+
 def command(reviewer, executable, prompt, prompt_path, output_path, timeout, effort=None):
     """The argv and stdin for one read-only review. The model comes only from the pin, and the effort from the pin's
     reviewer or, when the pin has a [schedule], from the step it schedules for this pass (Antigravity Orchestrator
@@ -232,7 +246,8 @@ def command(reviewer, executable, prompt, prompt_path, output_path, timeout, eff
     if _agy_uses_prompt_file(executable, prompt):
         text = f"Follow the review instructions in the file {prompt_path} exactly. Do not modify any file."
     model_flag, sandbox_flag, settings_flag, timeout_flag, prompt_flag = AGY_FLAGS
-    effort_args = [f"{AGY_EFFORT_FLAG}={effort}"] if effort and not review_pin.is_agy_orchestrator(model) else []
+    model, effort = agy_model_and_effort(model, effort)
+    effort_args = [f"{AGY_EFFORT_FLAG}={effort}"] if effort else []
     return [executable, model_flag, model, *effort_args, sandbox_flag, settings_flag, str(agy_settings_path(output_path)),
             timeout_flag, f"{timeout}s", f"{prompt_flag}={text}"], None
 
@@ -636,14 +651,17 @@ def review(pin, writer, prompt_path, timeout, plan=None, kind="round", ledger=No
             # Codex writes its final message to the -o file; stdout carries its progress, not the review.
             source = message_path if reviewer["cli"] == "codex" else stdout_path
             text = decode_reply(source.read_bytes()) if source.is_file() else ""
-            if not text.strip() and stderr_path.is_file():
-                # A CLI that printed no review often says why on stderr (a denied tool, a sign-in): its first line.
-                lines = [x.strip() for x in stderr_path.read_bytes().decode("utf-8", "replace").splitlines() if x.strip()]
-                said = lines[0][:300] if lines else ""
+        if (problem or "exited").startswith("exited") and not (text or "").strip() and stderr_path.is_file():
+            # A CLI that printed no review often says why on stderr (a denied tool, a sign-in): its first line. One
+            # that failed says it last, after its progress (a quota, a model it does not take).
+            lines = [x.strip() for x in stderr_path.read_bytes().decode("utf-8", "replace").splitlines() if x.strip()]
+            said = (lines[-1 if problem else 0] if lines else "")[:300]
     finally:
         remove_scratch(tmp)
     if problem is None and not (text or "").strip():
         problem = "returned no review" + (f": {said}" if said else "")
+    elif problem and said:
+        problem += f": {said}"
     if problem is None:
         problem = blocked(text)
     if problem:
@@ -714,14 +732,18 @@ def atomic_write(path, text):
 # past Python's digit limit raises). A review is at most MAX_OUTPUT_BYTES, so it has at most MAX_OUTPUT_BYTES + 1 lines,
 # and the count's width follows from that: whatever `record` writes, the reader reads.
 ROUND_HEADING = re.compile(r"^## Round ([0-9]{1,6}): (none|([a-z0-9][a-z0-9-]*) \(`([^`]+)` via `([a-z]+)`\))$")
-ROUND_LINE = re.compile(r"^- (Writer|Writer model|Run|Candidate|Effort|Lenses|Lines|Digest|Skipped): (\S.*)$")
+# Fields that projects' own dispatchers of November 2026 wrote before they took this one: read as they stand, at most
+# once each, never written and never what makes a pass count. Without them those files take no further round.
+FORMER = "Type|Policy|Execution|Attempt reviewer|Attempt model|Attempt cli"
+FORMER_KEYS = {name.lower().replace(" ", "_") for name in FORMER.split("|")}
+ROUND_LINE = re.compile(rf"^- (Writer|Writer model|Run|Candidate|Effort|Lenses|Lines|Digest|Skipped|{FORMER}): (\S.*)$")
 # The one-pass completion review, recorded beside the rounds and never counted as one. It always carries Lines, Digest
 # and the Candidate commit it reviewed; the writer's notes after it (its `- Filed:` lines) run to the next `## ` line.
 COMPLETION_HEADING = re.compile(r"^## Completion review: (none|([a-z0-9][a-z0-9-]*) \(`([^`]+)` via `([a-z]+)`\))$")
 PLAN_HEADING = re.compile(r"^## Plan review: (none|([a-z0-9][a-z0-9-]*) \(`([^`]+)` via `([a-z]+)`\))$")
 RECONCILIATION_HEADING = re.compile(
     r"^## Reconciliation review: (none|([a-z0-9][a-z0-9-]*) \(`([^`]+)` via `([a-z]+)`\))$")
-COMPLETION_LINE = re.compile(r"^- (Writer|Writer model|Run|Candidate|Effort|Lenses|Lines|Digest|Skipped): (\S.*)$")
+COMPLETION_LINE = re.compile(rf"^- (Writer|Writer model|Run|Candidate|Effort|Lenses|Lines|Digest|Skipped|{FORMER}): (\S.*)$")
 WRITER_MODEL_ENV = "CONCLAVE_WRITER_MODEL"
 WRITER_MODEL = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:/@+\[\]-]{0,127}\Z")
 WRITER_MODEL_CONTEXT_SUFFIX = re.compile(r"\[[0-9]+[kKmM]\]\Z")
@@ -936,6 +958,10 @@ def _read_findings(text):
                 if sealed is not None or not DIGEST.fullmatch(value):
                     return None, head
                 sealed = value
+            elif key in FORMER_KEYS:
+                if key in entry:
+                    return None, head
+                entry[key] = value
             elif entry[key] is not None or (key == "candidate" and not CANDIDATE.fullmatch(value)):
                 return None, head
             elif key == "writer_model":
@@ -1702,13 +1728,13 @@ def _item_citations(item):
     return _parse_item_citations(item)[0]
 
 
-def _git_in(repo_root, *args, timeout=15):
+def _git_in(repo_root, *args, timeout=15, env=None):
     if any("\x00" in str(a) for a in args):
         return None
     try:
         return subprocess.run(
             ["git", *args], cwd=repo_root, capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=timeout,
+            encoding="utf-8", errors="replace", timeout=timeout, env=env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -1869,8 +1895,55 @@ def _record_repair_commits(found, entry, next_entry, pass_items, repo_root, comm
                 commit_classes.setdefault(full, set()).update(matched_classes)
 
 
+def _kept_blame(repo_root, candidate, rel_path):
+    """The file that keeps the blame of a path at a commit, in the repository's own git folder, or None. That answer never
+    changes, and asking git for all of them again took five of the eight seconds of every plan query in the SDK's
+    repository, and more than two minutes on a Windows build machine (2026-12-25). Only for a full commit id, and not in a
+    shallow copy, whose blame ends where its history does."""
+    if not re.fullmatch(r"[0-9a-f]{40}", candidate):
+        return None
+    try:
+        folder = Path(repo_root) / ".git"
+        if folder.is_file():  # a worktree: its folder names the one they all share
+            folder = Path(repo_root) / folder.read_text(encoding="utf-8").removeprefix("gitdir:").strip()
+            folder = folder / (folder / "commondir").read_text(encoding="utf-8").strip()
+        if not (folder / "objects").is_dir() or (folder / "shallow").exists():
+            return None
+    except (OSError, ValueError):
+        return None
+    return folder / "conclave-blame" / candidate / (hashlib.sha256(str(rel_path).encode("utf-8")).hexdigest()[:24] + ".json")
+
+
 def _blame_file_lines(repo_root, candidate, rel_path):
-    done = _git_in(repo_root, "blame", "--porcelain", candidate, "--", rel_path)
+    kept = _kept_blame(repo_root, candidate, rel_path)
+    if kept is not None:
+        try:
+            return {int(line): sha for line, sha in json.loads(kept.read_text(encoding="utf-8")).items()}
+        except (OSError, ValueError, AttributeError):
+            pass  # not kept yet, or not readable: ask git
+    lines_map = _ask_blame(repo_root, candidate, rel_path)
+    if kept is not None and lines_map:
+        part = None
+        try:
+            kept.parent.mkdir(parents=True, exist_ok=True)
+            handle, part = tempfile.mkstemp(dir=kept.parent)
+            with open(handle, "w", encoding="utf-8") as out:
+                json.dump(lines_map, out)
+            os.replace(part, kept)
+        except OSError:  # a reviewer's read-only sandbox, or another process with the file open
+            if part is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(part)
+    return lines_map
+
+
+def _ask_blame(repo_root, candidate, rel_path):
+    # One answer for a commit on every machine: no replaced commits, and none of a person's own blame settings.
+    look = ("--no-replace-objects", "-c", "diff.algorithm=default", "blame",
+            "--ignore-revs-file", "", "--no-textconv", "--porcelain", candidate, "--", rel_path)
+    done = _git_in(repo_root, *look)
+    if done and done.returncode:  # a person's blame.ignoreRevsFile that this repository lacks stops git altogether
+        done = _git_in(repo_root, *look, env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull})
     lines_map = {}
     if done and done.returncode == 0 and done.stdout:
         expect_header = True
@@ -3333,7 +3406,7 @@ def _extract_exit_statuses(result_clean):
 _GAP_PREFIX_RE = re.compile(r"\b(?:gaps?|findings?)\s+#?\d+\b|#\d+\b", re.IGNORECASE)
 _STRUCTURAL_WORD_RE = re.compile(r"^(?:in|at|on|and|to|of|for)$", re.IGNORECASE)
 _NON_PATH_LABELS = frozenset({"gap", "finding", "note", "line", "step", "pass", "round", "exit", "rc", "status", "code", "http", "https", "mailto", "urn"})
-_HEX_ENGLISH_WORDS = frozenset({"acceded", "defaced", "effaced", "facaded"})
+_HEX_ENGLISH_WORDS = frozenset({"acceded", "defaced", "ed25519", "effaced", "facaded"})  # ed25519: the signature
 _FILE_LINE_TOKEN_RE = re.compile(r"(?:^|(?<=[\s,;`'\"(\[]))([^\s,;`'\"()\[\]]+):(-?\d+)(?=$|[\s,.;:`'\")\]])")
 _MALFORMED_FILE_LINE_RE = re.compile(r"(?:^|(?<=[\s,;`'\"(\[]))([^\s,;`'\"()\[\]]+):(-?\d+[A-Za-z_][^\s,.;:`'\")\]]*)(?=$|[\s,.;:`'\")\]])")
 
