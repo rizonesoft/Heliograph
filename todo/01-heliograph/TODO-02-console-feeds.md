@@ -66,9 +66,9 @@ title: "TODO-02 -- Console feeds and setup in the engine"
 | 22 | §22 | Open job of an ended session: lane fallback and withdraw | -- | [x] |
 | 23 | §23 | Impossible SDK of 2026-12-23 and the generated README parts | §24 | [x] |
 | 24 | §24 | Windows files through the SDK, without `windows.h` | -- | [x] |
-| 25 | §25 | Lane counts and the operator log from Windows in seconds | -- | [ ] |
+| 25 | §25 | Lane counts and the operator log from Windows in seconds | §27 | [ ] |
 | 26 | §26 | A step's note and the store's path for the console | -- | [x] |
-| 27 | §27 | The first answer from Windows within one call | §25 | [ ] |
+| 27 | §27 | The first answer from Windows within one call | -- | [ ] |
 | 28 | §28 | A word found in the log by one command | §26 | [ ] |
 | 29 | §29 | A wait that was starved looks once more | -- | [ ] |
 
@@ -1002,7 +1002,7 @@ Found 2026-12-24 while preparing the console's runner (D02 T01 §7). The console
 - [x] Reach the first answer in calls that are ended. Done when: `ShareCache.test_killed_reader` ends `lanes` again and again during a slow first read of both folders, and finds more in the copies after each and a whole answer in the end. Cheaper substitute: one long call.
 - [x] Remove the copy of `sessions/` with that of `messages/`, and put it nowhere that one may not be. Done when: the test of `tools/install.py --windows --remove` finds both gone, and `ShareCache.test_where` runs `lanes` in a store with sessions for each folder that it refuses, the store itself and its `messages/` and `sessions/` among them, and finds no file and no folder made. Cheaper substitute: none.
 - [x] Say in `README.md`, the design `docs/specs/2026-11-23-heliograph-design.md`, `helio help` and the comment at `store_open_cached` in `engine/helio.c` which commands use the copies now, why sessions may be in one, what a held file does and what the first read costs. Done when: `DocsMatchProgram.test_cache_contract` finds in all three texts `lanes` and `log --all --json` beside `inbox`, `wait` and the hook, the two folders, the held file and the first read, and no sentence that says `lanes` or the operator log read the store itself. Cheaper substitute: none.
-- [x] Measure both commands from Windows on the live store, with empty and full copies, and write the commands, times, file counts and the load to the run file of the phase. Done when: the limits of build step 3 hold in three whole answers of each command after each other, and `lanes` and the operator log each give their first answer from no copies within ten calls that are ended after 10 s. Cheaper substitute: a store on a local disk.
+- [ ] Measure both commands from Windows on the live store, with empty and full copies, and write the commands, times, file counts and the load to the run file of the phase. Done when: the limits of build step 3 hold in three whole answers of each command after each other, and `lanes` and the operator log each give their first answer from no copies within ten calls that are ended after 10 s. Cheaper substitute: a store on a local disk.
 - [ ] Commit: `store: lane counts and the operator log read from the local copy on Windows`
 
 **Test checkpoint:** `python3 ../SDK/tools/app_build.py .` and `python3 ../SDK/tools/prove.py .` exit 0, `ShareCache` fails when the second listing is left out and when `place_session` lists the folder itself, and on the live store, from Windows over full copies, three calls of `helio.exe lanes --json` after each other end in under 2 s each and three of the operator log in under 5 s each, all with exit 0 and the whole answer.
@@ -1044,6 +1044,8 @@ Found 2026-12-24 while planning the console's sample data (D02 T01 §9). `helio 
 ## 27. The first answer from Windows within one call
 
 Found 2026-12-24 by the completion review of §25. With no copies on the PC, the first `lanes` or operator log from Windows opens each file of `messages/` and `sessions/` over the share, which takes 8 to 13 calls of 10 s on this machine's store (about 11,000 files, 4.5 MB) while the PC is busy. Every later call ends in under 1 s. The files are small and never change, and one file of their whole size is read over the share in well under a second, so what costs is the opening.
+
+**§25 waits for this section.** Its reconciliation of 2026-12-25 kept one gap open: its limit is ten calls, and `lanes` took 13 in one run of four on a PC 73 to 80% busy (8, 8 and 6 in the others). The code of §25 is built, tested and on main, and this section goes on from it. Leaving the 2,567 seen marks out of the copy was looked at and refused: both commands check the bytes of each mark and report a damaged one. When the pack is there, measure §25 again on a busy PC, tick its open item, add the `- Implemented:` line for gap 4 to `docs/reviews/01-heliograph/D01-T02-s25.md`, and run its reconciliation and its stamp.
 
 **How it is kept.** `helio archive`, which runs each day in WSL, writes one pack: the names, sizes and bytes of the files of `messages/` that the copy of §25 would hold, in the format of that copy, under a temporary name and then its own. A Windows `helio` without a copy takes the pack as its first copy, checks each entry against its listing as it checks its own copy, and opens over the share only what is newer. The pack is a help and never the truth: without it, or with a damaged one, the first read is that of §25. `sessions/` is not packed, since its files come and go by the minute.
 

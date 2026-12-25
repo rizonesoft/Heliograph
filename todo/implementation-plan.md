@@ -120,9 +120,9 @@ Sections: 19 | Checklist items: 144
 
 | Status | Reference   | Deliverable                                              | Needs          | Items |
 | ------ | ----------- | -------------------------------------------------------- | -------------- | ----- |
-| [ ]    | D01 T02 §25 | Lane counts and the operator log from Windows in seconds | windows-host   | 16    |
 | [x]    | D01 T02 §26 | A step's note and the store's path for the console       | windows-host   | 7     |
 | [ ]    | D01 T02 §27 | The first answer from Windows within one call            | windows-host   | 6     |
+| [ ]    | D01 T02 §25 | Lane counts and the operator log from Windows in seconds | windows-host   | 16    |
 | [ ]    | D01 T02 §28 | A word found in the log by one command                   | windows-host   | 5     |
 | [ ]    | D01 T02 §29 | A wait that was starved looks once more                  | windows-host   | 4     |
 | [x]    | D02 T01 §1  | Console solution built from WSL                          | dotnet-windows | 9     |
@@ -188,4 +188,4 @@ Sections: 1 | Checklist items: 3
 
 Progress: 75/117 verified sections, 5 ready to run now.
 
-Checklist: 544/737 items completed (includes Commit items).
+Checklist: 543/737 items completed (includes Commit items).
