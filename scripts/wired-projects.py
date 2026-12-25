@@ -83,7 +83,7 @@ class ProjectResult:
 
     @property
     def ok(self) -> bool:
-        return self.status in ("ok", "deferred-to-s34")
+        return self.status == "ok"
 
 
 def _child_setup(parent_pid: int, orig_mask: set[int]):
@@ -487,7 +487,7 @@ def probe_project(
     seed_helio: str,
     expected_version: str,
 ) -> ProjectResult:
-    wired = "conf+hook" if (has_conf and helio_hooks) else ("hook" if helio_hooks else "conf")
+    wired = "conf+hook" if (has_conf and helio_hooks) else ("hook" if helio_hooks or not has_conf else "conf")
     all_events = [h.event for h in helio_hooks] + [f"{h.event}:cadence" for h in cadence_hooks]
     event_names = ",".join(all_events) if all_events else "conf-default"
 
@@ -495,7 +495,7 @@ def probe_project(
         cad_ev = ",".join(h.event for h in cadence_hooks)
         return ProjectResult(
             str(project_dir), wired, event_names, "null", "FAIL",
-            f"partial migration: {cad_ev} still uses cadence inbox --hook",
+            f"{cad_ev} still uses cadence inbox --hook, which Cadence no longer has",
         )
 
     target_lane: str | None = None
@@ -646,13 +646,10 @@ def discover_and_probe(roots: list[Path], seed_helio: str, expected_version: str
                 if parse_err:
                     results.append(ProjectResult(str(folder), "settings", "null", "null", "FAIL", parse_err))
                     continue
-            if has_conf or helio_hooks:
+            if has_conf or helio_hooks or cadence_hooks:
                 results.append(
                     probe_project(folder, has_conf, helio_hooks, cadence_hooks, settings_env, seed_helio, expected_version)
                 )
-            elif cadence_hooks:
-                ev = ",".join(h.event for h in cadence_hooks)
-                results.append(ProjectResult(str(folder), "cadence-hook", ev, "null", "deferred-to-s34"))
 
     return results, root_errors
 
@@ -753,7 +750,6 @@ def build_report(
     expect_previous: str | None = None,
 ) -> tuple[str, list[str]]:
     active = [r for r in results if r.status == "ok"]
-    deferred = [r for r in results if r.status == "deferred-to-s34"]
     failed = [r for r in results if not r.ok]
     home_str = str(Path.home())
     today = datetime.date.today().isoformat()
@@ -802,8 +798,8 @@ def build_report(
         f"- Expected version: `{expected_version}`.",
         f"- WSL install (`~/impossible/bin/installed.json`): `current.commit` = `{wsl_cur or 'null'}`, `previous.commit` = `{wsl_prev or 'null'}`, `helio version` = `{wsl_ver or 'null'}`.",
         f"- Windows install (`%LOCALAPPDATA%\\Heliograph\\installed.win.json`): `current.commit` = `{win_cur or 'null'}`, `previous.commit` = `{win_prev or 'null'}`, `helio version` = `{win_ver or 'null'}`.",
-        f"- Scanned roots: {', '.join(f'`{label}`' for label in root_labels)} (pruned recursive walk to depth {MAX_WALK_DEPTH}). Rows marked `cadence-hook` / `deferred-to-s34` use `cadence inbox --hook` until `D01 T01 §34` switches Cadence back to `helio hook claude`.",
-        f"- Totals: {len(results)} checked ({len(active)} passed, {len(deferred)} deferred to §34, {len(failed)} failed).",
+        f"- Scanned roots: {', '.join(f'`{label}`' for label in root_labels)} (pruned recursive walk to depth {MAX_WALK_DEPTH}).",
+        f"- Totals: {len(results)} checked ({len(active)} passed, {len(failed)} failed).",
         "",
         "| Project | Wired | Events | Version | Result |",
         "|---|---|---|---|---|",

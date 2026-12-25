@@ -6,15 +6,13 @@
     "1": "A store that stays small",
     "2": "The right reader",
     "3": "Scripts and queues",
-    "4": "Console feeds in the engine",
+    "4": "Feeds in the engine",
     "5": "Setup writes in the engine",
-    "6": "Console foundation",
-    "7": "Console pages",
+    "6": "Answers from Windows in seconds",
     "99": "Manual, operator only"
   },
   "needs": [
     "wsl-windows-interop",
-    "dotnet-windows",
     "operator",
     "windows-host",
     "arm64-host",
@@ -31,11 +29,6 @@
       "sh",
       "-c",
       "command -v python.exe >/dev/null 2>&1 && command -v wslpath >/dev/null 2>&1"
-    ],
-    "dotnet-windows": [
-      "sh",
-      "-c",
-      "command -v dotnet.exe >/dev/null 2>&1 && dotnet.exe --list-sdks 2>/dev/null | grep -q '^11\\.'"
     ],
     "windows-host": [
       "python3",

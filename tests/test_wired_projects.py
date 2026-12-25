@@ -105,7 +105,7 @@ class TestWiredProjects(unittest.TestCase):
             raise
         return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
-    def test_good_projects_sentinel_store_untouched_and_cadence_deferred(self) -> None:
+    def test_good_projects_pass_a_retired_hook_fails_and_the_sentinel_store_stays_untouched(self) -> None:
         # First verify the sentinel trap actually fires when HELIO_STORE is unset.
         trap_env = os.environ.copy()
         trap_env.pop("HELIO_STORE", None)
@@ -128,7 +128,7 @@ class TestWiredProjects(unittest.TestCase):
         # 2. conf-only nested under a grouping directory
         p2 = root / "group" / "beta"
         _write_conf(p2, "beta", "main")
-        # 3. hook-only with settings.env.HELIO_AS (post-s34 Cadence shape) and a sentinel HELIO_STORE in settings.env
+        # 3. hook-only with settings.env.HELIO_AS (the Cadence shape) and a sentinel HELIO_STORE in settings.env
         p3 = root / "gamma"
         p3.mkdir()
         _write_settings(
@@ -136,7 +136,7 @@ class TestWiredProjects(unittest.TestCase):
             {"SessionStart": [{"hooks": [{"type": "command", "command": "helio hook claude"}]}]},
             env={"HELIO_AS": "cadence/gamma", "HELIO_STORE": str(self.sentinel_store)},
         )
-        # 4. nested cadence/agents/* with cadence inbox --hook -> deferred-to-s34
+        # 4. nested cadence/agents/* with the hook that Cadence no longer has
         cadence_root = self.tmp / "cadence"
         agent = cadence_root / "agents" / "nadia-khumalo"
         agent.mkdir(parents=True)
@@ -148,20 +148,19 @@ class TestWiredProjects(unittest.TestCase):
 
         report = self.tmp / "rollout.md"
         res = self._run_script([root, cadence_root], ["--report", str(report)])
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
         self.assertIn("alpha | wired=conf+hook", res.stdout)
         self.assertIn("group/beta | wired=conf", res.stdout)
         self.assertIn("gamma | wired=hook", res.stdout)
-        self.assertIn("nadia-khumalo | wired=cadence-hook", res.stdout)
-        self.assertIn("version=null | order=deferred-to-s34", res.stdout)
+        self.assertIn("nadia-khumalo | wired=hook", res.stdout)
+        self.assertIn("SessionStart still uses cadence inbox --hook, which Cadence no longer has", res.stdout)
         # Sentinel store must stay completely untouched!
         self.assertEqual(list(self.sentinel_store.iterdir()), [])
         self.assertTrue(report.is_file())
         report_text = report.read_text(encoding="utf-8")
-        self.assertIn("3 passed, 1 deferred to §34, 0 failed", report_text)
+        self.assertIn("3 passed, 1 failed", report_text)
         self.assertIn("WSL install", report_text)
         self.assertIn("Windows install", report_text)
-        self.assertIn("| `null` | deferred-to-s34 |", report_text)
 
     def test_shadow_binary_with_spaces_in_path_fails(self) -> None:
         root = self.tmp / "repos"
@@ -271,7 +270,7 @@ class TestWiredProjects(unittest.TestCase):
         res = self._run_script([root])
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("malformed hooks.UserPromptSubmit registration", res.stdout)
-        self.assertIn("partial migration: UserPromptSubmit still uses cadence inbox --hook", res.stdout)
+        self.assertIn("UserPromptSubmit still uses cadence inbox --hook", res.stdout)
         self.assertIn("UserPromptSubmit: hook did not invoke resolved helio executable", res.stdout)
         self.assertIn("malformed hooks.SessionStart item: missing type", res.stdout)
 
@@ -422,7 +421,7 @@ class TestWiredProjects(unittest.TestCase):
         self.assertIn("zzz-good | wired=conf+hook", res.stdout)
         self.assertIn("order=ok", res.stdout)
         self.assertTrue(report.is_file())
-        self.assertIn("1 passed, 0 deferred to §34, 2 failed", report.read_text(encoding="utf-8"))
+        self.assertIn("1 passed, 2 failed", report.read_text(encoding="utf-8"))
 
         empty_root = self.tmp / "empty"
         empty_root.mkdir()

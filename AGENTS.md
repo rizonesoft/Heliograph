@@ -10,7 +10,7 @@ Messages and jobs between agent sessions on one machine.
 
 - The repository lives in WSL, in `~/impossible`, and is written there only. `python3 ../SDK/tools/prove.py .` builds the committed work and lets Windows run the tests against the same programs, on WSL's disk.
 - Build and test: `python3 ../SDK/tools/app_build.py .`. It uses the SDK commit in `sdk.json`.
-- The console (`console/`, C#) builds and tests with the .NET SDK 11 of Windows, from WSL: `bosun run -- python3 tools/console_build.py --test`, or `--parity` for the parity tests alone, each with `--filter <expression>` for some of them (`--filter FullyQualifiedName~Smoke`). Without an option it builds only.
+- Heliograph has no window of its own (operator, 2026-12-25): the Conclave window on Windows shows it. Plan and build no interface here.
 - Heavy work goes through the queue (operator, 2026-12-23): start every full build, full test suite, site build, browser test run and proof with `bosun run -- <command>`, and keep parallel workers at 2. Targeted tests, dev servers and watchers stay outside it, and so does `contribute.py finish`: it waits for GitHub, and its own build takes a place by itself.
 - A read-only check that takes over about 5 s (drift checks, linters, `todo-graph.py validate`, Python and website test modules) starts with `bosun away -- <command>`, from any checkout or worktree, with `--with ../SDK` where it reads the SDK. Only a pass there counts; anything else runs here. Never for a command that writes, publishes, measures speed, or needs Windows or the screen.
 - The engine calls no system function and uses no floating point, so Impossible OS can take it.

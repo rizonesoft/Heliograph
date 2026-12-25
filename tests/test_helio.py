@@ -14519,23 +14519,23 @@ exec {shlex.quote(str(PROGRAM))} "$@"
                        "Codex and Antigravity": (4,), "Due times, overlap warnings": (5,), "Daily summary": (23,),
                        "Archive by month, expiry": (2, 12), "Silent takers, messages for one session": (5, 6),
                        "Projects kept apart in log and show": (7,), "Mark for landed work": (8,), "Fixed marks around shown messages": (9,),
-                       "JSON, taking the next job as a queue": (10, 11, 21, 22), "Console feeds and setup": tuple(range(1, 13))}
-    OF_THE_CONSOLE = {"Console feeds and setup"}  # its sections are those of TODO-02, and the row leads to the console's design
+                       "JSON, taking the next job as a queue": (10, 11, 21, 22), "Feeds and setup": tuple(range(1, 13))}
+    OF_THE_FEEDS = {"Feeds and setup"}  # its sections are those of TODO-02, and the row leads to their design
 
     def test_the_readme_status_does_not_plan_what_is_shipped(self):
         def sections(name):
             plan = (ROOT / "todo/01-heliograph" / name).read_text(encoding="utf-8")
             return {int(n): done == "x" for n, done in re.findall(r"^\| \d+ \| \u00a7(\d+) \|[^|]*\|[^|]*\| \[(.)\] \|$", plan, re.M)}
 
-        core, console = sections("TODO-01-heliograph.md"), sections("TODO-02-console-feeds.md")
+        core, feeds = sections("TODO-01-heliograph.md"), sections("TODO-02-console-feeds.md")
         status = re.search(r"\| Area \| Status \| What you get \|\n\| --- \| :---: \| --- \|\n((?:\|.*\n)+)", self.readme()).group(1)
         rows = [[c.strip() for c in row.strip("|").split("|")] for row in status.splitlines()]
         self.assertEqual([r[0] for r in rows], list(self.STATUS_SECTIONS))  # a new row needs its sections named here
         for area, mark, what in rows:
-            shipped = console if area in self.OF_THE_CONSOLE else core
-            if area in self.OF_THE_CONSOLE:
-                self.assertEqual(re.findall(r"(?<!!)\[[^][]+\]\(([^)]*)\)", what), ["docs/specs/2026-11-30-heliograph-console-design.md"])
-                self.assertTrue((ROOT / "docs/specs/2026-11-30-heliograph-console-design.md").is_file())
+            shipped = feeds if area in self.OF_THE_FEEDS else core
+            if area in self.OF_THE_FEEDS:
+                self.assertEqual(re.findall(r"(?<!!)\[[^][]+\]\(([^)]*)\)", what), ["docs/specs/2026-11-30-feeds-and-setup-design.md"])
+                self.assertTrue((ROOT / "docs/specs/2026-11-30-feeds-and-setup-design.md").is_file())
             done = all(shipped[n] for n in self.STATUS_SECTIONS[area])
             self.assertEqual(mark, "\u2705" if done else "\U0001F4CB", area)
         self.send(to="os/all", subject="Json")
@@ -14642,20 +14642,16 @@ exec {shlex.quote(str(PROGRAM))} "$@"
             self.assertIn(words, told)
 
     def test_the_docs_name_the_windows_program_and_the_rule_for_a_shell(self):
-        console = (ROOT / "docs/specs/2026-11-30-heliograph-console-design.md").read_text(encoding="utf-8")
-        spec = (ROOT / "design/SPEC.md").read_text(encoding="utf-8")
-        plan = (ROOT / "todo/02-console/TODO-01-console-foundation.md").read_text(encoding="utf-8")
+        feeds = (ROOT / "docs/specs/2026-11-30-feeds-and-setup-design.md").read_text(encoding="utf-8")
         self.assertIn("installing `helio.exe` and `helio.store` in `%LOCALAPPDATA%\\Heliograph`", self.readme())
         for text in (self.readme(), self.design()):
             for word in ("`shell=True`", "`shell: true`", "standard input", "cmd.exe"):
                 self.assertIn(word, text)
-        for name, text in (("console design", console), ("SPEC", spec), ("console plan", plan)):
-            with self.subTest(document=name):
-                self.assertIn("%LOCALAPPDATA%\\Heliograph", text)
-                self.assertIn("`helio.store` beside it", text)
-                self.assertIn("shell", text)
-                self.assertNotIn("bin\\helio.exe", text)
-                self.assertNotIn("helio.cmd", text)
+        self.assertIn("%LOCALAPPDATA%\\Heliograph", feeds)
+        self.assertIn("`helio.store` beside it", feeds)
+        self.assertIn("shell", feeds)
+        self.assertNotIn("bin\\helio.exe", feeds)
+        self.assertNotIn("helio.cmd", feeds)
         # the old launcher is named only where its going is told
         self.assertEqual((self.readme().count("helio.cmd"), self.readme().count("bin\\helio.exe")), (1, 0))
         self.assertEqual((self.design().count("helio.cmd"), self.design().count("bin\\helio.exe")), (1, 1))
@@ -14705,14 +14701,14 @@ exec {shlex.quote(str(PROGRAM))} "$@"
                     self.assertTrue((ROOT / path).exists(), path)
         self.assertRegex(design, r"`summary/<date>\.md` in the store \(a generated file\)")
 
-    def test_the_design_names_what_the_console_reads(self):
+    def test_the_design_names_what_a_reader_reads(self):
         """D01 T02 \u00a713: every name of the note is in a real reply, and its word on writing is what each command does."""
-        note = [line for line in self.design().splitlines() if line.startswith("**Console feeds, added 2026-12-24:**")]
+        note = [line for line in self.design().splitlines() if line.startswith("**Feeds and setup, added 2026-12-24:**")]
         self.assertEqual(len(note), 1)
         marks = re.findall(r"`(helio [^`]*)` \((reads only|writes)(?:, (refuses|takes) a lane)?\)", note[0])
         said = {command: word == "writes" for command, word, _ in marks}
         lane = {command: word for command, _, word in marks if word}
-        folder = self.store.parent / (self.store.name + "_console")  # beside the store, so that no helio.conf is found from it
+        folder = self.store.parent / (self.store.name + "_reader")  # beside the store, so that no helio.conf is found from it
         self.addCleanup(shutil.rmtree, folder, True)
         old = folder / "old"
         for made in (old, folder / "new"):
@@ -14750,7 +14746,7 @@ exec {shlex.quote(str(PROGRAM))} "$@"
         self.assertEqual([name for name in ("seen_by", "unread_targets", "steps") if name in own], [])
         self.assertIn("leaves these out when it is given a lane", note[0])
 
-    def test_the_readme_gives_the_fields_that_the_console_reads(self):
+    def test_the_readme_gives_the_fields_that_a_reader_reads(self):
         """D01 T02 §26: the shapes in the README are those of the replies, field by field and in their order."""
         job = closed_with(self, 1_800_000_000_000_000, "done", "why")
         folder = Path(tempfile.mkdtemp(prefix="helio-neutral-"))
@@ -15606,7 +15602,7 @@ class OperatorLog(Base):
         self.assertEqual(by_id_mid[rid]["seen_by"], [])
         self.assertEqual(by_id_mid[rid]["unread_targets"], [{"lane": "os/dev", "session": ""}])
 
-        # Now mark each remaining target of tid and rid using the console's neutral-folder show invocation.
+        # Now mark each remaining target of tid and rid using a neutral-folder show invocation.
         for mid in (tid, rid):
             for tgt in by_id_mid[mid]["unread_targets"]:
                 args = ["show", mid]
@@ -23058,7 +23054,7 @@ class ShareCache(unittest.TestCase):
         self.assertTrue(again)
 
     def test_a_first_read_in_calls_that_are_ended(self):
-        """A call of the console is given 10 s: each goes on where the one before it was ended, over both folders."""
+        """A call of a reader is given 10 s: each goes on where the one before it was ended, over both folders."""
         for i in range(200 if ON_WINDOWS else 50):  # Windows reads four at a time
             put_post(self.store, f"{1800000000000000 + i}-aaaaaa", f"Note {i}")
             put(self.store / f"sessions/os+many+{f's-{i}'.encode().hex()}", f"time: {1800000000000000 + i}\nagent: claude\nrepository: r\nsession: s-{i}\nend: yes\n")
