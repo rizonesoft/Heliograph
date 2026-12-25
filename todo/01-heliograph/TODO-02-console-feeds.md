@@ -70,6 +70,7 @@ title: "TODO-02 -- Console feeds and setup in the engine"
 | 26 | §26 | A step's note and the store's path for the console | -- | [x] |
 | 27 | §27 | The first answer from Windows within one call | §25 | [ ] |
 | 28 | §28 | A word found in the log by one command | §26 | [ ] |
+| 29 | §29 | A wait that was starved looks once more | -- | [ ] |
 
 ## 1. Program and wiring version command
 
@@ -1090,6 +1091,30 @@ Found 2026-12-24 by the completion review of §26. Why a job was refused or clos
 - [ ] Commit: `log: --match finds a word, also in the note of a step`
 
 **Test checkpoint:** `bosun run -- python3 ../SDK/tools/app_build.py .` and `bosun run -- python3 ../SDK/tools/prove.py .` exit 0, and `OperatorLog.test_match` fails when notes are left out of the match.
+
+## 29. A wait that was starved looks once more
+
+Found 2026-12-25 by the Windows proof of `fe31a12` on a PC that three other projects kept busy: `Archive.test_archive_folder_created_meanwhile_is_never_damage` ended with "damage in round 7510, last hold error 32 after 1 refused tries over 2829 ms". A folder was held for less than a millisecond. `passing_win` of `src/plat_windows.c` met that hold, slept 4 ms, was given no processor time for nearly 3 s, and gave up without looking again, because a budget that ran out while asleep gets no further try (D01 T01 §24). So a call can say "held" of a folder that has been free for seconds. In the same proof the probe of the wait took 3,568 ms where its test allows 2,500 ms, which is the same starvation seen from the other side.
+
+**What changes.** A wait whose budget ran out while it slept gets one last try, and no sleep after it. The time a call waits grows by that one try. A try that would act on a lease or a day that has passed in the meantime stays refused by the checks that stand before each move (`p_claim_remove` looks at the clock before every try). Impossible SDK has the same rule in `passing` of `src/file.c`, so the change is made there first, through `../SDK/tools/contribute.py`, and both keep one rule.
+
+**Phase:** 6
+**Needs:** windows-host
+**Surface:** no
+**Threat model:** Platforms: Windows native `helio` on NTFS and on `\\wsl.localhost`; the Linux program has no such wait. Concurrent writers: other `helio` programs, indexers and antivirus programs that hold a file or folder for a moment, and a PC that gives a process no time for seconds or sleeps. Hostile or special filesystem objects: those of today, since each try opens as before. Input origin: none new.
+
+**Build order:**
+
+1. Give the last try. Done when: a wait that slept past its budget looks once more and then gives up.
+2. Keep what the budget protects. Done when: no lease, day or claim that ran out is acted on by that try.
+3. Measure the wait without the PC's load. Done when: the probe's upper limit holds on a busy PC.
+
+- [ ] Change `passing_win` of `src/plat_windows.c`, after the same change in the SDK. Done when: `FolderHolds.test_a_starved_wait_looks_once_more` lets the racer's sleep last 3 s while the hold ends, finds the folder opened by the second try, and with a hold that lasts finds two tries and "held". Cheaper substitute: a longer budget, which starvation outlasts too.
+- [ ] Prove each caller that moves or removes. Done when: with the same long sleep, a claim whose lease ran out and an archive whose day ended are refused as today, by name in `Archive` and `Watching`. Cheaper substitute: reading the callers.
+- [ ] Let the probe say how long its longest sleep took, and take that from the time that `test_the_wait_is_two_seconds_from_the_first_refusal` and `test_a_long_hold_fails_after_the_budget` allow. Done when: both pass with a sleep of 3 s planted, and fail with a budget of 1 s and of 4 s. Cheaper substitute: a higher limit, which hides a wrong budget.
+- [ ] Commit: `plat: a wait that was starved looks once more before it gives up`
+
+**Test checkpoint:** `bosun run -- python3 ../SDK/tools/app_build.py .` and `bosun run -- python3 ../SDK/tools/prove.py .` exit 0, and `FolderHolds.test_a_starved_wait_looks_once_more` fails when the last try is left out.
 
 ## Verification
 

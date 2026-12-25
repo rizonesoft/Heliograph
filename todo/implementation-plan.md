@@ -116,7 +116,7 @@ Sections: 13 | Checklist items: 128
 
 ### Phase 6: Console foundation
 
-Sections: 18 | Checklist items: 140
+Sections: 19 | Checklist items: 144
 
 | Status | Reference   | Deliverable                                              | Needs          | Items |
 | ------ | ----------- | -------------------------------------------------------- | -------------- | ----- |
@@ -124,6 +124,7 @@ Sections: 18 | Checklist items: 140
 | [x]    | D01 T02 §26 | A step's note and the store's path for the console       | windows-host   | 7     |
 | [ ]    | D01 T02 §27 | The first answer from Windows within one call            | windows-host   | 6     |
 | [ ]    | D01 T02 §28 | A word found in the log by one command                   | windows-host   | 5     |
+| [ ]    | D01 T02 §29 | A wait that was starved looks once more                  | windows-host   | 4     |
 | [x]    | D02 T01 §1  | Console solution built from WSL                          | dotnet-windows | 9     |
 | [x]    | D02 T01 §2  | Console tests run from WSL                               | dotnet-windows | 8     |
 | [ ]    | D02 T01 §3  | Console build and tests in CI                            | dotnet-windows | 5     |
@@ -185,6 +186,6 @@ Sections: 1 | Checklist items: 3
 | ------ | ----------- | ------------------------------------- | -------- | ----- |
 | [ ]    | D02 T01 §15 | Operator check of drag, snap and tray | operator | 3     |
 
-Progress: 75/116 verified sections, 4 ready to run now.
+Progress: 75/117 verified sections, 5 ready to run now.
 
-Checklist: 544/733 items completed (includes Commit items).
+Checklist: 544/737 items completed (includes Commit items).
