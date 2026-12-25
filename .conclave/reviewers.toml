@@ -39,10 +39,9 @@ codex = ["astra"]
 
 # The one reviewer that stands in when a writer's own returned no review (not
 # for an incomplete reply, and never for a writer of its own model family).
-# Off until uncommented.
-# [fallback]
-# cli = "agy"
-# model = "gemini-4-neon-high"
+[fallback]
+cli = "agy"
+model = "gemini-4-neon-high"
 
 # The review schedule: three passes per section. Decision 2026-11-11: new
 # installs start on three-pass, the shape the projects built on this SDK run.
