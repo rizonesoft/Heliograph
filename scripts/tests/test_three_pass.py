@@ -629,6 +629,22 @@ class Chain(ThreePass):
         time.sleep(0.5)
         self.assertFalse(marker.exists(), "the reviewer ran although its group was not recorded")
 
+    def test_the_lock_is_renewed_for_the_fallback(self):
+        # The first reviewer used up its time and its group stands in the lock: neither may speak for the second one.
+        module = self.module()
+        lock = Path(self._tmp.name) / "held.lock"
+        first = f"{os.getpid()} {time.time() - 1:.0f} token 999999:1"
+        lock.write_text(first, encoding="ascii")
+        with unittest.mock.patch.dict(module._HELD, {"path": lock, "owned": first}):
+            module.renew_section_lock(120)
+            pid, expiry, token = lock.read_text(encoding="ascii").split()
+            self.assertEqual((pid, token), (str(os.getpid()), "token"))
+            self.assertGreater(float(expiry), time.time() + 120)
+            self.assertFalse(module._lock_free(lock), "a second launch could take the lock while the fallback reads")
+            module.release_section(lock, module._HELD["owned"])
+        self.assertFalse(lock.exists())
+        module.renew_section_lock(120)  # a pass that holds no lock renews none
+
     @unittest.skipUnless(os.name == "nt", "the kill-on-close job is Windows only")
     def test_a_dispatcher_killed_on_windows_takes_its_reviewer_down_and_frees_the_lock(self):
         # taskkill /F is TerminateProcess: no finally runs, so the job's kill-on-close limit must end the reviewer.
@@ -748,6 +764,18 @@ class Caps(ThreePass):
         # A pin that does not say otherwise ships at the cap.
         self.refused("reconciliation", again, "has spent its 5 review passes (pass_cap) and ships (at_cap)")
         del last
+
+    def test_a_long_chain_is_asked_whether_its_mechanism_is_the_fault(self):
+        # 2026-12-25: 15 reconciliations hardened an HTML parser that the section never needed, and no pass said so.
+        self.base = self.commit("room", {".conclave/reviewers.toml": PIN.replace("pass_cap = 5", "pass_cap = 12")})
+        self.gaps_until_refused(["P2"] * 6)  # the completion and five reconciliations
+        asked = [c["stdin"] for c in self.calls()]
+        self.assertFalse([a for a in asked if "MECHANISM:" in a], "a chain of the usual length is left alone")
+        last = self.commit("repair 6", {"src/app/a.py": "x = 60\n"})
+        self.resolve(last)
+        self.ok("reconciliation", last, gaps=True, top="P2")
+        self.assertIn("MECHANISM: replace, <", self.calls()[-1]["stdin"])
+        self.assertIn("5 reconciliations have returned", self.calls()[-1]["stdin"])
 
     def test_a_pin_that_holds_at_the_cap_keeps_the_section_blocked(self):
         self.base = self.commit("hold", {".conclave/reviewers.toml": PIN.replace("pass_cap = 5",
@@ -920,6 +948,29 @@ class SectionPin(ThreePass):
         # A working-tree pin that no longer loads, or has switched policy, does not stop the section either.
         (self.repo / ".conclave/reviewers.toml").write_text("not toml [", encoding="utf-8")
         self.ok("completion", built)
+
+    def test_a_section_whose_pin_has_no_fallback_borrows_the_working_tree_s(self):
+        self.ok("plan", self.base)
+        built = self.commit("fallback added", {
+            ".conclave/reviewers.toml": PIN + '\n[fallback]\ncli = "agy"\nmodel = "gemini-4-neon-high"\n',
+            "src/app/a.py": "x = 1\n"})
+        result, summary = self.dispatch("--kind", "round", "--writer", "claude", "--prompt", str(self.prompt),
+                                        "--candidate", built, "--record", str(self.record),
+                                        codex="fail", agy="say", say=reply("round", LENSES["round"]))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((summary["reviewer"], summary["model"]), ("fallback", "gemini-4-neon-high"))
+        (entry,) = self.findings()["rounds"]
+        self.assertEqual([s["reviewer"] for s in entry["skipped"]], ["sol"])
+
+    def test_a_fallback_that_cannot_run_the_section_s_own_efforts_is_not_borrowed(self):
+        module = self.module()
+        entry, held = {"cli": "agy", "model": "gemini-4-neon-high"}, {"schedule": {"plan": {"effort": "medium"}}}
+        with unittest.mock.patch.object(module, "load_pin", return_value={"fallback": entry}):
+            with unittest.mock.patch.object(module.review_pin, "check_fallback_efforts") as check:
+                self.assertEqual(module.with_fallback(held, "pin"), {**held, "fallback": entry})
+                check.assert_called_once_with(entry, held["schedule"])
+            with unittest.mock.patch.object(module.review_pin, "check_fallback_efforts", side_effect=module.Refused("no")):
+                self.assertEqual(module.with_fallback(held, "pin"), held)
 
     def test_a_plan_review_runs_under_the_pin_at_its_own_candidate(self):
         moved = self.commit("new route", {".conclave/reviewers.toml": PIN.replace("gpt-6.1-sol", "gpt-9-other")})

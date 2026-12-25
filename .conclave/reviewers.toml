@@ -7,7 +7,8 @@
 # [routes]). The writers are claude, codex and agy; gemini is another name for
 # agy. A reviewer that is not installed, fails, times out,
 # returns nothing or replies OVERALL: blocked is skipped and the reason
-# recorded: there is no review, never an approval, and no other reviewer runs.
+# recorded: there is no review, never an approval, and no other reviewer runs
+# unless the pin has a [fallback].
 #
 # Loaded strictly: an unknown key, an unknown CLI, a malformed model, a route
 # naming an undefined reviewer, a second reviewer in a route, a reviewer of
@@ -35,6 +36,13 @@ effort = "medium"
 claude = ["astra"]
 agy = ["astra"]
 codex = ["astra"]
+
+# The one reviewer that stands in when a writer's own returned no review (not
+# for an incomplete reply, and never for a writer of its own model family).
+# Off until uncommented.
+# [fallback]
+# cli = "agy"
+# model = "gemini-4-neon-high"
 
 # The review schedule: three passes per section. Decision 2026-11-11: new
 # installs start on three-pass, the shape the projects built on this SDK run.
