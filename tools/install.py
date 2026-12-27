@@ -980,9 +980,6 @@ def ensure_sdk_and_build(repo: Path, sdk_url: str, stage_dir: Path) -> tuple[Pat
         if not app_build.is_file():
             raise InstallError(f"Impossible SDK at {sdk_dir} is missing tools/app_build.py", code=3)
         cmd = [sys.executable, str(app_build), str(repo), *BUILD_OPTIONS]
-        bosun = shutil.which("bosun")
-        if bosun and not os.environ.get("HELIO_NO_BOSUN"):
-            cmd = [bosun, "run", "--", *cmd]
         build_env = dict(os.environ)
         build_env["HELIO_INSTALL_BUILD_ACTIVE"] = "1"
         build = subprocess.run(cmd, env=build_env, check=False)

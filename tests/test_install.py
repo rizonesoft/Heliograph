@@ -209,7 +209,13 @@ class TestQuickInstaller(unittest.TestCase):
 
             home = root / "home"
             home.mkdir()
-            env = {**os.environ, "HOME": str(home), "HELIO_SDK_URL": str(bare_sdk), "HELIO_NO_BOSUN": "1"}
+            # The builder takes a place in the queue for each part by itself. An installer that puts it all in one place is refused by the
+            # SDK (27 December 2026), so a queue that turns everything away must make no difference here.
+            queue = root / "queue"
+            queue.mkdir()
+            (queue / "bosun").write_text("#!/bin/sh\nexit 9\n", encoding="utf-8")
+            (queue / "bosun").chmod(0o755)
+            env = {**os.environ, "HOME": str(home), "HELIO_SDK_URL": str(bare_sdk), "BOSUN_SLOT": "test", "PATH": f"{queue}{os.pathsep}{os.environ['PATH']}"}
             env.pop("HELIO_STORE", None)
             env.pop("HELIO_REPO", None)
 
@@ -1762,8 +1768,7 @@ class TestQuickInstaller(unittest.TestCase):
             to_dir = root / "real_bin"
             store_dir = root / "real_store"
             wrapper = root / "real_home" / ".local" / "bin" / "helio"
-            env = dict(os.environ)
-            env["HELIO_NO_BOSUN"] = "1"
+            env = {**os.environ, "BOSUN_SLOT": "test"}  # the suite has its place already
             res = subprocess.run(
                 [
                     sys.executable, "-c",
