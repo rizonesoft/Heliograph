@@ -1303,6 +1303,17 @@ s_result place_busy(store *s, const char *project, const char *repository, const
     return S_OK;
 }
 
+/* Whether any session announced itself in the lane. One that only used the name for a command leaves a record here too, and that
+   makes a wrong name no better. Only this lane's own records are read, however many the store holds. */
+static bool lane_announced_each(void *user, const session_info *info) {
+    if (*info->agent) *(bool *)user = true;
+    return !*info->agent;
+}
+p_result place_lane_worked(store *s, const char *lane, bool *worked) {
+    *worked = false;
+    return place_lane_sessions(s, lane, lane_announced_each, worked);
+}
+
 /* The folder as an absolute path from the working folder cwd, by the rules of the system cwd belongs to (a drive or a
    share says Windows). Linux: only a leading "/" is rooted. Windows: "D:\x" and "\\srv\share" are rooted; "\x" takes the
    drive (or share) of cwd; "D:x" is resolved against the working folder of drive D, which is known only when cwd is

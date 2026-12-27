@@ -170,7 +170,7 @@ helio: it is already taken
 | Command | What it does |
 | --- | --- |
 | `helio --as <project/lane>` or `helio inbox` | Shows my inbox: open/overdue jobs first (never cut), then fresh newest first, then stale, then sent jobs (capped at 99 rows) |
-| `helio ask <to> <subject> [options] < body` | Sends a job |
+| `helio ask <to> <subject> [options] < body` | Sends a job. A lane where no session announced itself gets it too, with one warning line: the name is most often wrong |
 | `helio hand <to> <subject> [options] < body` | Sends work I pass on |
 | `helio tell <to> <subject> [options] < body` | Sends a heads-up |
 | `helio find <to> <subject> [options] < body` | Sends something I found |

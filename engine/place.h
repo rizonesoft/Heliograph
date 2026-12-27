@@ -72,6 +72,7 @@ s_result place_session_repo(store *s, const char *lane, const char *session, con
 /* The session's last sign of life in one repository, or in any when repository is empty. */
 uint64_t place_session_repo_when(const session_info *info, const char *repository);
 p_result place_each_session(store *s, bool (*each)(void *user, const session_info *info), void *user);
+p_result place_lane_worked(store *s, const char *lane, bool *worked);
 p_result place_lane_sessions(store *s, const char *lane, bool (*each)(void *user, const session_info *info), void *user);
 p_result place_lane_sessions_repo(store *s, const char *lane, const char *repository, bool (*each)(void *user, const session_info *info), void *user);
 

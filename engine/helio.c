@@ -2264,6 +2264,21 @@ static int take_next(store *s, const options *o, actor me) {
     return code;
 }
 
+/* A lane no session has as its own is most often a wrong name: the message is sent, and the sender hears it now
+   instead of finding out when no answer comes. "all" and "owner" are read by whoever they stand for. */
+static void warn_unread_lane(store *s, const char *to) {
+    size_t slash = 0;
+    while (to[slash] && to[slash] != '/') slash++;
+    if (!to[slash] || same(to + slash, "/all") || same(to + slash, "/owner")) return;
+    bool found = false;
+    p_result r = place_lane_worked(s, to, &found);
+    if (found || (r != P_OK && r != P_MISSING)) return; /* sessions that cannot be read say nothing about the lane */
+    text line = {0};
+    add(&line, "it is sent, but no session has "), add(&line, to), add(&line, " as its own lane: check the name (helio lanes)");
+    if (!line.failed) fail(line.data, 0);
+    text_free(&line);
+}
+
 static int post(store *s, options *o, const char *kind, const char *to, const char *repository, const char *re) {
     if (o->due_flag && !*o->due) return fail("--due is a number of minutes", 2);
     uint64_t minutes = 0;
@@ -2288,6 +2303,7 @@ static int post(store *s, options *o, const char *kind, const char *to, const ch
         text_free(&id);
         return fail(s->why, result);
     }
+    warn_unread_lane(s, to);
     if (reply.on) {
         json_put_text(fields(), "id", id.data);
         text_free(&id);

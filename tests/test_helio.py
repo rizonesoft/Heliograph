@@ -253,6 +253,24 @@ class Messages(Base):
         self.send("tell", to="os/all")
         self.assertEqual([self.helio(me=m).returncode for m in ("os/userland", "os/apps", "os/main", "other/main", "os2/main")], [0, 0, 1, 1, 1])
 
+    def test_the_sender_hears_when_no_session_ever_worked_as_the_lane(self):
+        """Five requests waited up to 20 hours in a lane nobody reads (25 December 2026): the name was wrong."""
+        wrong = self.helio("ask", "os/sdk", "Please", body="Do it")
+        self.assertEqual((wrong.returncode, wrong.stderr.count(b"\n")), (0, 1), wrong.stderr)  # sent all the same
+        self.assertIn(b"no session has os/sdk as its own lane", wrong.stderr)
+        self.assertRegex(wrong.stdout.decode(), r"^\d{16}-[0-9a-f]{6}\n$")
+        sent = json.loads(self.helio("tell", "os/sdk", "Please", "--json", body="Do it").stdout)
+        self.assertIn("os/sdk", " ".join(sent["warnings"]))
+        for _ in range(3):
+            self.helio("inbox", "--session", "guest", me="os/userland")
+        self.helio("inbox", "--session", "guest", me="os/sdk")  # a session of another lane that used the name once
+        self.assertIn(b"no session has os/sdk", self.helio("tell", "os/sdk", "Please", body="Do it").stderr)
+        self.assertEqual(self.helio("hello", "codex", "--session", "one", me="os/sdk").returncode, 0)
+        for to in ("os/sdk", "os/all", "os/owner"):
+            self.assertEqual(self.helio("tell", to, "Please", body="Do it").stderr, b"", to)
+        self.assertEqual(self.helio("hello", "codex", "--session", "guest", me="os/apps").returncode, 0)
+        self.assertEqual(self.helio("tell", "os/apps", "Please", body="Do it").stderr, b"")  # busier elsewhere, but it announced itself here
+
     def test_an_answer_goes_to_the_sender(self):
         sent = self.send()
         self.assertEqual(self.helio("answer", sent, "Yes", me="os/userland", body="ok").returncode, 0)
@@ -7449,6 +7467,8 @@ class JsonChanges(JsonCalls):
     # item 1: sending
     def test_a_send_returns_the_id_of_its_stored_post(self):
         asked = None
+        for lane in ("os/userland", "os/apps"):
+            self.jcall("hello", "claude", me=lane)  # lanes somebody works as: a send to them warns of nothing
         for verb, kind, to in (("ask", "request", "os/userland"), ("hand", "handoff", "os/userland"), ("tell", "headsup", "os/apps"), ("find", "finding", "os/apps")):
             v = self.jcall(verb, to, f"subject {verb}", body=f"body of {verb}")
             self.assertEqual(list(v), ["id"])
@@ -7472,6 +7492,7 @@ class JsonChanges(JsonCalls):
         self.assertEqual(self.post_fields(v["id"])["subject"], "warned")
 
     def test_a_keyed_retry_returns_the_first_id_live_and_archived_and_a_conflict_is_refused(self):
+        self.jcall("hello", "claude", me="os/userland")  # a lane somebody works as: a send to it warns of nothing
         t = self.OLD + 50_000 * self.M
         first = self.sent(t, "ask", "os/userland", "keyed", "--as", "os/main", "--key", "k1", body=b"work")
         before = self.snapshot(self.store / "messages")
@@ -11526,7 +11547,8 @@ class CrossHostClaim(EndedSessions):
             return subprocess.run([str(BUILD / "helio.exe"), *words, "--store", "."], cwd=store, env=env, input=b"b", capture_output=True, timeout=60)
         self.assertEqual(win("init").returncode, 0)
         asked = win("ask", "os/apps", "relative", "--as", "os/main")
-        self.assertEqual((asked.returncode, asked.stderr), (0, b""))
+        self.assertEqual(asked.returncode, 0, asked.stderr)
+        self.assertRegex(asked.stderr, rb"\Ahelio: it is sent, but no session has os/apps as its own lane[^\n]*\n\Z")  # the store is new
         mid = asked.stdout.decode().strip()
         for words in (("take", mid), ("done", mid)):
             r = win(*words, "--as", "os/apps", "--session", "s1")
